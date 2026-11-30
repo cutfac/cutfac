@@ -9,24 +9,9 @@
 // @effect-diagnostics strictEffectProvide:off
 import path from "node:path";
 
-import {
-  type Cause,
-  Clock,
-  Config,
-  Console,
-  Crypto,
-  Effect,
-  FileSystem,
-  Option,
-  Queue,
-  Ref,
-  Schema,
-  Stream,
-} from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { Clock, Config, Console, Crypto, Effect, FileSystem, Option, Schema } from "effect";
 
-import { type AgentInvocation, agentInvocation } from "../src/core/agentCommand.ts";
-import type { ParsedLine } from "../src/core/agentParse.ts";
+import { agentInvocation } from "../src/core/agentCommand.ts";
 import {
   SERVER_NAME,
   codexRunServers,
@@ -36,9 +21,11 @@ import {
 } from "../src/core/agents.ts";
 import { detectAgentRelease, outdatedAgent, versionOf } from "../src/core/agentVersion.ts";
 import { codexServers } from "../src/core/mcpServers.ts";
-import { commandOptions, which } from "../src/core/process.ts";
+import { which } from "../src/core/process.ts";
 import { AGENTS, type AgentName } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
+import { forgetSession } from "./checkForget.ts";
+import { TURN_TIMEOUT_SECONDS, type TurnReading, runTurn } from "./checkTurn.ts";
 import { runScript, scriptLog } from "./script.ts";
 
 const root = path.resolve(import.meta.dir, "..");
@@ -58,9 +45,6 @@ const WORKSPACE_NAME = "agent-check";
 
 /** Where the throwaway workspace is made to appear in fixtures, in place of its temp folder. */
 export const FIXTURE_ROOT = "/work/agent-check";
-
-/** A turn that has not ended by now is stuck, not slow. */
-const TURN_TIMEOUT_SECONDS = 240;
 
 /** What the first turn is asked to reply with, and the second turn to repeat. */
 const REPLY = "ready-4721";
@@ -95,34 +79,6 @@ export function checkArgs(args: ReadonlyArray<string>): Option.Option<CheckArgs>
     save: flags.length === 0,
   });
 }
-
-/** What Cutfac made of one turn's output. */
-export interface TurnReading {
-  readonly sessionId: string | undefined;
-  readonly reply: string;
-  readonly error: string | undefined;
-  /** The name of each tool call the parser saw. */
-  readonly tools: ReadonlyArray<string>;
-}
-
-/** How a run reads each line of its agent's output, as `AgentInvocation.parse` does. */
-export type LineParser = AgentInvocation["parse"];
-
-const UNREAD: TurnReading = { sessionId: undefined, reply: "", error: undefined, tools: [] };
-
-const nextReading = (reading: TurnReading, parsed: ParsedLine): TurnReading => ({
-  sessionId: parsed.sessionId ?? reading.sessionId,
-  reply: parsed.reply ?? reading.reply,
-  error: parsed.error ?? reading.error,
-  tools: [
-    ...reading.tools,
-    ...parsed.events.flatMap((event) => (event.type === "tool" ? [event.name] : [])),
-  ],
-});
-
-/** The session, reply, error and tool calls `parse` finds in `lines`. */
-export const readTurn = (parse: LineParser, lines: ReadonlyArray<string>, workspace?: string) =>
-  lines.reduce((reading, line) => nextReading(reading, parse(line, workspace)), UNREAD);
 
 /** What a turn must show, besides ending well. */
 export interface Expectation {
@@ -219,85 +175,6 @@ export function fixtureLines(
       ordered.reduce((text, [from, to]) => text.replaceAll(from, to), trimmedLine(line)),
     );
 }
-
-interface TurnOutput {
-  readonly code: number;
-  readonly lines: ReadonlyArray<string>;
-  readonly reading: TurnReading;
-  readonly stderr: string;
-  readonly timedOut: boolean;
-}
-
-const encoder = new TextEncoder();
-
-/**
- * Runs one turn as a board run does: each line read as it comes, what the agent waits on
- * answered on stdin, and stdin closed once the turn ends. Whatever the agent asks the user is
- * turned down, as nobody is there to answer.
- */
-const runTurn = Effect.fnUntraced(function* (invocation: AgentInvocation, cwd: string) {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const stdin = yield* Queue.unbounded<Uint8Array, Cause.Done>();
-  const send = (text: string) => Effect.asVoid(Queue.offer(stdin, encoder.encode(text)));
-  const end = Effect.asVoid(Queue.end(stdin));
-  const lines = yield* Ref.make<ReadonlyArray<string>>([]);
-  const reading = yield* Ref.make(UNREAD);
-
-  const take = Effect.fnUntraced(function* (line: string) {
-    if (line.trim() === "") return;
-
-    yield* Ref.update(lines, (all) => [...all, line]);
-
-    const parsed = invocation.parse(line, cwd);
-    const control = parsed.control;
-
-    yield* Ref.update(reading, (now) => nextReading(now, parsed));
-
-    if (control?.kind === "reply") yield* Effect.forEach(control.lines, send, { discard: true });
-
-    if (control?.kind === "ask") yield* send(control.request.answer("deny"));
-
-    if (parsed.ended === true) yield* end;
-  });
-
-  yield* send(invocation.stdin);
-
-  const ran = yield* Effect.scoped(
-    Effect.gen(function* () {
-      const handle = yield* spawner.spawn(
-        ChildProcess.make(invocation.command, invocation.args, {
-          ...commandOptions({ cwd, stdin: Stream.fromQueue(stdin), env: invocation.env }),
-        }),
-      );
-
-      const [, stderr, code] = yield* Effect.all(
-        [
-          handle.stdout.pipe(
-            Stream.decodeText(),
-            Stream.splitLines,
-            Stream.runForEach(take),
-            Effect.andThen(end),
-          ),
-          handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
-          Effect.map(handle.exitCode, Number),
-        ],
-        { concurrency: "unbounded" },
-      );
-
-      return { code, stderr };
-    }),
-  ).pipe(Effect.timeoutOption(`${TURN_TIMEOUT_SECONDS} seconds`));
-
-  const output: TurnOutput = {
-    code: Option.match(ran, { onNone: () => 1, onSome: ({ code }) => code }),
-    lines: yield* Ref.get(lines),
-    reading: yield* Ref.get(reading),
-    stderr: Option.match(ran, { onNone: () => "", onSome: ({ stderr }) => stderr }),
-    timedOut: Option.isNone(ran),
-  };
-
-  return output;
-});
 
 const log = scriptLog("check:agents");
 
@@ -437,8 +314,11 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
       const first = yield* checkTurn(agent, bin, workspace, "first", undefined);
       const resumed = first.problems.length === 0 ? first.reading.sessionId : undefined;
 
+      const forget = forgetSession(agent, bin, first.reading.sessionId, workspace, log);
+
       if (resumed === undefined) {
         yield* log("  resume turn skipped: the first turn failed");
+        yield* forget;
 
         return false;
       }
@@ -456,6 +336,8 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
           yield* log(`  saved ${path.relative(root, file)}`);
         }
       }
+
+      yield* forget;
 
       return passed;
     }),

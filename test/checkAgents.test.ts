@@ -11,10 +11,10 @@ import {
   checkAgents,
   checkArgs,
   fixtureLines,
-  readTurn,
   turnProblems,
-  type TurnReading,
 } from "../electron/checkAgents.ts";
+import { codexForget } from "../electron/checkForget.ts";
+import { type TurnReading, readTurn } from "../electron/checkTurn.ts";
 import { parseClaudeLine } from "../src/core/claudeStream.ts";
 import { codexTurn } from "../src/core/codexAppServer.ts";
 import type { AgentName } from "../src/core/schema.ts";
@@ -193,5 +193,33 @@ describe("fixtures", () => {
       expect(text).not.toContain("/private/");
       expect(text).not.toContain("cutfac-agent-check-");
     }
+  });
+});
+
+const forgetParse = (line: string) => codexForget("codex", "thread-1").parse(line, "");
+
+describe("removing a check's Codex thread", () => {
+  test("the delete request follows the opened connection", () => {
+    const control = forgetParse('{"id":1,"result":{}}').control;
+
+    expect(control?.kind === "reply" ? control.lines : []).toEqual([
+      '{"method":"initialized"}\n',
+      '{"id":2,"method":"thread/delete","params":{"threadId":"thread-1"}}\n',
+    ]);
+  });
+
+  test("Codex's answer ends the run, and a refusal is its error", () => {
+    expect(forgetParse('{"id":2,"result":{}}')).toEqual({ events: [], ended: true });
+    expect(forgetParse('{"id":2,"error":{"code":-32601,"message":"no such method"}}')).toEqual({
+      events: [],
+      error: "no such method",
+      ended: true,
+    });
+  });
+
+  test("notifications in between are passed over", () => {
+    const line = '{"method":"thread/deleted","params":{"threadId":"thread-1"}}';
+
+    expect(forgetParse(line).ended).toBeUndefined();
   });
 });
