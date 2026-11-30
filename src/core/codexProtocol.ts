@@ -32,6 +32,9 @@ export const TURN = 3;
 /** The id of the one request a sign-in check makes, on a connection of its own. */
 export const ACCOUNT = 2;
 
+/** The id of the one request that deletes a thread, on a connection of its own. */
+export const DELETE = 2;
+
 export type RequestId = string | number;
 
 type ThreadParams = CodexPermissions & { readonly model?: string | undefined };
@@ -104,6 +107,11 @@ type ClientMessage =
         readonly input: ReadonlyArray<TurnInput>;
         readonly effort?: string | undefined;
       };
+    }
+  | {
+      readonly id: typeof DELETE;
+      readonly method: "thread/delete";
+      readonly params: { readonly threadId: string };
     }
   | { readonly id: RequestId; readonly result: ServerResult }
   | { readonly id: RequestId; readonly error: { readonly code: number; readonly message: string } };
