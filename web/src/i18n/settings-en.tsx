@@ -1,5 +1,3 @@
-import type { ReactNode } from "react";
-
 import type { AgentChoice } from "../api.ts";
 import type { Link } from "./link.ts";
 
@@ -31,12 +29,10 @@ export const settingsEn = {
     connecting: "Connecting…",
     connect: "Connect",
     notInstalled: "Not installed",
-    agentOutdated: (agent: string, version: string, minimum: string, command: ReactNode) => (
-      <>
-        {agent} {version} is older than {minimum}, the oldest version Cutfac supports, so some
-        things may not work. Update it by running {command} in a terminal.
-      </>
-    ),
+    agentOutdated: (agent: string, version: string, minimum: string) =>
+      `You have ${agent} ${version}. Cutfac supports ${minimum} or later.`,
+    updateFailed: "Couldn't verify the update. Try this in Terminal.",
+    agentUpdated: (agent: string, version: string) => `${agent} ${version} is ready.`,
   },
   license: {
     title: "License key",

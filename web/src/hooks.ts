@@ -95,8 +95,16 @@ export function usePlan(): Live<Plan> {
 // The last list read, so a page that opens shows the agents at once while it checks again.
 let knownStatuses: ReadonlyArray<AgentStatus> | undefined;
 
+const agentListeners = new Set<(list: ReadonlyArray<AgentStatus>) => void>();
+
+export function publishAgentStatuses(list: ReadonlyArray<AgentStatus>) {
+  knownStatuses = list;
+
+  for (const listener of agentListeners) listener(list);
+}
+
 /**
- * Which agents are installed, loaded once per mount: that changes only when the user installs one.
+ * Check installed agents on mount and share updates across open composers.
  * Undefined until it loads or when it fails; then every agent stays selectable, and the server
  * says why when one cannot start.
  */
@@ -104,18 +112,24 @@ export function useAgentStatuses(): ReadonlyArray<AgentStatus> | undefined {
   const [statuses, setStatuses] = useState(knownStatuses);
 
   useEffect(() => {
-    let alive = true;
+    let current = true;
+
+    const receive = (list: ReadonlyArray<AgentStatus>) => {
+      current = false;
+      setStatuses(list);
+    };
+
+    agentListeners.add(receive);
     api.agents().then(
       (list) => {
-        knownStatuses = list;
-
-        if (alive) setStatuses(list);
+        if (current) publishAgentStatuses(list);
       },
       () => undefined,
     );
 
     return () => {
-      alive = false;
+      current = false;
+      agentListeners.delete(receive);
     };
   }, []);
 

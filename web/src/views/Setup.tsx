@@ -164,7 +164,11 @@ function AgentRow({ status, permissions, onChange }: AgentRowProps) {
               ? t.setup.agentFound
               : t.setup.agentMissing}
         </ItemDescription>
-        <OutdatedAgentNote status={status} className="text-xs text-muted-foreground" />
+        <OutdatedAgentNote
+          onUpdated={onChange}
+          status={status}
+          className="text-xs text-muted-foreground"
+        />
         {outcome ? (
           <SelectionArea
             render={

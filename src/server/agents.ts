@@ -7,6 +7,7 @@ import {
   setAgentPermissions,
 } from "../core/agentPermissions.ts";
 import { type CliEntry, agentStatus, connectAgent, mcpLaunch } from "../core/agents.ts";
+import { updateAgent } from "../core/agentVersion.ts";
 import { InvalidRequest } from "../core/errors.ts";
 import {
   McpDecision,
@@ -20,7 +21,7 @@ import { Workspace, type WorkspaceService } from "../core/workspace.ts";
 import { trustStatus, trustWorkspace } from "../core/workspaceTrust.ts";
 import { json } from "./respond.ts";
 
-const ConnectBody = Schema.Struct({ agent: AgentName });
+const AgentBody = Schema.Struct({ agent: AgentName });
 
 const TrustBody = Schema.Struct({ fingerprint: Schema.NonEmptyString });
 
@@ -44,6 +45,17 @@ export const ownLaunch = Effect.fnUntraced(function* (cli: CliEntry | undefined,
 export const agentRoutes = (cli: CliEntry | undefined) =>
   HttpRouter.addAll([
     json("GET", "/api/agents", agentStatus()),
+    json(
+      "POST",
+      "/api/agents/update",
+      Effect.gen(function* () {
+        const { agent } = yield* HttpServerRequest.schemaBodyJson(AgentBody);
+
+        yield* updateAgent(agent);
+
+        return yield* agentStatus();
+      }),
+    ),
     json("GET", "/api/trust", trustStatus()),
     json(
       "POST",
@@ -73,7 +85,7 @@ export const agentRoutes = (cli: CliEntry | undefined) =>
       "POST",
       "/api/agents/connect",
       Effect.gen(function* () {
-        const { agent } = yield* HttpServerRequest.schemaBodyJson(ConnectBody);
+        const { agent } = yield* HttpServerRequest.schemaBodyJson(AgentBody);
         const server = yield* ownLaunch(cli, "run `cutfac agent-setup --connect` instead");
 
         return yield* connectAgent(agent, server);

@@ -1,6 +1,7 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Semaphore } from "effect";
 
-import { realProgram, run, which } from "./process.ts";
+import { CommandFailed } from "./errors.ts";
+import { realProgram, run, runChecked, which } from "./process.ts";
 import { AGENTS, type AgentName } from "./schema.ts";
 
 /**
@@ -60,24 +61,30 @@ export const CODEX_INSTALLER = "curl -fsSL https://chatgpt.com/codex/install.sh 
  * formula it came from. Otherwise Claude Code updates itself, and so does Codex from 0.126.0; an
  * older Codex is updated through what installed it, as its own update notice says.
  */
-export function updateCommand(agent: AgentName, release: AgentRelease): string {
+function updateArgs(agent: AgentName, release: AgentRelease): readonly [string, ...string[]] {
   const [, kind, name] = HOMEBREW.exec(release.installedAt) ?? [];
 
-  if (name !== undefined) {
-    return kind === "Caskroom" ? `brew upgrade --cask ${name}` : `brew upgrade ${name}`;
+  if (name !== undefined && /^[a-z0-9][a-z0-9@+._-]*$/i.test(name)) {
+    return kind === "Caskroom" ? ["brew", "upgrade", "--cask", name] : ["brew", "upgrade", name];
   }
 
-  if (agent === "claude") return "claude update";
-
-  if (!isOlderVersion(release.version, CODEX_UPDATES_ITSELF)) return "codex update";
+  if (agent === "claude" || !isOlderVersion(release.version, CODEX_UPDATES_ITSELF)) {
+    return [agent, "update"];
+  }
 
   if (release.installedAt.includes("/.codex/packages/standalone/")) {
-    return CODEX_INSTALLER;
+    return ["sh", "-c", CODEX_INSTALLER];
   }
 
-  if (release.installedAt.includes("/.bun/")) return "bun install -g @openai/codex@latest";
+  const manager = release.installedAt.includes("/.bun/") ? "bun" : "npm";
 
-  return "npm install -g @openai/codex@latest";
+  return [manager, "install", "-g", "@openai/codex@latest"];
+}
+
+export function updateCommand(agent: AgentName, release: AgentRelease): string {
+  const args = updateArgs(agent, release);
+
+  return args[0] === "sh" ? CODEX_INSTALLER : args.join(" ");
 }
 
 /** What an agent older than the minimum should be told. */
@@ -171,3 +178,28 @@ export function unreadableOutputMessage(
       `${base} ${AGENT_TITLE[agent]} is older than ${outdated.minimum}; running \`${outdated.update}\` may fix it.`,
   });
 }
+
+const updateLock = Semaphore.makeUnsafe(1);
+
+export const updateAgent = Effect.fn("agentVersion.update")(function* (agent: AgentName) {
+  const release = yield* installedRelease(agent);
+
+  if (Option.isNone(release)) {
+    return yield* new CommandFailed({ message: "Could not check the installed version." });
+  }
+
+  if (Option.isNone(outdatedAgent(agent, release))) return;
+
+  const [program, ...args] = updateArgs(agent, release.value);
+  const bin = yield* which(program);
+
+  if (Option.isNone(bin))
+    return yield* new CommandFailed({ message: `Could not find ${program}.` });
+
+  yield* runChecked(bin.value, args).pipe(
+    Effect.timeoutOrElse({
+      duration: "5 minutes",
+      orElse: () => Effect.fail(new CommandFailed({ message: "The update timed out." })),
+    }),
+  );
+}, updateLock.withPermits(1));

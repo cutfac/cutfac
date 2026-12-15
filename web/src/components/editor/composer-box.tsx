@@ -246,7 +246,11 @@ export function ComposerBox({
         {typingFeedbackCommand(body) ? <SlashFeedbackHint /> : null}
         <TrustNote agent={agent} className="px-1 text-xs text-muted-foreground" />
         {Option.isNone(status) ? null : (
-          <OutdatedAgentNote status={status.value} className="px-1 text-xs text-muted-foreground" />
+          <OutdatedAgentNote
+            key={agent}
+            status={status.value}
+            className="px-1 text-xs text-muted-foreground"
+          />
         )}
       </div>
     </Dropzone>

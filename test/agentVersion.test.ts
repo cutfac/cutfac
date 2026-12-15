@@ -15,6 +15,7 @@ import {
   outdatedNotice,
   parseAgentVersion,
   unreadableOutputMessage,
+  updateAgent,
   updateCommand,
 } from "../src/core/agentVersion.ts";
 import type { AgentName } from "../src/core/schema.ts";
@@ -172,6 +173,29 @@ const answeringVersion = (version: string, script = "") =>
   `if [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi\n${script}`;
 
 const countRun = (calls: string) => `echo run >> "${join(calls, "runs")}"`;
+
+it.live("an update targets the detected CLI and a stale warning cannot update it twice", () =>
+  Effect.gen(function* () {
+    const fakes = yield* FakeAgentDir;
+    const marker = join(fakes.calls, "updated");
+
+    yield* fakes.bin(
+      "claude",
+      `case "$1" in
+      --version) if [ -f "${marker}" ]; then echo 2.1.323; else echo 2.1.5; fi ;;
+      update) [ ! -f "${marker}" ] || exit 1; touch "${marker}" ;;
+      *) exit 1 ;;
+    esac`,
+    );
+
+    yield* Effect.all([updateAgent("claude"), updateAgent("claude")], { concurrency: 2 });
+
+    const [claude] = yield* agentStatus();
+
+    expect(claude?.version).toBe("2.1.323");
+    expect(claude?.outdated).toBeUndefined();
+  }),
+);
 
 describe("the versions agentStatus reports", () => {
   it.live("an installed agent carries its version, and a warning when it is too old", () =>

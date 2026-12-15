@@ -109,6 +109,8 @@ export const workspaceApi = {
   workspace: () => request(WorkspaceInfo, "/api/workspace"),
   plan: () => request(Plan, "/api/plan"),
   agents: () => request(Schema.Array(AgentStatus), "/api/agents"),
+  updateAgent: (agent: AgentName) =>
+    send(Schema.Array(AgentStatus), "POST", "/api/agents/update", { agent }),
   connectAgent: (agent: AgentName) =>
     send(AgentConnection, "POST", "/api/agents/connect", { agent }),
   trust: () => request(TrustStatus, "/api/trust"),

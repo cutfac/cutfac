@@ -30,13 +30,10 @@ export const settingsKo: SettingsMessages = {
     connecting: "연결하는 중…",
     connect: "연결",
     notInstalled: "설치 안 됨",
-    agentOutdated: (agent, version, minimum, command) => (
-      <>
-        {withParticle(`${agent} ${version}`, "은/는")} 컷팩이 지원하는 최소 버전인 {minimum}보다
-        낮아서 일부 기능이 제대로 동작하지 않을 수 있어요. 터미널에서 {command} 명령을 실행해
-        업데이트해 주세요.
-      </>
-    ),
+    agentOutdated: (agent, version, minimum) =>
+      `${agent} ${version} 사용 중 · 컷팩은 ${minimum} 이상을 지원해요.`,
+    updateFailed: "업데이트를 확인하지 못했어요. 터미널에서 아래 명령을 실행해 주세요.",
+    agentUpdated: (agent, version) => `${agent} ${version} 버전을 사용할 수 있어요.`,
   },
   license: {
     title: "라이선스 키",
