@@ -7,7 +7,6 @@
 import { spawn } from "node:child_process";
 import { createReadStream, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -42,67 +41,90 @@ async function open() {
 
 const first = await open();
 const { video } = first;
-const out = process.argv[2] ?? join(here, "..", `[9x16] ${video.name}.mp4`);
-// Written beside the video and moved over it once whole, so the last render stays playable meanwhile.
-const partial = join(dirname(out), `.${process.pid}.rendering.mp4`);
-const total = Math.round(video.seconds * video.fps);
+const scenes = process.env.CUTFAC_SCENES ? JSON.parse(process.env.CUTFAC_SCENES) : undefined;
+const full = { start: 0, duration: video.seconds, output: process.argv[2] ?? join(here, "..", `[9x16] ${video.name}.mp4`) };
 const pages = [first.page, ...(await Promise.all(Array.from({ length: WORKERS - 1 }, open))).map((p) => p.page)];
 
 const sound = await first.page.evaluate(() => window.soundtrack());
-const wav = join(tmpdir(), `cutfac-sound-${process.pid}.wav`);
-writeFileSync(wav, wavFile(Buffer.from(sound.pcm, "base64"), sound.rate, sound.channels));
-
-const ffmpeg = spawn(
-  "ffmpeg",
-  ["-y", "-v", "error", "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", String(video.fps), "-i", "-",
-    "-i", wav, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium",
-    "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", partial],
-  { stdio: ["pipe", "inherit", "inherit"] },
-);
+const audio = Buffer.from(sound.pcm, "base64");
+const preview = process.env.CUTFAC_PREVIEW === "1";
+const progress = scenes ? process.stdout : process.stderr;
 
 const capture = async (page, frame) => {
   await page.evaluate((t) => window.seek(t), frame / video.fps);
   return page.screenshot({ type: "jpeg", quality: 95 });
 };
 
-// Each page takes every WORKERS-th frame; frames go to ffmpeg in order as they come in.
-const done = new Map();
-const preview = process.env.CUTFAC_PREVIEW === "1";
-let next = 0;
-let nextPreview = 0;
-const flush = () => {
-  while (done.has(next)) {
-    const jpeg = done.get(next);
-    ffmpeg.stdin.write(jpeg);
-    done.delete(next);
-    if (preview && performance.now() >= nextPreview && !process.stdout.writableNeedDrain) {
-      nextPreview = performance.now() + 1000;
-      if (jpeg.length <= 1024 * 1024) process.stdout.write(`CutfacPreview ${jpeg.toString("base64")}\n`);
-    }
-    // Worded as Cutfac's render progress reads it.
-    if (next % video.fps === 0) process.stderr.write(`Rendered ${next}/${total}\n`);
-    next++;
+async function render({ output: out, start, duration }) {
+  const end = start + duration;
+  const partial = join(dirname(out), `.${process.pid}.rendering.mp4`);
+  const from = Math.round(start * video.fps);
+  const until = Math.round(end * video.fps);
+  const total = until - from;
+  if (from < 0 || !(total > 0) || until > Math.round(video.seconds * video.fps)) {
+    throw new Error(`Scene ${start}–${end} is outside this ${video.seconds}s video`);
   }
-};
-await Promise.all(
-  pages.map(async (page, worker) => {
-    for (let frame = worker; frame < total; frame += WORKERS) {
-      done.set(frame, await capture(page, frame));
-      flush();
+  const wav = join(dirname(out), `.${process.pid}.sound.wav`);
+  const offset = (frame) => Math.round(frame * sound.rate / video.fps) * sound.channels * 2;
+  const pcm = audio.subarray(offset(from), offset(until));
+  writeFileSync(wav, wavFile(pcm, sound.rate, sound.channels));
+
+  const ffmpeg = spawn(
+    "ffmpeg",
+    ["-y", "-v", "error", "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", String(video.fps), "-i", "-",
+      "-i", wav, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium",
+      "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", partial],
+    { stdio: ["pipe", "inherit", "inherit"] },
+  );
+
+  const closed = new Promise((resolve) => ffmpeg.on("close", resolve));
+
+  // Each page takes every WORKERS-th frame; frames go to ffmpeg in order as they come in.
+  const done = new Map();
+  let next = 0;
+  let nextPreview = 0;
+  const flush = () => {
+    while (done.has(next)) {
+      const jpeg = done.get(next);
+      ffmpeg.stdin.write(jpeg);
+      done.delete(next);
+      if (preview && performance.now() >= nextPreview && !process.stdout.writableNeedDrain) {
+        nextPreview = performance.now() + 1000;
+        if (jpeg.length <= 1024 * 1024) process.stdout.write(`CutfacPreview ${jpeg.toString("base64")}\n`);
+      }
+      // Worded as Cutfac's render progress reads it.
+      if (next % video.fps === 0) progress.write(`Rendered ${next}/${total}\n`);
+      next++;
     }
-  }),
-);
-ffmpeg.stdin.end();
-const code = await new Promise((resolve) => ffmpeg.on("close", resolve));
-await browser.close();
-server.close();
-if (code !== 0) {
-  rmSync(partial, { force: true });
-  throw new Error(`ffmpeg failed (${code})`);
+  };
+  await Promise.all(
+    pages.map(async (page, worker) => {
+      for (let frame = worker; frame < total; frame += WORKERS) {
+        done.set(frame, await capture(page, from + frame));
+        flush();
+      }
+    }),
+  );
+  ffmpeg.stdin.end();
+  const code = await closed;
+  rmSync(wav, { force: true });
+  if (code !== 0) {
+    rmSync(partial, { force: true });
+    throw new Error(`ffmpeg failed (${code})`);
+  }
+  renameSync(partial, out);
+  progress.write(`Rendered ${total}/${total}\n`);
 }
-renameSync(partial, out);
-process.stderr.write(`Rendered ${total}/${total}\n`);
-console.log(out);
+
+try {
+  for (const shot of scenes ?? [full]) {
+    await render(shot);
+    console.log(scenes ? `CutfacScene ${shot.index}` : shot.output);
+  }
+} finally {
+  await browser.close();
+  server.close();
+}
 
 function wavFile(pcm, rate, channels) {
   const header = Buffer.alloc(44);

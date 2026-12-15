@@ -79,6 +79,9 @@ const FfprobeStream = Schema.Struct({
   avg_frame_rate: Schema.optionalKey(Schema.String),
   r_frame_rate: Schema.optionalKey(Schema.String),
   start_time: Schema.optionalKey(Schema.String),
+  duration: Schema.optionalKey(Schema.String),
+  time_base: Schema.optionalKey(Schema.String),
+  pix_fmt: Schema.optionalKey(Schema.String),
 });
 
 /** The parts of `ffprobe -print_format json -show_streams -show_format` the checks read. */
@@ -125,7 +128,7 @@ export function parseProbe(json: FfprobeOutput): MediaProbe {
 }
 
 /** Read duration, size, frame rate, and streams of a media file with ffprobe. */
-export const probe = Effect.fn("media.probe")(function* (absPath: string) {
+export const probeStreams = Effect.fn("media.probeStreams")(function* (absPath: string) {
   const out = yield* runChecked("ffprobe", [
     "-v",
     "error",
@@ -136,15 +139,15 @@ export const probe = Effect.fn("media.probe")(function* (absPath: string) {
     absPath,
   ]);
 
-  const json = yield* decodeFfprobe(out).pipe(
+  return yield* decodeFfprobe(out).pipe(
     Effect.mapError(
       (error) =>
         new CommandFailed({ message: `ffprobe printed unexpected JSON: ${error.message}` }),
     ),
   );
-
-  return parseProbe(json);
 });
+
+export const probe = (absPath: string) => Effect.map(probeStreams(absPath), parseProbe);
 
 /** Run ffmpeg quietly, overwriting outputs; fails with CommandFailed on a non-zero exit. */
 export const ffmpeg = (args: ReadonlyArray<string>) =>

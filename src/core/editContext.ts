@@ -53,7 +53,13 @@ export const buildContext = Effect.fnUntraced(function* (
 });
 
 /** Frame-accurate re-encode of [start, end); a single point becomes a short clip from it. */
-export function clipArgs(src: string, out: string, start: number, end?: number): string[] {
+export function clipArgs(
+  src: string,
+  out: string,
+  start: number,
+  end?: number,
+  scene?: { timescale: string | undefined; pixelFormat: string | undefined },
+): string[] {
   const duration = end === undefined ? POINT_CLIP_SECONDS : end - start;
 
   return [
@@ -68,11 +74,13 @@ export function clipArgs(src: string, out: string, start: number, end?: number):
     "-preset",
     "veryfast",
     "-crf",
-    "23",
+    scene === undefined ? "23" : "18",
     "-pix_fmt",
-    "yuv420p",
+    scene?.pixelFormat ?? "yuv420p",
     "-c:a",
     "aac",
+    ...(scene === undefined ? [] : ["-b:a", "192k"]),
+    ...(scene?.timescale === undefined ? [] : ["-video_track_timescale", scene.timescale]),
     "-movflags",
     "+faststart",
     out,

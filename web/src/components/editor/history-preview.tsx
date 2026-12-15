@@ -19,7 +19,7 @@ const IMAGE = /\.(jpe?g|png|webp|gif)$/i;
 const FIRST_FRAME = 0.5;
 
 /** Whether the element has come near the visible part of the page; it stays true once it has. */
-function useNearView(ref: RefObject<Element | null>) {
+export function useNearView(ref: RefObject<Element | null>) {
   const [near, setNear] = useState(false);
 
   useEffect(() => {

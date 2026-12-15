@@ -28,6 +28,11 @@ export function FirstCut({ item, run, view }: FirstCutProps) {
   const rendering = render?.status === "running";
   const still = render?.preview ?? Option.getOrUndefined(draftStill(item, since));
   const status = draftStatus(run, render, Option.isSome(shell), t);
+
+  const scene =
+    rendering && render.scene?.batch === item.sequence?.batch ? render.scene : undefined;
+
+  const shot = scene === undefined ? undefined : item.sequence?.scenes[scene.index - 1];
   const waiting = askingOf(run) !== undefined;
   const share = rendering ? renderShare(render) : Option.none<number>();
   const percent = Option.getOrNull(Option.map(share, (value) => Math.round(value * 100)));
@@ -54,7 +59,9 @@ export function FirstCut({ item, run, view }: FirstCutProps) {
               waiting ? "bg-brand" : "reading-breathe bg-muted-foreground",
             )}
           />
-          <output className="truncate font-medium">{status}</output>
+          <output className="truncate font-medium">
+            {scene && shot && !waiting ? t.scenes.label(scene.index, shot.title, status) : status}
+          </output>
           {progress?.unit === "frames" &&
           progress.done !== undefined &&
           progress.total !== undefined ? (

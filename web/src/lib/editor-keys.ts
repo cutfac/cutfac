@@ -1,5 +1,8 @@
-import { Data, Option } from "effect";
+import { Data, Match, Option } from "effect";
 import { useEffect, useEffectEvent } from "react";
+
+import type { Player } from "./player.ts";
+import { isEmptyTarget, roundTime, withEnd, withStart, type Target } from "./target.ts";
 
 /** Where typing goes to the element, so the editor's single-key shortcuts stay out of the way. */
 const TEXT_ENTRY =
@@ -100,4 +103,76 @@ export function useEditorKeys(press: (key: EditorKey) => boolean) {
 
     return () => removeEventListener("keydown", listener);
   }, []);
+}
+
+interface PlaybackKeys {
+  player: Player;
+  video: boolean;
+  fps: number;
+  target: Target;
+  hasGhost: boolean;
+  previewing: boolean;
+  point: (change: (current: Target) => Target) => void;
+  clear: () => void;
+  closePreview: () => void;
+  toggleLoop: () => void;
+  onShortcuts: () => void;
+}
+
+export function usePlaybackKeys({
+  player,
+  video,
+  fps,
+  target,
+  hasGhost,
+  previewing,
+  point,
+  clear,
+  closePreview,
+  toggleLoop,
+  onShortcuts,
+}: PlaybackKeys) {
+  useEditorKeys((key) => {
+    const now = () => roundTime(player.getState().time);
+
+    const onVideo = (action: () => void) => {
+      if (!video) return false;
+
+      action();
+
+      return true;
+    };
+
+    return Match.valueTags(key, {
+      Shortcuts: () => {
+        onShortcuts();
+
+        return true;
+      },
+      PlayPause: () => onVideo(() => player.toggle()),
+      Mute: () => onVideo(() => player.toggleMute()),
+      MarkIn: () => onVideo(() => point((current) => withStart(current, now()))),
+      MarkOut: () => onVideo(() => point((current) => withEnd(current, now()))),
+      Loop: () => onVideo(toggleLoop),
+      Step: ({ frames }) => onVideo(() => player.step(frames / fps)),
+      Go: ({ to }) =>
+        Option.match(goTime(to, player.getState().duration, target), {
+          onNone: () => false,
+          onSome: (at) => onVideo(() => player.seek(at)),
+        }),
+      Clear: () => {
+        if (previewing) {
+          closePreview();
+
+          return true;
+        }
+
+        if (isEmptyTarget(target) && !hasGhost) return false;
+
+        clear();
+
+        return true;
+      },
+    });
+  });
 }

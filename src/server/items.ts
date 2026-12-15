@@ -15,11 +15,13 @@ import {
 } from "../core/references.ts";
 import { readRender } from "../core/render.ts";
 import { DRAFT_FRAME, MAX_PREVIEW_BYTES } from "../core/renderProgress.ts";
+import { videoId } from "../core/sceneSchema.ts";
 import { frameRate, verifyItem } from "../core/verify.ts";
 import { Workspace } from "../core/workspace.ts";
 import { createCountedItem } from "../plan.ts";
 import { trackUsage } from "../usageStats.ts";
 import { json, withId } from "./respond.ts";
+import { applyScenes, sceneTrack, trim } from "./scenes.ts";
 import { MediaForm, ReferencesForm, uploadsOf } from "./uploads.ts";
 
 const NewItemBody = Schema.Struct({
@@ -59,6 +61,9 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
 
   return {
     ...item,
+    sequence: Option.getOrUndefined(
+      yield* sceneTrack(item).pipe(Effect.orElseSucceed(Option.none)),
+    ),
     draftFrame: Option.getOrUndefined(
       Option.map(
         Option.filter(draft, ({ size }) => size > 0 && size <= MAX_PREVIEW_BYTES),
@@ -84,7 +89,10 @@ const asked = (pending: ReadonlyArray<Approval>) => {
  * whether an agent works on it and how many of its asks wait for an answer, and its render while
  * it goes on or after it failed, so a tile can say what waits for the user and what is under way.
  */
-const itemSummary = Effect.fn("server.itemSummary")(function* (item: Item) {
+const itemSummary = Effect.fn("server.itemSummary")(function* (
+  item: Item,
+  active: readonly string[],
+) {
   const runs = yield* RunRegistry;
 
   // One item's unreadable render shouldn't keep the whole gallery from loading.
@@ -104,8 +112,8 @@ const itemSummary = Effect.fn("server.itemSummary")(function* (item: Item) {
     hook: item.doc.hook,
     openFeedback: feedback.filter((f) => f.status === "open").length,
     requests: feedback.filter((f) => f.status === "open" || awaitsDecision(f)),
-    running: yield* runs.isRunning(item.id),
-    ...asked(yield* runs.pending(item.id)),
+    running: active.length > 0,
+    ...asked((yield* Effect.forEach(active, runs.pending)).flat()),
     render: Option.getOrUndefined(
       Option.filter(render, ({ status }) => status === "running" || status === "failed"),
     ),
@@ -123,12 +131,27 @@ const addReferencesRoute = Effect.fn("server.addReferences")(function* (id: stri
 });
 
 export const itemRoutes = HttpRouter.addAll([
+  json("POST", "/api/item/scene/trim", trim),
+  json("POST", "/api/item/scenes/apply", applyScenes),
   json(
     "GET",
     "/api/items",
-    Effect.flatMap(listItems(), (items) =>
-      Effect.forEach(items, itemSummary, { concurrency: "unbounded" }),
-    ),
+    Effect.gen(function* () {
+      const items = yield* listItems();
+      const active = yield* (yield* RunRegistry).activeKeys;
+
+      return yield* Effect.forEach(
+        items,
+        (item) =>
+          itemSummary(
+            item,
+            active.filter((key) => videoId(key) === item.id),
+          ),
+        {
+          concurrency: "unbounded",
+        },
+      );
+    }),
   ),
   json(
     "POST",

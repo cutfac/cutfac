@@ -9,6 +9,8 @@ import type { Format } from "./library.ts";
 import { mediaKind } from "./media.ts";
 import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
+import { SCENE_HINT } from "./sceneRender.ts";
+import { sceneAddress } from "./sceneSchema.ts";
 import type { Feedback } from "./schema.ts";
 import { isoMillis } from "./time.ts";
 import { Workspace } from "./workspace.ts";
@@ -290,6 +292,7 @@ const newVideoLines = Effect.fnUntraced(function* (item: Item, format: Format | 
     `Render an ${video} that fits the request and the item brief.`,
     `The board shows your work as you go. Save the shots in shotlist.md in the item folder, one short line per scene starting with its time (0:00). If you already have a draft still, save it as ${DRAFT_FRAME} there (JPEG up to 1 MiB).`,
     PREVIEW_HINT,
+    SCENE_HINT,
     "Write the video to a hidden temporary name and rename it when complete.",
   ];
 });
@@ -363,6 +366,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const purpose = yield* workspaceBriefLines();
   const about = yield* aboutLines();
   const target = yield* targetLines(item, f, format);
+  const scene = sceneAddress(item.id);
 
   return [
     ...header,
@@ -376,6 +380,13 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...missingLines(notes),
     "Target:",
     ...target,
+    ...Option.toArray(
+      Option.map(
+        scene,
+        ({ number, parent }) =>
+          `Edit only scene ${number} of ${parent}. Times and boxes are local to this clip. Keep the parent, siblings and original files read-only. Work in this scene folder, copying any source you need here. Match the clip's H.264 format, frame rate, size, time base and audio layout. Render this clip alone with this item's id and no scenes argument. The board joins it when the user applies the edits.`,
+      ),
+    ),
     ...versionLines(versionsWanted(f), writtenIn),
     ...closingLines(writtenIn),
   ].join("\n");

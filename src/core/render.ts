@@ -1,6 +1,7 @@
 import {
   Clock,
   Context,
+  type Crypto,
   Deferred,
   Duration,
   Effect,
@@ -17,10 +18,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { CommandFailed, Conflict } from "./errors.ts";
 import { fileKey } from "./fileName.ts";
-import { getItem } from "./items.ts";
+import { getItem, type Item } from "./items.ts";
 import { commandOptions, spawnFailure, STOP_GRACE } from "./process.ts";
 import {
   appendLog,
+  previewJpeg,
   MAX_PREVIEW_BYTES,
   plainLine,
   PREVIEW_PREFIX,
@@ -29,6 +31,9 @@ import {
   RenderProgress,
   START_PROGRESS,
 } from "./renderProgress.ts";
+import { renderScenes, sceneProgress, SCENE_PREFIX, type SceneReport } from "./sceneRender.ts";
+import { startSequence, type Sequence } from "./scenes.ts";
+import { SceneProgress, type SceneSpecs } from "./sceneSchema.ts";
 import { Workspace } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
 
@@ -58,6 +63,7 @@ export const RenderState = Schema.Struct({
   status: Schema.Literals(RENDER_STATUSES),
   /** No playable media when the command started. Its new output may still be incomplete. */
   first: Schema.optional(Schema.Boolean),
+  scene: Schema.optional(SceneProgress),
   preview: Schema.optional(RenderPreview),
   progress: RenderProgress,
   /** Epoch milliseconds. */
@@ -154,20 +160,6 @@ export const requestStop = Effect.fn("render.requestStop")(function* (item: stri
 /** How often a running render saves how far it is and checks whether it was asked to stop. */
 const TICK = Duration.millis(500);
 
-const decodeFrame = Schema.decodeUnknownOption(Schema.Uint8ArrayFromBase64);
-
-const jpeg = (encoded: string) =>
-  Option.filter(
-    decodeFrame(encoded),
-    (bytes) =>
-      bytes.length <= MAX_PREVIEW_BYTES &&
-      bytes[0] === 0xff &&
-      bytes[1] === 0xd8 &&
-      bytes[2] === 0xff &&
-      bytes.at(-2) === 0xff &&
-      bytes.at(-1) === 0xd9,
-  );
-
 /** Wait on a render another process runs by reading what it saves, until it ends. */
 const waitSaved = (item: string, timeout: Duration.Input) =>
   Effect.gen(function* () {
@@ -185,6 +177,7 @@ const waitSaved = (item: string, timeout: Duration.Input) =>
 
 export interface RenderInput {
   readonly item: string;
+  readonly scenes?: SceneSpecs | undefined;
   readonly command: string;
   /** The folder to run in, relative to the workspace root or absolute inside it. */
   readonly cwd?: string | undefined;
@@ -222,6 +215,10 @@ type Ended = Pick<RenderState, "status" | "code">;
 
 /** Runs renders for the life of `scope`: closing it kills the ones still going. */
 export const makeRenders = Effect.gen(function* () {
+  const context = yield* Effect.context<
+    Workspace | Crypto.Crypto | ChildProcessSpawner.ChildProcessSpawner
+  >();
+
   const ws = yield* Workspace;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const path = yield* Path.Path;
@@ -235,7 +232,7 @@ export const makeRenders = Effect.gen(function* () {
     Effect.provideService(effect, Workspace, ws);
 
   /** Run the command to its end, keeping the job and its saved file up to date as it goes. */
-  const execute = (job: Job, absCwd: string) =>
+  const execute = (job: Job, absCwd: string, source: Item, plan: Sequence | undefined) =>
     Effect.gen(function* () {
       const { item, command, startedAt } = yield* Ref.get(job.state);
       const dirty = yield* Ref.make(false);
@@ -261,8 +258,16 @@ export const makeRenders = Effect.gen(function* () {
         );
       };
 
-      const lines = <E>(stream: Stream.Stream<Uint8Array, E>) =>
-        stream.pipe(Stream.decodeText(), Stream.splitLines, Stream.runForEach(onLine));
+      const lines = <E>(stream: Stream.Stream<Uint8Array, E>, report?: SceneReport) =>
+        stream.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.runForEach((line) =>
+            report !== undefined && line.startsWith(SCENE_PREFIX)
+              ? report(line.trimEnd())
+              : onLine(line),
+          ),
+        );
 
       // Only the latest frame survives until the next save. Never block the output pipes on disk.
       const savePreview = Effect.gen(function* () {
@@ -271,7 +276,7 @@ export const makeRenders = Effect.gen(function* () {
         const { preview } = yield* Ref.get(job.state);
 
         if (preview !== undefined && now - preview.version < 1000) return;
-        const bytes = Option.flatMap(yield* Ref.getAndSet(pending, Option.none()), jpeg);
+        const bytes = Option.flatMap(yield* Ref.getAndSet(pending, Option.none()), previewJpeg);
 
         if (Option.isNone(bytes)) return;
         yield* ws.writeBytes(file, bytes.value);
@@ -298,24 +303,47 @@ export const makeRenders = Effect.gen(function* () {
         }
       });
 
-      const exit = Effect.scoped(
-        Effect.gen(function* () {
-          const handle = yield* spawner.spawn(
-            ChildProcess.make(command, [], {
-              ...commandOptions({ cwd: absCwd, env: { FORCE_COLOR: "0", CUTFAC_PREVIEW: "1" } }),
-              shell: true,
-              forceKillAfter: STOP_GRACE,
-            }),
-          );
+      const run = (env: Readonly<Record<string, string>>, report?: SceneReport) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* spawner.spawn(
+              ChildProcess.make(command, [], {
+                ...commandOptions({
+                  cwd: absCwd,
+                  env: { FORCE_COLOR: "0", CUTFAC_PREVIEW: "1", ...env },
+                }),
+                shell: true,
+                forceKillAfter: STOP_GRACE,
+              }),
+            );
 
-          const [, , code] = yield* Effect.all(
-            [lines(handle.stdout), lines(handle.stderr), handle.exitCode],
-            { concurrency: "unbounded" },
-          );
+            const [, , code] = yield* Effect.all(
+              [lines(handle.stdout, report), lines(handle.stderr), handle.exitCode],
+              { concurrency: "unbounded" },
+            );
 
-          return { status: code === 0 ? "done" : "failed", code } satisfies Ended;
-        }),
-      ).pipe(Effect.mapError(spawnFailure(command)));
+            return Number(code);
+          }),
+        ).pipe(Effect.mapError(spawnFailure(command)));
+
+      const commandExit =
+        plan === undefined
+          ? run({})
+          : renderScenes(source, plan, run, (index) =>
+              Effect.gen(function* () {
+                yield* Ref.update(job.state, (state) => ({
+                  ...state,
+                  scene: sceneProgress(plan, index),
+                  progress: START_PROGRESS,
+                }));
+                yield* Ref.set(dirty, true);
+              }),
+            ).pipe(Effect.provideContext(context));
+
+      const exit = Effect.map(commandExit, (code): Ended => ({
+        status: code === 0 ? "done" : "failed",
+        code,
+      }));
 
       // Losing the race closes the command's scope, which kills it and what it started.
       return yield* Effect.raceFirst<Ended, CommandFailed, never, Ended, never, never>(
@@ -371,6 +399,13 @@ export const makeRenders = Effect.gen(function* () {
 
           yield* ws.remove(stopPath(item)).pipe(Effect.ignore);
 
+          const plan =
+            input.scenes === undefined
+              ? undefined
+              : yield* startSequence(source, input.scenes, input.output).pipe(
+                  Effect.provideContext(context),
+                );
+
           const initial: RenderState = {
             item,
             command: input.command,
@@ -379,6 +414,7 @@ export const makeRenders = Effect.gen(function* () {
             label: input.label,
             status: "running",
             first: source.media.length === 0,
+            scene: plan === undefined ? undefined : sceneProgress(plan),
             progress: START_PROGRESS,
             startedAt: yield* Clock.currentTimeMillis,
             log: [],
@@ -394,7 +430,7 @@ export const makeRenders = Effect.gen(function* () {
 
           yield* Ref.update(jobs, (all) => new Map([...all, [item, job]]));
 
-          yield* execute(job, absCwd).pipe(
+          yield* execute(job, absCwd, source, plan).pipe(
             Effect.catch((error) =>
               Effect.as(
                 Ref.update(job.state, (state) => ({

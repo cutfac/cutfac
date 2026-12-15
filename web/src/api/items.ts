@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 import { HistoryDoc } from "../../../src/core/historySchema.ts";
+import { SceneTrack } from "../../../src/core/sceneSchema.ts";
 import {
   AgentChoice,
   type AgentName,
@@ -81,6 +82,7 @@ export type ItemSummary = typeof ItemSummary.Type;
 
 export const ItemDetail = Schema.Struct({
   id: Schema.String,
+  sequence: Schema.optionalKey(SceneTrack),
   dir: Schema.String,
   draftFrame: Schema.optionalKey(Schema.Finite),
   running: Schema.Boolean,
@@ -153,6 +155,10 @@ const Prompt = Schema.Struct({ prompt: Schema.String });
 const Added = Schema.Struct({ item: ItemDetail, added: Schema.Array(Schema.String) });
 
 export const itemApi = {
+  trimScene: (id: string, version: number, start: number, end: number) =>
+    send(Ok, "POST", `/api/item/scene/trim${q(id)}`, { version, start, end }),
+  applyScenes: (id: string, batch: string, master: number, versions: readonly number[]) =>
+    send(Ok, "POST", `/api/item/scenes/apply${q(id)}`, { batch, master, versions }),
   items: () => request(Schema.Array(ItemSummary), "/api/items"),
   item: (id: string) => request(ItemDetail, `/api/item${q(id)}`),
   createItem: (input: NewItem) => send(ItemDetail, "POST", "/api/items", input),

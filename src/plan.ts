@@ -5,6 +5,7 @@ import { BUNDLED, COMPILED } from "./core/build.ts";
 import { envVar } from "./core/env.ts";
 import { type Item, type NewItemInput, createItem, getItem } from "./core/items.ts";
 import { run } from "./core/process.ts";
+import { sceneOwner } from "./core/scenes.ts";
 import { nowIso } from "./core/time.ts";
 import { Workspace } from "./core/workspace.ts";
 import { CountKeychain, countKeychain } from "./countKeychain.ts";
@@ -340,7 +341,7 @@ export const workOn = Effect.fn("plan.workOn")(function* (id: string) {
 
   if (Option.isNone(dir)) return;
   const data = dir.value;
-  const key = videoKey(yield* getItem(id));
+  const key = videoKey(yield* sceneOwner(yield* getItem(id)));
 
   yield* ws.exclusive(
     "plan:videos",

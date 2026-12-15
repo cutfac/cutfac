@@ -189,6 +189,10 @@ export function Composer({
   const t = useMessages();
   const text = body.trim();
   const scope = scopeOf(target, media);
+
+  const scene =
+    scope === "whole" && item.sequence !== undefined && item.id !== item.sequence.parent;
+
   // A file still uploading would be left out of the request.
   const ready = text !== "" && !sending && files.uploading === 0;
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
@@ -246,7 +250,13 @@ export function Composer({
         setBody(idea.prompt);
         setPicked(idea);
       }}
-      placeholder={answering ? t.composer.placeholder.answer : t.composer.placeholder[scope]}
+      placeholder={
+        answering
+          ? t.composer.placeholder.answer
+          : scene
+            ? t.scenes.prompt
+            : t.composer.placeholder[scope]
+      }
       chips={attaching ? <AttachmentChips item={item} files={files} /> : null}
       onFiles={files.add}
       ready={ready}

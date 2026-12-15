@@ -6,6 +6,7 @@ import {
   RenderProgress,
   type RenderStage,
 } from "../../../src/core/renderProgress.ts";
+import { SceneProgress } from "../../../src/core/sceneSchema.ts";
 import { toolKind, type RunStep } from "./run.ts";
 
 export { RENDER_STAGES, type RenderStage };
@@ -21,6 +22,7 @@ export const RenderState = Schema.Struct({
   label: Schema.optionalKey(Schema.String),
   status: Schema.Literals(["running", "done", "failed", "stopped"]),
   first: Schema.optionalKey(Schema.Boolean),
+  scene: Schema.optionalKey(SceneProgress),
   preview: Schema.optionalKey(RenderPreview),
   progress: RenderProgress,
   /** Epoch milliseconds. */
@@ -43,9 +45,18 @@ const ETA_FROM = 0.05;
  * encodes, so its `time=` is the whole of it.
  */
 export function renderShare(render: RenderState): Option.Option<number> {
-  const { stage, percent, unit } = render.progress;
-
   if (render.status === "done") return Option.some(1);
+
+  const share = stageShare(render);
+  const scene = render.scene;
+
+  if (scene === undefined || scene.total <= 0) return share;
+
+  return Option.some((scene.index - 1 + Option.getOrElse(share, () => 0)) / scene.total);
+}
+
+function stageShare(render: RenderState): Option.Option<number> {
+  const { stage, percent, unit } = render.progress;
 
   if (percent === undefined) return Option.none();
 

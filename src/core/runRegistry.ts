@@ -67,6 +67,7 @@ export interface Runs<I> {
   readonly answer: (key: string, id: string, answer: Answer) => Effect.Effect<boolean>;
   /** Whether the key has a run that has not reported its end yet. */
   readonly isRunning: (key: string) => Effect.Effect<boolean>;
+  readonly activeKeys: Effect.Effect<ReadonlyArray<string>>;
   /** The requests the key's run waits on the board to answer. */
   readonly pending: (key: string) => Effect.Effect<ReadonlyArray<Approval>>;
   /**
@@ -322,6 +323,9 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
     stop,
     answer,
     isRunning,
+    activeKeys: Effect.sync(() =>
+      [...channels].flatMap(([key, channel]) => (channel.live === undefined ? [] : [key])),
+    ),
     pending,
     asks: Stream.fromPubSub(asked),
     subscribe,

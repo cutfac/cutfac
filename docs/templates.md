@@ -178,6 +178,29 @@ once per wall-clock second. Skip frames over 1 MiB and keep the original frame g
 encoder. The board uses the latest image and drops it when rendering ends. Renderers without
 images can still report progress with lines such as `Rendered 45/180` and `Encoded 90/180`.
 
+### Editing scenes during a render
+
+For a video with independent shots, pass the final MP4 name as `output` to the `render` tool
+and give it 2–32 scenes in playback order. For example, a five-second video could use
+`"scenes": [{"title": "Opening", "duration": 2}, {"title": "Demo", "duration": 3}]`.
+
+To reuse a browser or 3D scene, read `CUTFAC_SCENES` once. The JSON array lists the remaining
+shots with `index` (starting at 1), `title`, `start` and `duration` (seconds), and an absolute
+`output` path. Sample the original timeline over each interval, including its audio. Write
+a self-contained MP4 starting at zero. After closing each file, print `CutfacScene 1` with
+its actual index on a line of stdout and flush it. Report shots in playback order.
+
+A command that produces one shot per invocation can read `CUTFAC_SCENE_INDEX`,
+`CUTFAC_SCENE_START`, `CUTFAC_SCENE_DURATION` and `CUTFAC_SCENE_OUTPUT` instead. Cutfac
+publishes that shot when the command exits successfully and runs it again for the next one.
+Use the same H.264 frame size, frame rate, time base, pixel format and AAC audio settings
+throughout. Omit `scenes` for a command that only renders the whole video.
+
+As each scene finishes, it opens for editing on its own timeline. Cutfac assembles the first
+cut from the original scenes. The user can apply their changes to the full video when ready.
+After a failure, retry the same scene list and output to keep completed work. For a request
+on a single scene, edit only its `clip.mp4` with the scene's own item ID and local times.
+
 ## Style
 
 A template with a look keeps it in files the agent reads, such as `styles/<choice>.md` for each

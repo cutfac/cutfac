@@ -173,7 +173,10 @@ export function Chat({
             {/* The content owns its gaps; margins give the messages room at the panel's edges. */}
             <SelectionArea render={<MessageScrollerContent className="mx-4" />}>
               {requests.length === 0 ? (
-                <Welcome hasMedia={media !== undefined} />
+                <Welcome
+                  hasMedia={media !== undefined}
+                  scene={item.sequence !== undefined && item.sequence.parent !== item.id}
+                />
               ) : (
                 requests.map((feedback, index) => (
                   <MessageScrollerItem
@@ -262,8 +265,10 @@ function FollowNewRequests({ count }: { count: number }) {
   return null;
 }
 
-export function Welcome({ hasMedia }: { hasMedia: boolean }) {
+export function Welcome({ hasMedia, scene = false }: { hasMedia: boolean; scene?: boolean }) {
   const t = useMessages();
+  const title = scene ? t.scenes.editTitle : hasMedia ? t.chat.editTitle : t.chat.newTitle;
+  const body = scene ? t.scenes.editBody : hasMedia ? t.chat.editBody : t.chat.newBody;
 
   return (
     <Empty className="my-auto select-none">
@@ -271,8 +276,8 @@ export function Welcome({ hasMedia }: { hasMedia: boolean }) {
         <EmptyMedia variant="icon">
           <CrosshairIcon />
         </EmptyMedia>
-        <EmptyTitle>{hasMedia ? t.chat.editTitle : t.chat.newTitle}</EmptyTitle>
-        <EmptyDescription>{hasMedia ? t.chat.editBody : t.chat.newBody}</EmptyDescription>
+        <EmptyTitle>{title}</EmptyTitle>
+        <EmptyDescription className="break-keep">{body}</EmptyDescription>
       </EmptyHeader>
     </Empty>
   );

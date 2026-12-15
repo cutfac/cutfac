@@ -94,6 +94,7 @@ const notes = (media: string) =>
     `Render it with \`node src/render.mjs\` from this folder, which writes \`${media}\`. That`,
     "needs Node, Playwright and its Chromium (`npm install` and `npx playwright install chromium`",
     "in src/), and ffmpeg: install what is missing first.",
+    "For a full render pass the MP4 name as output and use the render tool's scenes option. Split the sample into natural shots adding up to the rendered duration (seconds minus lead in src/index.html).",
   ].join(" ");
 
 /**
@@ -114,6 +115,7 @@ export const addSample = Effect.fn("samples.add")(function* (
   if (sample === undefined) return yield* new InvalidRequest({ message: `No sample named ${id}` });
 
   const media = `[9x16] ${id}.mp4`;
+
   const item = yield* createSampleItem({ title, id: `sample-${id}`, notes: notes(media) });
 
   const files: ReadonlyArray<readonly [string, string]> = [

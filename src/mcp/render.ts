@@ -4,6 +4,8 @@ import { Toolkit } from "effect/ai";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { RENDER_STATUSES, Renders, type RenderState } from "../core/render.ts";
 import { PREVIEW_HINT, RENDER_STAGES, RENDER_UNITS } from "../core/renderProgress.ts";
+import { SCENE_HINT } from "../core/sceneRender.ts";
+import { SceneProgress, SceneSpecs } from "../core/sceneSchema.ts";
 import { workOn } from "../plan.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
@@ -21,10 +23,17 @@ const Render = tool("render", {
     "Run the item's render command and wait for it, so the user watches its progress beside the preview on the board. " +
     "Render through this tool instead of your shell. Pass the command (such as the format's `render` command), the folder to run it in, " +
     "and the media file it writes. It waits up to 40 seconds; while status is running, call render again with just the id to keep waiting. " +
-    `${PREVIEW_HINT} ` +
+    `${SCENE_HINT} ${PREVIEW_HINT} ` +
     "A failed render returns the end of its output, so fix the cause and call it again.",
   parameters: Schema.Struct({
     id: Id,
+    scenes: Schema.optional(
+      SceneSpecs.annotate(
+        describe(
+          "Independent shots in order, each with a short title and duration in seconds. Only for renderers supporting CUTFAC_SCENES or CUTFAC_SCENE_OUTPUT.",
+        ),
+      ),
+    ),
     command: Schema.optional(
       Schema.String.annotate(
         describe(
@@ -47,6 +56,7 @@ const Render = tool("render", {
     ),
   }),
   success: Schema.Struct({
+    scene: Schema.optional(SceneProgress),
     status: Schema.Literals(RENDER_STATUSES),
     stage: Schema.Literals(RENDER_STAGES),
     percent: Schema.optional(Schema.Finite.annotate(describe("of the stage, 0 to 100"))),
@@ -75,6 +85,7 @@ const report = (state: RenderState, now: number) => {
 
   return {
     status: state.status,
+    scene: state.scene,
     stage: progress.stage,
     percent: progress.percent === undefined ? undefined : Math.round(progress.percent * 100),
     done: progress.done,
@@ -97,7 +108,7 @@ export const renderHandlers = RenderToolkit.toLayer(
     const run = yield* toolRunner;
 
     return RenderToolkit.of({
-      render: ({ id, command, cwd, output, label }) =>
+      render: ({ id, command, cwd, output, label, scenes }) =>
         run(
           Effect.gen(function* () {
             const current = yield* renders.current(id);
@@ -105,7 +116,7 @@ export const renderHandlers = RenderToolkit.toLayer(
             // A call repeating the running render's command only waits on it, as a retry would.
             if (command !== undefined && Option.isNone(current)) {
               yield* workOn(id);
-              yield* renders.start({ item: id, command, cwd, output, label });
+              yield* renders.start({ item: id, command, cwd, output, label, scenes });
             } else if (
               command !== undefined &&
               Option.isSome(current) &&

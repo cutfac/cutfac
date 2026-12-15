@@ -100,6 +100,9 @@ contact sheet) and adds a section to `about.md` marked `> Not read yet`. Then:
    `render` tool rather than your shell, so the user sees its progress beside the preview; call it
    again with just the id while it says `running`. Name files with the aspect prefix:
    `[9x16] video.mp4`, `[9x16] cover.jpg`, `[3x4] 01-cover.jpg`. One message per slide or scene.
+   When writing a renderer for independent shots, support the scene variables in `render` and
+   pass `scenes` in order so the user can edit completed shots right away. Cutfac joins the
+   originals. For a single scene request, work only on that scene's clip and leave `scenes` out.
 7. Masters must be clean: no platform watermarks or UI. Every MP4 needs an AAC track whose start
    and duration match the video; pad with silence if needed.
 8. `verify_item`, then fix every failed check. Then call `review_media` for each video, open the

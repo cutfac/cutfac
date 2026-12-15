@@ -65,6 +65,8 @@ export function Toolbar({
 }) {
   const t = useMessages();
   const statuses = STATUSES.map((status) => ({ value: status, label: t.status[status] }));
+  const parent = item.sequence?.parent;
+  const inScene = parent !== undefined && parent !== item.id;
 
   function exportMedia(path: string) {
     downloadFile(path, exportName(item.doc.title, path, item.media.length > 1));
@@ -83,9 +85,12 @@ export function Toolbar({
 
   return (
     <div className="flex min-w-0 flex-1 items-center gap-2">
-      <a href={href("board")} className={buttonVariants({ variant: "ghost", size: "sm" })}>
+      <a
+        href={inScene ? href("item", parent) : href("board")}
+        className={buttonVariants({ variant: "ghost", size: "sm" })}
+      >
         <ArrowLeftIcon data-icon="inline-start" />
-        {t.nav.board}
+        {inScene ? t.scenes.full : t.nav.board}
       </a>
       <h1 className="min-w-0 truncate text-sm font-medium">{item.doc.title}</h1>
       {running && asking !== undefined ? (

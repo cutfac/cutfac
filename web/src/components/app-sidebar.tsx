@@ -42,6 +42,7 @@ import { UpdateCard } from "@/components/update-card";
 import { workDot, workText } from "@/components/work-state";
 import { WorkspaceMenu } from "@/components/workspace-menu";
 
+import { videoId } from "../../../src/core/sceneSchema.ts";
 import { api, type ItemSummary, type Plan, type WorkspaceInfo } from "../api.ts";
 import { desktop, insetTitleBar } from "../desktop.ts";
 import { href, useLive, type Live } from "../hooks.ts";
@@ -220,7 +221,8 @@ export function AppSidebar({ ws, plan, view, id, width, onWidth }: AppSidebarPro
   const live = useLive("items", api.items);
   const items = live.data ?? [];
   const videos = inProgress(items, failureSeen).slice(0, MAX_VIDEOS);
-  const editing = view === "item" && id ? id : undefined;
+
+  const editing = view === "item" && id ? videoId(id) : undefined;
   const notice = attention(items, failureSeen);
 
   // The desktop app's Dock badge and notifications follow what waits for the user.
