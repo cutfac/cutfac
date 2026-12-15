@@ -14,7 +14,7 @@ import { AgentName } from "../src/core/schema.ts";
 import type { AgentFix, CreateFailure, Folder, Permission, Sharing } from "../web/src/desktop.ts";
 import { KnownPermission } from "./accessWatch.ts";
 import { AgentFixes } from "./agents.ts";
-import { FirstWorkspace, FirstWorkspaceFailed } from "./firstWorkspace.ts";
+import { FirstWorkspace, firstWorkspacePlan } from "./firstWorkspace.ts";
 import {
   ACCESS_GRANTED_CHANNEL,
   AGENTS_CHANNEL,
@@ -49,7 +49,7 @@ function folder(target: string, home: string): Folder {
   const relative = path.relative(home, target);
   const inside = relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 
-  return { path: target, label: inside ? path.join("~", relative) : target };
+  return { kind: "folder", path: target, label: inside ? path.join("~", relative) : target };
 }
 
 type Failure = { readonly message: string };
@@ -106,39 +106,49 @@ export function handleOnboarding(host: OnboardingHost): void {
     respond: (input: S["Type"], event: IpcMainInvokeEvent) => Effect.Effect<A, E, AppServices>,
   ) => answerCall(channel, host.isFromApp, { schema, what }, respond);
 
-  const start = (given: Option.Option<string>, picked: Option.Option<AgentName>) =>
+  const plan = (given: Option.Option<string>, ready: Option.Option<string>) =>
     Effect.gen(function* () {
       const draft = yield* loadDraft;
       const suggested = yield* checks.suggestion;
       const name = Option.orElse(suggested.name, () => given);
 
-      if (Option.isNone(draft) || Option.isNone(name)) {
-        return yield* new FirstWorkspaceFailed({ message: "Say what to make first" });
-      }
+      return { library: suggested.library, target: firstWorkspacePlan(ready, draft, name) };
+    });
+
+  const start = (
+    given: Option.Option<string>,
+    picked: Option.Option<AgentName>,
+    ready = Option.none<string>(),
+  ) =>
+    Effect.gen(function* () {
+      const { library, target } = yield* plan(given, ready);
+
+      if (target.kind !== "create") return target;
 
       const first = yield* FirstWorkspace;
       const services = yield* Effect.context<AppServices>();
 
-      return yield* first.start({
-        library: suggested.library,
-        name: name.value,
-        draft: draft.value,
+      const made = yield* first.start({
+        library,
+        name: target.name,
+        draft: target.draft,
         agents: Effect.provideContext(checks.agentSetups, services),
         locale: host.locale(),
         picked,
       });
+
+      return { kind: "ready", path: made } as const;
     });
 
   const createWorkspace = (given: Option.Option<string>, picked: Option.Option<AgentName>) =>
     Effect.gen(function* () {
       const first = yield* FirstWorkspace;
 
-      const ready = yield* Option.match(yield* first.ready, {
-        onSome: Effect.succeed,
-        onNone: () => start(given, picked),
-      });
+      const result = yield* start(given, picked, yield* first.ready);
 
-      yield* host.openWorkspace(ready);
+      if (result.kind !== "ready") return result;
+
+      yield* host.openWorkspace(result.path);
 
       return undefined;
     }).pipe(
@@ -194,16 +204,14 @@ export function handleOnboarding(host: OnboardingHost): void {
     Effect.gen(function* () {
       const first = yield* FirstWorkspace;
       const { homePath } = yield* Install;
-      const made = yield* first.ready;
+      const { library, target } = yield* plan(decodeWorkspaceName(input), yield* first.ready);
 
-      if (Option.isSome(made)) return folder(made.value, homePath);
+      if (target.kind === "ready") return folder(target.path, homePath);
 
-      const suggested = yield* checks.suggestion;
-      const name = Option.orElse(suggested.name, () => decodeWorkspaceName(input));
+      if (target.kind === "create")
+        return folder(path.join(library, WORKSPACES, target.name), homePath);
 
-      return Option.getOrUndefined(
-        Option.map(name, (one) => folder(path.join(suggested.library, WORKSPACES, one), homePath)),
-      );
+      return target;
     }),
   );
   answerWith(CREATE_WORKSPACE_CHANNEL, MakingWorkspace, "workspace", ({ name, agent }) =>

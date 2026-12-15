@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import path from "node:path";
 
 // @effect-diagnostics strictEffectProvide:off
@@ -6,7 +6,11 @@ import { BunServices } from "@effect/platform-bun";
 import { Effect, Fiber, FileSystem, Layer, Option, Predicate, Queue, Ref, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
-import { FirstWorkspace, type FirstWorkspaceInput } from "../electron/firstWorkspace.ts";
+import {
+  FirstWorkspace,
+  firstWorkspacePlan,
+  type FirstWorkspaceInput,
+} from "../electron/firstWorkspace.ts";
 import type { Sidecar } from "../electron/sidecar.ts";
 import { WorkspaceServer } from "../electron/workspaceServer.ts";
 import { testEffect } from "./effect.ts";
@@ -117,6 +121,31 @@ const setup = Effect.gen(function* () {
 });
 
 describe("the first workspace", () => {
+  test("a suggested folder alone cannot finish setup after a relaunch", () => {
+    const name = Option.some("My videos");
+
+    const draft = {
+      brief: { purpose: "own" as const, platforms: [], body: "  " },
+      sources: ["https://example.com"],
+    };
+
+    expect(firstWorkspacePlan(Option.none(), Option.none(), name).kind).toBe("needsBrief");
+    expect(firstWorkspacePlan(Option.none(), Option.some(draft), name).kind).toBe("needsBrief");
+    const completed = { ...draft, brief: { ...draft.brief, body: "Garden tours" } };
+    expect(firstWorkspacePlan(Option.none(), Option.some(completed), name)).toMatchObject({
+      kind: "create",
+      draft: completed,
+      name: "My videos",
+    });
+    expect(firstWorkspacePlan(Option.none(), Option.some(completed), Option.none()).kind).toBe(
+      "invalid",
+    );
+    expect(firstWorkspacePlan(Option.some("/ready"), Option.none(), name)).toMatchObject({
+      kind: "ready",
+      path: "/ready",
+    });
+  });
+
   it.live("is made in the app's folder, its brief saved, its sources learned and read", () =>
     Effect.gen(function* () {
       const { library, api } = yield* setup;

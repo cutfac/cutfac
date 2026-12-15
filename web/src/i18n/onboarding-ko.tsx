@@ -64,6 +64,7 @@ export const onboardingKo: OnboardingMessages = {
     body: "에이전트는 영상을 만들 때마다 알려 주신 내용을 먼저 읽어요. 영상과 템플릿은 한 폴더에 일반 파일로 보관돼요.",
     savedIn: "저장 위치",
     failed: "워크스페이스를 만들지 못했어요. 다시 시도해 주세요.",
+    retry: "다시 시도",
     defaultName: "내 영상",
     start: "만들기 시작",
     creating: "준비하는 중…",

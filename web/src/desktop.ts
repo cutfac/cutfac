@@ -74,9 +74,12 @@ export type OnboardingStep = "welcome" | "make" | "agent" | "access" | "folder";
 
 /** A folder as the workspace step shows it: its path, and the same shortened from the home folder. */
 export interface Folder {
+  kind: "folder";
   path: string;
   label: string;
 }
+
+export type SetupIssue = { kind: "needsBrief" } | { kind: "invalid" };
 
 /** Why a workspace couldn't be made: its name is taken or can't be a folder's, or what failed. */
 export type CreateFailure =
@@ -132,14 +135,17 @@ export interface CutfacOnboarding {
   startWorkspace: (name: string, agent?: AgentName) => Promise<void>;
   /**
    * Where the first workspace was made, or, before it is, as after a relaunch, where it will be
-   * made under `name`; undefined if neither is known.
+   * made under `name`, or what is missing before it can be made.
    */
-  workspaceFolder: (name: string) => Promise<Folder | undefined>;
+  workspaceFolder: (name: string) => Promise<Folder | SetupIssue>;
   /**
    * Open the board on the first workspace, making it now if it wasn't, as after a relaunch; the
    * window moves on by itself. Resolves why it couldn't, or undefined.
    */
-  createWorkspace: (name: string, agent?: AgentName) => Promise<CreateFailure | undefined>;
+  createWorkspace: (
+    name: string,
+    agent?: AgentName,
+  ) => Promise<CreateFailure | SetupIssue | undefined>;
 }
 
 /** What the Dev Panel has an agent be, or `real` to check this Mac for it. */

@@ -71,6 +71,7 @@ export const onboardingEn = {
     body: "Your agent reads what you told it before every video. Cutfac keeps your videos and templates as plain files in one folder.",
     savedIn: "Saved in",
     failed: "Could not make the workspace. Try again.",
+    retry: "Try again",
     defaultName: "My videos",
     start: "Start making",
     creating: "Setting up…",

@@ -15,9 +15,25 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import type { AgentName } from "../src/core/schema.ts";
 import type { AgentSetup, OnboardingDraft } from "../web/src/desktop.ts";
-import { briefPatch } from "../web/src/lib/brief.ts";
+import { briefPatch, briefReady } from "../web/src/lib/brief.ts";
 import { candidateNames, prepareWorkspace, readingAgent, sameSource } from "./library.ts";
 import { WorkspaceServer } from "./workspaceServer.ts";
+
+export function firstWorkspacePlan(
+  ready: Option.Option<string>,
+  draft: Option.Option<OnboardingDraft>,
+  name: Option.Option<string>,
+) {
+  if (Option.isSome(ready)) return { kind: "ready", path: ready.value } as const;
+
+  if (Option.isNone(draft) || !briefReady(draft.value.brief)) {
+    return { kind: "needsBrief" } as const;
+  }
+
+  if (Option.isNone(name)) return { kind: "invalid" } as const;
+
+  return { kind: "create", name: name.value, draft: draft.value } as const;
+}
 
 // The first workspace, made as soon as the user said what they make rather than on the last step,
 // so the agent reads their material while they finish setting up: the brief is saved, the material

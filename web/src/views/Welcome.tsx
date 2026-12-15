@@ -1,5 +1,5 @@
 import { ArrowRightIcon, LanguagesIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { AccessStep } from "@/components/onboarding/access-step";
 import { AgentStep } from "@/components/onboarding/agent-step";
@@ -43,6 +43,12 @@ export function Welcome({
   step: string | undefined;
 }) {
   const current = STEPS.find((candidate) => candidate === step);
+  const [afterMake, setAfterMake] = useState<"access" | "folder">("access");
+
+  const resumeBrief = useCallback(() => {
+    setAfterMake("folder");
+    location.replace(href("welcome", "make"));
+  }, []);
 
   if (current === "agent") {
     return (
@@ -55,7 +61,17 @@ export function Welcome({
   if (current === "make") {
     return (
       <OnboardingFrame step={2} wide>
-        <MakeStep onboarding={onboarding} onDone={() => go("access")} onBack={() => go("agent")} />
+        <MakeStep
+          onboarding={onboarding}
+          onDone={() => {
+            go(afterMake);
+            setAfterMake("access");
+          }}
+          onBack={() => {
+            setAfterMake("access");
+            go("agent");
+          }}
+        />
       </OnboardingFrame>
     );
   }
@@ -71,7 +87,7 @@ export function Welcome({
   if (current === "folder") {
     return (
       <OnboardingFrame step={4}>
-        <ReadyStep onboarding={onboarding} onBack={() => go("access")} />
+        <ReadyStep onboarding={onboarding} onBack={() => go("access")} onNeedsBrief={resumeBrief} />
       </OnboardingFrame>
     );
   }

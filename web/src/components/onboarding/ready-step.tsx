@@ -4,7 +4,6 @@ import { useEffect, useState } from "react";
 
 import { ErrorAlert } from "@/components/page";
 import { Button } from "@/components/ui/button";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 
 import type { CutfacOnboarding, Folder, Sharing, SharingPurpose } from "../../desktop.ts";
@@ -15,55 +14,66 @@ import { pickedAgent, suggestedName } from "../../lib/onboarding.ts";
 import { StepActions, StepHeader } from "./frame.tsx";
 import { SharingChoice } from "./sharing-choice.tsx";
 
-/**
- * The last step before there is a workspace: its name, already filled in, with where the app keeps
- * its workspaces under it and a way to change that, and the one press that makes it. Most keep
- * both, so neither asks a step of its own. The app starts the server on it and the window moves on
- * to the board by itself.
- */
 export function ReadyStep({
   onboarding,
   onBack,
+  onNeedsBrief,
 }: {
   onboarding: CutfacOnboarding;
   onBack: () => void;
+  onNeedsBrief: () => void;
 }) {
   const t = useMessages().onboarding.ready;
-  // Where the first workspace was made: undefined while it is being made, null if it wasn't yet.
-  const [folder, setFolder] = useState<Folder | null>();
-  const [name, setName] = useState<string>();
+  const [ready, setReady] = useState<{ folder: Folder; name: string; sharing: Sharing }>();
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  // Asked here only in a build that can send; undefined until it is known.
-  const [sharing, setSharing] = useState<Sharing>();
 
   useEffect(() => {
-    // An answer given here before wins over one from an earlier install.
-    Promise.all([onboarding.sharing(), onboarding.draft()]).then(
-      ([found, draft]) => {
-        const named = suggestedName(draft?.sources ?? [], t.defaultName);
+    if (loadFailed) return;
+    let current = true;
 
-        setName(named);
-        onboarding.workspaceFolder(named).then(
-          (where) => setFolder(where ?? null),
-          () => setFolder(null),
-        );
-        setSharing({
+    async function load() {
+      const [found, draft] = await Promise.all([onboarding.sharing(), onboarding.draft()]);
+      let name = suggestedName(draft?.sources ?? [], t.defaultName);
+      let folder = await onboarding.workspaceFolder(name);
+
+      if (current && folder.kind === "invalid" && name !== t.defaultName) {
+        name = t.defaultName;
+        folder = await onboarding.workspaceFolder(name);
+      }
+
+      if (!current) return;
+
+      if (folder.kind === "needsBrief") return onNeedsBrief();
+
+      if (folder.kind === "invalid") return setLoadFailed(true);
+
+      setReady({
+        folder,
+        name,
+        sharing: {
           available: found.available,
           errorReports: draft?.sharing?.errorReports ?? found.errorReports,
           usageStats: draft?.sharing?.usageStats ?? found.usageStats,
-        });
-      },
-      () => {
-        setFolder(null);
-        setSharing({ available: false, errorReports: null, usageStats: null });
-      },
-    );
-  }, [onboarding, t.defaultName]);
+        },
+      });
+    }
+
+    void load().catch(() => {
+      if (current) setLoadFailed(true);
+    });
+
+    return () => {
+      current = false;
+    };
+  }, [onboarding, onNeedsBrief, t.defaultName, loadFailed]);
 
   // Kept with the other answers; the board saves it once the workspace is there.
   const share = (purpose: SharingPurpose, answer: boolean) => {
-    setSharing((current) => current && { ...current, [purpose]: answer });
+    setReady(
+      (current) => current && { ...current, sharing: { ...current.sharing, [purpose]: answer } },
+    );
     onboarding
       .draft()
       .then((draft) => {
@@ -75,12 +85,15 @@ export function ReadyStep({
   };
 
   const create = () => {
+    if (ready === undefined) return;
     setBusy(true);
     setError(undefined);
     // On success the window loads the board, so only a failure comes back here.
-    onboarding.createWorkspace(name ?? t.defaultName, Option.getOrUndefined(pickedAgent())).then(
+    onboarding.createWorkspace(ready.name, Option.getOrUndefined(pickedAgent())).then(
       (failure) => {
         if (failure === undefined) return;
+
+        if (failure.kind === "needsBrief") return onNeedsBrief();
 
         setError(failure.kind === "failed" ? failure.message : t.failed);
         setBusy(false);
@@ -92,32 +105,47 @@ export function ReadyStep({
     );
   };
 
+  if (loadFailed) {
+    return (
+      <>
+        <ErrorAlert message={t.failed} />
+        <StepActions onBack={onBack}>
+          <Button size="lg" onClick={() => setLoadFailed(false)}>
+            {t.retry}
+          </Button>
+        </StepActions>
+      </>
+    );
+  }
+
+  if (ready === undefined) {
+    return (
+      <output className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
+        <Spinner /> {t.creating}
+      </output>
+    );
+  }
+
+  const { folder, sharing } = ready;
+
   return (
     <>
       <StepHeader title={t.title} body={t.body} />
-      {folder === undefined ? (
-        <Skeleton className="h-14 w-full" />
-      ) : folder === null ? null : (
-        <div className="flex items-center gap-3 rounded-2xl bg-muted py-3 pr-4 pl-4">
-          <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span className="text-xs text-muted-foreground">{t.savedIn}</span>
-            <span className="truncate font-mono text-xs" title={folder.path}>
-              {folder.label}
-            </span>
-          </div>
+      <div className="flex items-center gap-3 rounded-2xl bg-muted py-3 pr-4 pl-4">
+        <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span className="text-xs text-muted-foreground">{t.savedIn}</span>
+          <span className="truncate font-mono text-xs" title={folder.path}>
+            {folder.label}
+          </span>
         </div>
-      )}
-      {sharing?.available === true ? (
+      </div>
+      {sharing.available ? (
         <SharingChoice value={sharing} disabled={busy} onChange={share} />
       ) : null}
       {error === undefined ? null : <ErrorAlert message={error} />}
       <StepActions onBack={onBack} backDisabled={busy}>
-        <Button
-          size="lg"
-          disabled={folder === undefined || sharing === undefined || busy}
-          onClick={create}
-        >
+        <Button size="lg" disabled={busy} onClick={create}>
           {busy ? <Spinner data-icon="inline-start" /> : null}
           {busy ? t.creating : t.start}
           {busy ? null : <ArrowRightIcon data-icon="inline-end" />}
