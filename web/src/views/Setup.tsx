@@ -1,5 +1,5 @@
 import { CheckIcon, FolderOpenIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { AgentPermissions } from "@/components/agent-permissions";
 import { ErrorReportsCard } from "@/components/error-reports";
@@ -28,10 +28,11 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { TrustCard } from "@/components/workspace-trust";
 
 import { api, type AgentStatus, Delivery } from "../api.ts";
-import { desktop } from "../desktop.ts";
+import { desktop, type Dictation } from "../desktop.ts";
 import { useLive } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { MOD_KEY } from "../lib/edit-commands.ts";
@@ -84,6 +85,7 @@ export function Setup() {
       </Section>
 
       <FollowUpSettings />
+      {desktop?.dictation && <DictationSettings dictation={desktop.dictation} />}
       <Section title={t.setup.workspaceTitle} description={t.setup.workspaceBody}>
         {ws === undefined ? (
           <Skeleton className="my-3 h-24 w-full" />
@@ -181,6 +183,44 @@ function FollowUpSettings() {
               ))}
             </SelectContent>
           </Select>
+        </ItemActions>
+      </Item>
+    </Section>
+  );
+}
+
+function DictationSettings({ dictation }: { dictation: Dictation }) {
+  const t = useMessages().setup.dictation;
+  const [enabled, setEnabled] = useState<boolean>();
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    dictation.autoCorrect().then(setEnabled, sendFailed);
+  }, [dictation]);
+
+  const save = (on: boolean) => {
+    setSaving(true);
+    dictation
+      .setAutoCorrect(on)
+      .then(() => setEnabled(on), sendFailed)
+      .finally(() => setSaving(false));
+  };
+
+  return (
+    <Section title={t.title}>
+      <Item variant="row">
+        <ItemContent>
+          <ItemTitle>{t.correct}</ItemTitle>
+          <ItemDescription id="dictation-description">{t.description}</ItemDescription>
+        </ItemContent>
+        <ItemActions>
+          <Switch
+            aria-label={t.correct}
+            aria-describedby="dictation-description"
+            checked={enabled === true}
+            disabled={saving || enabled === undefined}
+            onCheckedChange={save}
+          />
         </ItemActions>
       </Item>
     </Section>

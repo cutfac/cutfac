@@ -6,7 +6,8 @@ import { app, desktopCapturer, nativeImage, shell, systemPreferences } from "ele
 import type { Permission } from "../web/src/desktop.ts";
 import { awaitGrant } from "./accessWatch.ts";
 
-const PANE: Record<Permission, string> = {
+const PANE: Record<Permission | "microphone", string> = {
+  microphone: "Privacy_Microphone",
   screen: "Privacy_ScreenCapture",
   // Device Control and Data Access from macOS 27 on, which the same link opens.
   accessibility: "Privacy_Accessibility",
@@ -15,7 +16,7 @@ const PANE: Record<Permission, string> = {
 // System Settings replaced System Preferences in macOS 13, and macOS 27 no longer follows the old name.
 const SETTINGS_FROM = 13;
 
-const settingsUrl = (permission: Permission, version: number) =>
+const settingsUrl = (permission: keyof typeof PANE, version: number) =>
   `x-apple.systempreferences:${
     version >= SETTINGS_FROM
       ? "com.apple.settings.PrivacySecurity.extension"
@@ -42,6 +43,22 @@ export const hasPermission = (permission: Permission) =>
 export const systemVersion = Effect.sync(() =>
   process.platform === "darwin" ? Number.parseInt(process.getSystemVersion(), 10) : 0,
 );
+
+export const requestMicrophone = Effect.fn("systemAccess.requestMicrophone")(function* () {
+  const status = systemPreferences.getMediaAccessStatus("microphone");
+
+  if (status === "granted") return true;
+
+  // macOS only shows the prompt once. A new click after a refusal goes to the microphone pane.
+  if (status === "denied" || status === "restricted") {
+    const url = settingsUrl("microphone", yield* systemVersion);
+    yield* Effect.tryPromise(() => shell.openExternal(url));
+
+    return false;
+  }
+
+  return yield* Effect.tryPromise(() => systemPreferences.askForMediaAccess("microphone"));
+});
 
 const appBundle = () => path.resolve(app.getPath("exe"), "..", "..", "..");
 

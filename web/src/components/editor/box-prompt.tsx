@@ -21,6 +21,7 @@ import { sendFailed } from "../../lib/notify.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { VersionsPicker } from "./composer-box.tsx";
 import type { SentTo } from "./composer.tsx";
+import { useDictation } from "./dictation.tsx";
 
 /** Asking about the box just drawn on the frame, from a small request box beside it. */
 export interface BoxAsk {
@@ -71,9 +72,18 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
   // A file still uploading would be left out of the request.
   const ready = text !== "" && !sending && files.uploading === 0;
 
-  function send(delivery: Delivery) {
-    if (!ready) return;
+  const voice = useDictation({
+    inputRef,
+    agent: ask.agent,
+    body,
+    onBody: setBody,
+    enabled: open && anchor !== null && !sending,
+  });
 
+  function send(delivery: Delivery) {
+    if (!ready || voice.locked) return;
+
+    voice.cancel();
     setSending(true);
 
     ask
@@ -150,7 +160,11 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
                 rows={1}
                 placeholder={t.composer.placeholder.box}
                 aria-label={t.boxPrompt.label}
-                onChange={(event) => setBody(event.target.value)}
+                readOnly={voice.locked}
+                onChange={(event) => {
+                  voice.cancel();
+                  setBody(event.target.value);
+                }}
                 onKeyDown={sendEditOnEnter(primary, send)}
               />
               <InputGroupAddon align="block-end">
@@ -162,20 +176,26 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
                   <PaperclipIcon />
                 </InputGroupButton>
                 <VersionsPicker value={versions} onChange={setVersions} />
-                <span className="min-w-0 truncate text-xs font-normal">
-                  {live ? sendLabel : t.boxPrompt.hint[ask.agent === "queue" ? "copy" : "chat"]}
+                <span className="min-w-0 flex-1 truncate text-xs font-normal">
+                  {voice.locked
+                    ? null
+                    : live
+                      ? sendLabel
+                      : t.boxPrompt.hint[ask.agent === "queue" ? "copy" : "chat"]}
                 </span>
-                <InputGroupButton
-                  variant="default"
-                  size="icon-sm"
-                  className="ml-auto"
-                  aria-label={sendLabel}
-                  title={sendLabel}
-                  disabled={!ready}
-                  onClick={() => send(primary)}
-                >
-                  {primary === "queue" ? <ListPlusIcon /> : <ArrowUpIcon />}
-                </InputGroupButton>
+                {voice.controls}
+                {voice.locked ? null : (
+                  <InputGroupButton
+                    variant="default"
+                    size="icon-sm"
+                    aria-label={sendLabel}
+                    title={sendLabel}
+                    disabled={!ready}
+                    onClick={() => send(primary)}
+                  >
+                    {primary === "queue" ? <ListPlusIcon /> : <ArrowUpIcon />}
+                  </InputGroupButton>
+                )}
               </InputGroupAddon>
             </InputGroup>
             {typingFeedbackCommand(body) ? <SlashFeedbackHint /> : null}

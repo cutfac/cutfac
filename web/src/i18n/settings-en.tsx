@@ -26,6 +26,12 @@ export const settingsEn = {
           `While the agent works, Enter queues a message for the next turn. ${key} sends it right away.`,
       },
     },
+    dictation: {
+      title: "Dictation",
+      correct: "Automatically correct dictation with AI",
+      description:
+        "Audio stays on this Mac. When you finish dictating, only the new transcript goes to your selected agent for correction. This may count toward your usage.",
+    },
     workspaceTitle: "Your workspace",
     workspaceBody:
       "Everything Cutfac makes is a plain file in this folder. You can back it up or put it in git.",

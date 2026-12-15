@@ -269,6 +269,7 @@ export function Composer({
       chips={attaching ? <AttachmentChips item={item} files={files} /> : null}
       onFiles={files.add}
       ready={ready}
+      sending={sending}
       followUp={steering ? mode : undefined}
       onSend={(delivery) => void send(delivery)}
       onStop={running ? Option.some(onStop) : Option.none()}

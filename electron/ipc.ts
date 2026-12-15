@@ -20,6 +20,16 @@ export const FOLLOW_UP_CHANNEL = "cutfac:follow-up";
 
 export const SET_FOLLOW_UP_CHANNEL = "cutfac:set-follow-up";
 
+export const REQUEST_MICROPHONE_CHANNEL = "cutfac:request-microphone";
+
+export const DICTATE_CHANNEL = "cutfac:dictate";
+
+export const CORRECT_DICTATION_CHANNEL = "cutfac:correct-dictation";
+
+export const AUTO_CORRECT_CHANNEL = "cutfac:auto-correct";
+
+export const SET_AUTO_CORRECT_CHANNEL = "cutfac:set-auto-correct";
+
 /** Ask for a folder or file for agents to read, from an item's chat. */
 export const PICK_PATH_CHANNEL = "cutfac:pick-path";
 

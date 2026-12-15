@@ -7,6 +7,7 @@ import type {
   CutfacDevTools,
   CutfacUpdates,
   CutfacOnboarding,
+  Dictation,
   NewVideoLink,
   Permission,
   UpdateNotice,
@@ -18,6 +19,11 @@ import {
   APP_COMMAND_CHANNEL,
   APP_ICON_CHANNEL,
   ATTENTION_CHANNEL,
+  AUTO_CORRECT_CHANNEL,
+  CORRECT_DICTATION_CHANNEL,
+  DICTATE_CHANNEL,
+  REQUEST_MICROPHONE_CHANNEL,
+  SET_AUTO_CORRECT_CHANNEL,
   CREATE_WORKSPACE_CHANNEL,
   START_WORKSPACE_CHANNEL,
   WORKSPACE_FOLDER_CHANNEL,
@@ -180,7 +186,16 @@ const dev = {
   resetFreeCount: () => ipcRenderer.invoke(DEV_RESET_FREE_COUNT_CHANNEL),
 } satisfies CutfacDevTools;
 
+const dictation = {
+  requestMicrophone: () => ipcRenderer.invoke(REQUEST_MICROPHONE_CHANNEL),
+  transcribe: (audio, locale) => ipcRenderer.invoke(DICTATE_CHANNEL, { audio, locale }),
+  correct: (text, agent) => ipcRenderer.invoke(CORRECT_DICTATION_CHANNEL, { text, agent }),
+  autoCorrect: () => ipcRenderer.invoke(AUTO_CORRECT_CHANNEL),
+  setAutoCorrect: (enabled) => ipcRenderer.invoke(SET_AUTO_CORRECT_CHANNEL, enabled),
+} satisfies Dictation;
+
 const bridge = {
+  ...(process.platform === "darwin" && { dictation }),
   openWorkspace: (): Promise<boolean> => ipcRenderer.invoke(OPEN_WORKSPACE_CHANNEL),
   workspaces: () => ipcRenderer.invoke(WORKSPACES_CHANNEL),
   switchWorkspace: (name) => ipcRenderer.invoke(SWITCH_WORKSPACE_CHANNEL, name),

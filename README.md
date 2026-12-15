@@ -105,6 +105,10 @@ make next to the message box to compare several takes.
 Requests made while the agent works line up and run in turn. Every change can be undone, and the
 History tab keeps each saved version. Press `?` for shortcuts.
 
+In the Mac app, click the microphone or press Control-Shift-M in a request box. Click the check
+mark to finish, or press Esc to cancel. Review the text and press Enter to send. The app uses
+the interface language for dictation. You can turn off AI correction in Settings → Dictation.
+
 ## Mac app or from source
 
 Both are the same code with every feature; nothing is held back from the source. Build it yourself
@@ -128,10 +132,14 @@ and it's free, with no limit. If you'd rather skip the build, the signed Mac app
   unless you send it with feedback, and entries older than 7 days are deleted
   ([details](docs/desktop.md#logs)).
 - Agents run with your own Claude Code or Codex login. Cutfac never sees your API keys.
+- Dictation runs on your Mac. macOS may download a language pack. By default, when you finish
+  recording, Cutfac sends the new transcript to your selected agent for proofreading, before
+  you send the edit request. This can count toward your plan. Audio stays on the Mac. Turn off
+  automatic correction or choose the copy-paste queue to keep the transcript local too.
 - The server listens on `127.0.0.1` unless you pass `--host`, and refuses requests from other
   websites.
-- It goes online only when you ask: learning from a link, or sending feedback. The Mac app also
-  checks for updates and sends what you agreed to share. With a license key, it checks the key
+- Learning from a link and sending feedback also use the network. The Mac app checks for
+  updates and sends what you agreed to share. With a license key, it checks the key
   with cutfac.com, along with a hash of this Mac's hardware ID and its name, so the key counts the
   Macs it's activated on.
 - Learn only from videos you're allowed to download.

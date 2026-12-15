@@ -19,6 +19,8 @@ npmRebuild: false
 extraResources:
   - from: dist/sidecar/cutfac
     to: bin/cutfac
+  - from: dist/cutfac-dictation
+    to: bin/cutfac-dictation
   - from: dist/web
     to: web
   - from: samples
@@ -53,6 +55,9 @@ protocols:
 
 mac:
   category: public.app-category.productivity
+  extendInfo:
+    NSMicrophoneUsageDescription: "Record your spoken request and turn it into editable text on this Mac."
+    NSSpeechRecognitionUsageDescription: "Use on-device speech recognition to type your request."
   # An Icon Composer bundle: Liquid Glass on macOS 26, with flat fallbacks for older systems.
   icon: build/icon.icon
   # The zip is what the app downloads to update itself; people install from the dmg.

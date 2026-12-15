@@ -1,22 +1,31 @@
-import { session, type WebPreferences } from "electron";
+import { session, type WebContents, type WebPreferences } from "electron";
+
+import { microphoneOnly } from "./dictation.ts";
 
 /** What the board asks for: the clipboard for its copy buttons, and full screen for its videos. */
 const PAGE_PERMISSIONS = new Set(["clipboard-sanitized-write", "fullscreen"]);
 
-/**
- * Only the board, on the app's origin, gets the permissions it uses. Everything else a page can
- * ask for, such as the camera, microphone, location or notifications, is refused, so nothing
- * shown in the window can use what macOS lets the app do.
- */
-export function limitPermissions(isApp: (url: string) => boolean): void {
+export function limitPermissions(
+  isApp: (url: string) => boolean,
+  board: () => WebContents | undefined,
+): void {
   const allowed = (permission: string, url: string) =>
     PAGE_PERMISSIONS.has(permission) && isApp(url);
 
-  session.defaultSession.setPermissionRequestHandler((_contents, permission, callback, details) =>
-    callback(allowed(permission, details.requestingUrl)),
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(
+      permission === "media"
+        ? contents === board() && isApp(details.requestingUrl) && microphoneOnly(details)
+        : allowed(permission, details.requestingUrl),
+    ),
   );
-  session.defaultSession.setPermissionCheckHandler((_contents, permission, origin) =>
-    allowed(permission, origin),
+  session.defaultSession.setPermissionCheckHandler((contents, permission, origin, details) =>
+    permission === "media"
+      ? contents === board() &&
+        isApp(origin) &&
+        details.isMainFrame &&
+        details.mediaType === "audio"
+      : allowed(permission, origin),
   );
 }
 

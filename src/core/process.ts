@@ -9,8 +9,8 @@ export interface RunOptions {
   readonly cwd?: string;
   /** Written to the process's stdin, which is closed after it, or when the stream ends. */
   readonly stdin?: string | Stream.Stream<Uint8Array, PlatformError> | undefined;
-  /** Added to the environment the command inherits. */
-  readonly env?: Readonly<Record<string, string>> | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly extendEnv?: boolean;
 }
 
 export interface CommandResult {
@@ -95,7 +95,7 @@ export function commandOptions(options: RunOptions): ChildProcess.CommandOptions
     cwd: options.cwd,
     stdin: stdinOf(options.stdin),
     env: { ...UNINHERITED, ...options.env },
-    extendEnv: true,
+    extendEnv: options.extendEnv ?? true,
   };
 }
 

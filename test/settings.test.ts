@@ -106,7 +106,7 @@ describe("saving the settings", () => {
     }),
   );
 
-  it.live("reads a file it can't make sense of as empty, and replaces it on the next save", () =>
+  it.live("recovers malformed settings without turning automatic correction back on", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { file, saved, settingsIn } = yield* appData;
@@ -117,7 +117,7 @@ describe("saving the settings", () => {
 
       yield* settingsIn(saveLocale("en"));
 
-      expect(yield* saved).toEqual({ locale: "en" });
+      expect(yield* saved).toEqual({ locale: "en", autoCorrectDictation: false });
     }),
   );
 

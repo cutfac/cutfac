@@ -142,6 +142,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
               chips={files.entries.length === 0 ? null : <HeldChips files={files} />}
               onFiles={files.add}
               ready={text !== "" && !sending}
+              sending={sending}
               onSend={() => void send()}
               onStop={Option.none()}
               versions={versions}

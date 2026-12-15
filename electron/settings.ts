@@ -42,6 +42,7 @@ interface Saved {
   port: number;
   locale: Locale;
   followUp: Delivery;
+  autoCorrectDictation: boolean;
   licenseKey: string | undefined;
   license: typeof LicenseRecord.Encoded | undefined;
   /** This Mac's activation of a perpetual license, which the app sends with each check. */
@@ -64,6 +65,8 @@ const notSaved = (error: { readonly message: string }) =>
   new SettingsNotSaved({ message: error.message });
 
 const decodeFile = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.JsonObject));
+
+const unreadableSettings = (): Schema.JsonObject => ({ autoCorrectDictation: false });
 
 const decodeText = Schema.decodeUnknownOption(Schema.NonEmptyString);
 
@@ -109,11 +112,16 @@ const make = Effect.fnUntraced(function* ({ dir, defaultLibrary }: SettingsPlace
   const backup = path.join(dir, "settings.dev-backup.json");
 
   const readStored = readAppFile(file, SETTINGS_BYTES).pipe(
-    Effect.map((text) => Option.getOrElse(Option.flatMap(text, decodeFile), () => ({}))),
+    Effect.map(
+      Option.match({
+        onNone: (): Schema.JsonObject => ({}),
+        onSome: (text: string) => Option.getOrElse(decodeFile(text), unreadableSettings),
+      }),
+    ),
     Effect.provideContext(services),
   );
 
-  const read = Effect.orElseSucceed(readStored, (): Schema.JsonObject => ({}));
+  const read = Effect.orElseSucceed(readStored, unreadableSettings);
 
   const queued = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path | Crypto>) =>
     lock.withPermits(1)(Effect.provideContext(effect, services));
@@ -186,6 +194,13 @@ export const loadFollowUp = Effect.map(saved("followUp"), (value) =>
 );
 
 export const saveFollowUp = (followUp: Delivery) => save({ followUp });
+
+export const loadAutoCorrect = Effect.map(
+  saved("autoCorrectDictation"),
+  (value) => value === undefined || value === true,
+);
+
+export const saveAutoCorrect = (enabled: boolean) => save({ autoCorrectDictation: enabled });
 
 const loadSeenVersion = Effect.map(saved("seenVersion"), decodeText);
 

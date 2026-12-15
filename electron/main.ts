@@ -22,6 +22,7 @@ import { deactivateThisMac } from "./deactivateMac.ts";
 import { DEV_APP } from "./devApp.ts";
 import { handleDevTools } from "./devTools.ts";
 import { pickSource, showStartFailure } from "./dialogs.ts";
+import { handleDictation } from "./dictationHandlers.ts";
 import {
   APP_COMMAND_CHANNEL,
   EDIT_COMMAND_CHANNEL,
@@ -256,6 +257,12 @@ function start(): void {
     Effect.andThen(saveFollowUp(next), Ref.set(appState.followUp, next)),
   );
   handleUpdates({ quit, locale: () => readNow(appState.locale) });
+  handleDictation(
+    (event) =>
+      isFromApp(event) &&
+      event.sender === boardWindow()?.webContents &&
+      event.senderFrame === event.sender.mainFrame,
+  );
   handleAttention({
     isFromApp,
     bringToFront,
@@ -297,7 +304,7 @@ const boot = Effect.fn("main.boot")(function* (setMenu: Effect.Effect<void, neve
     Effect.forever,
     Effect.forkDetach,
   );
-  limitPermissions(isAppUrl);
+  limitPermissions(isAppUrl, () => boardWindow()?.webContents);
   // The board is dark only; this keeps the title bar, menus and dialogs dark with it.
   nativeTheme.themeSource = "dark";
 

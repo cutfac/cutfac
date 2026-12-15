@@ -30,6 +30,24 @@ export const composerEn = {
     promptReady: "The prompt is ready to copy",
     clear: "Clear the selection",
     request: "Edit request",
+    dictation: {
+      start: "Dictate",
+      shortcut: "Start or finish dictation in a text box",
+      starting: "Starting microphone…",
+      recording: "Listening",
+      transcribing: "Transcribing…",
+      correcting: "Correcting…",
+      finish: "Finish dictation",
+      cancel: "Cancel (Esc)",
+      restore: "Restore original transcript",
+      microphone:
+        "Couldn't access the microphone. If you just granted access, quit and reopen Cutfac.",
+      denied: "Allow Cutfac in System Settings → Privacy & Security → Speech Recognition.",
+      unavailable:
+        "On-device dictation is unavailable for this language. Check Dictation in Keyboard settings.",
+      empty: "No speech detected. Try speaking a little closer to the microphone.",
+      failed: "Couldn't transcribe the recording. Check your microphone and try again.",
+    },
     agent: "Send to",
     /** The model and reasoning effort the agent runs with; a default is the agent's own pick. */
     models: {

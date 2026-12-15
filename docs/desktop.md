@@ -9,6 +9,24 @@ bun run release           # signed, notarized and uploaded release, tagged on Gi
 The app runs the same server as `cutfac serve` as a sidecar on `127.0.0.1` and opens the board in
 its window.
 
+## Dictation
+
+Building the Mac app requires the macOS 26 SDK or later. `bun run build:electron` compiles the
+small Swift bridge to Apple's Speech framework. The browser board runs without it.
+
+Click the microphone in a new video, an edit request or a box drawn on the frame. Control-Shift-M
+starts and stops recording when the text box has focus. Recording pauses video playback and
+stops after one minute. Esc discards a recording. The first click requests microphone access
+from macOS. If you decline, the next click opens the Microphone pane in System Settings.
+Only the board's main frame can request access. macOS versions before 26 also ask for speech
+recognition permission.
+
+The app pipes audio to the bridge in memory. Apple transcribes it on the Mac in the board's
+language. With automatic correction on, the selected CLI proofreads the new text in a separate
+session using Claude Haiku or GPT-6 Luna. You can keep typing, send the original immediately,
+or restore it with the undo button. An unavailable agent or failed correction leaves the original
+text in place. Settings → Dictation controls this for every workspace on this Mac.
+
 ## Updates
 
 The released app checks its feed at launch and every four hours, downloads a newer version in the

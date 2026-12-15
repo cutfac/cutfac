@@ -24,6 +24,12 @@ export const settingsKo: SettingsMessages = {
         queue: (key) => `작업 중 Enter를 누르면 대기열에 추가하고, ${key}를 누르면 바로 전달해요.`,
       },
     },
+    dictation: {
+      title: "음성 입력",
+      correct: "AI로 받아쓰기 자동 교정",
+      description:
+        "녹음은 이 Mac에서만 처리해요. 켜면 녹음이 끝날 때마다 선택한 에이전트에 받아쓴 문장만 보내서 다듬어요. 에이전트 사용량에 포함될 수 있어요.",
+    },
     workspaceTitle: "워크스페이스",
     workspaceBody:
       "컷팩이 만드는 모든 것은 이 폴더의 일반 파일이에요. 백업하거나 git에 올려도 돼요.",

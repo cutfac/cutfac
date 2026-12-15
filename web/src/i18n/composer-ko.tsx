@@ -23,6 +23,23 @@ export const composerKo: ComposerMessages = {
     promptReady: "프롬프트를 복사할 준비가 됐어요",
     clear: "선택 해제",
     request: "편집 요청",
+    dictation: {
+      start: "음성 입력",
+      shortcut: "입력창에서 녹음 시작 또는 완료",
+      starting: "마이크 준비 중…",
+      recording: "듣고 있어요",
+      transcribing: "받아쓰는 중…",
+      correcting: "교정 중…",
+      finish: "녹음 완료",
+      cancel: "취소 (Esc)",
+      restore: "받아쓴 원문으로 되돌리기",
+      microphone: "마이크에 접근할 수 없어요. 방금 권한을 허용했다면 컷팩을 다시 열어 주세요.",
+      denied: "시스템 설정 → 개인정보 보호 및 보안 → 음성 인식에서 컷팩을 허용해 주세요.",
+      unavailable:
+        "이 Mac에서 현재 언어로 받아쓸 수 없어요. 키보드 설정에서 받아쓰기 언어를 확인해 주세요.",
+      empty: "말소리가 들리지 않았어요. 마이크 가까이에서 다시 말해 주세요.",
+      failed: "받아쓰지 못했어요. 마이크를 확인한 뒤 다시 시도해 주세요.",
+    },
     agent: "보낼 곳",
     models: {
       model: "모델",

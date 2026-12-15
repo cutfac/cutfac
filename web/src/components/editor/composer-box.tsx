@@ -31,6 +31,7 @@ import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import { statusOf, type ModelPicks } from "../../lib/models.ts";
 import { MAX_VARIANTS } from "../../lib/requests.ts";
 import { describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
+import { useDictation } from "./dictation.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 
 /** What the request points at, which picks the starting points and the placeholder. */
@@ -102,6 +103,7 @@ export interface ComposerBoxProps {
   chips: ReactNode;
   onFiles: (files: ReadonlyArray<DroppedFile>) => void;
   ready: boolean;
+  sending: boolean;
   followUp?: Delivery | undefined;
   onSend: (delivery: Delivery) => void;
   /** Offered in place of send while the box is empty, when there is a run to stop. */
@@ -132,6 +134,7 @@ export function ComposerBox({
   chips,
   onFiles,
   ready,
+  sending,
   followUp,
   onSend,
   onStop,
@@ -149,10 +152,19 @@ export function ComposerBox({
   const shownIdeas = ideas ? t.composer.ideas[scope] : [];
   const status = statusOf(statuses, agent);
   const stop = body.trim() === "" ? onStop : Option.none();
+  const voice = useDictation({ body, onBody, agent, inputRef, enabled: !sending });
+
+  const send = (delivery: Delivery) => {
+    if (voice.locked || !ready) return;
+
+    voice.cancel();
+    onSend(delivery);
+  };
+
   const live = followUp !== undefined && !typingFeedbackCommand(body);
   const primary = live ? followUp : "steer";
   const alternate = alternateDelivery(primary);
-  const onKeyDown = sendEditOnEnter(primary, onSend, blurOnEscape);
+  const onKeyDown = sendEditOnEnter(primary, send, blurOnEscape);
   const sendLabel = live ? `${t.composer.delivery[primary]} (Enter)` : t.composer.send;
 
   return (
@@ -208,7 +220,11 @@ export function ComposerBox({
             rows={1}
             placeholder={placeholder}
             aria-label={t.composer.request}
-            onChange={(event) => onBody(event.target.value)}
+            readOnly={voice.locked}
+            onChange={(event) => {
+              voice.cancel();
+              onBody(event.target.value);
+            }}
             onKeyDown={onKeyDown}
           />
           <InputGroupAddon align="block-end">
@@ -222,19 +238,20 @@ export function ComposerBox({
               <PlusIcon />
             </InputGroupButton>
             <span className="ml-auto" />
-            {live && body.trim() !== "" ? (
+            {live && !voice.locked && body.trim() !== "" ? (
               <InputGroupButton
                 variant="quiet"
                 size="xs"
                 title={`${t.composer.delivery[alternate]} (${MOD_KEY}Enter)`}
                 disabled={!ready}
-                onClick={() => onSend(alternate)}
+                onClick={() => send(alternate)}
               >
                 {t.composer.delivery[alternate]}
                 <span className="text-xs">{MOD_KEY}↵</span>
               </InputGroupButton>
             ) : null}
-            {Option.isSome(stop) ? (
+            {voice.controls}
+            {voice.locked ? null : Option.isSome(stop) ? (
               <InputGroupButton
                 variant="secondary"
                 size="icon-sm"
@@ -250,7 +267,7 @@ export function ComposerBox({
                 aria-label={sendLabel}
                 title={sendLabel}
                 disabled={!ready}
-                onClick={() => onSend(primary)}
+                onClick={() => send(primary)}
               >
                 {primary === "queue" ? <ListPlusIcon /> : <ArrowUpIcon />}
               </InputGroupButton>

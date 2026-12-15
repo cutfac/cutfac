@@ -78,7 +78,18 @@ export const devElectron = Effect.fn("devApp.devElectron")(function* (root: stri
 
   const version = yield* packageVersion(path.join(electron, "package.json"));
 
-  const stamp = JSON.stringify({ electron: version, ...DEV_APP, icon: yield* hashIcon(icon) });
+  const speech = {
+    NSMicrophoneUsageDescription:
+      "Record your spoken request and turn it into editable text on this Mac.",
+    NSSpeechRecognitionUsageDescription: "Use on-device speech recognition to type your request.",
+  };
+
+  const stamp = JSON.stringify({
+    electron: version,
+    ...DEV_APP,
+    icon: yield* hashIcon(icon),
+    speech,
+  });
 
   if (Option.contains(yield* Effect.option(fs.readFileString(stampFile)), stamp)) return executable;
 
@@ -95,6 +106,10 @@ export const devElectron = Effect.fn("devApp.devElectron")(function* (root: stri
     ["CFBundleDisplayName", DEV_APP.name],
   ] as const) {
     yield* runOrFail("/usr/libexec/PlistBuddy", "-c", `Set :${key} "${value}"`, plist);
+  }
+
+  for (const [key, value] of Object.entries(speech)) {
+    yield* runOrFail("plutil", "-replace", key, "-string", value, plist);
   }
 
   // Electron's own icon is no reason to stop: the app runs the same without the band.

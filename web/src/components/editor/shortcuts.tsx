@@ -7,10 +7,12 @@ import {
 } from "@/components/ui/dialog";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 
+import { desktop } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { EDIT_KEYS, MOD_KEY, SHIFT_KEY } from "../../lib/edit-commands.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
 import { alternateDelivery } from "../../lib/utils.ts";
+import { DICTATION_SHORTCUT } from "./dictation.tsx";
 
 interface ShortcutsDialogProps {
   open: boolean;
@@ -22,7 +24,10 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
   const t = useMessages();
   const mode = useFollowUp();
 
-  const groups: ReadonlyArray<{ title: string; rows: ReadonlyArray<[string, string[]]> }> = [
+  const groups: ReadonlyArray<{
+    title: string;
+    rows: ReadonlyArray<readonly [string, readonly string[]]>;
+  }> = [
     {
       title: t.shortcuts.playback,
       rows: [
@@ -55,6 +60,9 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
     {
       title: t.shortcuts.request,
       rows: [
+        ...(desktop?.dictation
+          ? [[t.composer.dictation.shortcut, [DICTATION_SHORTCUT]] as const]
+          : []),
         [t.shortcuts[mode], ["Enter"]],
         [t.shortcuts[alternateDelivery(mode)], [`${MOD_KEY}Enter`]],
         [t.shortcuts.newLine, [`${SHIFT_KEY}Enter`]],

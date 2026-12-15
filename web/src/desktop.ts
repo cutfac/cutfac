@@ -238,8 +238,21 @@ export interface LibraryWorkspaces {
   workspaces: { name: string; path: string; current: boolean }[];
 }
 
+export type Transcript =
+  | { status: "ok"; text: string }
+  | { status: "empty" | "unavailable" | "denied" | "failed" };
+
+export interface Dictation {
+  requestMicrophone: () => Promise<boolean>;
+  transcribe: (audio: Uint8Array, locale: Locale) => Promise<Transcript>;
+  correct: (text: string, agent: AgentName) => Promise<string | null>;
+  autoCorrect: () => Promise<boolean>;
+  setAutoCorrect: (enabled: boolean) => Promise<void>;
+}
+
 /** What the Electron preload script exposes; absent when the board runs in a plain browser. */
 export interface CutfacDesktop {
+  dictation?: Dictation;
   /** Ask for a workspace folder and restart the local server on it. Resolves false if cancelled. */
   openWorkspace: () => Promise<boolean>;
   /** The workspaces in the app's folder. */

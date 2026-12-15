@@ -233,7 +233,9 @@ const program = Effect.gen(function* () {
 
     yield* fs.watch(path.join(root, "electron"), { recursive: true }).pipe(
       Stream.map((event) => event.path),
-      Stream.filter((file) => file.endsWith(".ts") && !DEV_SCRIPTS.has(file)),
+      Stream.filter(
+        (file) => file === "Dictation.swift" || (file.endsWith(".ts") && !DEV_SCRIPTS.has(file)),
+      ),
       Stream.tap((file) => Ref.update(changed, (files) => new Set([...files, file]))),
       Stream.debounce(RESTART_DEBOUNCE),
       Stream.runForEach(() =>
