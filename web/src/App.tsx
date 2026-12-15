@@ -20,7 +20,13 @@ import { desktop, insetTitleBar } from "./desktop.ts";
 import { href, useHashRoute, useLive, usePlan, useSidebarOpen, useSidebarWidth } from "./hooks.ts";
 import { useMessages } from "./i18n/index.ts";
 import { LiveState } from "./lib/live.ts";
-import { agentsToConnect, needsStart, startSkipped } from "./lib/onboarding.ts";
+import {
+  agentsToConnect,
+  needsStart,
+  setupDeferred,
+  skipStart,
+  startSkipped,
+} from "./lib/onboarding.ts";
 import { Board } from "./views/Board.tsx";
 import { DevTools } from "./views/DevTools.tsx";
 import { ItemView } from "./views/ItemView.tsx";
@@ -59,7 +65,8 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   const ws = workspace.data;
   const brief = useLive("brief", briefApi.brief);
   const plan = usePlan();
-  useConnectAgents();
+  const [skipped] = useState(view === "new" && id === "skip");
+  useConnectAgents(ws?.root, skipped);
   const editing = view === "item" && id ? id : undefined;
   const [sidebarOpen, setSidebarOpen] = useSidebarOpen();
   const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
@@ -141,9 +148,19 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
  * up on the way to the workspace, so there is nothing left to ask. Runs from the board don't need
  * it, so nothing waits on it; connecting only lets the user's agent reach the workspace elsewhere.
  */
-function useConnectAgents(): void {
+function useConnectAgents(root: string | undefined, skipped: boolean): void {
   useEffect(() => {
-    if (desktop === undefined) return;
+    if (root === undefined || desktop === undefined) return;
+
+    if (skipped) {
+      skipStart(root, true);
+
+      if (location.hash === href("new", "skip")) location.replace(href("new"));
+
+      return;
+    }
+
+    if (setupDeferred(root)) return;
 
     void api.agents().then(
       (statuses) => {
@@ -157,7 +174,7 @@ function useConnectAgents(): void {
         // Setup shows what went wrong, when the user goes there.
       },
     );
-  }, []);
+  }, [root, skipped]);
 }
 
 /**

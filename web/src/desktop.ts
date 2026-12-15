@@ -57,6 +57,7 @@ export type Permission = "screen" | "accessibility";
 export interface OnboardingDraft {
   brief: BriefDraft;
   sources: string[];
+  briefSkipped?: boolean;
   /** What to share with the Cutfac team, each once answered. */
   sharing?: Partial<Record<SharingPurpose, boolean>>;
 }
@@ -133,6 +134,7 @@ export interface CutfacOnboarding {
    * goes on. Resolves at once.
    */
   startWorkspace: (name: string, agent?: AgentName) => Promise<void>;
+  skipSetup: (name: string) => Promise<CreateFailure | undefined>;
   /**
    * Where the first workspace was made, or, before it is, as after a relaunch, where it will be
    * made under `name`, or what is missing before it can be made.

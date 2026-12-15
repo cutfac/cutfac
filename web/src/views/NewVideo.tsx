@@ -1,11 +1,20 @@
 import { Option } from "effect";
-import { ArrowLeftIcon, XIcon } from "lucide-react";
+import { ArrowLeftIcon, PlugZapIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { sendSlashFeedback } from "@/components/feedback-dialog";
 import type { PickedIdea } from "@/components/first-ideas";
+import { AgentStep } from "@/components/onboarding/agent-step";
 import { InTitleBar } from "@/components/title-bar";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
 import { Tabs } from "@/components/ui/tabs";
 
 import { api, type AgentChoice, type EditInput, type Media, type Upload } from "../api.ts";
@@ -15,7 +24,8 @@ import { ComposerBox } from "../components/editor/composer-box.tsx";
 import { editInput, postRequest, preferredAgent } from "../components/editor/composer.tsx";
 import { EditorDock } from "../components/editor/dock.tsx";
 import { EmptyStage } from "../components/editor/item-media.tsx";
-import { href, useAgentStatuses, useModelPicks } from "../hooks.ts";
+import { type CutfacOnboarding, desktop } from "../desktop.ts";
+import { href, publishAgentStatuses, useAgentStatuses, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { feedbackCommand } from "../lib/feedback.ts";
 import { pickedSettings } from "../lib/models.ts";
@@ -109,8 +119,12 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
           <aside className="flex min-h-0 flex-1 flex-col">
             <Tabs value="chat" className="min-h-0 flex-1">
               <ChatTabs details={false} grip />
-              <div className="mx-4 flex min-h-0 flex-1 flex-col">
-                <Welcome hasMedia={false} />
+              <div className="mx-4 flex min-h-0 flex-1 flex-col overflow-y-auto">
+                {desktop && statuses && !statuses.some((status) => status.installed) ? (
+                  <AgentPrompt onboarding={desktop.onboarding} onAgent={setChosen} />
+                ) : (
+                  <Welcome hasMedia={false} />
+                )}
               </div>
             </Tabs>
             <ComposerBox
@@ -143,6 +157,50 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
         }
       />
     </>
+  );
+}
+
+function AgentPrompt({
+  onboarding,
+  onAgent,
+}: {
+  onboarding: CutfacOnboarding;
+  onAgent: (agent: AgentChoice) => void;
+}) {
+  const t = useMessages().onboarding.agent;
+  const [open, setOpen] = useState(false);
+
+  const change = (next: boolean) => {
+    setOpen(next);
+
+    if (!next) void api.agents().then(publishAgentStatuses, sendFailed);
+  };
+
+  return (
+    <Empty className="my-auto select-none">
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <PlugZapIcon />
+        </EmptyMedia>
+        <EmptyTitle>{t.draftTitle}</EmptyTitle>
+        <EmptyDescription className="break-keep">{t.draftBody}</EmptyDescription>
+      </EmptyHeader>
+      <Dialog open={open} onOpenChange={change}>
+        <DialogTrigger render={<Button variant="outline" size="sm" />}>{t.setup}</DialogTrigger>
+        <DialogContent
+          aria-label={t.title}
+          className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg"
+        >
+          <AgentStep
+            onboarding={onboarding}
+            onDone={(agent) => {
+              if (agent !== undefined) onAgent(agent);
+              change(false);
+            }}
+          />
+        </DialogContent>
+      </Dialog>
+    </Empty>
   );
 }
 

@@ -8,6 +8,9 @@ export const onboardingEn = {
   /** A `cutfac://new` link opened the app; its request opens on the board once setup is done. */
   linkWaiting: "A video request from a link is waiting. It opens once setup is done.",
   back: "Back",
+  skipAll: "Skip setup",
+  skipToEditor: "Skip to the editor",
+  openingEditor: "Opening editor…",
   welcome: {
     title: "Welcome to Cutfac",
     /** One line each, broken where the sentences end rather than wherever the width runs out. */
@@ -18,6 +21,10 @@ export const onboardingEn = {
     start: "Get started",
   },
   agent: {
+    draftTitle: "What would you like to make?",
+    draftBody: "You can write and copy your prompt now. Set up an agent to make the video here.",
+    setup: "Set up an agent",
+    later: "Set up later",
     title: "Get your agent ready",
     body: "Cutfac makes videos through Claude Code or Codex on this Mac. One is enough.",
     checking: "Looking for agents on this Mac…",
@@ -67,8 +74,8 @@ export const onboardingEn = {
     deviceControl: "Device Control and Data Access",
   },
   ready: {
-    title: "Ready to make your first video",
-    body: "Your agent reads what you told it before every video. Cutfac keeps your videos and templates as plain files in one folder.",
+    title: "Start your first video",
+    body: "Your videos and templates stay in this folder. You can set up an agent or change your brief later.",
     savedIn: "Saved in",
     failed: "Could not make the workspace. Try again.",
     retry: "Try again",

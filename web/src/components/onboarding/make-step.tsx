@@ -5,7 +5,7 @@ import { ListSkeleton } from "@/components/page";
 
 import type { CutfacOnboarding } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { EMPTY_BRIEF } from "../../lib/brief.ts";
+import { briefReady, EMPTY_BRIEF } from "../../lib/brief.ts";
 import { errorText } from "../../lib/notify.ts";
 import { pickedAgent, suggestedName } from "../../lib/onboarding.ts";
 import type { Answers } from "./answers.ts";
@@ -59,7 +59,14 @@ export function MakeStep({
     // What was answered on later steps, such as what to share, stays.
     onboarding
       .draft()
-      .then((kept) => onboarding.saveDraft({ ...kept, brief: answers.brief, sources }))
+      .then((kept) =>
+        onboarding.saveDraft({
+          ...kept,
+          brief: answers.brief,
+          sources,
+          briefSkipped: !briefReady(answers.brief),
+        }),
+      )
       .then(
         () => {
           // The workspace is made and the agent starts reading while the user goes on.

@@ -255,8 +255,8 @@ function start(): void {
     isFromApp,
     window: boardWindow,
     bringToFront,
-    openWorkspace: (folder) =>
-      Effect.flatMap(open(folder), (opened) =>
+    openWorkspace: (folder, entry) =>
+      Effect.flatMap(open(folder, entry), (opened) =>
         opened
           ? Effect.void
           : Effect.fail(new BoardNotShown({ message: messages().couldNotStart })),
@@ -348,7 +348,7 @@ const activate = (workspace: string) =>
   );
 
 const open = Effect.fn("main.open")(
-  function* (workspace: string) {
+  function* (workspace: string, entry: "setup" | "editor" = "setup") {
     yield* Ref.set(appState.switching, true);
 
     const served = yield* Effect.flatMap(WorkspaceServer, (server) => server.serve(workspace));
@@ -356,9 +356,10 @@ const open = Effect.fn("main.open")(
     if (Option.isNone(served)) return false;
 
     yield* Ref.set(appState.workspace, Option.some(workspace));
-    yield* saveWorkspace(workspace);
+    yield* saveWorkspace(workspace, entry);
 
-    const page = Option.getOrElse(yield* loadPage(workspace), () => "");
+    const page =
+      entry === "editor" ? "#/new/skip" : Option.getOrElse(yield* loadPage(workspace), () => "");
 
     const origin = Option.getOrElse(devUrl, () => served.value.url);
 

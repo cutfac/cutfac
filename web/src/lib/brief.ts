@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 
 /** What the videos are for. `own` leaves it to the body, in the user's words. */
 export const PURPOSES = ["promote", "tips", "brand", "own"] as const;
@@ -43,6 +43,19 @@ export const briefPatch = ({ purpose, platforms, body }: BriefDraft): BriefPatch
   platforms,
   body: body.trim(),
 });
+
+export function firstBriefPatch(brief: BriefDraft): Option.Option<BriefPatch> {
+  const { purpose, platforms } = brief;
+  const body = brief.body.trim();
+
+  const patch: BriefPatch = {
+    ...(purpose !== null && briefReady(brief) && { purpose }),
+    ...(platforms.length > 0 && { platforms }),
+    ...(body !== "" && { body }),
+  };
+
+  return Object.keys(patch).length === 0 ? Option.none() : Option.some(patch);
+}
 
 /** How the sidebar's line names each purpose, by its short name, and each platform. */
 export interface BriefLabels {

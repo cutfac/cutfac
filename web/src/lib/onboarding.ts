@@ -73,8 +73,10 @@ const skipKey = (root: string) => `cutfac.start.skipped.${root}`;
  */
 export const startSkipped = (root: string) => readStored(skipKey(root)) !== null;
 
-export function skipStart(root: string): void {
-  writeStored(skipKey(root), "1");
+export const setupDeferred = (root: string) => readStored(skipKey(root)) === "deferred";
+
+export function skipStart(root: string, deferSetup = false): void {
+  writeStored(skipKey(root), deferSetup ? "deferred" : "1");
 }
 
 /**

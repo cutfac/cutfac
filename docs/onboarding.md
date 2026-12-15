@@ -3,14 +3,18 @@
 The first launch of the Mac app takes someone from a fresh install to a board that is ready for
 their first video, in a few steps inside the app's own window.
 
-## Ready means
+## Going straight to the editor
 
-Making a video on the board takes a request and an agent to run it; a template is optional. So
-the app is ready when:
+Choose **Skip to the editor** under Get started or **Skip setup** beside the language menu on
+any later setup step. Cutfac opens **New video** in the workspace it has already prepared or
+creates one in the default library. It remembers the editor on relaunch. This shortcut leaves
+unfinished answers and sharing choices behind, skips the sample offer and leaves external agent
+connections alone. It creates no video until the first request.
 
-1. an agent CLI (Claude Code or Codex) is installed, recent enough and signed in,
-2. a workspace folder exists, with that agent connected to it, and
-3. the workspace has the brief and the material the user gave, for the agent to read first.
+You can add footage, write a request and copy the prompt right away. To generate a video inside
+Cutfac you need a current, signed-in Claude Code or Codex. When neither is installed, **Set up an
+agent** in the chat opens the same setup controls without losing the draft. The brief and the
+template are optional.
 
 ## What it replaced
 
@@ -23,22 +27,16 @@ the app is ready when:
 
 ## Steps
 
-The agent comes first, since everything after it runs on it, then what the user wants to make,
-the permissions the agent works under, and where everything is kept. Each step checks what is already true
-and passes on its own when it is: a second Mac, a reinstall or a workspace that already has
-templates goes straight to what is missing. Closing the window keeps the progress. Steps 1 to 5
-save the step the user is on, and the next launch opens on it. The workspace is made as soon as
-the user said what they make, and the agent starts reading their material while they finish, so
-the board opens on what it learned. Welcome picks the language under Start; every step after it keeps
-a small language menu in the window's top-right corner, out of the way of the step.
+The guided path saves the current step and answers across launches. Welcome has a language picker
+under the two ways to start. The following steps keep the language menu in the top-right corner.
 
-| Step            | Shows                                                                                                                                                                                                                                                          | Done when                               |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| 1. Welcome      | What Cutfac does in one sentence, and Start                                                                                                                                                                                                                    | Start is pressed                        |
-| 2. Agent        | Claude Code and Codex as found on this Mac: ready, needs an update, needs a sign-in, or missing, each with a button that fixes it. With both ready, the user picks the one they pay for, Claude Code until they do; the workspace is made with it as its agent | One agent is ready, and Next is pressed |
-| 3. What to make | What the user does, a website and a folder to read, where the videos go, then anything else, a part at a time. The app keeps the answers until there is a workspace                                                                                            | Next is pressed on the last part        |
-| 4. Permissions  | Screen Recording and Accessibility, with Turn on for each                                                                                                                                                                         | Next once both are on, or Skip          |
-| 5. Ready        | Where the workspace was made (`~/Movies/Cutfac/workspaces/<name>`), whether to share error reports and usage statistics with the Cutfac team, each on its own, and Start making. The agents from step 2 connect to the workspace                               | The board opens on the folder           |
+| Step            | Shows                                                       | Continue with                 |
+| --------------- | ----------------------------------------------------------- | ----------------------------- |
+| 1. Welcome      | A short introduction to Cutfac                              | Get started                   |
+| 2. Agent        | Claude Code and Codex, with an action for each missing step  | Next or Set up later          |
+| 3. What to make | Purpose, website, folder, platforms and additional details   | Next or Skip on each question |
+| 4. Permissions  | Screen Recording and Accessibility, with Turn on for each    | Next or Skip for now          |
+| 5. Ready        | The workspace location and separate optional sharing choices | Start making                  |
 
 ### Before the workspace
 
@@ -54,7 +52,9 @@ Answering again, or reopening the app, adds only what is new: a source learned a
 learned again, and a reading under way isn't started twice. Step 5 waits for that, making the
 workspace then if the app reopened since, and opens the board on the same server; the board saves
 only what to share, and forgets the answers. A browser has no steps before the workspace, so it
-asks what to make on Start.
+asks what to make on Start and offers the same shortcut to New video. Skipped questions leave
+existing brief fields intact. Skipping every question creates no empty brief. The last answer
+records an explicit skip so that a missing draft after a restart still leads back to the questions.
 
 ### Where workspaces are kept
 
@@ -73,8 +73,8 @@ workspace will share.
 
 ### Agent
 
-The agent decides whether anything else can work, so it is checked before the user creates
-anything. Detection needs no workspace:
+The guided path checks for an agent before creating a workspace. If the check fails, the user can
+retry it or continue and set up an agent in the editor.
 
 - installed and version: the binary on the user's shell `PATH`, as today;
 - signed in: `claude auth status --json` (`loggedIn`) and `codex login status`, neither of which
@@ -156,10 +156,8 @@ writes the template from that. So step 3 asks, a part at a time and in this orde
 - **Platforms**: TikTok, YouTube Shorts, Instagram Reels, any of them, each with its logo, or Other
   for somewhere the list doesn't name, which the next part lets the user say. They set the aspect
   ratios and lengths.
-- **Anything else**, last and optional: a line or two in the user's own words, for what the choices
-  left out. For their own purpose it is required, since it is all the brief says.
-- **A reference**, optional: one card from a gallery of public examples (skills, starter kits,
-  finished projects and collections of videos with their prompts), or another link pasted in.
+- **Anything else** gives the user room for details. If they choose to describe their own purpose
+  and leave the text empty, Cutfac skips the purpose and keeps the other answers.
 
 Nothing is made from it during the first launch. A template took the agent minutes, and what came
 out was a spec for the agent that the user couldn't judge yet. Instead the answers are context:

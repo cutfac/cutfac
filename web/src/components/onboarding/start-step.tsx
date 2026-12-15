@@ -8,7 +8,6 @@ import { Spinner } from "@/components/ui/spinner";
 import type { WorkspaceInfo } from "../../api.ts";
 import { desktop } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { briefReady } from "../../lib/brief.ts";
 import { errorText } from "../../lib/notify.ts";
 import { asWebsite, skipStart } from "../../lib/onboarding.ts";
 import { type Answers, saveAnswers } from "./answers.ts";
@@ -41,9 +40,7 @@ const STEPS: ReadonlyArray<Part> =
  * What to make, a part at a time so each screen asks one thing: what the user does, a website and a
  * folder about it to read, where the videos go, then anything else the agent should know, in the
  * user's own words, right after a platform the list doesn't name. Picking a purpose moves on by
- * itself, and a part that can be left out says so on its button. The questions themselves can't be
- * skipped: they are what the agent reads first. The last part's button finishes, with the link
- * still in the field among the material.
+ * itself. The last part finishes with the link still in the field among the material.
  */
 export function BriefQuestions({
   initial,
@@ -119,8 +116,8 @@ export function BriefQuestions({
   // Focus waits on Next once a folder is picked, so Enter moves on as it does from the website field.
   const nextButton = useRef<HTMLButtonElement>(null);
 
-  const next = (label: string, ready = true) => (
-    <Button ref={nextButton} size="lg" disabled={!ready} onClick={() => go(1)}>
+  const next = (label: string) => (
+    <Button ref={nextButton} size="lg" onClick={() => go(1)}>
       {label}
       <ArrowRightIcon data-icon="inline-end" />
     </Button>
@@ -142,7 +139,7 @@ export function BriefQuestions({
           }}
         />
       ),
-      primary: next(t.next, brief.purpose !== null),
+      primary: next(brief.purpose === null ? t.skipPart : t.next),
     },
     website: {
       title: t.material.website.title,
@@ -181,11 +178,11 @@ export function BriefQuestions({
       primary: (
         <Button
           size="lg"
-          disabled={busy || !briefReady(brief)}
+          disabled={busy}
           onClick={() => onFinish({ brief, sources: withSite(sources, typed) })}
         >
           {busy ? <Spinner data-icon="inline-start" /> : null}
-          {busy ? finish.busyLabel : finish.label}
+          {busy ? finish.busyLabel : brief.body.trim() === "" ? t.skipPart : finish.label}
           {busy ? null : <ArrowRightIcon data-icon="inline-end" />}
         </Button>
       ),

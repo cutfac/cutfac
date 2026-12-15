@@ -14,7 +14,7 @@ import { AgentName } from "../src/core/schema.ts";
 import type { AgentFix, CreateFailure, Folder, Permission, Sharing } from "../web/src/desktop.ts";
 import { KnownPermission } from "./accessWatch.ts";
 import { AgentFixes } from "./agents.ts";
-import { FirstWorkspace, firstWorkspacePlan } from "./firstWorkspace.ts";
+import { FirstWorkspace, firstWorkspaceFolder, firstWorkspacePlan } from "./firstWorkspace.ts";
 import {
   ACCESS_GRANTED_CHANNEL,
   AGENTS_CHANNEL,
@@ -43,6 +43,13 @@ import { Install } from "./sidecar.ts";
 import { appBadge, hasPermission, SystemAccess, systemVersion } from "./systemAccess.ts";
 
 const Sample = Schema.Struct({ title: Schema.String, body: Schema.String });
+
+const OpenWorkspace = Schema.Struct({
+  ...MakingWorkspace.fields,
+  skipSetup: Schema.optionalKey(Schema.Boolean),
+});
+
+type Entry = "setup" | "editor";
 
 /** A folder as the workspace step shows it, from the home folder when it is inside it. */
 function folder(target: string, home: string): Folder {
@@ -84,7 +91,7 @@ export interface OnboardingHost {
   isFromApp: (event: IpcMainEvent | IpcMainInvokeEvent) => boolean;
   window: () => BrowserWindow | undefined;
   bringToFront: () => void;
-  openWorkspace: (folder: string) => Effect.Effect<void, Failure, AppServices>;
+  openWorkspace: (folder: string, entry: Entry) => Effect.Effect<void, Failure, AppServices>;
   /** The board's language, for the agent to write in. */
   locale: () => string;
   checks?: OnboardingChecks | undefined;
@@ -106,22 +113,27 @@ export function handleOnboarding(host: OnboardingHost): void {
     respond: (input: S["Type"], event: IpcMainInvokeEvent) => Effect.Effect<A, E, AppServices>,
   ) => answerCall(channel, host.isFromApp, { schema, what }, respond);
 
-  const plan = (given: Option.Option<string>, ready: Option.Option<string>) =>
+  const plan = (given: Option.Option<string>, ready: Option.Option<string>, entry: Entry) =>
     Effect.gen(function* () {
       const draft = yield* loadDraft;
       const suggested = yield* checks.suggestion;
       const name = Option.orElse(suggested.name, () => given);
 
-      return { library: suggested.library, target: firstWorkspacePlan(ready, draft, name) };
+      return { library: suggested.library, target: firstWorkspacePlan(ready, draft, name, entry) };
     });
 
   const start = (
     given: Option.Option<string>,
     picked: Option.Option<AgentName>,
     ready = Option.none<string>(),
+    entry: Entry = "setup",
   ) =>
     Effect.gen(function* () {
-      const { library, target } = yield* plan(given, ready);
+      const { library, target } = yield* plan(given, ready, entry);
+
+      if (target.kind === "empty") {
+        return { kind: "ready", path: yield* firstWorkspaceFolder(library, target.name) } as const;
+      }
 
       if (target.kind !== "create") return target;
 
@@ -140,15 +152,19 @@ export function handleOnboarding(host: OnboardingHost): void {
       return { kind: "ready", path: made } as const;
     });
 
-  const createWorkspace = (given: Option.Option<string>, picked: Option.Option<AgentName>) =>
+  const createWorkspace = (
+    given: Option.Option<string>,
+    picked: Option.Option<AgentName>,
+    entry: Entry,
+  ) =>
     Effect.gen(function* () {
       const first = yield* FirstWorkspace;
 
-      const result = yield* start(given, picked, yield* first.ready);
+      const result = yield* start(given, picked, yield* first.ready, entry);
 
       if (result.kind !== "ready") return result;
 
-      yield* host.openWorkspace(result.path);
+      yield* host.openWorkspace(result.path, entry);
 
       return undefined;
     }).pipe(
@@ -204,17 +220,26 @@ export function handleOnboarding(host: OnboardingHost): void {
     Effect.gen(function* () {
       const first = yield* FirstWorkspace;
       const { homePath } = yield* Install;
-      const { library, target } = yield* plan(decodeWorkspaceName(input), yield* first.ready);
+
+      const { library, target } = yield* plan(
+        decodeWorkspaceName(input),
+        yield* first.ready,
+        "setup",
+      );
 
       if (target.kind === "ready") return folder(target.path, homePath);
 
-      if (target.kind === "create")
+      if (target.kind === "create" || target.kind === "empty")
         return folder(path.join(library, WORKSPACES, target.name), homePath);
 
       return target;
     }),
   );
-  answerWith(CREATE_WORKSPACE_CHANNEL, MakingWorkspace, "workspace", ({ name, agent }) =>
-    createWorkspace(decodeWorkspaceName(name), Option.fromUndefinedOr(agent)),
+  answerWith(CREATE_WORKSPACE_CHANNEL, OpenWorkspace, "workspace", ({ name, agent, skipSetup }) =>
+    createWorkspace(
+      decodeWorkspaceName(name),
+      Option.fromUndefinedOr(agent),
+      skipSetup === true ? "editor" : "setup",
+    ),
   );
 }

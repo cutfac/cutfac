@@ -59,7 +59,7 @@ export function AgentStep({
   onBack,
 }: {
   onboarding: CutfacOnboarding;
-  onDone: () => void;
+  onDone: (agent: AgentName | undefined) => void;
   /** Back to the step before, when there is one. */
   onBack?: (() => void) | undefined;
 }) {
@@ -218,11 +218,16 @@ export function AgentStep({
       )}
       <StepActions onBack={onBack}>
         {ready ? (
-          <Button size="lg" onClick={onDone}>
+          <Button size="lg" onClick={() => onDone(Option.getOrUndefined(working))}>
             {t.next}
             <ArrowRightIcon data-icon="inline-end" />
           </Button>
-        ) : null}
+        ) : (
+          <Button size="lg" variant="ghost" onClick={() => onDone(undefined)}>
+            {t.later}
+            <ArrowRightIcon data-icon="inline-end" />
+          </Button>
+        )}
       </StepActions>
     </>
   );

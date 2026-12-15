@@ -21,6 +21,7 @@ export const OnboardingDraft = Schema.Struct({
     body: Schema.String,
   }),
   sources: Schema.Array(Schema.String),
+  briefSkipped: Schema.optionalKey(Schema.Boolean),
   sharing: Schema.optionalKey(
     Schema.Struct({
       errorReports: Schema.optionalKey(Schema.Boolean),
@@ -161,7 +162,12 @@ export const loadLibrary = Effect.gen(function* () {
 
 export const saveLibrary = (library: string) => save({ library });
 
-export const saveWorkspace = (workspace: string) => save({ workspace, onboarding: undefined });
+export const saveWorkspace = (workspace: string, entry: "setup" | "editor" = "setup") =>
+  save({
+    workspace,
+    onboarding: undefined,
+    ...(entry === "editor" && { onboardingDraft: undefined, page: { workspace, hash: "#/new" } }),
+  });
 
 export const loadPort = Effect.map(saved("port"), decodePort);
 
@@ -249,6 +255,8 @@ export const loadDraft = Effect.map(saved("onboardingDraft"), (value) =>
     };
 
     if (draft.sharing !== undefined) copy.sharing = { ...draft.sharing };
+
+    if (draft.briefSkipped !== undefined) copy.briefSkipped = draft.briefSkipped;
 
     return copy;
   }),

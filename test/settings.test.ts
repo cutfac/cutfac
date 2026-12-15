@@ -187,6 +187,29 @@ describe("loading the settings", () => {
   );
 
   it.live(
+    "opens the editor after skipping setup without carrying an unfinished brief into another launch",
+    () =>
+      Effect.gen(function* () {
+        const { settingsIn } = yield* appData;
+
+        const draft = {
+          briefSkipped: true,
+          brief: { purpose: null, platforms: [], body: "" },
+          sources: ["https://example.com"],
+        };
+
+        yield* settingsIn(saveOnboarding("access"));
+        yield* settingsIn(saveDraft(draft));
+        yield* settingsIn(savePage("/work", "#/start"));
+        expect(yield* settingsIn(loadDraft)).toEqual(Option.some(draft));
+        yield* settingsIn(saveWorkspace("/work", "editor"));
+        expect(yield* settingsIn(loadOnboarding)).toEqual(Option.none());
+        expect(yield* settingsIn(loadDraft)).toEqual(Option.none());
+        expect(yield* settingsIn(loadPage("/work"))).toEqual(Option.some("#/new"));
+      }),
+  );
+
+  it.live(
     "keeps the first launch's step and answers until a workspace opens and they're cleared",
     () =>
       Effect.gen(function* () {

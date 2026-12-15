@@ -128,6 +128,7 @@ const onboarding = {
   appIcon: () => ipcRenderer.invoke(APP_ICON_CHANNEL),
   startWorkspace: (name, agent) => ipcRenderer.invoke(START_WORKSPACE_CHANNEL, { name, agent }),
   workspaceFolder: (name) => ipcRenderer.invoke(WORKSPACE_FOLDER_CHANNEL, name),
+  skipSetup: (name) => ipcRenderer.invoke(CREATE_WORKSPACE_CHANNEL, { name, skipSetup: true }),
   createWorkspace: (name, agent) => ipcRenderer.invoke(CREATE_WORKSPACE_CHANNEL, { name, agent }),
 } satisfies CutfacOnboarding;
 

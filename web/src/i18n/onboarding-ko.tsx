@@ -5,6 +5,9 @@ export const onboardingKo: OnboardingMessages = {
   step: (current, total) => `${total}단계 중 ${current}단계`,
   linkWaiting: "링크로 받은 영상 요청이 기다리고 있어요. 설정을 마치면 바로 열려요.",
   back: "이전",
+  skipAll: "전체 건너뛰기",
+  skipToEditor: "건너뛰고 바로 만들기",
+  openingEditor: "편집기 여는 중…",
   welcome: {
     title: "컷팩에 오신 걸 환영해요",
     body: [
@@ -14,6 +17,11 @@ export const onboardingKo: OnboardingMessages = {
     start: "시작하기",
   },
   agent: {
+    draftTitle: "어떤 영상을 만들까요?",
+    draftBody:
+      "지금은 요청을 작성하고 복사할 수 있어요. 여기서 바로 영상을 만들려면 에이전트를 설정하세요.",
+    setup: "에이전트 설정",
+    later: "나중에 설정",
     title: "에이전트를 준비할게요",
     body: "컷팩은 이 Mac의 Claude Code나 Codex로 영상을 만들어요. 하나만 있으면 돼요.",
     checking: "이 Mac에서 에이전트를 찾는 중…",
@@ -60,8 +68,8 @@ export const onboardingKo: OnboardingMessages = {
     deviceControl: "기기 제어 및 데이터 접근",
   },
   ready: {
-    title: "첫 영상을 만들 준비가 됐어요",
-    body: "에이전트는 영상을 만들 때마다 알려 주신 내용을 먼저 읽어요. 영상과 템플릿은 한 폴더에 일반 파일로 보관돼요.",
+    title: "첫 영상을 시작해 볼까요?",
+    body: "영상과 템플릿은 이 폴더에 저장돼요. 에이전트 설정과 브리프 작성은 나중에 해도 돼요.",
     savedIn: "저장 위치",
     failed: "워크스페이스를 만들지 못했어요. 다시 시도해 주세요.",
     retry: "다시 시도",

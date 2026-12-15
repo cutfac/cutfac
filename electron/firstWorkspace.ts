@@ -15,7 +15,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import type { AgentName } from "../src/core/schema.ts";
 import type { AgentSetup, OnboardingDraft } from "../web/src/desktop.ts";
-import { briefPatch, briefReady } from "../web/src/lib/brief.ts";
+import { type BriefPatch, briefReady, firstBriefPatch } from "../web/src/lib/brief.ts";
 import { candidateNames, prepareWorkspace, readingAgent, sameSource } from "./library.ts";
 import { WorkspaceServer } from "./workspaceServer.ts";
 
@@ -23,10 +23,20 @@ export function firstWorkspacePlan(
   ready: Option.Option<string>,
   draft: Option.Option<OnboardingDraft>,
   name: Option.Option<string>,
+  entry: "setup" | "editor" = "setup",
 ) {
   if (Option.isSome(ready)) return { kind: "ready", path: ready.value } as const;
 
-  if (Option.isNone(draft) || !briefReady(draft.value.brief)) {
+  if (entry === "editor") {
+    return Option.isSome(name)
+      ? ({ kind: "empty", name: name.value } as const)
+      : ({ kind: "invalid" } as const);
+  }
+
+  if (
+    Option.isNone(draft) ||
+    (draft.value.briefSkipped !== true && !briefReady(draft.value.brief))
+  ) {
     return { kind: "needsBrief" } as const;
   }
 
@@ -41,19 +51,22 @@ export function firstWorkspacePlan(
 // which runs in the background until the board opens on it.
 
 /** The workspace `name` in `library`, made or reused, or the next free name after it. */
-const freeWorkspace = Effect.fn("firstWorkspace.free")(function* (library: string, name: string) {
+export const firstWorkspaceFolder = Effect.fn("firstWorkspace.folder")(function* (
+  library: string,
+  name: string,
+) {
   for (const candidate of candidateNames(name)) {
     const prepared = yield* prepareWorkspace(library, candidate, true);
 
-    if (prepared.kind === "ready") return Option.some(prepared.path);
+    if (prepared.kind === "ready") return prepared.path;
   }
 
-  return Option.none<string>();
+  return yield* new FirstWorkspaceFailed({ message: `No free name for ${name} in ${library}` });
 });
 
 /** What the server takes from the first launch: the brief, a source to learn, a reading to start. */
 type Body =
-  | ReturnType<typeof briefPatch>
+  | BriefPatch
   | { readonly source: string }
   | { readonly kind: "learn"; readonly agent: AgentName; readonly locale: string }
   | Record<string, never>;
@@ -109,7 +122,11 @@ const readInto = Effect.fn("firstWorkspace.readInto")(function* (
   agent: AgentName | undefined,
   locale: string,
 ) {
-  yield* call(url, "PATCH", "/api/brief", briefPatch(draft.brief));
+  const patch = firstBriefPatch(draft.brief);
+
+  if (Option.isSome(patch)) yield* call(url, "PATCH", "/api/brief", patch.value);
+
+  if (draft.briefSkipped === true && draft.sources.length === 0) return;
 
   const before = yield* read(url, "/api/learned", LearnedList);
 
@@ -184,18 +201,17 @@ const make = Effect.gen(function* () {
 
   const run = ({ library, name, draft, agents, locale, picked }: FirstWorkspaceInput) =>
     Effect.gen(function* () {
-      const workspace = yield* freeWorkspace(library, name);
-
-      if (Option.isNone(workspace)) {
-        return yield* new FirstWorkspaceFailed({
-          message: `No free name for ${name} in ${library}`,
-        });
-      }
+      const workspace = yield* firstWorkspaceFolder(library, name);
 
       // The agent that reads is the one the workspace is made with, so it is ready to work.
-      const agent = readingAgent(yield* agents, picked);
+      const found = yield* agents.pipe(
+        Effect.tapError((error) => Effect.logWarning("Could not check agents", error.message)),
+        Effect.orElseSucceed(() => []),
+      );
+
+      const agent = readingAgent(found, picked);
       const server = yield* WorkspaceServer;
-      const served = yield* server.serve(workspace.value, agent);
+      const served = yield* server.serve(workspace, agent);
 
       if (Option.isNone(served)) {
         return yield* new FirstWorkspaceFailed({ message: "The app is quitting" });
@@ -203,7 +219,7 @@ const make = Effect.gen(function* () {
 
       yield* readInto(served.value.url, draft, agent, locale);
 
-      return workspace.value;
+      return workspace;
     }).pipe(Effect.mapError(failed), Effect.provideContext(services));
 
   const start = (input: FirstWorkspaceInput) =>

@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 import { api, type Sample, samplePreviewUrl } from "../../api.ts";
 import { href } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
+import { openFirstVideo } from "../../lib/firstVideo.ts";
 import { errorText } from "../../lib/notify.ts";
 import { saveGuide } from "../../lib/sampleGuide.ts";
 import { StepHeader } from "./frame.tsx";
@@ -23,19 +24,32 @@ const moodOf = (moods: Readonly<Record<string, string>>, sample: Sample) =>
  * user, in the mood they like, or their own video right away. With no samples to offer, as in a
  * build without them, it goes straight on.
  */
-export function SampleStep({ onSkip }: { onSkip: () => void }) {
+export function SampleStep() {
   const t = useMessages().start.sample;
   const lang = useLocale();
+  const { titles, reading } = useFirstReading();
+  const showReading = reading || titles.length > 0;
   const [samples, setSamples] = useState<ReadonlyArray<Sample>>();
   const [adding, setAdding] = useState<string>();
   const [error, setError] = useState<string>();
 
   useEffect(() => {
-    void api.samples(lang).then(
-      (found) => (found.length === 0 ? onSkip() : setSamples(found)),
-      () => onSkip(),
-    );
-  }, [lang, onSkip]);
+    let active = true;
+
+    void api
+      .samples(lang)
+      .catch(() => [])
+      .then((found) => {
+        if (!active) return;
+
+        if (found.length === 0) void openFirstVideo();
+        else setSamples(found);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [lang]);
 
   const pick = (sample: Sample) => {
     setAdding(sample.id);
@@ -57,7 +71,7 @@ export function SampleStep({ onSkip }: { onSkip: () => void }) {
       <StepHeader
         title={
           <>
-            <AgentLine />
+            {showReading ? <AgentLine reading={reading} /> : null}
             <span className="block">{t.title}</span>
           </>
         }
@@ -95,17 +109,17 @@ export function SampleStep({ onSkip }: { onSkip: () => void }) {
       {error === undefined ? null : <ErrorAlert message={error} />}
       {/* What goes on meanwhile sits beside Skip, as status rather than a step to wait for. */}
       <div className="flex items-center gap-4">
-        {adding === undefined ? (
-          <ReadingNote />
-        ) : (
+        {adding !== undefined ? (
           <span className="text-xs text-muted-foreground">{t.adding}</span>
-        )}
+        ) : showReading ? (
+          <ReadingNote reading={reading} />
+        ) : null}
         <Button
           size="lg"
           variant="ghost"
           className="ms-auto"
           disabled={adding !== undefined}
-          onClick={onSkip}
+          onClick={() => location.replace(href("new"))}
         >
           {t.skip}
         </Button>
@@ -119,11 +133,8 @@ export function SampleStep({ onSkip }: { onSkip: () => void }) {
  * waits on it, with a slowly breathing dot, then that it is done. Nothing shows when there was
  * nothing to read.
  */
-function ReadingNote() {
+function ReadingNote({ reading }: { reading: boolean }) {
   const t = useMessages().start.sample;
-  const { titles, reading } = useFirstReading();
-
-  if (!reading && titles.length === 0) return null;
 
   return (
     <span
@@ -205,10 +216,9 @@ function useScramble(words: string) {
  * The title's first line, alive with the agent: while it reads, a wave runs through the letters and
  * tints each as it passes; once it is done, the line decodes into its ready words with a small pop.
  */
-function AgentLine() {
+function AgentLine({ reading }: { reading: boolean }) {
   const t = useMessages().start.sample;
-  const { titles, reading } = useFirstReading();
-  const words = reading || titles.length === 0 ? t.gettingReady : t.ready;
+  const words = reading ? t.gettingReady : t.ready;
   const shown = useScramble(words);
   let index = 0;
 

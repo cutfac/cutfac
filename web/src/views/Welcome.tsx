@@ -1,9 +1,10 @@
 import { ArrowRightIcon, LanguagesIcon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
 
 import { AccessStep } from "@/components/onboarding/access-step";
 import { AgentStep } from "@/components/onboarding/agent-step";
-import { OnboardingFrame } from "@/components/onboarding/frame";
+import { OnboardingFrame, SkipButton, type SkipSetup } from "@/components/onboarding/frame";
 import { MakeStep } from "@/components/onboarding/make-step";
 import { ReadyStep } from "@/components/onboarding/ready-step";
 import { Button } from "@/components/ui/button";
@@ -44,6 +45,25 @@ export function Welcome({
 }) {
   const current = STEPS.find((candidate) => candidate === step);
   const [afterMake, setAfterMake] = useState<"access" | "folder">("access");
+  const [skipping, setSkipping] = useState(false);
+  const t = useMessages().onboarding;
+
+  const skip: SkipSetup = {
+    busy: skipping,
+    run: () => {
+      if (skipping) return;
+      setSkipping(true);
+
+      const failed = () => {
+        setSkipping(false);
+        toast.error(t.ready.failed);
+      };
+
+      void onboarding.skipSetup(t.ready.defaultName).then((failure) => {
+        if (failure !== undefined) failed();
+      }, failed);
+    },
+  };
 
   const resumeBrief = useCallback(() => {
     setAfterMake("folder");
@@ -52,7 +72,7 @@ export function Welcome({
 
   if (current === "agent") {
     return (
-      <OnboardingFrame step={1}>
+      <OnboardingFrame step={1} skip={skip}>
         <AgentStep onboarding={onboarding} onDone={() => go("make")} onBack={() => go("welcome")} />
       </OnboardingFrame>
     );
@@ -60,7 +80,7 @@ export function Welcome({
 
   if (current === "make") {
     return (
-      <OnboardingFrame step={2} wide>
+      <OnboardingFrame step={2} wide skip={skip}>
         <MakeStep
           onboarding={onboarding}
           onDone={() => {
@@ -78,7 +98,7 @@ export function Welcome({
 
   if (current === "access") {
     return (
-      <OnboardingFrame step={3}>
+      <OnboardingFrame step={3} skip={skip}>
         <AccessStep onboarding={onboarding} onDone={() => go("folder")} onBack={() => go("make")} />
       </OnboardingFrame>
     );
@@ -86,7 +106,7 @@ export function Welcome({
 
   if (current === "folder") {
     return (
-      <OnboardingFrame step={4}>
+      <OnboardingFrame step={4} skip={skip}>
         <ReadyStep onboarding={onboarding} onBack={() => go("access")} onNeedsBrief={resumeBrief} />
       </OnboardingFrame>
     );
@@ -94,7 +114,7 @@ export function Welcome({
 
   return (
     <OnboardingFrame>
-      <Greeting onboarding={onboarding} onStart={() => go("agent")} />
+      <Greeting onboarding={onboarding} skip={skip} onStart={() => go("agent")} />
     </OnboardingFrame>
   );
 }
@@ -103,7 +123,15 @@ export function Welcome({
  * The app's icon, what it does in a sentence, and the one button that starts. The language is the
  * Mac's own; it can be switched under the button before anything else is read.
  */
-function Greeting({ onboarding, onStart }: { onboarding: CutfacOnboarding; onStart: () => void }) {
+function Greeting({
+  onboarding,
+  onStart,
+  skip,
+}: {
+  onboarding: CutfacOnboarding;
+  onStart: () => void;
+  skip: SkipSetup;
+}) {
   const t = useMessages().onboarding.welcome;
   const [icon, setIcon] = useState<string>();
 
@@ -137,10 +165,13 @@ function Greeting({ onboarding, onStart }: { onboarding: CutfacOnboarding; onSta
           ))}
         </p>
       </header>
-      <Button size="lg" className="w-full max-w-64" onClick={onStart}>
-        {t.start}
-        <ArrowRightIcon data-icon="inline-end" />
-      </Button>
+      <div className="flex w-full max-w-64 flex-col gap-1.5">
+        <Button size="lg" className="w-full" disabled={skip.busy} onClick={onStart}>
+          {t.start}
+          <ArrowRightIcon data-icon="inline-end" />
+        </Button>
+        <SkipButton skip={skip} welcome />
+      </div>
       <LanguagePicker />
     </div>
   );

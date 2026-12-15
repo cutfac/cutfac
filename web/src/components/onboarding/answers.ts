@@ -1,8 +1,9 @@
+import { Option } from "effect";
 import { toast } from "sonner";
 
 import { api } from "../../api.ts";
 import { briefApi } from "../../briefApi.ts";
-import { briefPatch, type BriefDraft } from "../../lib/brief.ts";
+import { firstBriefPatch, type BriefDraft } from "../../lib/brief.ts";
 import { errorText } from "../../lib/notify.ts";
 
 /** What the first launch asked: the brief, and websites and folders for the agent to read. */
@@ -24,8 +25,10 @@ export async function saveAnswers(
     (source) => source !== "",
   );
 
+  const patch = firstBriefPatch(brief);
+
   const [, learned] = await Promise.all([
-    briefApi.updateBrief(briefPatch(brief)),
+    Option.isSome(patch) ? briefApi.updateBrief(patch.value) : undefined,
     Promise.allSettled(material.map((source) => api.learn(source))),
   ]);
 

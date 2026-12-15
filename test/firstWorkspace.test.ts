@@ -121,6 +121,68 @@ const setup = Effect.gen(function* () {
 });
 
 describe("the first workspace", () => {
+  test("only explicit skips can bypass the brief, and an editor shortcut reuses a prepared workspace", () => {
+    const name = Option.some("My videos");
+    const draft = { brief: { purpose: null, platforms: [], body: "" }, sources: [] };
+
+    expect(firstWorkspacePlan(Option.none(), Option.none(), name, "editor")).toEqual({
+      kind: "empty",
+      name: "My videos",
+    });
+    expect(
+      firstWorkspacePlan(Option.none(), Option.some({ ...draft, briefSkipped: true }), name).kind,
+    ).toBe("create");
+    expect(firstWorkspacePlan(Option.some("/prepared"), Option.none(), name, "editor")).toEqual({
+      kind: "ready",
+      path: "/prepared",
+    });
+    expect(firstWorkspacePlan(Option.none(), Option.none(), Option.none(), "editor").kind).toBe(
+      "invalid",
+    );
+  });
+
+  it.live("leaves an existing brief alone when the user skips every question", () =>
+    Effect.gen(function* () {
+      const { library, api } = yield* setup;
+      const input = answers(library, []);
+      yield* Effect.flatMap(FirstWorkspace, (first) =>
+        first.start({
+          ...input,
+          draft: {
+            briefSkipped: true,
+            brief: { purpose: null, platforms: [], body: "" },
+            sources: [],
+          },
+        }),
+      ).pipe(Effect.provide(firstWorkspaceWith(api)));
+
+      expect((yield* Ref.get(api)).calls).toEqual([]);
+    }),
+  );
+
+  it.live(
+    "saves only the chosen platforms when agent detection fails and the user skips their own description",
+    () =>
+      Effect.gen(function* () {
+        const { library, api } = yield* setup;
+
+        const made = yield* Effect.flatMap(FirstWorkspace, (first) =>
+          first.start({
+            ...answers(library, []),
+            agents: Effect.fail({ message: "Cannot check installed agents" }),
+            draft: {
+              briefSkipped: true,
+              brief: { purpose: "own", platforms: ["shorts"], body: "  " },
+              sources: [],
+            },
+          }),
+        ).pipe(Effect.provide(firstWorkspaceWith(api)));
+
+        expect(made).toBe(path.join(library, "workspaces", "Recipes"));
+        expect((yield* Ref.get(api)).calls).toEqual(['PATCH /api/brief {"platforms":["shorts"]}']);
+      }),
+  );
+
   test("a suggested folder alone cannot finish setup after a relaunch", () => {
     const name = Option.some("My videos");
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { saveReportChoices } from "@/components/error-reports";
 import type { Answers } from "@/components/onboarding/answers";
@@ -14,10 +14,9 @@ import {
   type OnboardingDraft,
   type SharingPurpose,
 } from "../desktop.ts";
-import type { Live } from "../hooks.ts";
+import { href, type Live } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { EMPTY_BRIEF, type BriefDraft, type BriefView } from "../lib/brief.ts";
-import { openFirstVideo } from "../lib/firstVideo.ts";
 import { LiveState } from "../lib/live.ts";
 import { skipStart } from "../lib/onboarding.ts";
 
@@ -53,7 +52,6 @@ function Begin({ ws, initial }: { ws: WorkspaceInfo; initial: BriefDraft }) {
     onboarding === undefined ? asked : { kind: "starting" },
   );
 
-  const skipSample = useCallback(() => void openFirstVideo(), []);
   const offerSample = () => setBegun({ kind: "sample" });
 
   // Development mounts twice; the run starts once.
@@ -85,13 +83,23 @@ function Begin({ ws, initial }: { ws: WorkspaceInfo; initial: BriefDraft }) {
   if (begun.kind === "sample") {
     return (
       <OnboardingFrame wide>
-        <SampleStep onSkip={skipSample} />
+        <SampleStep />
       </OnboardingFrame>
     );
   }
 
   return (
-    <OnboardingFrame step={1} wide>
+    <OnboardingFrame
+      step={1}
+      wide
+      skip={{
+        busy: false,
+        run: () => {
+          skipStart(ws.root);
+          location.replace(href("new"));
+        },
+      }}
+    >
       <StartStep ws={ws} initial={begun.answers} error={begun.error} onStarted={offerSample} />
     </OnboardingFrame>
   );
