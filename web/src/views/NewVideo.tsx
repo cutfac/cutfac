@@ -99,11 +99,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
       <EditorDock
         stage={
           footage === undefined ? (
-            <EmptyStage
-              maker={Option.none()}
-              uploading={false}
-              onFiles={(dropped) => setFootage(dropped[0]?.file)}
-            />
+            <EmptyStage uploading={false} onFiles={(dropped) => setFootage(dropped[0]?.file)} />
           ) : (
             <Footage file={footage} onRemove={() => setFootage(undefined)} />
           )

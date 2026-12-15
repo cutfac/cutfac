@@ -263,6 +263,27 @@
   }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .stack-working > :first-child {
+    animation: stack-back 3.2s ease-in-out infinite;
+  }
+  .stack-working > g {
+    animation: stack-front 3.2s ease-in-out infinite;
+  }
+}
+
+@keyframes stack-back {
+  50% {
+    translate: 4px 3px;
+  }
+}
+
+@keyframes stack-front {
+  50% {
+    translate: -4px -3px;
+  }
+}
+
 /* The agent's line on the sample offer: a wave runs through its letters while the agent reads,
    lifting and tinting each in turn, and the line pops once when the agent is ready. */
 @media (prefers-reduced-motion: no-preference) {

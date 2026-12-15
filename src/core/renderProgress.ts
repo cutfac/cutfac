@@ -1,5 +1,15 @@
 import { Schema } from "effect";
 
+export const RenderPreview = Schema.Struct({ file: Schema.String, version: Schema.Finite });
+
+export const DRAFT_FRAME = "frames/preview.jpg";
+
+export const PREVIEW_PREFIX = "CutfacPreview ";
+
+export const MAX_PREVIEW_BYTES = 1024 * 1024;
+
+export const PREVIEW_HINT = `When writing a renderer, report progress like "Rendered 12/60". If you already capture JPEG frames and CUTFAC_PREVIEW=1, print "${PREVIEW_PREFIX}" followed by a frame's base64 on one stdout line about once per second (1 MiB JPEG max). Skip previews that need extra rendering.`;
+
 /** How far a render is: getting ready, drawing its frames, then writing the file. */
 export const RENDER_STAGES = ["preparing", "frames", "encoding"] as const;
 

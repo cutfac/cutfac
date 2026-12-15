@@ -14,6 +14,7 @@ import {
   removeReference,
 } from "../core/references.ts";
 import { readRender } from "../core/render.ts";
+import { DRAFT_FRAME, MAX_PREVIEW_BYTES } from "../core/renderProgress.ts";
 import { frameRate, verifyItem } from "../core/verify.ts";
 import { Workspace } from "../core/workspace.ts";
 import { createCountedItem } from "../plan.ts";
@@ -51,8 +52,19 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
     { concurrency: 4 },
   );
 
+  const draft =
+    item.media.length === 0
+      ? yield* Effect.option(ws.stat(`${item.dir}/${DRAFT_FRAME}`))
+      : Option.none();
+
   return {
     ...item,
+    draftFrame: Option.getOrUndefined(
+      Option.map(
+        Option.filter(draft, ({ size }) => size > 0 && size <= MAX_PREVIEW_BYTES),
+        ({ mtime }) => mtime,
+      ),
+    ),
     docs: Object.fromEntries(docs),
     history: yield* readHistory(item),
     references: yield* listReferences(itemReferences(item)),

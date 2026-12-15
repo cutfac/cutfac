@@ -28,6 +28,7 @@ import {
   type RenderState,
 } from "../../lib/render.ts";
 import { onItemRender, stopRender } from "../../renderApi.ts";
+import { RenderImage } from "./render-image.tsx";
 
 /** How long a finished render's card stays before it fades. */
 const DONE_FOR = 4000;
@@ -132,7 +133,7 @@ export function useItemRender(
 }
 
 /** The current time, ticking each second while `on`. */
-function useNow(on: boolean): number {
+export function useNow(on: boolean): number {
   const [now, setNow] = useState(Date.now);
 
   useEffect(() => {
@@ -221,7 +222,8 @@ export function RenderFrame({
   const [outer, setOuter] = useState<HTMLDivElement | null>(null);
   const [box, setBox] = useState<HTMLDivElement | null>(null);
   const t = useMessages();
-  const showing = view.render !== undefined || Option.isSome(view.shell);
+  const opening = view.render?.first && view.render.status === "done";
+  const showing = !opening && (view.render !== undefined || Option.isSome(view.shell));
   // Decided on the whole area, line included: the line under the frame shrinks the stage, which
   // would otherwise make room beside it and flip the card back and forth.
   const beside = frameIn(useSize(outer), ratio).left >= CARD_WIDTH + CARD_GAP * 2;
@@ -229,7 +231,13 @@ export function RenderFrame({
 
   return (
     <div ref={setOuter} className="flex min-h-0 flex-1 flex-col">
-      <div ref={setBox} className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={setBox}
+        className={cn(
+          "relative flex min-h-0 flex-1 flex-col",
+          opening && "motion-safe:animate-in motion-safe:duration-200 motion-safe:fade-in",
+        )}
+      >
         {children}
         {previous && showing ? (
           <Badge
@@ -254,7 +262,15 @@ export function RenderFrame({
   );
 }
 
-function RenderCard({ view, compact = false }: { view: RenderView; compact?: boolean }) {
+export function RenderCard({
+  view,
+  compact = false,
+  fixing = true,
+}: {
+  view: RenderView;
+  compact?: boolean;
+  fixing?: boolean;
+}) {
   const { render, shell } = view;
   const now = useNow(render?.status === "running" || Option.isSome(shell));
   const t = useMessages();
@@ -281,65 +297,72 @@ function RenderCard({ view, compact = false }: { view: RenderView; compact?: boo
   };
 
   return (
-    <div className={cardClass(compact)}>
-      <div className="flex items-center gap-2">
-        {running ? <Spinner /> : null}
-        <span className="min-w-0 truncate font-medium">{headline(render, elapsed, t)}</span>
-        {render.label === undefined ? null : (
-          <Badge variant="secondary" pill className="shrink-0">
-            {render.label}
-          </Badge>
+    <div className={cn(cardClass(compact), compact && "flex-row items-center gap-3")}>
+      {running && render.preview ? (
+        <div className={compact ? "h-20 w-16 shrink-0" : "h-40"}>
+          <RenderImage key={render.startedAt} preview={render.preview} compact />
+        </div>
+      ) : null}
+      <div className={cn("flex min-w-0 flex-1 flex-col", compact ? "gap-1.5" : "gap-2")}>
+        <div className="flex items-center gap-2">
+          {running ? <Spinner /> : null}
+          <span className="min-w-0 truncate font-medium">{headline(render, elapsed, t)}</span>
+          {render.label === undefined ? null : (
+            <Badge variant="secondary" pill className="shrink-0">
+              {render.label}
+            </Badge>
+          )}
+          <span className="ml-auto flex shrink-0 items-center">
+            {running ? (
+              <Button variant="ghost" pill size="xs" onClick={view.stop}>
+                <CircleStopIcon data-icon="inline-start" />
+                {t.render.stop}
+              </Button>
+            ) : null}
+            {render.status === "failed" ? (
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                onClick={view.dismiss}
+                aria-label={t.common.close}
+              >
+                <XIcon />
+              </Button>
+            ) : null}
+          </span>
+        </div>
+        {running || done ? (
+          <>
+            <ol className="flex gap-3 text-xs">
+              {RENDER_STAGES.map((name, index) => (
+                <li key={name} className={stageClass(index)}>
+                  {index < stage || done ? "✓ " : null}
+                  {t.render.stages[name]}
+                </li>
+              ))}
+            </ol>
+            <Progress value={Option.isSome(share) ? Math.round(share.value * 100) : null} />
+            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+              {progress.unit === "frames" &&
+              progress.done !== undefined &&
+              progress.total !== undefined ? (
+                <span>{t.render.frames(progress.done, progress.total)}</span>
+              ) : null}
+              {running ? <span>{t.render.elapsed(spanTime(elapsed))}</span> : null}
+              {Option.isSome(left) ? (
+                <span className="ml-auto">{t.render.left(spanTime(left.value))}</span>
+              ) : null}
+            </div>
+          </>
+        ) : null}
+        {render.status === "failed" && fixing ? (
+          <p className="text-xs text-muted-foreground">{t.render.fixing}</p>
+        ) : null}
+        {compact && render.status !== "failed" ? null : (
+          <RenderLog log={render.log} failed={render.status === "failed"} />
         )}
-        <span className="ml-auto flex shrink-0 items-center">
-          {running ? (
-            <Button variant="ghost" pill size="xs" onClick={view.stop}>
-              <CircleStopIcon data-icon="inline-start" />
-              {t.render.stop}
-            </Button>
-          ) : null}
-          {render.status === "failed" ? (
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              onClick={view.dismiss}
-              aria-label={t.common.close}
-            >
-              <XIcon />
-            </Button>
-          ) : null}
-        </span>
+        {view.versions.length > 1 ? <Versions versions={view.versions} /> : null}
       </div>
-      {running || done ? (
-        <>
-          <ol className="flex gap-3 text-xs">
-            {RENDER_STAGES.map((name, index) => (
-              <li key={name} className={stageClass(index)}>
-                {index < stage || done ? "✓ " : null}
-                {t.render.stages[name]}
-              </li>
-            ))}
-          </ol>
-          <Progress value={Option.isSome(share) ? Math.round(share.value * 100) : null} />
-          <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-            {progress.unit === "frames" &&
-            progress.done !== undefined &&
-            progress.total !== undefined ? (
-              <span>{t.render.frames(progress.done, progress.total)}</span>
-            ) : null}
-            {running ? <span>{t.render.elapsed(spanTime(elapsed))}</span> : null}
-            {Option.isSome(left) ? (
-              <span className="ml-auto">{t.render.left(spanTime(left.value))}</span>
-            ) : null}
-          </div>
-        </>
-      ) : null}
-      {render.status === "failed" ? (
-        <p className="text-xs text-muted-foreground">{t.render.fixing}</p>
-      ) : null}
-      {compact && render.status !== "failed" ? null : (
-        <RenderLog log={render.log} failed={render.status === "failed"} />
-      )}
-      {view.versions.length > 1 ? <Versions versions={view.versions} /> : null}
     </div>
   );
 }

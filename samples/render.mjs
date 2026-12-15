@@ -67,11 +67,18 @@ const capture = async (page, frame) => {
 
 // Each page takes every WORKERS-th frame; frames go to ffmpeg in order as they come in.
 const done = new Map();
+const preview = process.env.CUTFAC_PREVIEW === "1";
 let next = 0;
+let nextPreview = 0;
 const flush = () => {
   while (done.has(next)) {
-    ffmpeg.stdin.write(done.get(next));
+    const jpeg = done.get(next);
+    ffmpeg.stdin.write(jpeg);
     done.delete(next);
+    if (preview && performance.now() >= nextPreview && !process.stdout.writableNeedDrain) {
+      nextPreview = performance.now() + 1000;
+      if (jpeg.length <= 1024 * 1024) process.stdout.write(`CutfacPreview ${jpeg.toString("base64")}\n`);
+    }
     // Worded as Cutfac's render progress reads it.
     if (next % video.fps === 0) process.stderr.write(`Rendered ${next}/${total}\n`);
     next++;

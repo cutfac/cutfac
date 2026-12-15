@@ -80,6 +80,23 @@ describe("routes", () => {
     }),
   );
 
+  it.live("offers a bounded draft still until the first video arrives", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { send } = yield* boardServer();
+      const item = yield* createItem({ title: "Draft" });
+      const frame = `${item.dir}/frames/preview.jpg`;
+      const read = Effect.flatMap(send("/api/item?id=draft"), jsonOf);
+
+      yield* ws.writeBytes(frame, new Uint8Array(1024 * 1024 + 1));
+      expect(yield* read).not.toHaveProperty("draftFrame");
+      yield* ws.writeBytes(frame, new Uint8Array([255, 216, 255, 217]));
+      expect(yield* read).toMatchObject({ draftFrame: (yield* ws.stat(frame)).mtime, media: [] });
+      yield* ws.writeText(`${item.dir}/video.mp4`, "video");
+      expect(yield* read).not.toHaveProperty("draftFrame");
+    }),
+  );
+
   it.live("lists every format with what it lacks, and makes items with its inputs", () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;

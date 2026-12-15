@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { Option } from "effect";
 
+import { draftStill, shotsOf } from "../web/src/lib/first-cut.ts";
 import {
   renderedName,
   renderShare,
@@ -24,6 +25,39 @@ const state = (overrides: Partial<RenderState>): RenderState => ({
 
 const halfThrough = (stage: RenderState["progress"]["stage"]) =>
   Option.getOrThrow(renderShare(state({ progress: { stage, percent: 0.5 } })));
+
+test("a draft keeps numbers in the action separate from shot times and skips table headings", () => {
+  const shots = shotsOf(
+    [
+      "# 장면 구성",
+      "- **0:00** — 3D 로고 등장",
+      "2. [0:03–0:06] 12개의 점이 모인다",
+      "0:06 — 12 dots turn red",
+      "Close on the title",
+      "| Time | Visual | Sound |",
+      "| --- | --- | --- |",
+      "| 6.5s | Fade to black | Chime |",
+    ].join("\n"),
+  );
+
+  expect(shots).toEqual([
+    { time: "0:00", text: "3D 로고 등장" },
+    { time: "0:03", text: "12개의 점이 모인다" },
+    { time: "0:06", text: "12 dots turn red" },
+    { time: "", text: "Close on the title" },
+    { time: "6.5s", text: "Fade to black · Chime" },
+  ]);
+});
+
+test("only shows a still made during this request, even when the last one used the same file", () => {
+  const item = { dir: "items/demo", draftFrame: 1200 };
+
+  expect(draftStill(item, 0)).toEqual(Option.none());
+  expect(draftStill(item, 1500)).toEqual(Option.none());
+  expect(draftStill(item, 1000)).toEqual(
+    Option.some({ file: "items/demo/frames/preview.jpg", version: 1200 }),
+  );
+});
 
 describe("a render's share done", () => {
   test("weighs each stage, with drawing frames most of it", () => {

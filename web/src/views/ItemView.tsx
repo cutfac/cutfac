@@ -41,7 +41,7 @@ import { goTime, useEditorKeys } from "../lib/editor-keys.ts";
 import { useFrameRate } from "../lib/frame-rate.ts";
 import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
-import { agentTitle, pickedSettings } from "../lib/models.ts";
+import { pickedSettings } from "../lib/models.ts";
 import { Player, usePlayer } from "../lib/player.ts";
 import { renderedName, shellRender } from "../lib/render.ts";
 import { pinsOn } from "../lib/requests.ts";
@@ -71,7 +71,7 @@ interface ItemViewProps {
  * request with its result to keep or undo.
  */
 export function ItemView({ id, defaultAgent }: ItemViewProps) {
-  const { state: load, data: item, setData } = useLive(`item:${id}`, () => api.item(id));
+  const { state: load, data: item, setData, reload } = useLive(`item:${id}`, () => api.item(id));
   const [player] = useState(() => new Player());
   const [mediaName, setMediaName] = useState<string | undefined>(undefined);
   const [target, setTarget] = useState<Target>(NO_TARGET);
@@ -87,7 +87,35 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const versionView = useVersionPreview(item, player, setMediaName);
   const { preview } = versionView;
-  const media = item === undefined ? undefined : shownMedia(item, preview?.media ?? mediaName);
+  const selected = item === undefined ? undefined : shownMedia(item, preview?.media ?? mediaName);
+
+  // A render that finishes shows what it wrote and plays it from where the request pointed.
+  const renderView = useItemRender(id, shellRender(run.steps, run.status === "running"), (done) => {
+    if (done.first) reload();
+
+    const written = Option.flatMap(Option.fromUndefinedOr(item), ({ dir }) =>
+      renderedName(done, dir),
+    );
+
+    const at = target.start ?? 0;
+
+    if (Option.isNone(written)) return;
+
+    const name = written.value;
+
+    // The render's end can reach the board before the file it rewrote does.
+    if (!done.first && name === selected?.name && selected.mtime >= done.startedAt) {
+      player.playFrom(at);
+    } else {
+      player.pause();
+      setMediaName(name);
+      player.seekOnLoad(at, true);
+    }
+  });
+
+  const media =
+    renderView.render?.first && renderView.render.status === "running" ? undefined : selected;
+
   const video = media?.kind === "video";
   const fps = useFrameRate(id, media);
   const videoRatio = usePlayer(player, (state) => state.ratio);
@@ -157,28 +185,6 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
         },
       }
     : undefined;
-
-  // A render that finishes shows what it wrote and plays it from where the request pointed.
-  const renderView = useItemRender(id, shellRender(run.steps, run.status === "running"), (done) => {
-    const written = Option.flatMap(Option.fromUndefinedOr(item), ({ dir }) =>
-      renderedName(done, dir),
-    );
-
-    const at = target.start ?? 0;
-
-    if (Option.isNone(written)) return;
-
-    const name = written.value;
-
-    // The render's end can reach the board before the file it rewrote does.
-    if (name === media?.name && media.mtime >= done.startedAt) {
-      player.playFrom(at);
-    } else {
-      player.pause();
-      setMediaName(name);
-      player.seekOnLoad(at, true);
-    }
-  });
 
   /** Show where a past request pointed: its media, its moment, its outline. */
   function show(feedback: Feedback) {
@@ -291,11 +297,8 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
           media === undefined ? (
             <NoMedia
               item={item}
-              maker={
-                running
-                  ? Option.some(agentTitle(Option.fromUndefinedOr(run.agent), t))
-                  : Option.none()
-              }
+              run={run}
+              view={renderView}
               onItem={setData}
               onUploaded={setMediaName}
             />

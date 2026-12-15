@@ -82,6 +82,7 @@ export type ItemSummary = typeof ItemSummary.Type;
 export const ItemDetail = Schema.Struct({
   id: Schema.String,
   dir: Schema.String,
+  draftFrame: Schema.optionalKey(Schema.Finite),
   running: Schema.Boolean,
   media: Schema.Array(Media),
   references: Schema.Array(Reference),

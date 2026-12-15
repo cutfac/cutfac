@@ -165,6 +165,19 @@ frame at a time, so a template works best when each frame depends only on what i
 
 Then a fix in one beat changes only that beat, and the agent can check it by rendering a frame.
 
+### Live preview
+
+The editor shows the first video's `shotlist.md` as you work. Start each shot on a new line
+with its time, such as `0:03 The room fills with light`. If you have a still from the draft,
+put it in the item's `frames/preview.jpg` (up to 1 MiB). Keep unfinished video files under a
+dot-prefixed name and rename them when complete.
+
+The `render` tool sets `CUTFAC_PREVIEW=1`. If the renderer already has JPEG frames, it can
+print `CutfacPreview ` and the base64 of one complete JPEG on a single line of stdout about
+once per wall-clock second. Skip frames over 1 MiB and keep the original frame going to the
+encoder. The board uses the latest image and drops it when rendering ends. Renderers without
+images can still report progress with lines such as `Rendered 45/180` and `Encoded 90/180`.
+
 ## Style
 
 A template with a look keeps it in files the agent reads, such as `styles/<choice>.md` for each

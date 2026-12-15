@@ -2,6 +2,7 @@ import { Option, Schema } from "effect";
 
 import {
   RENDER_STAGES,
+  RenderPreview,
   RenderProgress,
   type RenderStage,
 } from "../../../src/core/renderProgress.ts";
@@ -19,6 +20,8 @@ export const RenderState = Schema.Struct({
   /** Which version it makes, such as `v2`, when it is one of several. */
   label: Schema.optionalKey(Schema.String),
   status: Schema.Literals(["running", "done", "failed", "stopped"]),
+  first: Schema.optionalKey(Schema.Boolean),
+  preview: Schema.optionalKey(RenderPreview),
   progress: RenderProgress,
   /** Epoch milliseconds. */
   startedAt: Schema.Finite,

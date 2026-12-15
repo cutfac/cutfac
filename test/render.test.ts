@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { Duration, Effect, Option } from "effect";
 
 import { Conflict } from "../src/core/errors.ts";
-import { createItem } from "../src/core/items.ts";
+import { createItem, getItem } from "../src/core/items.ts";
 import {
   makeRenders,
   readRender,
@@ -132,6 +132,48 @@ const savedRender = (item: string, status: string, owner: number) =>
 const GONE_PID = 99_999_999;
 
 describe("running a render", () => {
+  it.live(
+    "publishes the newest preview separately from the log and media, then clears it on stop",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const { id } = yield* createItem({ title: "Clip" });
+        const jobs = yield* makeRenders;
+
+        const command = [
+          "echo 'Rendered 1/3'",
+          "echo 'CutfacPreview invalid'",
+          "echo 'CutfacPreview /9j/Adk='",
+          "echo 'CutfacPreview /9j/Af/Z'",
+          "echo 'Rendered 2/3'",
+          "sleep 30",
+        ].join("; ");
+
+        yield* jobs.start({ item: id, command });
+        yield* eventually(
+          Effect.map(
+            readRender(id),
+            Option.exists((state) => state.progress.done === 2),
+          ),
+        );
+        const state = Option.getOrThrow(yield* readRender(id));
+
+        expect(state.log).toEqual(["Rendered 2/3"]);
+        expect(state.first).toBe(true);
+        const { file } = Option.getOrThrow(Option.fromUndefinedOr(state.preview));
+
+        expect(yield* ws.peekBytes(yield* ws.abs(file), 10)).toEqual(
+          new Uint8Array([255, 216, 255, 1, 255, 217]),
+        );
+        expect((yield* getItem(id)).media).toEqual([]);
+        yield* requestStop(id);
+        const stopped = Option.getOrThrow(yield* jobs.wait(id, "5 seconds"));
+
+        expect(stopped.preview).toBeUndefined();
+        expect(yield* ws.exists(file)).toBe(false);
+      }),
+  );
+
   it.live("runs to the end and saves how far it got", () =>
     Effect.gen(function* () {
       const state = yield* render(

@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { PlusIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
 import { StackMark } from "@/components/stack-mark";
 import { Button } from "@/components/ui/button";
@@ -18,7 +18,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { api, fileUrl, type ItemDetail, type Media } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import type { LiveRun } from "../../lib/run.ts";
 import { FileStrip } from "./attachments.tsx";
+import { FirstCut } from "./first-cut.tsx";
+import { RenderCard, type RenderView } from "./render-card.tsx";
 
 /** The media to show: the chosen one, else the first video, else whatever there is. */
 export function shownMedia(item: ItemDetail, name: string | undefined): Media | undefined {
@@ -74,34 +77,52 @@ const MEDIA_ACCEPT = "video/*,image/*";
  */
 export function NoMedia({
   item,
-  maker,
+  run,
+  view,
   onItem,
   onUploaded,
 }: {
   item: ItemDetail;
-  /** The agent making the first version, while it works. */
-  maker: Option.Option<string>;
+  run: LiveRun;
+  view: RenderView;
   onItem: (item: ItemDetail) => void;
   onUploaded: (name: string) => void;
 }) {
   const { uploading, fromFiles } = useUpload(item, onItem, onUploaded);
 
-  return <EmptyStage maker={maker} uploading={uploading} onFiles={fromFiles} />;
+  const making =
+    item.running ||
+    run.status === "running" ||
+    view.render?.status === "running" ||
+    (view.render?.first && view.render.status === "done") ||
+    Option.isSome(view.shell);
+
+  return (
+    <>
+      <EmptyStage uploading={uploading} onFiles={fromFiles}>
+        {making ? (
+          <FirstCut key={run.subject ?? item.id} item={item} run={run} view={view} />
+        ) : null}
+      </EmptyStage>
+      {view.render?.status === "failed" || view.render?.status === "stopped" ? (
+        <RenderCard view={view} compact fixing={making} />
+      ) : null}
+    </>
+  );
 }
 
 /** The empty stage, which takes the first video or picture dropped or picked. */
 export function EmptyStage({
-  maker,
+  children,
   uploading,
   onFiles,
 }: {
-  maker: Option.Option<string>;
+  children?: ReactNode;
   uploading: boolean;
   onFiles: (files: ReadonlyArray<DroppedFile>) => void;
 }) {
   const openFiles = useRef<() => void>(null);
   const t = useMessages();
-  const making = Option.isSome(maker);
 
   return (
     <Dropzone
@@ -110,29 +131,31 @@ export function EmptyStage({
       multiple={false}
       openRef={openFiles}
       onFiles={onFiles}
-      className="flex flex-1"
+      className="flex min-h-0 min-w-0 flex-1"
     >
-      <div className="flex flex-1 rounded-3xl border border-dashed">
-        <Empty>
-          <EmptyHeader>
-            <EmptyMedia>{making ? <Spinner className="size-6" /> : <StackMark />}</EmptyMedia>
-            <EmptyTitle>
-              {Option.match(maker, { onSome: t.item.making, onNone: () => t.item.noMediaTitle })}
-            </EmptyTitle>
-            <EmptyDescription>{making ? t.item.makingBody : t.item.noMediaBody}</EmptyDescription>
-          </EmptyHeader>
-          <EmptyContent className={making ? "hidden" : undefined}>
-            <Button variant="outline" onClick={() => openFiles.current?.()}>
-              {uploading ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <PlusIcon data-icon="inline-start" />
-              )}
-              {t.item.addMedia}
-            </Button>
-          </EmptyContent>
-        </Empty>
-      </div>
+      {children ?? (
+        <div className="flex flex-1 rounded-3xl border border-dashed">
+          <Empty>
+            <EmptyHeader>
+              <EmptyMedia>
+                <StackMark />
+              </EmptyMedia>
+              <EmptyTitle>{t.item.noMediaTitle}</EmptyTitle>
+              <EmptyDescription>{t.item.noMediaBody}</EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              <Button variant="outline" onClick={() => openFiles.current?.()}>
+                {uploading ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <PlusIcon data-icon="inline-start" />
+                )}
+                {t.item.addMedia}
+              </Button>
+            </EmptyContent>
+          </Empty>
+        </div>
+      )}
     </Dropzone>
   );
 }

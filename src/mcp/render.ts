@@ -3,7 +3,7 @@ import { Toolkit } from "effect/ai";
 
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { RENDER_STATUSES, Renders, type RenderState } from "../core/render.ts";
-import { RENDER_STAGES, RENDER_UNITS } from "../core/renderProgress.ts";
+import { PREVIEW_HINT, RENDER_STAGES, RENDER_UNITS } from "../core/renderProgress.ts";
 import { workOn } from "../plan.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
@@ -21,6 +21,7 @@ const Render = tool("render", {
     "Run the item's render command and wait for it, so the user watches its progress beside the preview on the board. " +
     "Render through this tool instead of your shell. Pass the command (such as the format's `render` command), the folder to run it in, " +
     "and the media file it writes. It waits up to 40 seconds; while status is running, call render again with just the id to keep waiting. " +
+    `${PREVIEW_HINT} ` +
     "A failed render returns the end of its output, so fix the cause and call it again.",
   parameters: Schema.Struct({
     id: Id,

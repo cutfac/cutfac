@@ -255,6 +255,8 @@ describe("the board's API client against the server's routes: agents, settings a
       cwd: "",
       output: `${reel.dir}/out.mp4`,
       label: "v2",
+      first: true,
+      preview: { file: ".cutfac/renders/reel-123.jpg", version: 456 },
       status: "running",
       progress: {
         stage: "frames",

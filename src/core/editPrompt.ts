@@ -8,6 +8,7 @@ import { languageName } from "./language.ts";
 import type { Format } from "./library.ts";
 import { mediaKind } from "./media.ts";
 import { REFERENCES } from "./references.ts";
+import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import type { Feedback } from "./schema.ts";
 import { isoMillis } from "./time.ts";
 import { Workspace } from "./workspace.ts";
@@ -287,6 +288,9 @@ const newVideoLines = Effect.fnUntraced(function* (item: Item, format: Format | 
     `- The item has no video yet. Make it in ${folder}, named like \`[${aspect}] ${item.id.split("/").at(-1) ?? "video"}.mp4\` (the bracket is the aspect ratio).`,
     "",
     `Render an ${video} that fits the request and the item brief.`,
+    `The board shows your work as you go. Save the shots in shotlist.md in the item folder, one short line per scene starting with its time (0:00). If you already have a draft still, save it as ${DRAFT_FRAME} there (JPEG up to 1 MiB).`,
+    PREVIEW_HINT,
+    "Write the video to a hidden temporary name and rename it when complete.",
   ];
 });
 

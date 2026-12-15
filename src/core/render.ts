@@ -21,8 +21,11 @@ import { getItem } from "./items.ts";
 import { commandOptions, spawnFailure, STOP_GRACE } from "./process.ts";
 import {
   appendLog,
+  MAX_PREVIEW_BYTES,
   plainLine,
+  PREVIEW_PREFIX,
   readProgress,
+  RenderPreview,
   RenderProgress,
   START_PROGRESS,
 } from "./renderProgress.ts";
@@ -53,6 +56,9 @@ export const RenderState = Schema.Struct({
   /** Which version it makes, such as `v2`, when it is one of several. */
   label: Schema.optional(Schema.String),
   status: Schema.Literals(RENDER_STATUSES),
+  /** No playable media when the command started. Its new output may still be incomplete. */
+  first: Schema.optional(Schema.Boolean),
+  preview: Schema.optional(RenderPreview),
   progress: RenderProgress,
   /** Epoch milliseconds. */
   startedAt: Schema.Finite,
@@ -101,7 +107,12 @@ const readRenderAt = Effect.fn("render.readRenderAt")(function* (path: string) {
   ) {
     const { mtime } = yield* ws.stat(path);
 
-    return Option.some<RenderState>({ ...state.value, status: "stopped", endedAt: mtime });
+    return Option.some<RenderState>({
+      ...state.value,
+      status: "stopped",
+      endedAt: mtime,
+      preview: undefined,
+    });
   }
 
   return state;
@@ -142,6 +153,20 @@ export const requestStop = Effect.fn("render.requestStop")(function* (item: stri
 
 /** How often a running render saves how far it is and checks whether it was asked to stop. */
 const TICK = Duration.millis(500);
+
+const decodeFrame = Schema.decodeUnknownOption(Schema.Uint8ArrayFromBase64);
+
+const jpeg = (encoded: string) =>
+  Option.filter(
+    decodeFrame(encoded),
+    (bytes) =>
+      bytes.length <= MAX_PREVIEW_BYTES &&
+      bytes[0] === 0xff &&
+      bytes[1] === 0xd8 &&
+      bytes[2] === 0xff &&
+      bytes.at(-2) === 0xff &&
+      bytes.at(-1) === 0xd9,
+  );
 
 /** Wait on a render another process runs by reading what it saves, until it ends. */
 const waitSaved = (item: string, timeout: Duration.Input) =>
@@ -212,10 +237,18 @@ export const makeRenders = Effect.gen(function* () {
   /** Run the command to its end, keeping the job and its saved file up to date as it goes. */
   const execute = (job: Job, absCwd: string) =>
     Effect.gen(function* () {
-      const { item, command } = yield* Ref.get(job.state);
+      const { item, command, startedAt } = yield* Ref.get(job.state);
       const dirty = yield* Ref.make(false);
+      const pending = yield* Ref.make(Option.none<string>());
+      const file = `${RENDERS_DIR}/${fileKey(item)}-${startedAt}.jpg`;
 
       const onLine = (raw: string) => {
+        if (raw.startsWith(PREVIEW_PREFIX)) {
+          return raw.length <= PREVIEW_PREFIX.length + Math.ceil(MAX_PREVIEW_BYTES / 3) * 4
+            ? Ref.set(pending, Option.some(raw.slice(PREVIEW_PREFIX.length)))
+            : Effect.void;
+        }
+
         const line = plainLine(raw);
 
         return Effect.andThen(
@@ -231,6 +264,21 @@ export const makeRenders = Effect.gen(function* () {
       const lines = <E>(stream: Stream.Stream<Uint8Array, E>) =>
         stream.pipe(Stream.decodeText(), Stream.splitLines, Stream.runForEach(onLine));
 
+      // Only the latest frame survives until the next save. Never block the output pipes on disk.
+      const savePreview = Effect.gen(function* () {
+        if (Option.isNone(yield* Ref.get(pending))) return;
+        const now = yield* Clock.currentTimeMillis;
+        const { preview } = yield* Ref.get(job.state);
+
+        if (preview !== undefined && now - preview.version < 1000) return;
+        const bytes = Option.flatMap(yield* Ref.getAndSet(pending, Option.none()), jpeg);
+
+        if (Option.isNone(bytes)) return;
+        yield* ws.writeBytes(file, bytes.value);
+        yield* Ref.update(job.state, (state) => ({ ...state, preview: { file, version: now } }));
+        yield* Ref.set(dirty, true);
+      });
+
       const flush = Effect.flatMap(Ref.getAndSet(dirty, false), (changed) =>
         changed
           ? Effect.flatMap(Ref.get(job.state), (state) => provide(writeRender(state)))
@@ -241,6 +289,7 @@ export const makeRenders = Effect.gen(function* () {
       const stopAsked = Effect.gen(function* () {
         while (true) {
           yield* Effect.sleep(TICK);
+          yield* Effect.ignore(savePreview);
           yield* Effect.ignore(flush);
 
           if (yield* ws.exists(stopPath(item)).pipe(Effect.orElseSucceed(() => false))) {
@@ -253,7 +302,7 @@ export const makeRenders = Effect.gen(function* () {
         Effect.gen(function* () {
           const handle = yield* spawner.spawn(
             ChildProcess.make(command, [], {
-              ...commandOptions({ cwd: absCwd, env: { FORCE_COLOR: "0" } }),
+              ...commandOptions({ cwd: absCwd, env: { FORCE_COLOR: "0", CUTFAC_PREVIEW: "1" } }),
               shell: true,
               forceKillAfter: STOP_GRACE,
             }),
@@ -272,6 +321,12 @@ export const makeRenders = Effect.gen(function* () {
       return yield* Effect.raceFirst<Ended, CommandFailed, never, Ended, never, never>(
         exit,
         stopAsked,
+      ).pipe(
+        Effect.ensuring(
+          Effect.flatMap(Ref.get(job.state), ({ preview }) =>
+            preview === undefined ? Effect.void : Effect.ignore(ws.remove(file)),
+          ),
+        ),
       );
     });
 
@@ -279,7 +334,13 @@ export const makeRenders = Effect.gen(function* () {
   const finish = (job: Job, ended: Ended) =>
     Effect.gen(function* () {
       const endedAt = yield* Clock.currentTimeMillis;
-      const state = yield* Ref.updateAndGet(job.state, (now) => ({ ...now, ...ended, endedAt }));
+
+      const state = yield* Ref.updateAndGet(job.state, (now) => ({
+        ...now,
+        ...ended,
+        endedAt,
+        preview: undefined,
+      }));
 
       yield* Effect.ignore(provide(writeRender(state)));
     });
@@ -290,7 +351,7 @@ export const makeRenders = Effect.gen(function* () {
       provide(
         Effect.gen(function* () {
           const { item } = input;
-          yield* getItem(item);
+          const source = yield* getItem(item);
 
           const saved = yield* readRender(item);
 
@@ -317,6 +378,7 @@ export const makeRenders = Effect.gen(function* () {
             output: input.output,
             label: input.label,
             status: "running",
+            first: source.media.length === 0,
             progress: START_PROGRESS,
             startedAt: yield* Clock.currentTimeMillis,
             log: [],
