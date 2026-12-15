@@ -9,6 +9,7 @@ export const editorKo: EditorMessages = {
     imageHint: "이미지 위를 드래그해서 수정할 영역을 표시하세요.",
     chat: "채팅",
     details: "상세",
+    working: (agent) => `${withParticle(agent, "이/가")} 작업하는 중`,
     editing: (agent) => `${withParticle(agent, "이/가")} 편집하는 중`,
     asking: (agent, question) =>
       `${withParticle(agent, "이/가")} ${question ? "답을" : "허락을"} 기다려요`,

@@ -29,9 +29,9 @@ const ListOpenFeedback = tool("list_open_feedback", {
 
 const ResolveFeedback = tool("resolve_feedback", {
   description:
-    "Mark an edit request as handled and describe what changed. Call it after writing the edited media, and only then: " +
-    "when you changed nothing and need the user's answer, ask in your reply and leave the request open. " +
-    "the edited file is saved as the 'after' version the user compares and approves. " +
+    "Mark a requested edit or reference download as complete and describe what changed. " +
+    "When you need the user's answer, ask in your reply and leave the request open. " +
+    "Only edited media gets an 'after' version to compare and approve. Leave a downloaded reference in references/. " +
     "With versions saved by save_variant, the media goes back to how it was until the user picks one on the board.",
   parameters: Schema.Struct({ item: Id, feedbackId: Schema.String, resolution: Schema.String }),
   success: Ok,

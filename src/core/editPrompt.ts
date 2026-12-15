@@ -13,6 +13,7 @@ import { SCENE_HINT } from "./sceneRender.ts";
 import { sceneAddress } from "./sceneSchema.ts";
 import type { Feedback, FollowUp } from "./schema.ts";
 import { isoMillis } from "./time.ts";
+import { isVideoLink } from "./videoLinks.ts";
 import { Workspace } from "./workspace.ts";
 
 const percent = (v: number) => `${Math.round(v * 100)}%`;
@@ -120,7 +121,7 @@ const sourceLines = Effect.fnUntraced(function* (item: Item) {
     "Sources the user pointed this item at. Read what helps with the request, and never change them:",
     ...item.doc.sources.map((source) =>
       "url" in source
-        ? `- ${source.url} (a web page)`
+        ? `- ${source.url} (${isVideoLink(source.url) ? "a video link" : "a web page"})`
         : `- ${path.resolve(ws.root, source.path)} (on this computer)`,
     ),
     "",
@@ -169,12 +170,10 @@ const attachmentLines = Effect.fnUntraced(function* (item: Item, f: FollowUp) {
 });
 
 const referenceLines = Effect.fnUntraced(function* (item: Item) {
-  const ws = yield* Workspace;
-
-  if (!(yield* ws.exists(`${item.dir}/${REFERENCES}`))) return [];
-
   return [
-    `Reference files the user keeps for this item: ${yield* itemAbs(item, REFERENCES)}. Look there when the request needs material.`,
+    "The current media and selection give context. Only create or edit media when asked. This also applies to follow-ups.",
+    `Reference folder: ${yield* itemAbs(item, REFERENCES)}. Use get_item to find earlier links and reuse existing references. To download a video here, call add_video_reference with this item's id and the URL.`,
+    "For a download, comparison or question alone, leave the cut and its code untouched. The board shows references separately. Do not render, create another item or put downloads in the item root.",
     "",
   ];
 });
@@ -268,7 +267,7 @@ const mediaTargetLines = Effect.fnUntraced(function* (item: Item, f: Feedback, m
     "",
     versionsWanted(f) > 1
       ? "Change only what the request asks for. The media as it was is already saved."
-      : "Change only what the request asks for. Write the result over the same media file name; the previous version is already saved, and the user compares before and after on the board.",
+      : "For a requested edit, change only what the user asked for and keep the media file name. The previous version is saved for comparison.",
   );
 
   return lines;
@@ -281,7 +280,7 @@ const wholeItemLines = Effect.fnUntraced(function* (item: Item) {
     "- The item as a whole. Its media:",
     ...files.map((file) => `  - ${file}`),
     "",
-    "Work on the media the request is about and keep its file name, so the board keeps showing it.",
+    "For a requested edit, keep the file name of the media being edited.",
   ];
 });
 
@@ -294,9 +293,9 @@ const newVideoLines = Effect.fnUntraced(function* (item: Item, format: Format | 
     format?.doc.requireAudio === false ? "H.264 mp4" : "H.264/AAC mp4 with an audio track";
 
   return [
-    `- The item has no video yet. Make it in ${folder}, named like \`[${aspect}] ${item.id.split("/").at(-1) ?? "video"}.mp4\` (the bracket is the aspect ratio).`,
+    `- The item has no video yet. If asked to make one, use ${folder}, with a name like \`[${aspect}] ${item.id.split("/").at(-1) ?? "video"}.mp4\` (the bracket is the aspect ratio).`,
     "",
-    `Render an ${video} that fits the request and the item brief.`,
+    `For a new cut, follow the item brief. Render an ${video} that fits the request.`,
     `The board shows your work as you go. Save the shots in shotlist.md in the item folder, one short line per scene starting with its time (0:00). If you already have a draft still, save it as ${DRAFT_FRAME} there (JPEG up to 1 MiB).`,
     PREVIEW_HINT,
     SCENE_HINT,
@@ -328,7 +327,8 @@ const versionLines = (wanted: number, language: string) =>
     : [];
 
 const closingLines = (language: string) => [
-  `Use ffmpeg/ffprobe or the format's render command, and run the final render through the render tool (not your shell) so the user sees its progress; call it again with just the id while it is running. Afterwards run verify_item; for a video, call review_media with \`times\` in and around the changed part and go through its checklist; for an image, open it at phone size. Then call resolve_feedback with this feedback id and one line on what changed, in ${language}.`,
+  "Only for requested media changes, run ffmpeg or the format's render command through the render tool. Call it again with just the id while it is running. Afterwards run verify_item. For a video, call review_media with `times` in and around the changed part and go through its checklist. For an image, open it at phone size.",
+  `When a requested edit or reference download is complete, call resolve_feedback with this feedback id and one line on what changed, in ${language}.`,
   `Finish with a short, plain summary for someone who does not use video editors, written in ${language}, as any question you ask is. If the request is unclear, ask instead of guessing. If you have the AskUserQuestion or request_user_input tool, ask with it: the user answers on the board and you go on in the same run. Otherwise leave the feedback open and end your reply with the question in this block; the board shows each \`- \` line as an answer to pick with one click, and the user's answer comes back as the next request:`,
   "```question",
   "Should the caption sit above or below the face?",
@@ -367,7 +367,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const writtenIn = Option.getOrElse(language, () => "the language of the request");
 
   const header = [
-    `Edit request ${f.id} on content item "${item.id}" (${item.doc.title}) in the Cutfac workspace at ${ws.root}. Follow the cutfac skill.`,
+    `Request ${f.id} on content item "${item.id}" (${item.doc.title}) in the Cutfac workspace at ${ws.root}. Follow the cutfac skill.`,
     "",
     `Request: ${f.body}`,
     ...Option.toArray(
@@ -407,7 +407,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...purpose,
     ...about,
     ...missingLines(notes),
-    "Target:",
+    "Current context:",
     ...target,
     ...followUps.map((text) => `User follow-up: ${text}`),
     ...Option.toArray(

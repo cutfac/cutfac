@@ -101,7 +101,7 @@ export function Toolbar({
       ) : running ? (
         <Badge variant="secondary">
           <Spinner data-icon="inline-start" />
-          {t.item.editing(agentTitle(Option.fromUndefinedOr(agent), t))}
+          {t.item.working(agentTitle(Option.fromUndefinedOr(agent), t))}
         </Badge>
       ) : null}
       <div className="ml-auto flex shrink-0 items-center gap-1">

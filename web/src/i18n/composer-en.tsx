@@ -110,6 +110,7 @@ export const composerEn = {
     media: "Media",
     references: "Reference files",
     referencesEmpty: "Drop files here for agents to use",
+    playReference: (name: string) => `Play reference video ${name}`,
     attachTile: (name: string) => `Attach ${name} to the chat`,
     remove: (name: string) => `Delete ${name}`,
     removed: "Deleted",

@@ -74,8 +74,13 @@ export function hasResult(
   if (context.after !== undefined) return true;
 
   const current = item.media.find((media) => media.name === feedback.media);
+  const finished = feedback.run?.finishedAt ?? feedback.resolvedAt;
 
-  return current !== undefined && current.mtime > Date.parse(feedback.baseline ?? feedback.at);
+  return (
+    current !== undefined &&
+    current.mtime > Date.parse(feedback.baseline ?? feedback.at) &&
+    (finished === undefined || current.mtime <= Date.parse(finished))
+  );
 }
 
 /** An open request alone can't tell a closing question from a text-only summary. */

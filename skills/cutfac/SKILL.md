@@ -47,8 +47,10 @@ into folders.
 
 ## Learn
 
-When the user shares something to learn from (a landing page, a store listing, a video they like,
-or a file or folder on their computer), call `learn` with it. It saves a first look into
+When the user shares something for the workspace to learn from (a landing page, a store listing,
+a video they like, or a file or folder on their computer), call `learn` with it. For a video
+shared as a reference for just one item, follow "References in an item's chat" below.
+The `learn` tool saves a first look into
 `learned/<id>/` (title, description, icon, and pictures; for a video also the video, frames, and a
 contact sheet) and adds a section to `about.md` marked `> Not read yet`. Then:
 
@@ -192,22 +194,35 @@ person the workspace brief describes:
 When the user says something that changes the brief ("I'm doing Reels now too"), call
 `update_brief` and say what changed in one line.
 
+## References in an item's chat
+
+The video and selection shown on the board give context for each message. Only change the cut
+when the user asks for an edit. For a download, question or comparison alone, leave the media
+and its code untouched. The board shows reference files separately.
+
+Use `get_item` to find existing references and links in sources or earlier messages. Reuse a
+matching reference. To download a video, call `add_video_reference` with the item's `id` and
+the `url`. It returns a path in `references/`. Keep downloads there, even when the user wants
+to see them. Never create another item or replace the current cut to show a reference. If the
+download fails, explain the problem. For a download alone, skip rendering and review. Once
+saved, resolve the board request with `resolve_feedback` and tell the user where to find it.
+
 ## Handle feedback
 
-`list_open_feedback` → fix each comment (timecodes are seconds into the named media file) →
+For requested edits, `list_open_feedback` → fix each comment (timecodes are seconds into the named media file) →
 `verify_item`, and `review_media` with `times` in the changed part → `resolve_feedback` with a
 one-line description of what changed. Do not mark an item `done` or `archived`; only the user does.
 Requests with `waiting` set, or a `run` still running, belong to the board's agent, which takes them
 in turn; leave them unless the user asks.
 
-Edit requests from the board's chat point at a part of one media file: a range (`timecode` to
-`end`, in seconds), a box on a frame (`region`, fractions of the frame), or both. Their `context`
+An edit request can point at a range (`timecode` to `end`, in seconds), a box on a frame
+(`region`, fractions of the frame), or both. Its `context`
 holds the files to look at, relative to the item folder: `clip.mp4` (the range), `frame.png` (the
 frame, with the box drawn in red), and `before.*` (the media as it was). Open the frame before you
 change anything. Write the result over the same media file name and never touch `before.*`; the
 user compares the two and keeps or rolls back the edit. Change only the selected part unless the
 request says otherwise, and end with a plain summary for someone who does not use video editors.
-Call `resolve_feedback` only when you changed the media. When you need the user's answer first, ask
+Call `resolve_feedback` once the requested edit is complete. When you need the user's answer first, ask
 in your reply and leave the request open; their next request is the answer. In replies, name parts
 by time and what is on screen, never by request or feedback ids or by `clip.mp4`, `frame.png`, and
 `before.*`, which the user never sees.

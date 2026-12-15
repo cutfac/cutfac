@@ -91,9 +91,8 @@ export function spanTime(ms: number): string {
 
 const RENDER_COMMAND = /\bremotion\s+render\b|\bffmpeg\b/;
 
-/** An ffmpeg call that only checks it is there or grabs one frame: over before it shows. */
-const QUICK_COMMAND =
-  /\bffmpeg\s+-version\b|\b(?:which|command\s+-v)\s+ffmpeg\b|-frames:v\s+1\b|-vframes\s+1\b/;
+const INSPECTION =
+  /\bffmpeg\s+-version\b|\b(?:which|command\s+-v)\s+ffmpeg\b|-frames:v\s+1\b|-vframes\s+1\b|-f\s+null\b/;
 
 /**
  * A render the agent is running in its own shell instead of through Cutfac, so the board can
@@ -111,7 +110,7 @@ export function shellRender(
 
   return Option.filter(
     Option.fromUndefinedOr(last.detail),
-    (command) => RENDER_COMMAND.test(command) && !QUICK_COMMAND.test(command),
+    (command) => RENDER_COMMAND.test(command) && !INSPECTION.test(command),
   );
 }
 

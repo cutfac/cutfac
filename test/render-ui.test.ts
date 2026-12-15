@@ -112,11 +112,14 @@ describe("a render the agent runs in its shell", () => {
     expect(shellRender([step("npx remotion studio")], true)).toEqual(Option.none());
   });
 
-  test("is nothing for a quick ffmpeg check or a single frame", () => {
+  test("does not report an edit for a probe, frame grab or reference analysis", () => {
     expect(shellRender([step("which ffmpeg && ffmpeg -version")], true)).toEqual(Option.none());
     expect(shellRender([step("ffmpeg -ss 2 -i v.mp4 -frames:v 1 f.png")], true)).toEqual(
       Option.none(),
     );
+    expect(
+      shellRender([step("ffmpeg -i references/original.mp4 -af volumedetect -f null -")], true),
+    ).toEqual(Option.none());
   });
 });
 

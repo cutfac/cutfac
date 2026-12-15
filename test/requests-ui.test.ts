@@ -165,6 +165,27 @@ describe("hasResult", () => {
     expect(hasResult(itemWith([]), feedback, false)).toBe(true);
   });
 
+  test("a later restore cannot turn a discussion or a completed reference download into an edit", () => {
+    const discussion = request("a", 1, {
+      context: before,
+      run: { ...saved("done"), finishedAt: at(2), reply: "The opening is faster." },
+    });
+
+    const download = request("b", 2, {
+      context: { before: "edits/b/before.mp4" },
+      status: "resolved",
+      resolvedAt: at(3),
+      resolution: "Saved the reference",
+    });
+
+    const item = itemWith([discussion, download], {
+      media: [{ name: "clip.mp4", kind: "video", size: 1, mtime: Date.parse(at(4)) }],
+    });
+
+    expect(hasResult(item, discussion, false)).toBe(false);
+    expect(hasResult(item, download, false)).toBe(false);
+  });
+
   test("counts a request that waited from when its turn came", () => {
     const item = itemWith([], {
       media: [{ name: "clip.mp4", kind: "video", size: 1, mtime: Date.parse(at(5)) }],

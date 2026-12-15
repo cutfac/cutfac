@@ -93,6 +93,7 @@ export const composerKo: ComposerMessages = {
     media: "미디어",
     references: "참고 파일",
     referencesEmpty: "에이전트가 쓸 파일을 여기에 놓으세요",
+    playReference: (name) => `참고 영상 ${name} 재생`,
     attachTile: (name) => `${withParticle(name, "을/를")} 채팅에 첨부`,
     remove: (name) => `${name} 삭제`,
     removed: "삭제했어요",

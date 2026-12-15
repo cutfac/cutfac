@@ -390,34 +390,31 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
           </>
         }
         // A strip shows once it holds something to choose from: a second file, or a file kept for agents.
-        strips={
-          media === undefined
-            ? {}
-            : {
-                media:
-                  item.media.length < 2 ? undefined : (
-                    <MediaStrip
-                      item={item}
-                      shown={media}
-                      onPick={pick}
-                      onItem={setData}
-                      onUploaded={setMediaName}
-                    />
-                  ),
-                references:
-                  item.references.length === 0 ? undefined : (
-                    <ReferenceStrip
-                      item={item}
-                      onItem={setData}
-                      onAttach={(path) => {
-                        chatFiles.attach(path);
-                        focusComposer();
-                      }}
-                      onDetach={(path) => detachEverywhere([chatFiles, boxFiles], path)}
-                    />
-                  ),
-              }
-        }
+        strips={{
+          media:
+            media === undefined || item.media.length < 2 ? undefined : (
+              <MediaStrip
+                item={item}
+                shown={media}
+                onPick={pick}
+                onItem={setData}
+                onUploaded={setMediaName}
+              />
+            ),
+          references:
+            item.references.length === 0 ? undefined : (
+              <ReferenceStrip
+                item={item}
+                onItem={setData}
+                onPreview={() => player.pause()}
+                onAttach={(path) => {
+                  chatFiles.attach(path);
+                  focusComposer();
+                }}
+                onDetach={(path) => detachEverywhere([chatFiles, boxFiles], path)}
+              />
+            ),
+        }}
         chat={
           <aside className="flex min-h-0 flex-1 flex-col">
             {/* Kept mounted under the version history, so the chat keeps its scroll and drafts. */}

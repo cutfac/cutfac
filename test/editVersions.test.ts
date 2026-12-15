@@ -347,6 +347,22 @@ describe("putting the agent's code back", () => {
     }),
   );
 
+  it.live("restoring an edit leaves the user's current reference files alone", () =>
+    Effect.gen(function* () {
+      const id = yield* newItem;
+      yield* write(id, VIDEO, "current cut");
+      yield* write(id, "references/clip.mp4", "old footage");
+
+      const { feedback } = yield* requestEdit(id, { body: "Faster", media: VIDEO });
+
+      yield* write(id, VIDEO, "fast cut");
+      yield* write(id, "references/clip.mp4", "new footage");
+      yield* restoreBefore(id, feedback.id);
+
+      expect(yield* read(id, "references/clip.mp4")).toBe("new footage");
+    }),
+  );
+
   it.live("picking a version puts back the code that rendered it, not the last one made", () =>
     Effect.gen(function* () {
       const { id, feedbackId } = yield* requestOnCode(2);

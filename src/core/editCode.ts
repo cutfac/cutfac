@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { editDir } from "./editFiles.ts";
 import type { WorkspaceError } from "./errors.ts";
 import type { Item } from "./items.ts";
+import { REFERENCES } from "./references.ts";
 import { type Entry, Workspace } from "./workspace.ts";
 
 /** What Cutfac keeps in an item folder itself, which putting the agent's code back leaves alone. */
@@ -44,7 +45,7 @@ const filesUnder = (
         for (const entry of yield* ws.list(rel === "" ? root : `${root}/${rel}`)) {
           const path = rel === "" ? entry.name : `${rel}/${entry.name}`;
 
-          if (skip(path, entry)) continue;
+          if (path === REFERENCES || skip(path, entry)) continue;
 
           if (entry.dir) yield* walk(path);
           else found.push({ path, size: entry.size });

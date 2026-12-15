@@ -2,6 +2,10 @@ import { describe, expect } from "bun:test";
 
 import { Context, Effect, FileSystem, Layer, Schema } from "effect";
 
+import { buildEditPrompt } from "../src/core/editPrompt.ts";
+import { requestEdit } from "../src/core/edits.ts";
+import { readHistory } from "../src/core/historyStore.ts";
+import { createItem, getItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer, Overview, upToDateAgents } from "./mcpClient.ts";
@@ -86,6 +90,47 @@ describe("the MCP server's tools", () => {
         const overview = yield* server.call("workspace_overview", {}, Overview);
 
         expect(overview.items).toEqual({ review: 1 });
+      }),
+    20_000,
+  );
+
+  it.live(
+    "a video downloaded from chat is a reference and leaves the current cut and history intact",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const fakes = yield* upToDateAgents;
+        yield* fakes.bin("yt-dlp", 'printf "source" > source.mp4\necho "Clip"\n');
+        const server = yield* mcpServer(ws.root);
+        const { id, dir } = yield* createItem({ title: "Clip" });
+        const media = "clip.mp4";
+        yield* ws.writeText(`${dir}/${media}`, "current cut");
+
+        const { item, feedback } = yield* requestEdit(id, { media, body: "Download the original" });
+        const history = yield* readHistory(item);
+
+        expect(yield* buildEditPrompt(item, feedback)).toContain("add_video_reference");
+
+        const { path } = yield* server.call(
+          "add_video_reference",
+          { id, url: "https://youtu.be/abc" },
+          Schema.Struct({ path: Schema.String }),
+        );
+
+        yield* server.call(
+          "resolve_feedback",
+          { item: id, feedbackId: feedback.id, resolution: "Saved the reference" },
+          Schema.Struct({ ok: Schema.Boolean }),
+        );
+
+        const current = yield* getItem(id);
+
+        expect(path).toBe("references/clip.mp4");
+        expect(yield* ws.readText(`${dir}/${path}`)).toBe("source");
+        expect(yield* ws.readText(`${dir}/${media}`)).toBe("current cut");
+        expect(current.media).toEqual(item.media);
+        expect(current.doc.feedback[0]?.context?.after).toBeUndefined();
+        expect(yield* readHistory(item)).toEqual(history);
       }),
     20_000,
   );

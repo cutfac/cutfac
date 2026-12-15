@@ -8,6 +8,7 @@ export const editorEn = {
     imageHint: "Drag on the image to mark the area an edit is about.",
     chat: "Chat",
     details: "Details",
+    working: (agent: string) => `${agent} is working`,
     editing: (agent: string) => `${agent} is editing`,
     /** The agent waits on the user: for an answer to its questions, or an OK to use a tool. */
     asking: (agent: string, question: boolean) =>

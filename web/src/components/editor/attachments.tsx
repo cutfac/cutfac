@@ -12,6 +12,7 @@ import { api, fileUrl, type ItemDetail, type Reference, type Upload } from "../.
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { heldEntries, type HeldEntry } from "../../lib/attachments.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { ReferencePreview } from "./reference-preview.tsx";
 
 /** What files the user handed an agent belong to: an item, or a template import. */
 export type FileOwner = Pick<ItemDetail, "dir" | "references">;
@@ -366,6 +367,7 @@ export function FileStrip({
 interface ReferenceStripProps {
   item: ItemDetail;
   onItem: (item: ItemDetail) => void;
+  onPreview: () => void;
   /** Attach a reference file to the chat's next request. */
   onAttach: (path: string) => void;
   /**
@@ -379,7 +381,13 @@ interface ReferenceStripProps {
  * The item's reference files, for agents to use. Drop files to keep them, pick one to attach it
  * to the chat, or delete one with a moment to take that back.
  */
-export function ReferenceStrip({ item, onItem, onAttach, onDetach }: ReferenceStripProps) {
+export function ReferenceStrip({
+  item,
+  onItem,
+  onPreview,
+  onAttach,
+  onDetach,
+}: ReferenceStripProps) {
   const { uploading, upload } = useReferenceUpload(item.id, onItem);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
   const t = useMessages();
@@ -444,6 +452,13 @@ export function ReferenceStrip({ item, onItem, onAttach, onDetach }: ReferenceSt
               />
               <span className="truncate text-xs text-muted-foreground">{label}</span>
             </button>
+            {reference.kind === "video" ? (
+              <ReferencePreview
+                src={fileUrl(`${item.dir}/${reference.path}`, reference.mtime)}
+                name={reference.name}
+                onOpen={onPreview}
+              />
+            ) : null}
             <span className="absolute top-1.5 right-1.5 opacity-0 group-hover/reference:opacity-100 has-focus-visible:opacity-100">
               <Button
                 variant="secondary"

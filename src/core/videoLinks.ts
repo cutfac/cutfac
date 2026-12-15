@@ -38,7 +38,7 @@ export function isVideoLink(link: string): boolean {
     case "tiktok.com":
       return /\/video\/\d+/.test(path);
     case "instagram.com":
-      return /^\/(reels?|p|tv)\/./.test(path);
+      return /^\/(reels?|p|tv)\/./.test(path) || /^\/share\/(?:reel\/)?[\w-]+\/?$/.test(path);
     case "vimeo.com":
       return /^\/\d+/.test(path);
     case "x.com":

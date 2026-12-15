@@ -4,6 +4,7 @@ import { Toolkit } from "effect/ai";
 import { awaitsDecision } from "../core/editVariants.ts";
 import { updateDetails } from "../core/history.ts";
 import { getItem, listItems } from "../core/items.ts";
+import { addLinkedVideo } from "../core/linkedVideos.ts";
 import { itemReferences, listReferences } from "../core/references.ts";
 import { Aspect, ItemDoc, ItemPatch, ItemStatus } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
@@ -135,8 +136,7 @@ const UpdateItem = tool("update_item", {
     "Change fields of an item's item.yaml. Fields left out stay as they are, and the user can undo a change " +
     "to title, status, hook, or notes on the board. Use it to hand an item over (`status: review`), " +
     "retitle it, or record its post copy in `notes`. `sources` replaces the item's list of folders, files, and web pages that agents read when " +
-    "they work on it. Media and other files are written straight into the item's folder, and feedback is " +
-    "closed with resolve_feedback, not here.",
+    "they work on it. Use add_video_reference to download a video link and resolve_feedback to close a request.",
   parameters: Schema.Struct({ id: Id, ...ItemPatch.fields }),
   success: Schema.Struct({
     id: Schema.String,
@@ -147,7 +147,23 @@ const UpdateItem = tool("update_item", {
   idempotent: true,
 });
 
-export const ItemsToolkit = Toolkit.make(ListItems, GetItem, CreateItem, UpdateItem);
+const AddVideoReference = tool("add_video_reference", {
+  description:
+    "Download a video link into this item's references/ folder for viewing, analysis or comparison. " +
+    "Returns the item-relative path. The board lists it separately and keeps the current edit in place. " +
+    "For a download alone, report the saved reference without creating an item, replacing the preview or rendering.",
+  parameters: Schema.Struct({ id: Id, url: Schema.NonEmptyString }),
+  success: Schema.Struct({ path: Schema.String }),
+  network: true,
+});
+
+export const ItemsToolkit = Toolkit.make(
+  ListItems,
+  GetItem,
+  CreateItem,
+  UpdateItem,
+  AddVideoReference,
+);
 
 export const itemsHandlers = ItemsToolkit.toLayer(
   Effect.gen(function* () {
@@ -155,6 +171,17 @@ export const itemsHandlers = ItemsToolkit.toLayer(
     const run = yield* toolRunner;
 
     return ItemsToolkit.of({
+      add_video_reference: ({ id, url }) =>
+        run(
+          Effect.gen(function* () {
+            yield* workOn(id);
+            const item = yield* getItem(id);
+            const path = yield* addLinkedVideo(itemReferences(item), url);
+
+            return { path };
+          }),
+        ),
+
       list_items: ({ status, format }) =>
         run(
           Effect.map(listItems(), (items) => ({
