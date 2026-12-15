@@ -37,6 +37,10 @@ export const chatKo: ChatMessages = {
     toolSummary: (counts) => counts.map(({ kind, count }) => TOOL_PHRASES[kind](count)).join(", "),
     runWith: (agent) => `${agent}로 실행`,
     retryWith: (agent) => `${agent}로 다시 시도`,
+    copyMessage: "메시지 복사",
+    copySelection: "선택한 텍스트 복사",
+    copied: "복사했어요",
+    reuseMessage: "입력창에 넣기",
     copyPrompt: "프롬프트 복사",
     connectAgent: "에이전트 연결",
     edited: (media) =>

@@ -13,6 +13,7 @@ import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "rea
 import { SlashFeedbackHint, sendSlashFeedback } from "@/components/feedback-dialog";
 import { ErrorAlert, ListSkeleton } from "@/components/page";
 import { SelectionArea } from "@/components/selection-area";
+import { SentMessage, useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 import { Badge, badgeVariants } from "@/components/ui/badge";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
@@ -90,6 +91,7 @@ export function ImportChat({ id, onChange }: ImportChatProps) {
 
   const [run, setRun] = useState<LiveRun>(NO_RUN);
   const files = useHeldFiles(detail?.references.map(({ path }) => path.split("/").at(-1) ?? path));
+  const reuse = useRef<(text: string) => void>(null);
   const openFiles = useRef<() => void>(null);
   const t = useMessages();
 
@@ -191,7 +193,13 @@ export function ImportChat({ id, onChange }: ImportChatProps) {
               <SelectionArea render={<MessageScrollerContent className="mx-5" />}>
                 {doc.turns.map((turn) => (
                   <MessageScrollerItem key={turn.id} messageId={turn.id}>
-                    <Turn detail={detail} turn={turn} live={run} onStop={stop}>
+                    <Turn
+                      reuse={doc.closed ? undefined : reuse}
+                      detail={detail}
+                      turn={turn}
+                      live={run}
+                      onStop={stop}
+                    >
                       {turn.id === last?.id ? next : null}
                     </Turn>
                   </MessageScrollerItem>
@@ -206,6 +214,7 @@ export function ImportChat({ id, onChange }: ImportChatProps) {
             <p className="text-muted-foreground">{t.imports.closedNote}</p>
           ) : (
             <ImportComposer
+              reuse={reuse}
               state={state}
               agent={doc.agent}
               files={files}
@@ -221,6 +230,7 @@ export function ImportChat({ id, onChange }: ImportChatProps) {
 }
 
 interface TurnProps {
+  reuse: ReuseMessage | undefined;
   detail: ImportDetail;
   turn: ImportTurn;
   live: LiveRun;
@@ -230,7 +240,7 @@ interface TurnProps {
 }
 
 /** One message from the user, then the agent's answer to it. */
-function Turn({ detail, turn, live, onStop, children }: TurnProps) {
+function Turn({ reuse, detail, turn, live, onStop, children }: TurnProps) {
   const view = turnRun(detail, turn, live);
   // The question or the list the reply ends with, which the first launch draws, read as text here.
   const run = { ...view, reply: Option.map(view.reply, replyMarkdown) };
@@ -247,14 +257,16 @@ function Turn({ detail, turn, live, onStop, children }: TurnProps) {
               {t.imports.allowed}
             </Badge>
           ) : null}
-          {turn.kind === "start" || turn.body !== "" ? (
+          {turn.kind === "start" ? (
             <Bubble variant="secondary" align="end">
               <BubbleContent>
                 <p className="whitespace-pre-wrap">
-                  {turn.kind === "start" ? <ImportRequest doc={detail.doc} /> : turn.body}
+                  <ImportRequest doc={detail.doc} />
                 </p>
               </BubbleContent>
             </Bubble>
+          ) : turn.body !== "" ? (
+            <SentMessage body={turn.body} reuse={reuse} />
           ) : null}
           <SentAttachments owner={detail} paths={turn.attachments ?? []} />
           <MessageFooter>{clockTime(turn.at, locale)}</MessageFooter>
@@ -354,6 +366,7 @@ function NextStep({ detail, state, onAllow, onRetry, onFinish }: NextStepProps) 
 }
 
 interface ImportComposerProps {
+  reuse: ReuseMessage;
   state: ImportState;
   agent: AgentName;
   /** The files going with the next reply. */
@@ -365,8 +378,17 @@ interface ImportComposerProps {
   onStop: () => void;
 }
 
-function ImportComposer({ state, agent, files, onAttach, onSend, onStop }: ImportComposerProps) {
-  const [body, setBody] = useState("");
+function ImportComposer({
+  reuse,
+  state,
+  agent,
+  files,
+  onAttach,
+  onSend,
+  onStop,
+}: ImportComposerProps) {
+  const input = useRef<HTMLTextAreaElement>(null);
+  const [body, setBody] = useMessageDraft(reuse, input);
   const [sending, setSending] = useState(false);
   const working = isWorking(state);
   const text = body.trim();
@@ -399,7 +421,7 @@ function ImportComposer({ state, agent, files, onAttach, onSend, onStop }: Impor
 
     setSending(true);
 
-    if (await deliver(text)) setBody("");
+    if (await deliver(text)) setBody((current) => (current === body ? "" : current));
 
     setSending(false);
   }
@@ -417,6 +439,7 @@ function ImportComposer({ state, agent, files, onAttach, onSend, onStop }: Impor
       <HeldChips files={files} />
       <InputGroup>
         <InputGroupTextarea
+          ref={input}
           value={body}
           rows={1}
           placeholder={placeholder}

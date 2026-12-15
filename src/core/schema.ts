@@ -231,19 +231,24 @@ const locale = Schema.optional(
   ),
 );
 
-const FollowUp = Schema.Struct({
+const messageFields = {
   id: Schema.String,
   at: Schema.String,
   body: Schema.String,
   ...targetFields,
   attachments,
   context: Schema.optional(EditContext),
+};
+
+const FollowUp = Schema.Struct({
+  ...messageFields,
+  question: Schema.optional(Schema.String),
 });
 
 export type FollowUp = typeof FollowUp.Type;
 
 export const Feedback = Schema.Struct({
-  ...FollowUp.fields,
+  ...messageFields,
   author: Schema.String.pipe(withDefault("you")),
   locale,
   followUps: Schema.optional(Schema.Array(FollowUp.check(rangeIsOrdered))),

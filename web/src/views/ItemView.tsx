@@ -87,6 +87,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
 
   const [picks, setPick] = useModelPicks();
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const reuse = useRef<(body: string) => void>(null);
   const versionView = useVersionPreview(item, player, setMediaName);
   const { preview } = versionView;
   const selected = item === undefined ? undefined : shownMedia(item, preview?.media ?? mediaName);
@@ -425,6 +426,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                   <RenderProvider value={renderView}>
                     <ReplyTimesProvider value={replyTimes}>
                       <Chat
+                        reuse={reuse}
                         item={item}
                         media={media}
                         run={run}
@@ -454,6 +456,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                 </TabsContent>
               </Tabs>
               <ChatComposer
+                reuse={reuse}
                 item={item}
                 media={media}
                 target={target}

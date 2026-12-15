@@ -52,6 +52,7 @@ interface ChatProps {
   agent: AgentChoice;
   /** The model and effort picked for each agent. */
   picks: ModelPicks;
+  reuse: ComposerProps["reuse"];
   inputRef: RefObject<HTMLTextAreaElement | null>;
   onItem: (item: ItemDetail) => void;
   onRun: OnRun;
@@ -74,6 +75,7 @@ export function Chat({
   agent,
   picks,
   inputRef,
+  reuse,
   onItem,
   onRun,
   onShow,
@@ -96,6 +98,7 @@ export function Chat({
 
   const actions: RequestActions = {
     show: onShow,
+    reuse,
     retarget: (feedback) => {
       onRetarget(feedback);
       inputRef.current?.focus();

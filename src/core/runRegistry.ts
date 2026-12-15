@@ -14,7 +14,7 @@ import {
 } from "effect";
 
 import type { RunEvent } from "./agentParse.ts";
-import { type Answer, type Approval, type Ask, answers } from "./approval.ts";
+import { type Answer, type Approval, type Ask, answers, publicReplies } from "./approval.ts";
 import { Conflict } from "./errors.ts";
 
 export type Emit = (event: RunEvent) => Effect.Effect<void>;
@@ -60,6 +60,12 @@ export interface RunSpec<I, R> {
   /** Why a run cannot start while its key has one. */
   readonly busy: string;
   readonly runner: Runner<I, R>;
+  /** Replies from the question card. The composer already records its own follow-ups. */
+  readonly recordReplies?: (
+    input: I,
+    replies: ReadonlyArray<{ question: string; body: string }>,
+    emit: Emit,
+  ) => Effect.Effect<void, never, R>;
   /**
    * What the key has lined up after a run that finished its work, if anything. A run must take
    * itself out of the line when it starts, or it would be offered again.
@@ -306,11 +312,31 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
 
   const answer = (key: string, id: string, choice: Answer) =>
     Effect.suspend(() => {
-      const pending = channels.get(key)?.live?.pending.get(id);
+      const channel = channels.get(key);
+      const run = channel?.live;
+      const pending = run?.pending.get(id);
 
-      return pending === undefined || !answers(pending.approval, choice)
-        ? Effect.succeed(false)
-        : Deferred.succeed(pending.answer, choice);
+      if (
+        channel === undefined ||
+        run === undefined ||
+        pending === undefined ||
+        !answers(pending.approval, choice)
+      ) {
+        return Effect.succeed(false);
+      }
+
+      const replies = publicReplies(pending.approval, choice);
+
+      if (spec.recordReplies === undefined || replies.length === 0)
+        return Deferred.succeed(pending.answer, choice);
+
+      // Only the winning answer runs this, before askVia settles the card and the agent resumes.
+      const record = spec.recordReplies(run.input, replies, emitTo(channel, run));
+
+      return Deferred.completeWith(
+        pending.answer,
+        record.pipe(Effect.provideContext(context), Effect.as(choice), Effect.uninterruptible),
+      );
     });
 
   const isRunning = (key: string) => Effect.sync(() => channels.get(key)?.live !== undefined);

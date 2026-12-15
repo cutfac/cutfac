@@ -40,6 +40,10 @@ export const chatEn = {
       capitalized(counts.map(({ kind, count }) => TOOL_PHRASES[kind](count)).join(", ")),
     runWith: (agent: string) => `Run with ${agent}`,
     retryWith: (agent: string) => `Try again with ${agent}`,
+    copyMessage: "Copy message",
+    copySelection: "Copy selection",
+    copied: "Copied",
+    reuseMessage: "Use in new message",
     copyPrompt: "Copy prompt",
     connectAgent: "Connect an agent",
     /** `media` names the file when the item has more than one. */

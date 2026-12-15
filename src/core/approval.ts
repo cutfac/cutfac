@@ -104,6 +104,24 @@ export const choiceOf = (answer: Answer): ApprovalAnswer =>
 export const answersGiven = (answer: Answer) =>
   isQuestionAnswers(answer) ? answer.answers : undefined;
 
+/** Only answers to public questions the agent actually asked belong in the chat. */
+export function publicReplies(approval: Approval, answer: Answer) {
+  const given = answersGiven(answer);
+
+  if (approval.kind !== "question" || given === undefined) return [];
+
+  const questions = approval.questions ?? [];
+  const privateIds = new Set(questions.filter((question) => question.secret).map((q) => q.id));
+
+  return questions.flatMap(({ id, question }) => {
+    if (privateIds.has(id) || !Object.hasOwn(given, id)) return [];
+
+    const body = given[id]?.join(", ").trim() ?? "";
+
+    return body === "" ? [] : [{ question, body }];
+  });
+}
+
 /** Put a request to whoever watches the run, and wait for their answer. */
 export type Ask = (approval: Approval) => Effect.Effect<Answer>;
 

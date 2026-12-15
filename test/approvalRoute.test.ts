@@ -37,14 +37,14 @@ const REQUEST = JSON.stringify({
   },
 });
 
-const claudeAsking = Effect.gen(function* () {
+const claudeAsking = Effect.fnUntraced(function* (request: string) {
   const fakes = yield* FakeAgentDir;
 
   yield* fakes.bin(
     "claude",
     `head -n 1 >/dev/null
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
-echo '${REQUEST}'
+echo '${request}'
 IFS= read -r answer; printf '%s\\n' "$answer" > "${fakes.calls}/answer"
 echo '{"type":"result","subtype":"success","session_id":"sess-1","result":"Done."}'
 `,
@@ -75,7 +75,7 @@ it.live("a board edit puts Claude's request on the board and takes the answer ba
     const server = yield* boardServer();
     const { sendJson } = server;
 
-    yield* claudeAsking;
+    yield* claudeAsking(REQUEST);
     yield* sendJson("POST", "/api/items", { title: "Clip" });
     const run = yield* watch(server, "clip");
 
@@ -146,6 +146,87 @@ it.live("takes only the answers the board offers", () =>
   }),
 );
 
+const STYLE_QUESTION = JSON.stringify({
+  type: "control_request",
+  request_id: "q",
+  request: {
+    subtype: "can_use_tool",
+    tool_name: "AskUserQuestion",
+    input: {
+      questions: [{ question: "Which style?", options: [{ label: "A" }, { label: "B" }] }],
+    },
+  },
+});
+
+it.live("a custom answer on Claude's question card stays in the chat where it was sent", () =>
+  Effect.gen(function* () {
+    const server = yield* boardServer();
+    const { sendJson } = server;
+
+    yield* claudeAsking(STYLE_QUESTION);
+    yield* sendJson("POST", "/api/items", { title: "Clip" });
+    const run = yield* watch(server, "clip");
+
+    yield* sendJson("POST", "/api/item/edit?id=clip", { agent: "claude", body: "Pick a style" });
+    yield* run.asked;
+
+    const body = "네 가지를 전부 비교해 줘";
+
+    const answer = () =>
+      sendJson("POST", "/api/item/edit/approval?id=clip", {
+        request: "q",
+        answer: { answers: { "Which style?": [body] } },
+      });
+
+    expect(yield* jsonOf(yield* answer())).toEqual({ answered: true });
+    expect(yield* jsonOf(yield* answer())).toEqual({ answered: false });
+    const events = yield* run.events;
+    const position = events.find((event) => event.type === "follow-up");
+
+    expect(position).toBeDefined();
+    expect(yield* jsonOf(yield* server.send("/api/item?id=clip"))).toMatchObject({
+      doc: { feedback: [{ followUps: [{ id: position?.id, question: "Which style?", body }] }] },
+    });
+  }),
+);
+
+it.live("Codex question cards keep public choices and exclude private and unknown answers", () =>
+  Effect.gen(function* () {
+    const fakes = yield* FakeAgentDir;
+    const server = yield* boardServer();
+
+    const question = JSON.stringify({
+      method: "item/tool/requestUserInput",
+      id: 27,
+      params: {
+        threadId: FAKE_THREAD,
+        turnId: "turn-1",
+        questions: [
+          { id: "style", question: "Which style?", options: [{ label: "A" }] },
+          { id: "private", question: "Private?", isSecret: true },
+        ],
+      },
+    });
+
+    yield* fakes.bin("codex", codexAppServer(fakes.calls, `echo '${question}'\nIFS= read -r line`));
+    yield* server.sendJson("POST", "/api/items", { title: "Clip" });
+    const run = yield* watch(server, "clip");
+
+    yield* server.sendJson("POST", "/api/item/edit?id=clip", { agent: "codex", body: "Choose" });
+    yield* run.asked;
+    yield* server.sendJson("POST", "/api/item/edit/approval?id=clip", {
+      request: "27",
+      answer: { answers: { style: ["A"], private: ["hidden-value"], unknown: ["unknown-value"] } },
+    });
+
+    const events = yield* run.events;
+    const item = yield* jsonOf(yield* server.send("/api/item?id=clip"));
+
+    expect(JSON.stringify([events, item])).not.toMatch(/hidden-value|unknown-value/);
+    expect(item).toMatchObject({ doc: { feedback: [{ followUps: [{ body: "A" }] }] } });
+  }),
+);
+
 it.live("a typed answer releases Claude's question even with another edit queued", () =>
   Effect.gen(function* () {
     const fakes = yield* FakeAgentDir;
@@ -153,25 +234,13 @@ it.live("a typed answer releases Claude's question even with another edit queued
     const server = yield* boardServer();
     const { sendJson } = server;
 
-    const question = JSON.stringify({
-      type: "control_request",
-      request_id: "q",
-      request: {
-        subtype: "can_use_tool",
-        tool_name: "AskUserQuestion",
-        input: {
-          questions: [{ question: "Which style?", options: [{ label: "A" }, { label: "B" }] }],
-        },
-      },
-    });
-
     yield* fakes.bin(
       "claude",
       `IFS= read -r first
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
 case "$first" in
   *Captions*) ;;
-  *) echo '${question}'
+  *) echo '${STYLE_QUESTION}'
      IFS= read -r answer; printf '%s\\n' "$answer" > "${fakes.calls}/answer" ;;
 esac
 echo '{"type":"result","subtype":"success","result":"Done."}'

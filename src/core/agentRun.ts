@@ -1,4 +1,4 @@
-import { Array, Context, type Deferred, Effect, Option, Order } from "effect";
+import { Array, Context, type Crypto, type Deferred, Effect, Option, Order } from "effect";
 
 import { agentBin, agentInvocation } from "./agentCommand.ts";
 import { runPermissions } from "./agentPermissions.ts";
@@ -11,6 +11,7 @@ import {
 } from "./agents.ts";
 import { converse, noteCompaction } from "./agentTurn.ts";
 import type { Ask } from "./approval.ts";
+import { newUuid } from "./crypto.ts";
 import { buildEditPrompt, editImages } from "./editPrompt.ts";
 import { resolveEdit } from "./edits.ts";
 import { baselineMillis, snapshotAfter } from "./editSnapshots.ts";
@@ -260,11 +261,30 @@ const nextWaiting = (input: RunInput) =>
   );
 
 /** Edit requests: one run per item, about one request on it; the item's waiting line runs in turn. */
-export const editRuns = <R>(runner: Runner<RunInput, R>): RunSpec<RunInput, R | Workspace> => ({
+export const editRuns = <R>(
+  runner: Runner<RunInput, R>,
+): RunSpec<RunInput, R | Workspace | Crypto.Crypto> => ({
   key: (input) => input.itemId,
   subject: (input) => input.feedbackId,
   busy: "An agent is already working on this item",
   runner,
+  recordReplies: ({ itemId, feedbackId }, replies, emit) =>
+    Effect.gen(function* () {
+      const at = yield* nowIso;
+
+      const messages = yield* Effect.forEach(replies, (reply) =>
+        Effect.map(newUuid, (id) => ({ id, at, ...reply })),
+      );
+
+      yield* mutateItem(itemId, (doc) =>
+        updateFeedback(doc, itemId, feedbackId, (entry) => ({
+          ...entry,
+          followUps: [...(entry.followUps ?? []), ...messages],
+        })),
+      );
+
+      for (const { id } of messages) yield* emit({ type: "follow-up", id });
+    }).pipe(Effect.ignore({ log: true })),
   next: nextWaiting,
 });
 

@@ -2,8 +2,9 @@ import { Option } from "effect";
 import { ClipboardCopyIcon, CrosshairIcon, HourglassIcon, PencilIcon, XIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
-import { Bubble, BubbleContent } from "@/components/ui/bubble";
+import { SentMessage, type ReuseMessage } from "@/components/sent-message";
 import { Button } from "@/components/ui/button";
+import { ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { Message, MessageContent, MessageFooter, MessageHeader } from "@/components/ui/message";
 import { Textarea } from "@/components/ui/textarea";
 import { sendOnEnter } from "@/lib/utils";
@@ -32,6 +33,7 @@ import { RunReport } from "./run-report.tsx";
 
 /** What the chat can do with a request; one object so each message takes one prop for it. */
 export interface RequestActions {
+  reuse: ReuseMessage;
   show: (feedback: FollowUp) => void;
   retarget: (feedback: Feedback) => void;
   compare: () => void;
@@ -77,11 +79,19 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
   const asks = asksUser(item, feedback, state);
   const t = useMessages();
   const positions = Option.getOrUndefined(live)?.followUpAt;
+  const edit = () => setRewording(true);
+  const cancel = () => actions.cancel(feedback);
 
   return (
     // As far apart as Aside sets a request and its reply.
     <div className="flex flex-col gap-8">
-      <UserMessage item={item} feedback={feedback} number={number} onShow={actions.show}>
+      <UserMessage
+        item={item}
+        feedback={feedback}
+        number={number}
+        actions={actions}
+        waiting={ahead === undefined ? undefined : { edit, cancel }}
+      >
         {rewording && ahead !== undefined ? (
           <Reword
             body={feedback.body}
@@ -101,7 +111,14 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
                 followUps={feedback.followUps?.map((message) => ({
                   id: message.id,
                   after: positions?.get(message.id) ?? 0,
-                  content: <UserMessage item={item} feedback={message} onShow={actions.show} />,
+                  content: (
+                    <>
+                      {message.question ? (
+                        <p className="whitespace-pre-wrap">{message.question}</p>
+                      ) : null}
+                      <UserMessage item={item} feedback={message} actions={actions} />
+                    </>
+                  ),
                 }))}
                 statuses={statuses}
                 onStop={actions.stop}
@@ -125,8 +142,8 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
               feedback={feedback}
               statuses={statuses}
               ahead={ahead}
-              onReword={() => setRewording(true)}
-              onCancel={() => actions.cancel(feedback)}
+              onReword={edit}
+              onCancel={cancel}
             />
           )}
           {result ? <Result item={item} feedback={feedback} actions={actions} /> : null}
@@ -141,16 +158,19 @@ function UserMessage({
   item,
   feedback,
   number,
-  onShow,
+  actions,
+  waiting,
   children,
 }: {
   item: ItemDetail;
   feedback: FollowUp;
   number?: number;
-  onShow: RequestActions["show"];
+  actions: RequestActions;
+  waiting?: { edit: () => void; cancel: () => void } | undefined;
   children?: ReactNode;
 }) {
   const target = targetOf(feedback);
+  const show = () => actions.show(feedback);
   const t = useMessages();
   const locale = useLocale();
 
@@ -165,23 +185,39 @@ function UserMessage({
     <Message align="end">
       <MessageContent>
         {isEmptyTarget(target) ? null : (
-          <Button
-            variant="soft"
-            pill
-            size="xs"
-            title={t.chat.showTarget}
-            onClick={() => onShow(feedback)}
-          >
+          <Button variant="soft" pill size="xs" title={t.chat.showTarget} onClick={show}>
             <CrosshairIcon data-icon="inline-start" />
             <span className="tabular-nums">{describeTarget(target, t.target.boxAt)}</span>
           </Button>
         )}
         {children ?? (
-          <Bubble variant="secondary" align="end">
-            <BubbleContent>
-              <p className="whitespace-pre-wrap">{feedback.body}</p>
-            </BubbleContent>
-          </Bubble>
+          <SentMessage
+            body={feedback.body}
+            reuse={waiting ? undefined : actions.reuse}
+            actions={
+              <>
+                {isEmptyTarget(target) ? null : (
+                  <ContextMenuItem onClick={show}>
+                    <CrosshairIcon />
+                    {t.chat.showTarget}
+                  </ContextMenuItem>
+                )}
+                {waiting ? (
+                  <>
+                    <ContextMenuItem onClick={waiting.edit}>
+                      <PencilIcon />
+                      {t.chat.reword}
+                    </ContextMenuItem>
+                    <ContextMenuSeparator />
+                    <ContextMenuItem variant="destructive" onClick={waiting.cancel}>
+                      <XIcon />
+                      {t.chat.cancelRequest}
+                    </ContextMenuItem>
+                  </>
+                ) : null}
+              </>
+            }
+          />
         )}
         <SentAttachments owner={item} paths={feedback.attachments ?? []} />
         <MessageFooter>

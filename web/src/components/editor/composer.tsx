@@ -4,6 +4,7 @@ import { toast } from "sonner";
 
 import { sendSlashFeedback } from "@/components/feedback-dialog";
 import type { PickedIdea } from "@/components/first-ideas";
+import { useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 
 import {
   api,
@@ -153,6 +154,7 @@ export interface ComposerProps {
   steering: boolean;
   /** The agent asked something and waits, so what the user writes next is the answer. */
   answering: boolean;
+  reuse: ReuseMessage;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   /** Files going with the next request. */
   files: Attachments;
@@ -181,6 +183,7 @@ export function Composer({
   steering,
   answering,
   inputRef,
+  reuse,
   files,
   onItem,
   onRun,
@@ -188,7 +191,7 @@ export function Composer({
   onStop,
   onSent,
 }: ComposerProps) {
-  const [body, setBody] = useState("");
+  const [body, setBody] = useMessageDraft(reuse, inputRef);
   const [picked, setPicked] = useState<PickedIdea>();
   const [sending, setSending] = useState(false);
   const [versions, setVersions] = useState(1);
