@@ -35,7 +35,7 @@ import {
 import { approvalsApi } from "../../approvalsApi.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
-import { pickedSettings, type ModelPicks } from "../../lib/models.ts";
+import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { asksUser, inOrder, linePaused, savedVersions, waitingLine } from "../../lib/requests.ts";
 import { liveFor, runView, type LiveRun, type OnRun } from "../../lib/run.ts";
@@ -50,6 +50,7 @@ interface ChatProps {
   run: LiveRun;
   statuses: ReadonlyArray<AgentStatus> | undefined;
   agent: AgentChoice;
+  onAgent: (agent: AgentChoice) => void;
   /** The model and effort picked for each agent. */
   picks: ModelPicks;
   reuse: ComposerProps["reuse"];
@@ -73,6 +74,7 @@ export function Chat({
   run,
   statuses,
   agent,
+  onAgent,
   picks,
   inputRef,
   reuse,
@@ -105,9 +107,9 @@ export function Chat({
     },
     compare: onCompare,
     run: (feedback, runner) => {
-      api
-        .runEdit(item.id, feedback.id, runner, pickedSettings(statuses, picks, runner))
-        .catch(sendFailed);
+      if (runner !== agent) onAgent(runner);
+
+      api.runEdit(item.id, feedback.id, runner, picks[runner]).catch(sendFailed);
     },
     copy: (feedback) => {
       api.editPrompt(item.id, feedback.id).then(({ prompt }) => copyPrompt(prompt), sendFailed);
@@ -118,14 +120,11 @@ export function Chat({
     answer: (approval, answer) =>
       approvalsApi.answer(item.id, approval.id, answer).then(() => undefined),
     reply: (feedback, body) => {
-      // The agent that asked keeps the conversation the question is in.
-      const runner = feedback.run?.agent ?? agent;
       const file = item.media.find((entry) => entry.name === feedback.media);
-      const settings = pickedSettings(statuses, picks, runner);
 
       return sendRequest(
         item,
-        editInput(body, runner, settings, file, targetOf(feedback)),
+        editInput(body, agent, picks[agent], file, targetOf(feedback)),
         onItem,
         onRun,
       )
@@ -226,7 +225,7 @@ export function Chat({
   );
 }
 
-type ChatComposerProps = Omit<ComposerProps, "running" | "steering" | "answering" | "onStop"> & {
+type ChatComposerProps = Omit<ComposerProps, "running" | "answering" | "onStop"> & {
   run: LiveRun;
 };
 
@@ -239,11 +238,8 @@ export function ChatComposer({ run, ...props }: ChatComposerProps) {
   const { item } = props;
   const running = item.running || run.status === "running";
 
-  const steering =
-    running && props.agent !== "queue" && (run.agent === undefined || run.agent === props.agent);
-
   const answering = running
-    ? steering &&
+    ? props.steering &&
       run.approvals.some(
         (approval) =>
           approval.kind === "question" && !approval.questions?.some((question) => question.secret),
@@ -256,7 +252,6 @@ export function ChatComposer({ run, ...props }: ChatComposerProps) {
     <Composer
       {...props}
       running={running}
-      steering={steering}
       answering={answering}
       onStop={() => {
         api.stopEdit(item.id).catch(sendFailed);

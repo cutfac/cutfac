@@ -4,6 +4,7 @@ import { Option } from "effect";
 
 import { MAX_VARIANTS } from "../src/core/schema.ts";
 import type { AgentRun, EditReceipt, Feedback, ItemDetail } from "../web/src/api.ts";
+import { chatSelection } from "../web/src/lib/models.ts";
 import {
   asksUser,
   hasResult,
@@ -64,6 +65,46 @@ const live = (subject: string, status: LiveRun["status"]): LiveRun => ({
   subject,
   agent: "claude",
   status,
+});
+
+describe("the next message in a chat", () => {
+  const defaults = { claude: { model: "opus" }, codex: { model: "gpt-b" }, queue: {} };
+  const first = { agent: "codex", model: "gpt-a", effort: "high" } as const;
+  const previous = request("first", 1, { run: { ...saved("done"), ...first } });
+
+  test("keeps the first send's model when the run ends before its saved result arrives", () => {
+    const run = { ...live("first", "done"), ...first };
+
+    const { agent, picks } = chatSelection(undefined, "claude", defaults, run, [
+      request("first", 1),
+    ]);
+
+    expect({ agent, ...picks[agent] }).toEqual(first);
+  });
+
+  test("reopening a chat restores its last run even after a different model was used elsewhere", () => {
+    const history = [
+      request("first", 1, { run: { ...saved("done"), ...first, startedAt: at(3) } }),
+      request("second", 2, { run: { ...saved("stopped"), model: "opus", startedAt: at(2) } }),
+      request("comment", 4),
+    ];
+
+    const { agent, picks } = chatSelection(undefined, "claude", defaults, NO_RUN, history);
+
+    expect({ agent, ...picks[agent] }).toEqual(first);
+
+    const changed = chatSelection("codex", "claude", defaults, NO_RUN, history);
+
+    expect(changed.picks[changed.agent]).toEqual({ model: "gpt-b" });
+  });
+
+  test("a newer queued model wins over the running model", () => {
+    const run = { ...live("first", "running"), ...first };
+    const next = request("second", 2, { waiting: "claude", model: "sonnet", effort: "low" });
+    const { agent, picks } = chatSelection(undefined, "claude", defaults, run, [previous, next]);
+
+    expect({ agent, ...picks[agent] }).toEqual({ agent: "claude", model: "sonnet", effort: "low" });
+  });
 });
 
 describe("the request line", () => {

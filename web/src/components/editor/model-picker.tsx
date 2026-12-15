@@ -22,7 +22,6 @@ import {
   AGENTS,
   effortLabel,
   effortsFor,
-  pickedSettings,
   statusOf,
   usableSettings,
   type ModelPicks,
@@ -187,7 +186,7 @@ export function ModelPicker({ statuses, agent, picks, onAgent, onPick }: ModelPi
   const groups = destinations(statuses, agent, t);
   const runner = agent === "queue" ? undefined : agent;
   const status = statusOf(statuses, agent);
-  const settings = pickedSettings(statuses, picks, agent);
+  const settings = picks[agent];
 
   const efforts = Option.match(status, {
     onNone: () => [],
@@ -232,7 +231,10 @@ export function ModelPicker({ statuses, agent, picks, onAgent, onPick }: ModelPi
               options: efforts.map((effort) => ({ value: effort, label: effortLabel(effort, t) })),
             },
           ]}
-          onPick={(effort) => onPick(runner, usableSettings(status, { ...settings, effort }))}
+          onPick={(effort) => {
+            onAgent(runner);
+            onPick(runner, { ...settings, effort });
+          }}
         />
       ) : null}
     </>

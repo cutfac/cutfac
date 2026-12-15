@@ -59,6 +59,8 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
       ? yield* Effect.option(ws.stat(`${item.dir}/${DRAFT_FRAME}`))
       : Option.none();
 
+  const active = yield* runs.active(item.id);
+
   return {
     ...item,
     sequence: Option.getOrUndefined(
@@ -73,7 +75,10 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
     docs: Object.fromEntries(docs),
     history: yield* readHistory(item),
     references: yield* listReferences(itemReferences(item)),
-    running: yield* runs.isRunning(item.id),
+    running: Option.isSome(active),
+    active: Option.getOrUndefined(
+      Option.map(active, ({ input: { agent, model, effort } }) => ({ agent, model, effort })),
+    ),
   };
 });
 

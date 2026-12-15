@@ -1,10 +1,19 @@
 import { Array, Option } from "effect";
 
-import type { AgentChoice, AgentName, AgentStatus, ModelSettings } from "../api.ts";
+import type {
+  AgentChoice,
+  AgentName,
+  AgentRun,
+  AgentStatus,
+  Feedback,
+  ModelSettings,
+} from "../api.ts";
 import type { Messages } from "../i18n/index.ts";
+import { isWaiting } from "./requests.ts";
+import type { LiveRun } from "./run.ts";
 
 /** The model and effort picked for each agent; one left out runs on the agent's own default. */
-export type ModelPicks = Partial<Record<AgentName, ModelSettings>>;
+export type ModelPicks = Record<AgentChoice, ModelSettings>;
 
 const LABELS: Record<AgentName, string> = { claude: "Claude", codex: "Codex" };
 
@@ -50,12 +59,7 @@ function defaultEffort(
   return Option.isSome(offered) ? offered : Array.get(efforts, Math.floor(efforts.length / 2));
 }
 
-/**
- * What a request is sent with: the pick, with a model and effort the agent offers filled in where
- * it has none or no longer offers it, so the picker always names what runs. The model filled in is
- * the agent's first listed, its newest, rather than whatever its own config names. With no list to
- * check against, nothing is picked.
- */
+/** Resolve a browser preference or a new model choice against the agent's current catalog. */
 export function usableSettings(
   status: Option.Option<AgentStatus>,
   pick: ModelSettings | undefined,
@@ -90,13 +94,46 @@ export function usableSettings(
   };
 }
 
-/** The settings picked for `agent`, as a request to it is sent; a prompt to copy has none. */
-export const pickedSettings = (
+export const modelPicks = (
   statuses: ReadonlyArray<AgentStatus> | undefined,
+  saved: Partial<Record<AgentName, ModelSettings>>,
+): ModelPicks => ({
+  claude: usableSettings(statusOf(statuses, "claude"), saved.claude),
+  codex: usableSettings(statusOf(statuses, "codex"), saved.codex),
+  queue: {},
+});
+
+export function chatSelection(
+  chosen: AgentChoice | undefined,
+  fallback: AgentChoice,
   picks: ModelPicks,
-  agent: AgentChoice,
-): ModelSettings =>
-  agent === "queue" ? {} : usableSettings(statusOf(statuses, agent), picks[agent]);
+  current: Pick<LiveRun, "agent" | "model" | "effort"> | undefined,
+  feedback: ReadonlyArray<Feedback>,
+) {
+  if (chosen !== undefined) return { agent: chosen, picks };
+
+  const waiting = feedback.findLast(isWaiting);
+  const last = current?.agent === undefined ? Option.getOrUndefined(latestRun(feedback)) : current;
+  const previous = waiting ?? last;
+  const agent = waiting?.waiting ?? last?.agent ?? fallback;
+
+  if (previous?.model === undefined) return { agent, picks };
+
+  const { model, effort } = previous;
+
+  return { agent, picks: { ...picks, [agent]: { model, effort } } };
+}
+
+/** Retrying an earlier message updates it in place. */
+function latestRun(feedback: ReadonlyArray<Feedback>): Option.Option<AgentRun> {
+  let latest: AgentRun | undefined;
+
+  for (const { run } of feedback) {
+    if (run && (!latest || run.startedAt >= latest.startedAt)) latest = run;
+  }
+
+  return Option.fromUndefinedOr(latest);
+}
 
 /** A model's name as its agent lists it, or its id when the list does not have it. */
 const modelLabel = (status: Option.Option<AgentStatus>, model: string) =>

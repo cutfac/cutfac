@@ -24,7 +24,7 @@ import { copyPrompt } from "../../lib/clipboard.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
-import { pickedSettings, type ModelPicks } from "../../lib/models.ts";
+import type { ModelPicks } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
@@ -206,7 +206,7 @@ export function Composer({
   // A file still uploading would be left out of the request.
   const ready = text !== "" && !sending && files.uploading === 0;
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
-  const settings = pickedSettings(statuses, picks, agent);
+  const settings = picks[agent];
 
   async function send(delivery: Delivery) {
     if (!ready) return;

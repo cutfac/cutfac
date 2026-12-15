@@ -66,7 +66,12 @@ export const sendEdit = Effect.fnUntraced(function* (
 
   const active = yield* runs.active(id);
 
-  if (delivery === "steer" && Option.isSome(active) && active.value.input.agent === via) {
+  if (
+    delivery === "steer" &&
+    Option.isSome(active) &&
+    active.value.input.agent === via &&
+    (settings.model === undefined || settings.model === active.value.input.model)
+  ) {
     const { input: run, steer } = active.value;
     const dispatched: Dispatch = { sent: via, steered: true, warnings: [] };
 

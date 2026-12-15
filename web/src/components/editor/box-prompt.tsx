@@ -28,6 +28,7 @@ export interface BoxAsk {
   readonly item: ItemDetail;
   /** Where the request goes: the agent picked in the chat, or a prompt to copy. */
   readonly agent: AgentChoice;
+  readonly steering: boolean;
   /** Files going with the request about the box. */
   readonly files: Attachments;
   /** A request to offer while the box has none yet, such as the sample guide's. */
@@ -65,7 +66,7 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
   const text = body.trim();
   const t = useMessages();
   const mode = useFollowUp();
-  const live = ask.item.running && ask.agent !== "queue" && !typingFeedbackCommand(body);
+  const live = ask.steering && !typingFeedbackCommand(body);
   const primary = live ? mode : "steer";
   const sendLabel = live ? `${t.composer.delivery[primary]} (Enter)` : t.boxPrompt.send;
   const { files } = ask;

@@ -28,7 +28,6 @@ import { type CutfacOnboarding, desktop } from "../desktop.ts";
 import { href, publishAgentStatuses, useAgentStatuses, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { feedbackCommand } from "../lib/feedback.ts";
-import { pickedSettings } from "../lib/models.ts";
 import { draftTitle, heldDraft, takeDrafts } from "../lib/newVideo.ts";
 import { sendFailed } from "../lib/notify.ts";
 import { NO_TARGET } from "../lib/target.ts";
@@ -43,7 +42,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
   const statuses = useAgentStatuses();
   const [chosen, setChosen] = useState<AgentChoice | undefined>(undefined);
   const agent = chosen ?? preferredAgent(defaultAgent, statuses);
-  const [picks, setPick] = useModelPicks();
+  const [picks, setPick] = useModelPicks(statuses);
   const [body, setBody] = useState(heldDraft);
   const [picked, setPicked] = useState<PickedIdea>();
   const [versions, setVersions] = useState(1);
@@ -78,15 +77,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
         footage,
         uploads: files.uploads,
         request: (media, attachments) =>
-          editInput(
-            text,
-            agent,
-            pickedSettings(statuses, picks, agent),
-            media,
-            NO_TARGET,
-            versions,
-            attachments,
-          ),
+          editInput(text, agent, picks[agent], media, NO_TARGET, versions, attachments),
       });
     } catch (cause) {
       sendFailed(cause);

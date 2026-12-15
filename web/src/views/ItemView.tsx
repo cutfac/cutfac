@@ -42,7 +42,7 @@ import { usePlaybackKeys } from "../lib/editor-keys.ts";
 import { useFrameRate } from "../lib/frame-rate.ts";
 import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
-import { pickedSettings } from "../lib/models.ts";
+import { chatSelection } from "../lib/models.ts";
 import { Player, usePlayer } from "../lib/player.ts";
 import { renderedName, shellRender } from "../lib/render.ts";
 import { pinsOn } from "../lib/requests.ts";
@@ -79,13 +79,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
   const [tab, setTab] = useState<string>("chat");
   const statuses = useAgentStatuses();
   const [chosen, setChosen] = useState<AgentChoice | undefined>(undefined);
-
-  const agent =
-    chosen ??
-    (run.status === "running" ? run.agent : undefined) ??
-    preferredAgent(defaultAgent, statuses);
-
-  const [picks, setPick] = useModelPicks();
+  const [defaults, setPick] = useModelPicks(statuses);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const reuse = useRef<(body: string) => void>(null);
   const versionView = useVersionPreview(item, player, setMediaName);
@@ -248,6 +242,14 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
   }
 
   const pins = preview === undefined ? pinsOn(item, media?.name, run) : [];
+  const fallback = preferredAgent(defaultAgent, statuses);
+  const latest = run.agent === undefined ? item.active : run;
+  const { agent, picks } = chatSelection(chosen, fallback, defaults, latest, item.doc.feedback);
+
+  const steering =
+    running &&
+    agent !== "queue" &&
+    (!latest || (latest.agent === agent && latest.model === picks[agent].model));
 
   return (
     <>
@@ -310,6 +312,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                     ask={{
                       item,
                       agent,
+                      steering,
                       files: boxFiles,
                       suggestion: guide.suggestion,
                       onSend: (body, versions, attachments, delivery) =>
@@ -318,7 +321,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                           editInput(
                             body,
                             agent,
-                            pickedSettings(statuses, picks, agent),
+                            picks[agent],
                             media,
                             target,
                             versions,
@@ -433,6 +436,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                         statuses={statuses}
                         agent={agent}
                         picks={picks}
+                        onAgent={setChosen}
                         inputRef={inputRef}
                         onItem={setData}
                         onRun={setRun}
@@ -462,6 +466,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                 target={target}
                 statuses={statuses}
                 agent={agent}
+                steering={steering}
                 onAgent={setChosen}
                 picks={picks}
                 onPick={setPick}

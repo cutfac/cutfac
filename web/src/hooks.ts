@@ -12,7 +12,7 @@ import {
 } from "./api.ts";
 import { desktop } from "./desktop.ts";
 import { failedAfter, LiveState, shownOf } from "./lib/live.ts";
-import type { ModelPicks } from "./lib/models.ts";
+import { modelPicks, type ModelPicks } from "./lib/models.ts";
 import { errorText } from "./lib/notify.ts";
 import { routeOf, type Route } from "./lib/route.ts";
 import { readStored, removeStored, writeStored } from "./lib/storage.ts";
@@ -179,15 +179,14 @@ function readPick(agent: AgentName): ModelSettings {
   };
 }
 
-/**
- * The model and effort picked for each agent, kept in this browser so the next request starts
- * where the last one left off. What the agent no longer offers is dropped where it is sent.
- */
-export function useModelPicks() {
-  const [picks, setPicks] = useState((): ModelPicks => ({
+/** Browser preferences seed new chats. A choice in this composer survives catalog refreshes. */
+export function useModelPicks(statuses: ReadonlyArray<AgentStatus> | undefined) {
+  const [saved] = useState(() => ({
     claude: readPick("claude"),
     codex: readPick("codex"),
   }));
+
+  const [picks, setPicks] = useState<Partial<ModelPicks>>({});
 
   const pick = (agent: AgentName, settings: ModelSettings) => {
     setPicks({ ...picks, [agent]: settings });
@@ -200,7 +199,7 @@ export function useModelPicks() {
     }
   };
 
-  return [picks, pick] as const;
+  return [{ ...modelPicks(statuses, saved), ...picks }, pick] as const;
 }
 
 const SIDEBAR_OPEN_KEY = "cutfac.sidebar.open";

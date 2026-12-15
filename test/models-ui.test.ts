@@ -5,12 +5,7 @@ import { Option } from "effect";
 import type { AgentStatus } from "../web/src/api.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { ko } from "../web/src/i18n/ko.tsx";
-import {
-  effortsFor,
-  pickedSettings,
-  settingsLabels,
-  usableSettings,
-} from "../web/src/lib/models.ts";
+import { effortsFor, modelPicks, settingsLabels, usableSettings } from "../web/src/lib/models.ts";
 
 const codex: AgentStatus = {
   agent: "codex",
@@ -82,10 +77,12 @@ describe("picking a model and effort", () => {
   test("each agent sends its own pick, and a copied prompt none", () => {
     const picks = { codex: { model: "gpt-b", effort: "medium" }, claude: { model: "opus" } };
 
-    expect(pickedSettings([claude, codex], picks, "codex")).toEqual(picks.codex);
-    expect(pickedSettings([claude, codex], picks, "claude")).toEqual({});
-    expect(pickedSettings([claude, codex], picks, "queue")).toEqual({});
-    expect(pickedSettings(undefined, picks, "codex")).toEqual({});
+    expect(modelPicks([claude, codex], picks)).toEqual({
+      codex: picks.codex,
+      claude: {},
+      queue: {},
+    });
+    expect(modelPicks(undefined, picks).codex).toEqual({});
   });
 
   test("a run names its model as listed and its effort in the user's language", () => {

@@ -4,13 +4,13 @@ import { HistoryDoc } from "../../../src/core/historySchema.ts";
 import { SceneTrack } from "../../../src/core/sceneSchema.ts";
 import {
   AgentChoice,
-  type AgentName,
+  AgentName,
   type Delivery,
   Feedback,
   ItemDoc,
   type ItemPatch,
   ItemStatus,
-  type ModelSettings,
+  ModelSettings,
   type Region,
 } from "../../../src/core/schema.ts";
 import { RenderState } from "../lib/render.ts";
@@ -89,6 +89,7 @@ export const ItemDetail = Schema.Struct({
   dir: Schema.String,
   draftFrame: Schema.optionalKey(Schema.Finite),
   running: Schema.Boolean,
+  active: Schema.optionalKey(Schema.Struct({ agent: AgentName, ...ModelSettings.fields })),
   media: Schema.Array(Media),
   references: Schema.Array(Reference),
   docs: Schema.Record(Schema.String, Schema.String),

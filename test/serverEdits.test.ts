@@ -68,8 +68,8 @@ const fakeClaude = Effect.gen(function* () {
 call="${fakes.calls}/$n"
 printf '%s\n' "$@" > "$call.args"
 head -n 1 > "$call.stdin"
-while [ ! -f "${fakes.dir}/release" ]; do sleep 0.02; done
 echo '{"type":"system","subtype":"init","session_id":"sess-'$n'"}'
+while [ ! -f "${fakes.dir}/release" ]; do sleep 0.02; done
 if grep -q 'This one fails' "$call.stdin"; then echo 'boom' >&2; exit 1; fi
 echo '{"type":"result","subtype":"success","session_id":"sess-'$n'","result":"Done."}'
 `,
@@ -217,7 +217,7 @@ describe("an item's waiting line", () => {
       }),
   );
 
-  it.live("a request runs on the model and effort it was sent with, also after waiting", () =>
+  it.live("a follow-up switching models waits to run with its own model and effort", () =>
     Effect.gen(function* () {
       const { release } = yield* fakeClaude;
       const server = yield* boardServer();
@@ -233,7 +233,17 @@ describe("an item's waiting line", () => {
       expect(refused.status).toBe(400);
 
       const first = yield* ask(server, "First", { model: "sonnet" });
-      const second = yield* ask(server, "Second", { model: "opus", effort: "high" });
+
+      expect(first.item).toMatchObject({
+        running: true,
+        active: { agent: "claude", model: "sonnet" },
+      });
+
+      const second = yield* ask(server, "Second", {
+        delivery: "steer",
+        model: "opus",
+        effort: "high",
+      });
 
       expect(second.item).toMatchObject({
         doc: {
