@@ -1,6 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 
-import { claudeDefaultModel, codexConfiguredModel } from "./agentConfig.ts";
+import { claudeConfiguredModel, codexConfiguredModel } from "./agentConfig.ts";
 import {
   type AgentRelease,
   type OutdatedAgent,
@@ -12,8 +12,9 @@ import { WorkspaceError } from "./errors.ts";
 import type { CodexListed, CodexTransport } from "./mcpServers.ts";
 import {
   type AgentModels,
-  CLAUDE_MODELS,
   NO_MODELS,
+  claudeCatalog,
+  claudeChoices,
   codexDefaultModel,
   codexModels,
 } from "./models.ts";
@@ -364,6 +365,20 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
   const claude = yield* which("claude");
   const codex = yield* which("codex");
 
+  const claudeStatus = Option.match(claude, {
+    onNone: () => Effect.succeed([NO_MODELS, Option.none<AgentRelease>()] as const),
+    onSome: (bin) =>
+      Effect.all(
+        [
+          Effect.zipWith(claudeCatalog(bin), claudeConfiguredModel(), claudeChoices, {
+            concurrent: true,
+          }),
+          detectAgentRelease(bin),
+        ],
+        { concurrency: "unbounded" },
+      ),
+  });
+
   const codexStatus = Option.match(codex, {
     onNone: () => Effect.succeed([false, NO_MODELS, Option.none<AgentRelease>()] as const),
     onSome: (bin) =>
@@ -389,13 +404,8 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
       ),
   });
 
-  const [[codexConnected, codexOffers, codexRelease], claudeRelease] = yield* Effect.all(
-    [
-      codexStatus,
-      Option.match(claude, { onNone: () => Effect.succeedNone, onSome: detectAgentRelease }),
-    ],
-    { concurrency: "unbounded" },
-  );
+  const [[claudeOffers, claudeRelease], [codexConnected, codexOffers, codexRelease]] =
+    yield* Effect.all([claudeStatus, codexStatus], { concurrency: "unbounded" });
 
   const status: ReadonlyArray<AgentStatus> = [
     {
@@ -404,8 +414,7 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
       connected: claudeConnected,
       version: versionOf(claudeRelease),
       outdated: Option.getOrUndefined(outdatedAgent("claude", claudeRelease)),
-      ...CLAUDE_MODELS,
-      defaultModel: Option.getOrUndefined(yield* claudeDefaultModel()),
+      ...claudeOffers,
     },
     {
       agent: "codex",

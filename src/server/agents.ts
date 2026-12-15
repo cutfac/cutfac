@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import {
@@ -42,9 +42,15 @@ export const ownLaunch = Effect.fnUntraced(function* (cli: CliEntry | undefined,
   return mcpLaunch(cli, ws.root);
 });
 
+// Share a running CLI probe across composers. The next request after it finishes checks again.
+const statusRoute = HttpRouter.addAll(
+  Effect.map(Effect.cachedWithTTL(agentStatus(), 0), (status) => [
+    json("GET", "/api/agents", status),
+  ]),
+);
+
 export const agentRoutes = (cli: CliEntry | undefined) =>
   HttpRouter.addAll([
-    json("GET", "/api/agents", agentStatus()),
     json(
       "POST",
       "/api/agents/update",
@@ -91,4 +97,4 @@ export const agentRoutes = (cli: CliEntry | undefined) =>
         return yield* connectAgent(agent, server);
       }),
     ),
-  ]);
+  ]).pipe(Layer.merge(statusRoute));

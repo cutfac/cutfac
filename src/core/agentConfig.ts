@@ -1,7 +1,7 @@
 import { Effect, Option, Path, Schema } from "effect";
 
 import { envVar } from "./env.ts";
-import { claudeModelName, codexConfigModel } from "./models.ts";
+import { codexConfigModel } from "./models.ts";
 import { Workspace } from "./workspace.ts";
 
 /** Enough of a settings or config file to find the model in it. */
@@ -54,17 +54,17 @@ export const claudeSettingsFiles = Effect.gen(function* () {
  * The model Claude Code runs when none is picked, as its own settings set it: the environment,
  * then this workspace's settings, then the user's.
  */
-export const claudeDefaultModel = Effect.fn("agentConfig.claudeDefaultModel")(function* () {
+export const claudeConfiguredModel = Effect.fn("agentConfig.claudeConfiguredModel")(function* () {
   const fromEnv = yield* envVar("ANTHROPIC_MODEL");
 
-  if (Option.isSome(fromEnv)) return claudeModelName(fromEnv.value);
+  if (Option.isSome(fromEnv)) return fromEnv;
 
   for (const file of yield* claudeSettingsFiles) {
     const model = Option.flatMap(yield* peek(file), decodeModelSetting).pipe(
       Option.flatMapNullishOr((settings) => settings.model),
     );
 
-    if (Option.isSome(model)) return claudeModelName(model.value);
+    if (Option.isSome(model)) return model;
   }
 
   return Option.none<string>();

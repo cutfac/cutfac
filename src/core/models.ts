@@ -1,7 +1,8 @@
-import { Effect, Option, Schema } from "effect";
+import { Array, Effect, Filter, Option, Schema, Stream } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { fromTomlString } from "./configText.ts";
-import { run } from "./process.ts";
+import { commandOptions, run, STOP_GRACE } from "./process.ts";
 import { Effort, ModelName } from "./schema.ts";
 
 /** A model the board offers for an agent, and the efforts it takes. */
@@ -28,22 +29,36 @@ export interface AgentModels {
 
 export const NO_MODELS: AgentModels = { models: [], efforts: [] };
 
-const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const isEffort = Schema.is(Effort);
 
-/**
- * Claude's current models by their exact ids, so the name shown is the model that runs; an alias
- * such as `opus` moves to a newer model without saying. The first is the one run when Claude does
- * not say its own default.
- */
-export const CLAUDE_MODELS: AgentModels = {
-  models: [
-    { id: "claude-opus-5-5", label: "Opus 5.5", efforts: CLAUDE_EFFORTS },
-    { id: "claude-fable-5-1", label: "Fable 5.1", efforts: CLAUDE_EFFORTS },
-    { id: "claude-sonnet-5-5", label: "Sonnet 5.5", efforts: CLAUDE_EFFORTS },
-    { id: "claude-haiku-5-5", label: "Haiku 5.5", efforts: CLAUDE_EFFORTS },
-  ],
-  efforts: CLAUDE_EFFORTS,
-};
+function choices(models: ReadonlyArray<ModelOption>): AgentModels {
+  const [first, ...rest] = models;
+  const efforts = (first?.efforts ?? []).filter((e) => rest.every((m) => m.efforts.includes(e)));
+
+  return { models, efforts };
+}
+
+const ClaudeModel = Schema.Struct({
+  value: ModelName,
+  resolvedModel: Schema.optional(ModelName),
+  displayName: Schema.optional(Schema.String),
+  supportsEffort: Schema.optional(Schema.Boolean),
+  supportedEffortLevels: Schema.optional(Schema.Array(Schema.Unknown)),
+});
+
+type ClaudeModel = typeof ClaudeModel.Type;
+
+const decodeClaudeModel = Schema.decodeUnknownResult(ClaudeModel);
+
+const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+/** Keep the previous picker available when an installed CLI cannot answer initialize. */
+const CLAUDE_FALLBACK: ReadonlyArray<ClaudeModel> = [
+  { value: "opus", resolvedModel: "claude-opus-5-5", supportedEffortLevels: FALLBACK_EFFORTS },
+  { value: "fable", resolvedModel: "claude-fable-5-1", supportedEffortLevels: FALLBACK_EFFORTS },
+  { value: "sonnet", resolvedModel: "claude-sonnet-5-5", supportedEffortLevels: FALLBACK_EFFORTS },
+  { value: "haiku", resolvedModel: "claude-haiku-5-5", supportedEffortLevels: FALLBACK_EFFORTS },
+];
 
 /** `claude-opus-5-5` or `claude-sonnet-5`, with an optional release date. */
 const CLAUDE_ID = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/;
@@ -59,7 +74,10 @@ const familyName = (family: string, major: string, minor: string | undefined) =>
  * listed. A name the board cannot read comes back as it is; `default`, the account's own pick, is
  * unknown.
  */
-export function claudeModelName(model: string): Option.Option<string> {
+export function claudeModelName(
+  model: string,
+  catalog: ReadonlyArray<ClaudeModel> = [],
+): Option.Option<string> {
   const id = model
     .trim()
     .toLowerCase()
@@ -67,26 +85,131 @@ export function claudeModelName(model: string): Option.Option<string> {
 
   if (id === "" || id === "default") return Option.none();
 
-  const alias = CLAUDE_MODELS.models.find((option) =>
-    option.label.toLowerCase().startsWith(`${id} `),
-  );
+  const alias = catalog.find((entry) => entry.value === model || entry.value === id);
+  const label = alias?.displayName?.trim();
 
-  if (alias !== undefined) return Option.some(alias.label);
+  if (label !== undefined && label !== "") return Option.some(label);
 
-  const named = CLAUDE_ID.exec(id);
+  const resolved = alias?.resolvedModel ?? id;
+  const named = CLAUDE_ID.exec(resolved);
 
   if (named?.[1] !== undefined && named[2] !== undefined) {
     return Option.some(familyName(named[1], named[2], named[3]));
   }
 
-  const old = OLD_CLAUDE_ID.exec(id);
+  const old = OLD_CLAUDE_ID.exec(resolved);
 
   if (old?.[1] !== undefined && old[3] !== undefined) {
     return Option.some(familyName(old[3], old[1], old[2]));
   }
 
-  return Option.some(model.trim());
+  return Option.some(alias?.resolvedModel ?? model.trim());
 }
+
+const CLAUDE_CATALOG_ID = "cutfac-models";
+
+const initializeClaude = Schema.encodeEffect(Schema.fromJsonString(Schema.JsonObject))({
+  type: "control_request",
+  request_id: CLAUDE_CATALOG_ID,
+  request: { subtype: "initialize" },
+});
+
+const decodeClaudeCatalog = Schema.decodeResult(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("control_response"),
+      response: Schema.Struct({
+        subtype: Schema.Literal("success"),
+        request_id: Schema.Literal(CLAUDE_CATALOG_ID),
+        response: Schema.Struct({ models: Schema.Array(Schema.Unknown) }),
+      }),
+    }),
+  ),
+);
+
+export function claudeChoices(
+  catalog: ReadonlyArray<ClaudeModel>,
+  configured: Option.Option<string>,
+): AgentModels {
+  const models = new Map<string, ModelOption>();
+
+  const [named, defaults] = Array.partition(
+    catalog,
+    Filter.fromPredicate((model: ClaudeModel) => model.value !== "default"),
+  );
+
+  for (const model of [...named, ...defaults]) {
+    const id = model.resolvedModel ?? model.value;
+
+    if (id === "default" || models.has(id)) continue;
+
+    const efforts =
+      model.supportsEffort === false ? [] : (model.supportedEffortLevels ?? []).filter(isEffort);
+
+    const label = model.value === "default" ? undefined : model.displayName?.trim();
+
+    models.set(id, {
+      id,
+      label: label || Option.getOrElse(claudeModelName(id), () => id),
+      efforts: [...new Set(efforts)],
+    });
+  }
+
+  const defaultId = defaults[0]?.resolvedModel;
+  const selected = Option.flatMap(configured, (model) => claudeModelName(model, catalog));
+
+  const defaultModel = Option.getOrElse(selected, () =>
+    defaultId === undefined ? undefined : models.get(defaultId)?.label,
+  );
+
+  return { ...choices([...models.values()]), defaultModel };
+}
+
+/** Ask for the SDK catalog only. No user turn, workspace hooks, tools or saved session. */
+export const claudeCatalog = Effect.fn("models.claudeCatalog")(
+  function* (bin: string) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const stdin = `${yield* initializeClaude}\n`;
+
+    const handle = yield* spawner.spawn(
+      ChildProcess.make(
+        bin,
+        [
+          "-p",
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
+          "--verbose",
+          "--safe-mode",
+          "--setting-sources",
+          "user",
+          "--strict-mcp-config",
+          "--tools",
+          "",
+          "--no-session-persistence",
+        ],
+        { ...commandOptions({ stdin }), stderr: "ignore", forceKillAfter: STOP_GRACE },
+      ),
+    );
+
+    const response = yield* handle.stdout.pipe(
+      Stream.decodeText(),
+      Stream.splitLines,
+      Stream.filterMap((line) => decodeClaudeCatalog(line)),
+      Stream.runHead,
+    );
+
+    return Option.match(response, {
+      onNone: () => CLAUDE_FALLBACK,
+      onSome: (reply) =>
+        Array.filterMap(reply.response.response.models, (entry) => decodeClaudeModel(entry)),
+    });
+  },
+  Effect.scoped,
+  Effect.timeout("6 seconds"),
+  Effect.orElseSucceed(() => CLAUDE_FALLBACK),
+);
 
 const CodexConfig = Schema.Struct({
   model: Schema.optional(Schema.String),
@@ -141,8 +264,6 @@ const decodeCodexCatalog = Schema.decodeUnknownOption(CodexCatalog);
 
 const isModelName = Schema.is(ModelName);
 
-const isEffort = Schema.is(Effort);
-
 /**
  * The models `codex debug models` lists for the picker, in Codex's own order. Only names a run
  * would accept are kept, and the efforts for Codex's default model are those every listed model
@@ -166,10 +287,7 @@ export function parseCodexModels(text: string): AgentModels {
       effortKeepsCache: m.supports_reasoning_effort_updates,
     }));
 
-  const [first, ...rest] = models;
-  const shared = (first?.efforts ?? []).filter((e) => rest.every((m) => m.efforts.includes(e)));
-
-  return { models, efforts: shared };
+  return choices(models);
 }
 
 /** What Codex can run, read from the installed CLI; nothing when it cannot say. */
