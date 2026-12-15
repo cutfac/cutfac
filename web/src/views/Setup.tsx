@@ -19,14 +19,23 @@ import {
   ItemGroup,
   ItemTitle,
 } from "@/components/ui/item";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { TrustCard } from "@/components/workspace-trust";
 
-import { api, type AgentStatus } from "../api.ts";
+import { api, type AgentStatus, Delivery } from "../api.ts";
 import { desktop } from "../desktop.ts";
 import { useLive } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
+import { MOD_KEY } from "../lib/edit-commands.ts";
+import { setFollowUp, useFollowUp } from "../lib/follow-up.ts";
 import { LiveState } from "../lib/live.ts";
 import { errorText, sendFailed } from "../lib/notify.ts";
 import { type PermissionView, permissionsApi } from "../permissionsApi.ts";
@@ -74,6 +83,7 @@ export function Setup() {
         )}
       </Section>
 
+      <FollowUpSettings />
       <Section title={t.setup.workspaceTitle} description={t.setup.workspaceBody}>
         {ws === undefined ? (
           <Skeleton className="my-3 h-24 w-full" />
@@ -124,6 +134,56 @@ export function Setup() {
       <McpServersCard />
       <ErrorReportsCard />
     </Page>
+  );
+}
+
+function FollowUpSettings() {
+  const t = useMessages().setup.followUp;
+  const mode = useFollowUp();
+  const [saving, setSaving] = useState(false);
+  const items = Delivery.literals.map((value) => ({ value, label: t[value] }));
+
+  return (
+    <Section title={t.title}>
+      <Item variant="row">
+        <ItemContent>
+          <ItemTitle id="follow-up-label">{t.label}</ItemTitle>
+          <ItemDescription id="follow-up-description">
+            {t.description[mode](`${MOD_KEY}Enter`)}
+          </ItemDescription>
+        </ItemContent>
+        <ItemActions>
+          <Select
+            items={items}
+            value={mode}
+            readOnly={saving}
+            onValueChange={(next) => {
+              if (next === null || next === mode) return;
+
+              setSaving(true);
+              setFollowUp(next)
+                .catch(sendFailed)
+                .finally(() => setSaving(false));
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              aria-labelledby="follow-up-label"
+              aria-describedby="follow-up-description"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="end" alignItemWithTrigger={false}>
+              {items.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </ItemActions>
+      </Item>
+    </Section>
   );
 }
 

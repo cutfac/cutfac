@@ -3,7 +3,7 @@ import { Effect, Option } from "effect";
 import { editDir, itemRel } from "./editFiles.ts";
 import type { Item } from "./items.ts";
 import { ffmpeg, type MediaKind } from "./media.ts";
-import type { EditContext, Feedback, Region } from "./schema.ts";
+import type { EditContext, FollowUp, Region } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
 
 /** Clip length when the request names a single point instead of a range. */
@@ -12,7 +12,7 @@ const POINT_CLIP_SECONDS = 3;
 /** The range as a clip and the frame with the region drawn on it, as the user saw them. */
 export const buildContext = Effect.fnUntraced(function* (
   item: Item,
-  f: Feedback,
+  f: FollowUp,
   mediaName: string,
   kind: MediaKind,
 ) {

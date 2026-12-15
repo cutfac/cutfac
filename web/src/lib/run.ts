@@ -31,6 +31,7 @@ export interface LiveRun {
   readonly effort?: string | undefined;
   readonly status: AgentRun["status"];
   readonly steps: ReadonlyArray<RunStep>;
+  readonly followUpAt?: ReadonlyMap<string, number>;
   /** What the agent asks before using a tool and waits on the user's answer to, oldest first. */
   readonly approvals: ReadonlyArray<Approval>;
   /** The agent is compacting the conversation right now. */
@@ -82,6 +83,9 @@ export function reduceRun(run: LiveRun, message: RunMessage): LiveRun {
 
     case "text":
       return append(run, { kind: "text", text: message.text });
+
+    case "follow-up":
+      return { ...run, followUpAt: new Map(run.followUpAt).set(message.id, run.steps.length) };
 
     case "tool":
       return append(
@@ -159,7 +163,12 @@ export function sentRun(run: LiveRun, receipt: EditReceipt, settings: ModelSetti
   const request = receipt.item.doc.feedback.find((feedback) => feedback.id === feedbackId);
 
   // Sent to no agent, or lined up behind another run: nothing started yet.
-  if (sent === "queue" || request === undefined || request.waiting !== undefined) {
+  if (
+    receipt.steered ||
+    sent === "queue" ||
+    request === undefined ||
+    request.waiting !== undefined
+  ) {
     return settledRun(run);
   }
 

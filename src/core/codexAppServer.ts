@@ -87,6 +87,8 @@ const messageOf = (json: Schema.JsonObject) => {
   return error === undefined ? undefined : textOf(error, "message");
 };
 
+const isSteerId = Schema.is(Schema.String.check(Schema.isUUID(4)));
+
 /** Codex's answer to one of the run's own requests, which moves the run on to the next. */
 function response(
   id: RequestId,
@@ -95,6 +97,15 @@ function response(
   state: TurnState,
 ): ParsedLine {
   const error = objectOf(json, "error");
+
+  if (isSteerId(id)) {
+    const accepted =
+      error === undefined &&
+      state.turnId !== undefined &&
+      textOf(objectOf(json, "result") ?? {}, "turnId") === state.turnId;
+
+    return { events: [], control: { kind: "steered", id, accepted } };
+  }
 
   if (error !== undefined) return failed(messageOf(json) ?? "Codex failed", error);
   const result = objectOf(json, "result") ?? {};
@@ -105,8 +116,11 @@ function response(
 
   if (id === TURN) {
     state.turnId = idOf(result, "turn");
+    const { threadId, turnId } = state;
 
-    return NOTHING;
+    return threadId === undefined || turnId === undefined
+      ? NOTHING
+      : { events: [], control: { kind: "turn", threadId, turnId } };
   }
 
   if (id !== THREAD) return NOTHING;

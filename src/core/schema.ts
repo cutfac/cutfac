@@ -59,6 +59,10 @@ export const AgentChoice = Schema.Literals([...AGENTS, "queue"]);
 
 export type AgentChoice = typeof AgentChoice.Type;
 
+export const Delivery = Schema.Literals(["steer", "queue"]);
+
+export type Delivery = typeof Delivery.Type;
+
 /** A model as its agent CLI names it: an alias such as `opus`, or a full id. */
 export const ModelName = Schema.String.check(
   Schema.isPattern(/^[A-Za-z0-9][\w.:[\]-]*$/),
@@ -227,15 +231,22 @@ const locale = Schema.optional(
   ),
 );
 
-export const Feedback = Schema.Struct({
+const FollowUp = Schema.Struct({
   id: Schema.String,
   at: Schema.String,
-  author: Schema.String.pipe(withDefault("you")),
   body: Schema.String,
   ...targetFields,
   attachments,
-  locale,
   context: Schema.optional(EditContext),
+});
+
+export type FollowUp = typeof FollowUp.Type;
+
+export const Feedback = Schema.Struct({
+  ...FollowUp.fields,
+  author: Schema.String.pipe(withDefault("you")),
+  locale,
+  followUps: Schema.optional(Schema.Array(FollowUp.check(rangeIsOrdered))),
   variants: Schema.optional(Variants),
   run: Schema.optional(AgentRun),
   waiting: Schema.optional(

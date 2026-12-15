@@ -1,16 +1,19 @@
 import { Effect } from "effect";
 
+import { newUuid } from "./crypto.ts";
 import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { buildContext } from "./editContext.ts";
 import { itemRel, keptFile, variantCodeDir } from "./editFiles.ts";
+import { editImages, followUpPrompt } from "./editPrompt.ts";
 import { saveBefore, snapshotAfter } from "./editSnapshots.ts";
 import { hasVersions, markKept, pendingVariants } from "./editVariants.ts";
-import { InvalidRequest } from "./errors.ts";
+import { Conflict, InvalidRequest } from "./errors.ts";
 import { recordMedia } from "./historyMedia.ts";
 import {
   type Item,
   addFeedback,
   answerQuestions,
+  feedbackMessage,
   findFeedback,
   getItem,
   mutateItem,
@@ -18,7 +21,8 @@ import {
   updateFeedback,
   withDecision,
 } from "./items.ts";
-import type { AgentPick, EditContext, Feedback, FeedbackInput } from "./schema.ts";
+import type { Steer } from "./runRegistry.ts";
+import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -28,6 +32,66 @@ export interface EditRequested {
   /** Context files that could not be made; the request stands without them. */
   readonly warnings: ReadonlyArray<string>;
 }
+
+const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
+  const media = item.media.find((m) => m.name === input.media);
+
+  if (input.media !== undefined && media === undefined) {
+    return yield* new InvalidRequest({ message: `No media named ${input.media} on ${item.id}` });
+  }
+
+  if (media === undefined && (input.timecode !== undefined || input.region !== undefined)) {
+    return yield* new InvalidRequest({ message: "A range or box needs the media file it is on" });
+  }
+
+  return media;
+});
+
+export const steerEdit = Effect.fn("edits.steerEdit")(function* (
+  id: string,
+  feedbackId: string,
+  input: FeedbackInput,
+  steer: Steer,
+) {
+  const current = yield* getItem(id);
+  const original = yield* findFeedback(current, feedbackId);
+  const media = yield* editMedia(current, input);
+  const message = yield* feedbackMessage(id, input, yield* newUuid);
+  const selected = input.timecode !== undefined || input.region !== undefined;
+
+  const made =
+    media !== undefined && selected
+      ? yield* buildContext(current, message, media.name, media.kind)
+      : undefined;
+
+  const followUp: FollowUp = {
+    ...message,
+    media: selected || input.media !== original.media ? input.media : undefined,
+    context: made?.context,
+  };
+
+  const text = yield* followUpPrompt(current, followUp, input.variants);
+  const images = yield* editImages(current, followUp);
+
+  if (!(yield* steer(message.id, text, images))) {
+    return yield* new Conflict({
+      message: "The agent finished before it received your message. Send it again.",
+    });
+  }
+
+  const item = yield* mutateItem(id, (doc) =>
+    updateFeedback(doc, id, feedbackId, (entry) => ({
+      ...entry,
+      followUps: [...(entry.followUps ?? []), followUp],
+      variants:
+        input.variants !== undefined && input.variants > 1
+          ? { saved: [], ...entry.variants, wanted: input.variants }
+          : entry.variants,
+    })),
+  );
+
+  return { item, feedback: yield* findFeedback(item, feedbackId), warnings: made?.warnings ?? [] };
+});
 
 /**
  * Record an edit request and prepare what the agent needs: the selected range as a clip, the
@@ -42,16 +106,7 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   waiting?: AgentPick,
 ) {
   const current = yield* getItem(id);
-  const mediaName = input.media;
-  const media = current.media.find((m) => m.name === mediaName);
-
-  if (mediaName !== undefined && media === undefined) {
-    return yield* new InvalidRequest({ message: `No media named ${mediaName} on ${id}` });
-  }
-
-  if (media === undefined && (input.timecode !== undefined || input.region !== undefined)) {
-    return yield* new InvalidRequest({ message: "A range or box needs the media file it is on" });
-  }
+  const media = yield* editMedia(current, input);
 
   const fresh = yield* addFeedback(id, input, waiting);
   const answered = yield* answerQuestions(fresh.item, fresh.feedback.id);

@@ -23,7 +23,23 @@ export type Emit = (event: RunEvent) => Effect.Effect<void>;
  * Runs one request to the end, reporting progress through `emit` and putting what the agent asks
  * to the board through `ask`. Never fails: errors become events.
  */
-export type Runner<I, R> = (input: I, emit: Emit, ask: Ask) => Effect.Effect<void, never, R>;
+export type Runner<I, R> = (
+  input: I,
+  emit: Emit,
+  ask: Ask,
+  ready?: Deferred.Deferred<Steer>,
+) => Effect.Effect<void, never, R>;
+
+export type Steer = (
+  id: string,
+  text: string,
+  images: ReadonlyArray<string>,
+) => Effect.Effect<boolean, Conflict>;
+
+export interface ActiveRun<I> {
+  readonly input: I;
+  readonly steer: Steer;
+}
 
 /** The first line of `text`, kept short enough for a status or an error line. */
 export const firstLine = (text: string) => text.trim().split("\n")[0]?.slice(0, 200) ?? "";
@@ -54,6 +70,7 @@ export interface RunSpec<I, R> {
 /** The runs of one kind, keyed by what they work on. */
 export interface Runs<I> {
   readonly start: (input: I) => Effect.Effect<void, Conflict>;
+  readonly active: (key: string) => Effect.Effect<Option.Option<ActiveRun<I>>>;
   /**
    * Interrupt the key's run; resolves once the agent is gone and the stop is recorded. False when
    * no run was working, including one that already reported its end.
@@ -93,21 +110,23 @@ interface Pending {
 }
 
 /** A run; it holds its key until it reports how it ended. */
-interface LiveRun {
+interface LiveRun<I> {
+  readonly input: I;
+  readonly ready: Deferred.Deferred<Steer>;
   fiber: Fiber.Fiber<void> | undefined;
   ended: RunEvent["type"] | undefined;
   /** The requests it waits on an answer to, by the agent's id for them. */
   readonly pending: Map<string, Pending>;
 }
 
-interface Channel {
+interface Channel<I> {
   readonly pubsub: PubSub.PubSub<RunEvent>;
   /** Takes turns between exclusive effects on the key. */
   readonly turns: Semaphore.Semaphore;
   subject: Option.Option<string>;
   events: Array<RunEvent>;
   /** The run the key is busy with; the events of any other are late and dropped. */
-  live: LiveRun | undefined;
+  live: LiveRun<I> | undefined;
 }
 
 const ENDINGS = new Set<RunEvent["type"]>(["done", "stopped", "error"]);
@@ -133,7 +152,7 @@ const logFailure = (
  * until it is settled, however that happens: an answer, the agent taking it back, or a stop.
  */
 const askVia =
-  (emit: Emit, run: LiveRun, changed: Effect.Effect<void>): Ask =>
+  (emit: Emit, run: LiveRun<unknown>, changed: Effect.Effect<void>): Ask =>
   (approval) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -165,7 +184,7 @@ const askVia =
 export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<I, R>) {
   const context = yield* Effect.context<R>();
   const fibers = yield* FiberSet.make();
-  const channels = new Map<string, Channel>();
+  const channels = new Map<string, Channel<I>>();
   const asked = yield* PubSub.unbounded<string>();
   // Recording an event and taking a snapshot for a new subscriber must not interleave, or a
   // subscriber would see an event twice or miss it.
@@ -179,7 +198,7 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
 
         if (existing !== undefined) return existing;
 
-        const created: Channel = {
+        const created: Channel<I> = {
           pubsub: yield* PubSub.unbounded<RunEvent>(),
           turns: yield* Semaphore.make(1),
           subject: Option.none(),
@@ -194,29 +213,30 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
     );
 
   const emitTo =
-    (channel: Channel, run: LiveRun): Emit =>
+    (channel: Channel<I>, run: LiveRun<I>): Emit =>
     (event) =>
       locked(
-        Effect.suspend(() => {
-          if (channel.live !== run) return Effect.void;
+        Effect.gen(function* () {
+          if (channel.live !== run) return;
 
           if (ENDINGS.has(event.type)) {
             channel.live = undefined;
             run.ended = event.type;
+            yield* Deferred.succeed(run.ready, () => Effect.succeed(false));
           }
 
           channel.events.push(event);
           const published = PubSub.publish(channel.pubsub, event);
 
-          return event.type === "error"
-            ? Effect.andThen(logFailure(channel.events, event), published)
-            : published;
+          if (event.type === "error") yield* logFailure(channel.events, event);
+
+          yield* published;
         }),
       );
 
   // A run that finished its work hands the key to the next one lined up. One that failed or was
   // stopped leaves the line for the user, and nothing starts while another run holds the key.
-  const startNext = (input: I, channel: Channel) =>
+  const startNext = (input: I, channel: Channel<I>) =>
     channel.turns.withPermits(1)(
       Effect.gen(function* () {
         if (spec.next === undefined || channel.live !== undefined) return;
@@ -228,12 +248,12 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
 
   // Every run reports one end: its own, or the one added here. Once it has, these are dropped,
   // such as the "stopped" of a stop that landed as the run finished.
-  const supervise = (input: I, channel: Channel, run: LiveRun) => {
+  const supervise = (input: I, channel: Channel<I>, run: LiveRun<I>) => {
     const emit = emitTo(channel, run);
 
     const changed = PubSub.publish(asked, spec.key(input)).pipe(Effect.asVoid);
 
-    return spec.runner(input, emit, askVia(emit, run, changed)).pipe(
+    return spec.runner(input, emit, askVia(emit, run, changed), run.ready).pipe(
       Effect.andThen(emit({ type: "error", error: "The agent run ended without a result" })),
       Effect.onInterrupt(() => emit({ type: "stopped" })),
       Effect.catchCause((cause) =>
@@ -255,7 +275,14 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
           if (channel.live !== undefined) return yield* new Conflict({ message: spec.busy });
 
           // The run's first event waits for this lock, so its fiber is known by then.
-          const run: LiveRun = { fiber: undefined, ended: undefined, pending: new Map() };
+          const run: LiveRun<I> = {
+            input,
+            ready: yield* Deferred.make<Steer>(),
+            fiber: undefined,
+            ended: undefined,
+            pending: new Map(),
+          };
+
           channel.live = run;
           channel.subject = Option.some(spec.subject(input));
           channel.events = [];
@@ -287,6 +314,53 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
     });
 
   const isRunning = (key: string) => Effect.sync(() => channels.get(key)?.live !== undefined);
+
+  const active = (key: string) =>
+    Effect.sync(() => {
+      const channel = channels.get(key);
+      const run = channel?.live;
+
+      if (channel === undefined || run === undefined) return Option.none<ActiveRun<I>>();
+
+      const send: Steer = (id, text, images) =>
+        Effect.gen(function* () {
+          if (run.ended !== undefined) return false;
+
+          for (const { approval, answer: reply } of run.pending.values()) {
+            if (approval.kind !== "question" || (yield* Deferred.isDone(reply))) continue;
+
+            const questions = approval.questions ?? [];
+            const first = questions[0];
+
+            if (first === undefined) continue;
+
+            if (questions.some((question) => question.secret)) {
+              return yield* new Conflict({
+                message: "Use the private field to answer this question",
+              });
+            }
+
+            return yield* Deferred.succeed(reply, { answers: { [first.id]: [text] } });
+          }
+
+          const deliver = yield* Deferred.await(run.ready).pipe(
+            Effect.timeoutOrElse({
+              duration: "15 seconds",
+              orElse: () =>
+                Effect.fail(new Conflict({ message: "The agent is still starting. Try again." })),
+            }),
+          );
+
+          return yield* deliver(id, text, images);
+        });
+
+      const steer: Steer = (id, text, images) =>
+        Effect.tap(send(id, text, images), (accepted) =>
+          accepted ? emitTo(channel, run)({ type: "follow-up", id }) : Effect.void,
+        );
+
+      return Option.some({ input: run.input, steer });
+    });
 
   const pending = (key: string) =>
     Effect.sync(() =>
@@ -320,6 +394,7 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
 
   const registry: Runs<I> = {
     start,
+    active,
     stop,
     answer,
     isRunning,

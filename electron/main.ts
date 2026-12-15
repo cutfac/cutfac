@@ -5,6 +5,7 @@ import { Effect, Fiber, Option, Queue, Ref, Schema } from "effect";
 import { app, clipboard, dialog, ipcMain, Menu, nativeTheme, type BrowserWindow } from "electron";
 
 import { describeError } from "../src/core/errors.ts";
+import { Delivery } from "../src/core/schema.ts";
 import type { AppCommand, EditCommand, OnboardingStep } from "../web/src/desktop.ts";
 import { LOCALES, resolveLocale } from "../web/src/i18n/locale.ts";
 import { handleAttention } from "./attention.ts";
@@ -24,12 +25,14 @@ import { pickSource, showStartFailure } from "./dialogs.ts";
 import {
   APP_COMMAND_CHANNEL,
   EDIT_COMMAND_CHANNEL,
+  FOLLOW_UP_CHANNEL,
   LICENSE_KEY_REQUEST_CHANNEL,
   OPEN_LICENSE_KEY_CHANNEL,
   PICK_PATH_CHANNEL,
   QUITTING_CHANNEL,
   REVEAL_PATH_CHANNEL,
   SET_LICENSE_KEY_CHANNEL,
+  SET_FOLLOW_UP_CHANNEL,
   SET_LOCALE_CHANNEL,
   LOCALE_CHANNEL,
   START_DRAG_CHANNEL,
@@ -54,11 +57,13 @@ import {
   shutDownMain,
 } from "./runtime.ts";
 import {
+  loadFollowUp,
   loadLocale,
   loadOnboarding,
   loadPage,
   loadWindowPlace,
   loadWorkspace,
+  saveFollowUp,
   saveLocale,
   saveWorkspace,
   settingsWritten,
@@ -244,6 +249,12 @@ function start(): void {
   ipcMain.on(LOCALE_CHANNEL, (event) => {
     event.returnValue = isFromApp(event) ? readNow(appState.locale) : null;
   });
+  ipcMain.on(FOLLOW_UP_CHANNEL, (event) => {
+    event.returnValue = isFromApp(event) ? readNow(appState.followUp) : null;
+  });
+  answer(SET_FOLLOW_UP_CHANNEL, isFromApp, { schema: Delivery, what: "follow-up mode" }, (next) =>
+    Effect.andThen(saveFollowUp(next), Ref.set(appState.followUp, next)),
+  );
   handleUpdates({ quit, locale: () => readNow(appState.locale) });
   handleAttention({
     isFromApp,
@@ -295,6 +306,7 @@ const boot = Effect.fn("main.boot")(function* (setMenu: Effect.Effect<void, neve
   );
 
   yield* Ref.set(appState.locale, locale);
+  yield* Ref.set(appState.followUp, yield* loadFollowUp);
   yield* setMenu;
 
   // In dev, Vite serves the board instead.

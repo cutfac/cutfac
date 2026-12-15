@@ -1,4 +1,4 @@
-import type { Feedback, Region } from "../api.ts";
+import type { FollowUp, Region } from "../api.ts";
 import { formatTime } from "./time.ts";
 
 /** What an edit request points at: a range (or a point) and optionally a box on one frame. */
@@ -100,7 +100,7 @@ export const withoutRegion = (target: Target): Target =>
   targetFrom(target.start, target.end, undefined);
 
 /** Where a past request pointed. */
-export const targetOf = (feedback: Feedback): Target =>
+export const targetOf = (feedback: FollowUp): Target =>
   targetFrom(feedback.timecode, feedback.end, feedback.region);
 
 /** Where to put the playhead to look at a target: its box's frame, else its start. */

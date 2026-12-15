@@ -11,6 +11,7 @@ import {
   clearDraft,
   licenseSettings,
   loadDraft,
+  loadFollowUp,
   loadLibrary,
   loadLocale,
   loadOnboarding,
@@ -18,6 +19,7 @@ import {
   loadPort,
   loadWorkspace,
   saveDraft,
+  saveFollowUp,
   saveLibrary,
   saveLocale,
   saveOnboarding,
@@ -52,6 +54,21 @@ const appData = Effect.gen(function* () {
 });
 
 describe("saving the settings", () => {
+  it.live(
+    "keeps the follow-up mode across app launches and falls back to steering for old settings",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { file, settingsIn } = yield* appData;
+
+        expect(yield* settingsIn(loadFollowUp)).toBe("steer");
+        yield* settingsIn(saveFollowUp("queue"));
+        expect(yield* settingsIn(loadFollowUp)).toBe("queue");
+        yield* fs.writeFileString(file, JSON.stringify({ followUp: "unknown" }));
+        expect(yield* settingsIn(loadFollowUp)).toBe("steer");
+      }),
+  );
+
   it.live("keeps what a save doesn't change, fields this version can't read included", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

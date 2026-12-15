@@ -115,7 +115,11 @@ type Decision =
 
 /** A line of Claude's stream-json input: the user's message, or the answer to a request. */
 type ClaudeInput =
-  | { readonly type: "user"; readonly message: { readonly role: "user"; readonly content: string } }
+  | {
+      readonly type: "user";
+      readonly uuid?: string | undefined;
+      readonly message: { readonly role: "user"; readonly content: string };
+    }
   | {
       readonly type: "control_response";
       readonly response:
@@ -126,8 +130,8 @@ type ClaudeInput =
 const claudeLine = (input: ClaudeInput) => `${JSON.stringify(input)}\n`;
 
 /** The user's message `prompt`, as Claude reads it from stream-json. */
-export const claudeMessage = (prompt: string) =>
-  claudeLine({ type: "user", message: { role: "user", content: prompt } });
+export const claudeMessage = (prompt: string, uuid?: string) =>
+  claudeLine({ type: "user", uuid, message: { role: "user", content: prompt } });
 
 /** What Claude Code itself tells the model when the user turns a tool down. */
 const REJECTED =
@@ -388,6 +392,12 @@ export function parseClaudeLine(line: string, root?: string): ParsedLine {
 
   if (Option.isNone(envelope)) return NOTHING;
   const msg = envelope.value;
+
+  if (msg.type === "user" && json.value["isReplay"] === true) {
+    const id = textOf(json.value, "uuid");
+
+    if (id !== undefined) return { events: [], control: { kind: "replay", id } };
+  }
 
   if (CONTROL_TYPES.has(msg.type)) {
     return {

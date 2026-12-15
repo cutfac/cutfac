@@ -56,6 +56,8 @@ export const composerKo: ComposerMessages = {
     },
     stop: "에이전트 중지",
     send: "보내기 (Enter)",
+    delivery: { steer: "바로 보내기", queue: "대기열에 추가" },
+    answerNow: (key) => `답을 적고 ${key}로 바로 보내세요…`,
   },
   attachments: {
     drop: {

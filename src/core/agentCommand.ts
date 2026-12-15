@@ -171,6 +171,7 @@ export function agentInvocation(agent: AgentName, options: InvocationOptions): A
           prompt,
           [
             ...permissions,
+            "--replay-user-messages",
             "--allowedTools",
             CLAUDE_CUTFAC_TOOLS,
             // Only the servers in `mcpConfig`, none the user or the workspace set up elsewhere.

@@ -10,6 +10,7 @@ import {
   type AgentChoice,
   type AgentName,
   type AgentStatus,
+  type Delivery,
   type EditInput,
   type EditReceipt,
   type ItemDetail,
@@ -19,7 +20,9 @@ import {
 import { agentInstalled } from "../../hooks.ts";
 import { currentLocale, useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
+import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
+import { useFollowUp } from "../../lib/follow-up.ts";
 import { pickedSettings, type ModelPicks } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -51,8 +54,9 @@ export function editInput(
   target: Target,
   versions = 1,
   attachments: ReadonlyArray<string> = [],
+  delivery: Delivery = "steer",
 ) {
-  const input: EditInput = { body, agent, ...settings };
+  const input: EditInput = { body, agent, delivery, ...settings };
 
   if (versions > 1) input.variants = versions;
 
@@ -146,6 +150,7 @@ export interface ComposerProps {
   onPick: (agent: AgentName, settings: ModelSettings) => void;
   /** An agent is working on this item, so an empty composer offers to stop it. */
   running: boolean;
+  steering: boolean;
   /** The agent asked something and waits, so what the user writes next is the answer. */
   answering: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
@@ -173,6 +178,7 @@ export function Composer({
   picks,
   onPick,
   running,
+  steering,
   answering,
   inputRef,
   files,
@@ -187,6 +193,7 @@ export function Composer({
   const [sending, setSending] = useState(false);
   const [versions, setVersions] = useState(1);
   const t = useMessages();
+  const mode = useFollowUp();
   const text = body.trim();
   const scope = scopeOf(target, media);
 
@@ -198,7 +205,7 @@ export function Composer({
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
   const settings = pickedSettings(statuses, picks, agent);
 
-  async function send() {
+  async function send(delivery: Delivery) {
     if (!ready) return;
 
     setSending(true);
@@ -208,7 +215,7 @@ export function Composer({
 
       const sentTo = await sendRequest(
         item,
-        editInput(text, agent, settings, media, target, versions, attached),
+        editInput(text, agent, settings, media, target, versions, attached, delivery),
         onItem,
         onRun,
       );
@@ -219,7 +226,7 @@ export function Composer({
         nameUntitled(item, picked?.prompt === text ? picked.title : text, onItem);
       }
 
-      setBody("");
+      setBody((current) => (current === body ? "" : current));
       setPicked(undefined);
       onSent?.();
 
@@ -252,7 +259,9 @@ export function Composer({
       }}
       placeholder={
         answering
-          ? t.composer.placeholder.answer
+          ? steering && mode === "queue"
+            ? t.composer.answerNow(`${MOD_KEY}Enter`)
+            : t.composer.placeholder.answer
           : scene
             ? t.scenes.prompt
             : t.composer.placeholder[scope]
@@ -260,7 +269,8 @@ export function Composer({
       chips={attaching ? <AttachmentChips item={item} files={files} /> : null}
       onFiles={files.add}
       ready={ready}
-      onSend={() => void send()}
+      followUp={steering ? mode : undefined}
+      onSend={(delivery) => void send(delivery)}
       onStop={running ? Option.some(onStop) : Option.none()}
       versions={versions}
       onVersions={setVersions}

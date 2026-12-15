@@ -1,4 +1,4 @@
-import type { AgentName } from "./api.ts";
+import type { AgentName, Delivery } from "./api.ts";
 import type { Locale } from "./i18n/locale.ts";
 import type { BriefDraft } from "./lib/brief.ts";
 import type { UpdateNotice, UpdateStatus } from "./lib/updates.ts";
@@ -274,6 +274,8 @@ export interface CutfacDesktop {
   locale: () => Locale | null;
   /** Tell the app which language the board shows, so its menus and dialogs match. */
   setLocale: (locale: Locale) => void;
+  followUp: () => Delivery | null;
+  setFollowUp: (mode: Delivery) => Promise<void>;
   /**
    * Tell the app what waits for the user, for its Dock badge, and a notification when an agent
    * starts asking while the app is in the background.

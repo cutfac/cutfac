@@ -15,6 +15,7 @@ export const RunEvent = Schema.Union([
     ...ModelSettings.fields,
   }),
   Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
+  Schema.Struct({ type: Schema.Literal("follow-up"), id: Schema.String }),
   Schema.Struct({
     type: Schema.Literal("tool"),
     name: Schema.String,
@@ -54,6 +55,9 @@ export interface AgentRequest {
 export type AgentControl =
   | { readonly kind: "ask"; readonly request: AgentRequest }
   | { readonly kind: "cancel"; readonly id: string }
+  | { readonly kind: "turn"; readonly threadId: string; readonly turnId: string }
+  | { readonly kind: "steered"; readonly id: string; readonly accepted: boolean }
+  | { readonly kind: "replay"; readonly id: string }
   | { readonly kind: "reply"; readonly lines: ReadonlyArray<string> };
 
 /** What one line of agent output says. */

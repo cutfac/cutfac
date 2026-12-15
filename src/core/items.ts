@@ -283,6 +283,30 @@ export const updateItem = Effect.fn("items.updateItem")(function* (id: string, p
   );
 });
 
+export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
+  id: string,
+  input: FeedbackInput,
+  messageId: string,
+) {
+  const body = input.body.trim();
+
+  if (body === "") return yield* new InvalidRequest({ message: "Feedback needs a message" });
+
+  const ws = yield* Workspace;
+  const attachments = yield* checkAttachments(itemDir(ws, id), input.attachments);
+
+  return {
+    id: messageId,
+    at: yield* nowIso,
+    body,
+    media: input.media,
+    timecode: input.timecode,
+    end: input.end,
+    region: input.region,
+    attachments,
+  };
+});
+
 /**
  * Append a comment or edit request; `waiting` lines it up for the board's agent. An approved item
  * goes back to review.
@@ -292,23 +316,9 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   input: FeedbackInput,
   waiting?: AgentPick,
 ) {
-  const body = input.body.trim();
-
-  if (body === "") return yield* new InvalidRequest({ message: "Feedback needs a message" });
-
-  const ws = yield* Workspace;
-  const attachments = yield* checkAttachments(itemDir(ws, id), input.attachments);
-
   const entry: Feedback = {
-    id: yield* shortId,
-    at: yield* nowIso,
+    ...(yield* feedbackMessage(id, input, yield* shortId)),
     author: input.author ?? "you",
-    body,
-    media: input.media,
-    timecode: input.timecode,
-    end: input.end,
-    region: input.region,
-    attachments,
     locale: input.locale,
     variants:
       input.variants === undefined || input.variants < 2

@@ -109,6 +109,15 @@ type ClientMessage =
       };
     }
   | {
+      readonly id: string;
+      readonly method: "turn/steer";
+      readonly params: {
+        readonly threadId: string;
+        readonly expectedTurnId: string;
+        readonly input: ReadonlyArray<TurnInput>;
+      };
+    }
+  | {
       readonly id: typeof DELETE;
       readonly method: "thread/delete";
       readonly params: { readonly threadId: string };
@@ -158,15 +167,30 @@ export function threadRequest(run: CodexRun): ClientMessage {
       };
 }
 
+const turnInput = (text: string, images: ReadonlyArray<string>): ReadonlyArray<TurnInput> => [
+  { type: "text", text, text_elements: [] },
+  ...images.map((path) => ({ type: "localImage", path }) as const),
+];
+
+export const steerLine = (
+  id: string,
+  threadId: string,
+  expectedTurnId: string,
+  text: string,
+  images: ReadonlyArray<string>,
+) =>
+  line({
+    id,
+    method: "turn/steer",
+    params: { threadId, expectedTurnId, input: turnInput(text, images) },
+  });
+
 export const turnRequest = (run: CodexRun, threadId: string): ClientMessage => ({
   id: TURN,
   method: "turn/start",
   params: {
     threadId,
-    input: [
-      { type: "text", text: run.prompt, text_elements: [] },
-      ...run.images.map((path) => ({ type: "localImage", path }) as const),
-    ],
+    input: turnInput(run.prompt, run.images),
     effort: run.effort,
   },
 });

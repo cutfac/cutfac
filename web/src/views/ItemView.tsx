@@ -8,7 +8,7 @@ import type { DroppedFile } from "@/components/ui/dropzone";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-import { api, onAgentRun, type AgentChoice, type Feedback } from "../api.ts";
+import { api, onAgentRun, type AgentChoice, type Feedback, type FollowUp } from "../api.ts";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
   detachEverywhere,
@@ -79,7 +79,12 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
   const [tab, setTab] = useState<string>("chat");
   const statuses = useAgentStatuses();
   const [chosen, setChosen] = useState<AgentChoice | undefined>(undefined);
-  const agent = chosen ?? preferredAgent(defaultAgent, statuses);
+
+  const agent =
+    chosen ??
+    (run.status === "running" ? run.agent : undefined) ??
+    preferredAgent(defaultAgent, statuses);
+
   const [picks, setPick] = useModelPicks();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const versionView = useVersionPreview(item, player, setMediaName);
@@ -184,7 +189,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
     : undefined;
 
   /** Show where a past request pointed: its media, its moment, its outline. */
-  function show(feedback: Feedback) {
+  function show(feedback: FollowUp) {
     const shown = targetOf(feedback);
 
     goTo(feedback.media, anchorOf(shown));
@@ -306,7 +311,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                       agent,
                       files: boxFiles,
                       suggestion: guide.suggestion,
-                      onSend: (body, versions, attachments) =>
+                      onSend: (body, versions, attachments, delivery) =>
                         sendRequest(
                           item,
                           editInput(
@@ -317,6 +322,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                             target,
                             versions,
                             attachments,
+                            delivery,
                           ),
                           setData,
                           setRun,

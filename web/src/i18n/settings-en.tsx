@@ -14,6 +14,18 @@ export const settingsEn = {
     connectBody:
       "Work you start from the board runs your agent with Cutfac's tools, connected or not. Connect it to use Cutfac from your agent's own chat too.",
     agentsError: "Could not check for installed agents",
+    followUp: {
+      title: "Chat",
+      label: "Follow-up behavior",
+      steer: "Steer",
+      queue: "Queue",
+      description: {
+        steer: (key: string) =>
+          `While the agent works, Enter sends a message right away. ${key} queues it for the next turn.`,
+        queue: (key: string) =>
+          `While the agent works, Enter queues a message for the next turn. ${key} sends it right away.`,
+      },
+    },
     workspaceTitle: "Your workspace",
     workspaceBody:
       "Everything Cutfac makes is a plain file in this folder. You can back it up or put it in git.",

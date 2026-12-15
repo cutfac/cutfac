@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { ArrowUpIcon, LayersIcon, PlusIcon, SquareIcon, XIcon } from "lucide-react";
+import { ArrowUpIcon, LayersIcon, ListPlusIcon, PlusIcon, SquareIcon, XIcon } from "lucide-react";
 import { useRef, type ReactNode, type RefObject } from "react";
 
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
@@ -15,10 +15,18 @@ import {
 } from "@/components/ui/input-group";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { TrustNote } from "@/components/workspace-trust";
-import { blurOnEscape, sendOnEnter } from "@/lib/utils";
+import { alternateDelivery, blurOnEscape, sendEditOnEnter } from "@/lib/utils";
 
-import type { AgentChoice, AgentName, AgentStatus, Media, ModelSettings } from "../../api.ts";
+import type {
+  AgentChoice,
+  AgentName,
+  AgentStatus,
+  Delivery,
+  Media,
+  ModelSettings,
+} from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import { statusOf, type ModelPicks } from "../../lib/models.ts";
 import { MAX_VARIANTS } from "../../lib/requests.ts";
@@ -94,7 +102,8 @@ export interface ComposerBoxProps {
   chips: ReactNode;
   onFiles: (files: ReadonlyArray<DroppedFile>) => void;
   ready: boolean;
-  onSend: () => void;
+  followUp?: Delivery | undefined;
+  onSend: (delivery: Delivery) => void;
   /** Offered in place of send while the box is empty, when there is a run to stop. */
   onStop: Option.Option<() => void>;
   versions: number;
@@ -123,6 +132,7 @@ export function ComposerBox({
   chips,
   onFiles,
   ready,
+  followUp,
   onSend,
   onStop,
   versions,
@@ -139,7 +149,11 @@ export function ComposerBox({
   const shownIdeas = ideas ? t.composer.ideas[scope] : [];
   const status = statusOf(statuses, agent);
   const stop = body.trim() === "" ? onStop : Option.none();
-  const onKeyDown = sendOnEnter({ onEnter: onSend, onEscape: blurOnEscape });
+  const live = followUp !== undefined && !typingFeedbackCommand(body);
+  const primary = live ? followUp : "steer";
+  const alternate = alternateDelivery(primary);
+  const onKeyDown = sendEditOnEnter(primary, onSend, blurOnEscape);
+  const sendLabel = live ? `${t.composer.delivery[primary]} (Enter)` : t.composer.send;
 
   return (
     <Dropzone paste label={t.attachments.drop.composer} openRef={openFiles} onFiles={onFiles}>
@@ -197,7 +211,7 @@ export function ComposerBox({
             onChange={(event) => onBody(event.target.value)}
             onKeyDown={onKeyDown}
           />
-          <InputGroupAddon align="block-end" className="justify-between">
+          <InputGroupAddon align="block-end">
             <InputGroupButton
               variant="quiet"
               size="icon-sm"
@@ -207,6 +221,19 @@ export function ComposerBox({
             >
               <PlusIcon />
             </InputGroupButton>
+            <span className="ml-auto" />
+            {live && body.trim() !== "" ? (
+              <InputGroupButton
+                variant="quiet"
+                size="xs"
+                title={`${t.composer.delivery[alternate]} (${MOD_KEY}Enter)`}
+                disabled={!ready}
+                onClick={() => onSend(alternate)}
+              >
+                {t.composer.delivery[alternate]}
+                <span className="text-xs">{MOD_KEY}↵</span>
+              </InputGroupButton>
+            ) : null}
             {Option.isSome(stop) ? (
               <InputGroupButton
                 variant="secondary"
@@ -220,11 +247,12 @@ export function ComposerBox({
               <InputGroupButton
                 variant="default"
                 size="icon-sm"
-                aria-label={t.composer.send}
+                aria-label={sendLabel}
+                title={sendLabel}
                 disabled={!ready}
-                onClick={onSend}
+                onClick={() => onSend(primary)}
               >
-                <ArrowUpIcon />
+                {primary === "queue" ? <ListPlusIcon /> : <ArrowUpIcon />}
               </InputGroupButton>
             )}
           </InputGroupAddon>

@@ -16,6 +16,10 @@ export const SET_LOCALE_CHANNEL = "cutfac:set-locale";
 /** The language the app saved, read as a page starts so it opens in that language. */
 export const LOCALE_CHANNEL = "cutfac:locale";
 
+export const FOLLOW_UP_CHANNEL = "cutfac:follow-up";
+
+export const SET_FOLLOW_UP_CHANNEL = "cutfac:set-follow-up";
+
 /** Ask for a folder or file for agents to read, from an item's chat. */
 export const PICK_PATH_CHANNEL = "cutfac:pick-path";
 

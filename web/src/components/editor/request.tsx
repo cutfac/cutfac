@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { ClipboardCopyIcon, CrosshairIcon, HourglassIcon, PencilIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import type {
   AgentName,
   AgentStatus,
   Feedback,
+  FollowUp,
   ItemDetail,
   MediaVersion,
   Variant,
@@ -31,7 +32,7 @@ import { RunReport } from "./run-report.tsx";
 
 /** What the chat can do with a request; one object so each message takes one prop for it. */
 export interface RequestActions {
-  show: (feedback: Feedback) => void;
+  show: (feedback: FollowUp) => void;
   retarget: (feedback: Feedback) => void;
   compare: () => void;
   run: (feedback: Feedback, agent: AgentName) => void;
@@ -69,64 +70,39 @@ interface RequestProps {
 export function Request({ item, feedback, number, ahead, live, statuses, actions }: RequestProps) {
   const [rewording, setRewording] = useState(false);
   const state = runView(feedback.run, live, item.running);
-  const target = targetOf(feedback);
   const result = hasResult(item, feedback, state.running);
   const open = feedback.status === "open" && feedback.decision === undefined;
   const offer = runOffer(open, state, result);
   const replied = Option.isSome(closingReply(state.steps, state.reply).reply);
   const asks = asksUser(item, feedback, state);
   const t = useMessages();
-  const locale = useLocale();
-
-  const about =
-    feedback.media === undefined ? Option.some(t.chat.newMedia) : namedFile(item, feedback.media);
+  const positions = Option.getOrUndefined(live)?.followUpAt;
 
   return (
     // As far apart as Aside sets a request and its reply.
     <div className="flex flex-col gap-8">
-      <Message align="end">
-        <MessageContent>
-          {isEmptyTarget(target) ? null : (
-            <Button
-              variant="soft"
-              pill
-              size="xs"
-              title={t.chat.showTarget}
-              onClick={() => actions.show(feedback)}
-            >
-              <CrosshairIcon data-icon="inline-start" />
-              <span className="tabular-nums">{describeTarget(target, t.target.boxAt)}</span>
-            </Button>
-          )}
-          {rewording && ahead !== undefined ? (
-            <Reword
-              body={feedback.body}
-              onSave={(body) =>
-                actions.reword(feedback, body).then(() => setRewording(false), sendFailed)
-              }
-              onCancel={() => setRewording(false)}
-            />
-          ) : (
-            <Bubble variant="secondary" align="end">
-              <BubbleContent>
-                <p className="whitespace-pre-wrap">{feedback.body}</p>
-              </BubbleContent>
-            </Bubble>
-          )}
-          <SentAttachments owner={item} paths={feedback.attachments ?? []} />
-          <MessageFooter>
-            <span className="tabular-nums">#{number}</span> ·{" "}
-            {Option.match(about, { onNone: () => "", onSome: (name) => `${name} · ` })}
-            {clockTime(feedback.at, locale)}
-          </MessageFooter>
-        </MessageContent>
-      </Message>
+      <UserMessage item={item} feedback={feedback} number={number} onShow={actions.show}>
+        {rewording && ahead !== undefined ? (
+          <Reword
+            body={feedback.body}
+            onSave={(body) =>
+              actions.reword(feedback, body).then(() => setRewording(false), sendFailed)
+            }
+            onCancel={() => setRewording(false)}
+          />
+        ) : null}
+      </UserMessage>
       <Message>
         <MessageContent>
           {ahead === undefined ? (
             <>
               <RunReport
                 run={state}
+                followUps={feedback.followUps?.map((message) => ({
+                  id: message.id,
+                  after: positions?.get(message.id) ?? 0,
+                  content: <UserMessage item={item} feedback={message} onShow={actions.show} />,
+                }))}
                 statuses={statuses}
                 onStop={actions.stop}
                 onAnswer={actions.answer}
@@ -158,6 +134,64 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
         </MessageContent>
       </Message>
     </div>
+  );
+}
+
+function UserMessage({
+  item,
+  feedback,
+  number,
+  onShow,
+  children,
+}: {
+  item: ItemDetail;
+  feedback: FollowUp;
+  number?: number;
+  onShow: RequestActions["show"];
+  children?: ReactNode;
+}) {
+  const target = targetOf(feedback);
+  const t = useMessages();
+  const locale = useLocale();
+
+  const about =
+    feedback.media !== undefined
+      ? namedFile(item, feedback.media)
+      : number === undefined
+        ? Option.none<string>()
+        : Option.some(t.chat.newMedia);
+
+  return (
+    <Message align="end">
+      <MessageContent>
+        {isEmptyTarget(target) ? null : (
+          <Button
+            variant="soft"
+            pill
+            size="xs"
+            title={t.chat.showTarget}
+            onClick={() => onShow(feedback)}
+          >
+            <CrosshairIcon data-icon="inline-start" />
+            <span className="tabular-nums">{describeTarget(target, t.target.boxAt)}</span>
+          </Button>
+        )}
+        {children ?? (
+          <Bubble variant="secondary" align="end">
+            <BubbleContent>
+              <p className="whitespace-pre-wrap">{feedback.body}</p>
+            </BubbleContent>
+          </Bubble>
+        )}
+        <SentAttachments owner={item} paths={feedback.attachments ?? []} />
+        <MessageFooter>
+          {number === undefined ? null : <span className="tabular-nums">#{number}</span>}
+          {number === undefined ? "" : " · "}
+          {Option.match(about, { onNone: () => "", onSome: (name) => `${name} · ` })}
+          {clockTime(feedback.at, locale)}
+        </MessageFooter>
+      </MessageContent>
+    </Message>
   );
 }
 

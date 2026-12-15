@@ -33,6 +33,7 @@ import {
   DEV_STATE_CHANNEL,
   DEV_TOOLS_FLAG,
   EDIT_COMMAND_CHANNEL,
+  FOLLOW_UP_CHANNEL,
   FIX_AGENT_CHANNEL,
   FIX_OUTPUT_CHANNEL,
   PERMISSION_CHANNEL,
@@ -58,6 +59,7 @@ import {
   REVEAL_PATH_CHANNEL,
   SET_LICENSE_KEY_CHANNEL,
   SET_LOCALE_CHANNEL,
+  SET_FOLLOW_UP_CHANNEL,
   LOCALE_CHANNEL,
   START_DRAG_CHANNEL,
   DOWNLOAD_FILE_CHANNEL,
@@ -189,6 +191,8 @@ const bridge = {
   downloadFile: (target, name) => ipcRenderer.invoke(DOWNLOAD_FILE_CHANNEL, { path: target, name }),
   locale: () => ipcRenderer.sendSync(LOCALE_CHANNEL),
   setLocale: (locale) => ipcRenderer.send(SET_LOCALE_CHANNEL, locale),
+  followUp: () => ipcRenderer.sendSync(FOLLOW_UP_CHANNEL),
+  setFollowUp: (mode) => ipcRenderer.invoke(SET_FOLLOW_UP_CHANNEL, mode),
   setAttention: (attention) => ipcRenderer.send(ATTENTION_CHANNEL, attention),
   onEditCommand: (listener) => {
     // Only the main process sends on this channel, but check what arrives all the same.

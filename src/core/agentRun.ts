@@ -1,4 +1,4 @@
-import { Array, Context, Effect, Option, Order } from "effect";
+import { Array, Context, type Deferred, Effect, Option, Order } from "effect";
 
 import { agentBin, agentInvocation } from "./agentCommand.ts";
 import { runPermissions } from "./agentPermissions.ts";
@@ -25,6 +25,7 @@ import {
   type RunSpec,
   type Runner,
   type Runs,
+  type Steer,
   firstLine,
   runsLayer,
 } from "./runRegistry.ts";
@@ -134,6 +135,7 @@ const performEdit = Effect.fnUntraced(function* (
   emit: Emit,
   record: RecordRun,
   ask: Ask,
+  ready: Deferred.Deferred<Steer> | undefined,
 ) {
   const { itemId, feedbackId, agent, model, effort } = input;
   const pick: AgentPick = { agent, model, effort };
@@ -174,6 +176,7 @@ const performEdit = Effect.fnUntraced(function* (
         save: (sessionId) => saveSession(itemId, agent, sessionId),
         emit,
         ask: asking,
+        ready,
       }),
   );
 
@@ -200,7 +203,12 @@ const performEdit = Effect.fnUntraced(function* (
  * `error` event; a stop keeps whatever the agent already wrote as the "after" side.
  */
 export const runEdit = (cli: CliEntry | undefined) =>
-  Effect.fn("agentRun.runEdit")(function* (input: RunInput, report: Emit, ask: Ask) {
+  Effect.fn("agentRun.runEdit")(function* (
+    input: RunInput,
+    report: Emit,
+    ask: Ask,
+    ready?: Deferred.Deferred<Steer>,
+  ) {
     const { itemId, feedbackId, agent, model, effort } = input;
     const startedAt = yield* nowIso;
     const { emit, compacted } = yield* noteCompaction(report);
@@ -231,7 +239,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
       record({ status: "stopped" }),
     ).pipe(Effect.ignore({ log: true }));
 
-    yield* performEdit(cli, input, emit, record, ask).pipe(
+    yield* performEdit(cli, input, emit, record, ask, ready).pipe(
       Effect.catch(recordFailure),
       Effect.onInterrupt(() => recordStop),
     );

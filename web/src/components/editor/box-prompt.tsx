@@ -1,4 +1,4 @@
-import { ArrowUpIcon, PaperclipIcon } from "lucide-react";
+import { ArrowUpIcon, ListPlusIcon, PaperclipIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
@@ -11,11 +11,12 @@ import {
   InputGroupTextarea,
 } from "@/components/ui/input-group";
 import { Popover, PopoverContent } from "@/components/ui/popover";
-import { sendOnEnter } from "@/lib/utils";
+import { sendEditOnEnter } from "@/lib/utils";
 
-import type { AgentChoice, ItemDetail } from "../../api.ts";
+import type { AgentChoice, Delivery, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
+import { useFollowUp } from "../../lib/follow-up.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { VersionsPicker } from "./composer-box.tsx";
@@ -38,6 +39,7 @@ export interface BoxAsk {
     body: string,
     versions: number,
     attachments: ReadonlyArray<string>,
+    delivery: Delivery,
   ) => Promise<SentTo>;
 }
 
@@ -51,9 +53,7 @@ interface BoxPromptProps {
 }
 
 /**
- * Say what should change in a box right where it was drawn. It sends like the chat's composer,
- * so a request made while the agent works lines up behind its run. Closing it keeps the text
- * for the next box.
+ * Say what should change in a box right where it was drawn. Closing it keeps the text for the next box.
  */
 export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) {
   const [body, setBody] = useState("");
@@ -63,11 +63,15 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
   const openFiles = useRef<() => void>(null);
   const text = body.trim();
   const t = useMessages();
+  const mode = useFollowUp();
+  const live = ask.item.running && ask.agent !== "queue" && !typingFeedbackCommand(body);
+  const primary = live ? mode : "steer";
+  const sendLabel = live ? `${t.composer.delivery[primary]} (Enter)` : t.boxPrompt.send;
   const { files } = ask;
   // A file still uploading would be left out of the request.
   const ready = text !== "" && !sending && files.uploading === 0;
 
-  function send() {
+  function send(delivery: Delivery) {
     if (!ready) return;
 
     setSending(true);
@@ -77,11 +81,12 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
         text,
         versions,
         attachedReferences(ask.item, files.paths).map((reference) => reference.path),
+        delivery,
       )
       .then((sentTo) => {
         if (sentTo === "kept") return;
 
-        setBody("");
+        setBody((current) => (current === body ? "" : current));
 
         if (sentTo === "item") {
           // Versions cost a run each, so the next request is a single edit unless asked again.
@@ -146,7 +151,7 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
                 placeholder={t.composer.placeholder.box}
                 aria-label={t.boxPrompt.label}
                 onChange={(event) => setBody(event.target.value)}
-                onKeyDown={sendOnEnter({ onEnter: send })}
+                onKeyDown={sendEditOnEnter(primary, send)}
               />
               <InputGroupAddon align="block-end">
                 <InputGroupButton
@@ -158,17 +163,18 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
                 </InputGroupButton>
                 <VersionsPicker value={versions} onChange={setVersions} />
                 <span className="min-w-0 truncate text-xs font-normal">
-                  {t.boxPrompt.hint[ask.agent === "queue" ? "copy" : "chat"]}
+                  {live ? sendLabel : t.boxPrompt.hint[ask.agent === "queue" ? "copy" : "chat"]}
                 </span>
                 <InputGroupButton
                   variant="default"
                   size="icon-sm"
                   className="ml-auto"
-                  aria-label={t.boxPrompt.send}
+                  aria-label={sendLabel}
+                  title={sendLabel}
                   disabled={!ready}
-                  onClick={send}
+                  onClick={() => send(primary)}
                 >
-                  <ArrowUpIcon />
+                  {primary === "queue" ? <ListPlusIcon /> : <ArrowUpIcon />}
                 </InputGroupButton>
               </InputGroupAddon>
             </InputGroup>

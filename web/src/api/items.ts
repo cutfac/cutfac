@@ -5,6 +5,7 @@ import { SceneTrack } from "../../../src/core/sceneSchema.ts";
 import {
   AgentChoice,
   type AgentName,
+  type Delivery,
   Feedback,
   ItemDoc,
   type ItemPatch,
@@ -16,7 +17,9 @@ import { RenderState } from "../lib/render.ts";
 import { Ok, q, request, send, uploadForm, type Upload } from "./client.ts";
 
 export {
+  Delivery,
   Feedback,
+  type FollowUp,
   ItemPatch,
   ItemSource,
   Region,
@@ -100,6 +103,7 @@ export const EditReceipt = Schema.Struct({
   item: ItemDetail,
   feedbackId: Schema.String,
   sent: AgentChoice,
+  steered: Schema.optional(Schema.Boolean),
   warnings: Schema.Array(Schema.String),
   prompt: Schema.String,
 });
@@ -125,6 +129,7 @@ const MediaReport = Schema.Struct({
 export type MediaReport = typeof MediaReport.Type;
 
 export interface EditInput extends ModelSettings {
+  delivery?: Delivery;
   body: string;
   media?: string;
   timecode?: number;

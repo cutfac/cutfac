@@ -14,6 +14,16 @@ export const settingsKo: SettingsMessages = {
     connectBody:
       "보드에서 시작한 작업은 연결하지 않아도 컷팩의 도구로 에이전트를 실행해요. 연결하면 에이전트 자체 채팅에서도 컷팩을 쓸 수 있어요.",
     agentsError: "설치된 에이전트를 확인하지 못했어요",
+    followUp: {
+      title: "채팅",
+      label: "후속 메시지 전송 방식",
+      steer: "스티어링",
+      queue: "큐",
+      description: {
+        steer: (key) => `작업 중 Enter를 누르면 바로 전달하고, ${key}를 누르면 대기열에 추가해요.`,
+        queue: (key) => `작업 중 Enter를 누르면 대기열에 추가하고, ${key}를 누르면 바로 전달해요.`,
+      },
+    },
     workspaceTitle: "워크스페이스",
     workspaceBody:
       "컷팩이 만드는 모든 것은 이 폴더의 일반 파일이에요. 백업하거나 git에 올려도 돼요.",

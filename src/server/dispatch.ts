@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect";
 
 import { RunRegistry } from "../core/agentRun.ts";
-import { requestEdit } from "../core/edits.ts";
+import { requestEdit, steerEdit } from "../core/edits.ts";
 import { waitingLine } from "../core/editWaiting.ts";
 import { getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";
@@ -9,6 +9,7 @@ import type {
   AgentChoice,
   AgentName,
   AgentPick,
+  Delivery,
   FeedbackInput,
   ModelSettings,
 } from "../core/schema.ts";
@@ -16,6 +17,7 @@ import { trustProblem } from "../core/workspaceTrust.ts";
 
 interface Dispatch {
   readonly sent: AgentChoice;
+  readonly steered?: true;
   readonly warnings: ReadonlyArray<string>;
 }
 
@@ -45,14 +47,14 @@ const dispatch = Effect.fnUntraced(function* (itemId: string, feedbackId: string
 });
 
 /**
- * Record a request and hand it to `via`: now, or once the item's run and the requests waiting
- * before it are done. Requests on an item run in the order they were made.
+ * Only the active agent can take a message mid-run. Separate requests keep their place in line.
  */
 export const sendEdit = Effect.fnUntraced(function* (
   id: string,
   input: FeedbackInput,
   via: AgentChoice,
   settings: ModelSettings,
+  delivery: Delivery = "queue",
 ) {
   const runs = yield* RunRegistry;
 
@@ -62,8 +64,17 @@ export const sendEdit = Effect.fnUntraced(function* (
     return { requested: yield* requestEdit(id, input), dispatched: queued };
   }
 
+  const active = yield* runs.active(id);
+
+  if (delivery === "steer" && Option.isSome(active) && active.value.input.agent === via) {
+    const { input: run, steer } = active.value;
+    const dispatched: Dispatch = { sent: via, steered: true, warnings: [] };
+
+    return { requested: yield* steerEdit(id, run.feedbackId, input, steer), dispatched };
+  }
+
   const pick: AgentPick = { agent: via, ...settings };
-  const busy = (yield* runs.isRunning(id)) || waitingLine((yield* getItem(id)).doc).length > 0;
+  const busy = Option.isSome(active) || waitingLine((yield* getItem(id)).doc).length > 0;
 
   if (!busy) {
     const requested = yield* requestEdit(id, input);

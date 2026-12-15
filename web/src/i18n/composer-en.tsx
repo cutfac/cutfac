@@ -69,6 +69,8 @@ export const composerEn = {
     },
     stop: "Stop the agent",
     send: "Send (Enter)",
+    delivery: { steer: "Steer", queue: "Queue" },
+    answerNow: (key: string) => `Write your answer and press ${key} to send it now…`,
   },
   /** Files the user drops, pastes or picks: kept with the item, and attached to a request. */
   attachments: {

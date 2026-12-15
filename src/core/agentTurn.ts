@@ -1,14 +1,27 @@
-import { type Cause, Effect, FiberMap, Queue, Ref, type Scope, Stream } from "effect";
+import {
+  type Cause,
+  Deferred,
+  Effect,
+  FiberMap,
+  HashSet,
+  Option,
+  Queue,
+  Ref,
+  type Scope,
+  Stream,
+} from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { type AgentInvocation, type SessionArgs, isSessionId } from "./agentCommand.ts";
 import type { AgentControl, RunEvent } from "./agentParse.ts";
 import { detectAgentRelease, unreadableOutputMessage } from "./agentVersion.ts";
 import { type Ask, refuse } from "./approval.ts";
+import { claudeMessage } from "./claudeStream.ts";
+import { steerLine } from "./codexProtocol.ts";
 import { newUuid } from "./crypto.ts";
-import type { CutfacError } from "./errors.ts";
+import { Conflict, type CutfacError } from "./errors.ts";
 import { commandOptions, spawnFailure, STOP_GRACE, tail } from "./process.ts";
-import type { Emit } from "./runRegistry.ts";
+import type { Emit, Steer } from "./runRegistry.ts";
 import type { AgentName } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -56,15 +69,17 @@ const encoder = new TextEncoder();
 /** What the agent reads on stdin, and how its requests get answered there. */
 interface Input {
   readonly stdin: string | Stream.Stream<Uint8Array>;
+  readonly begin: Effect.Effect<void>;
   readonly onControl: (control: AgentControl) => Effect.Effect<void>;
   /** Closes stdin once the agent has given its result, so it exits as it would in a terminal. */
-  readonly end: Effect.Effect<void>;
+  readonly end: (failed: boolean) => Effect.Effect<void>;
 }
 
 const unattendedInput = (stdin: string): Input => ({
   stdin,
+  begin: Effect.void,
   onControl: () => Effect.void,
-  end: Effect.void,
+  end: () => Effect.void,
 });
 
 /**
@@ -75,15 +90,84 @@ const unattendedInput = (stdin: string): Input => ({
 const attendedInput = Effect.fnUntraced(function* (
   first: string,
   ask: Ask,
+  agent: AgentName,
+  ready: Deferred.Deferred<Steer> | undefined,
 ): Effect.fn.Return<Input, never, Scope.Scope> {
   const lines = yield* Queue.unbounded<Uint8Array, Cause.Done>();
   const asking = yield* FiberMap.make<string>();
-  const send = (line: string) => Effect.asVoid(Queue.offer(lines, encoder.encode(line)));
+  const send = (line: string) => Queue.offer(lines, encoder.encode(line));
+
+  const listen = (steer: Steer) =>
+    ready === undefined ? Effect.void : Effect.asVoid(Deferred.succeed(ready, steer));
+
+  // Claude can give the previous result before it replays a late message. Keep stdin open
+  // for any questions the follow-up triggers.
+  const unread = yield* Ref.make(HashSet.empty<string>());
+
+  const begin =
+    agent === "claude"
+      ? listen((id, text) =>
+          Effect.andThen(Ref.update(unread, HashSet.add(id)), send(claudeMessage(text, id))),
+        )
+      : Effect.void;
+
+  // The item's exclusive send holds until Codex acknowledges this turn/steer.
+  const pending = yield* Ref.make(Option.none<{ id: string; ack: Deferred.Deferred<boolean> }>());
+
+  const settle = (accepted: boolean, id?: string) =>
+    Effect.flatMap(
+      Ref.get(pending),
+      Option.match({
+        onNone: () => Effect.void,
+        onSome: (request) =>
+          id === undefined || request.id === id
+            ? Effect.asVoid(Deferred.succeed(request.ack, accepted))
+            : Effect.void,
+      }),
+    );
+
+  const close = Effect.andThen(Queue.end(lines), settle(false));
+
+  const end = (failed: boolean) =>
+    Effect.flatMap(Ref.get(unread), (waiting) =>
+      failed || HashSet.size(waiting) === 0 ? close : Effect.void,
+    );
+
+  yield* Effect.addFinalizer(() => close);
 
   yield* send(first);
 
   const onControl = (control: AgentControl): Effect.Effect<void> => {
     switch (control.kind) {
+      case "turn":
+        return listen((id, text, images) =>
+          Effect.gen(function* () {
+            const ack = yield* Deferred.make<boolean>();
+            yield* Ref.set(pending, Option.some({ id, ack }));
+
+            if (!(yield* send(steerLine(id, control.threadId, control.turnId, text, images))))
+              return false;
+
+            const accepted = yield* Deferred.await(ack).pipe(
+              Effect.timeoutOrElse({
+                duration: "10 seconds",
+                orElse: () =>
+                  Effect.fail(new Conflict({ message: "Codex did not confirm the message" })),
+              }),
+            );
+
+            if (!accepted)
+              return yield* new Conflict({
+                message: "Codex could not accept that message. Try again.",
+              });
+
+            return true;
+          }),
+        );
+      case "steered":
+        return settle(control.accepted, control.id);
+      case "replay":
+        return Ref.update(unread, HashSet.remove(control.id));
       case "ask": {
         const { approval, answer } = control.request;
         const answered = Effect.flatMap(ask(approval), (a) => send(answer(a)));
@@ -98,7 +182,7 @@ const attendedInput = Effect.fnUntraced(function* (
     }
   };
 
-  return { stdin: Stream.fromQueue(lines), onControl, end: Effect.asVoid(Queue.end(lines)) };
+  return { stdin: Stream.fromQueue(lines), begin, onControl, end };
 });
 
 /**
@@ -110,7 +194,7 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
   agent: AgentName,
   invocation: AgentInvocation,
   storedSession: string | undefined,
-  conversation: Pick<Conversation<R>, "emit" | "save" | "ask">,
+  conversation: Pick<Conversation<R>, "emit" | "save" | "ask" | "ready">,
 ) {
   const ws = yield* Workspace;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -127,6 +211,14 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
 
   const onLine = Effect.fnUntraced(function* (input: Input, line: string) {
     const parsed = invocation.parse(line, ws.root);
+
+    if (
+      parsed.ended !== true &&
+      (parsed.sessionId !== undefined || parsed.events.length > 0 || parsed.control?.kind === "ask")
+    ) {
+      yield* input.begin;
+    }
+
     yield* Effect.forEach(parsed.events, emit, { discard: true });
 
     if (parsed.control !== undefined) yield* input.onControl(parsed.control);
@@ -149,14 +241,14 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
       effortKeepsCache: parsed.effortKeepsCache ?? state.effortKeepsCache,
     }));
 
-    if (parsed.ended === true) yield* input.end;
+    if (parsed.ended === true) yield* input.end(parsed.error !== undefined);
   });
 
   const exit = yield* Effect.scoped(
     Effect.gen(function* () {
       const input =
         invocation.attended === true
-          ? yield* attendedInput(invocation.stdin, ask)
+          ? yield* attendedInput(invocation.stdin, ask, agent, conversation.ready)
           : unattendedInput(invocation.stdin);
 
       const command = ChildProcess.make(invocation.command, invocation.args, {
@@ -220,6 +312,7 @@ export interface Conversation<R> {
   readonly emit: Emit;
   /** Who answers what an attended agent asks; with no one, it is turned down. */
   readonly ask?: Ask | undefined;
+  readonly ready?: Deferred.Deferred<Steer> | undefined;
 }
 
 export interface TurnResult {

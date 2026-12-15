@@ -177,16 +177,33 @@ describe("hasResult", () => {
 });
 
 describe("asksUser", () => {
-  const done = { status: Option.some("done" as const), running: false };
+  const done = {
+    status: Option.some("done" as const),
+    running: false,
+    reply: Option.none<string>(),
+  };
+
+  test("a final summary after an answer clears the waiting hint unless the agent asks again", () => {
+    const answered = request("a", 1, {
+      followUps: [{ id: "note", at: at(2), body: "둘 다 만들어 봐" }],
+    });
+
+    const waits = (reply: string) =>
+      asksUser(itemWith([answered]), answered, { ...done, reply: Option.some(reply) });
+
+    expect(waits("두 버전의 차이를 정리했어요.")).toBe(false);
+    expect(waits("첫 번째 버전으로 할까요？")).toBe(true);
+    expect(waits("```question\n길이를 선택하세요\n- 15초\n- 30초\n```")).toBe(true);
+  });
 
   test("is a finished run whose open request has no result to look at", () => {
     const asked = request("a", 1, { run: saved("done") });
 
     expect(asksUser(itemWith([asked]), asked, done)).toBe(true);
     expect(asksUser(itemWith([asked]), asked, { ...done, running: true })).toBe(false);
-    expect(
-      asksUser(itemWith([asked]), asked, { status: Option.some("failed"), running: false }),
-    ).toBe(false);
+    expect(asksUser(itemWith([asked]), asked, { ...done, status: Option.some("failed") })).toBe(
+      false,
+    );
     expect(asksUser(itemWith([asked]), { ...asked, status: "resolved" }, done)).toBe(false);
 
     const changed = { media: [{ name: "clip.mp4", kind: "video" as const, size: 1, mtime: 9e15 }] };

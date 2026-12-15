@@ -9,7 +9,7 @@ import { pruneVersions } from "../core/editVariants.ts";
 import { cancelWaiting, rewordWaiting, waitingLine, waitingPick } from "../core/editWaiting.ts";
 import { InvalidRequest } from "../core/errors.ts";
 import { type Item, addFeedback, findFeedback, getItem } from "../core/items.ts";
-import { AgentChoice, AgentName, FeedbackInput, ModelSettings } from "../core/schema.ts";
+import { AgentChoice, AgentName, Delivery, FeedbackInput, ModelSettings } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { requireTrust } from "../core/workspaceTrust.ts";
 import { workOn } from "../plan.ts";
@@ -38,7 +38,11 @@ const ResolveBody = Schema.Struct({
 });
 
 /** Read beside the FeedbackInput fields of the same body. */
-const EditVia = Schema.Struct({ agent: Schema.optional(AgentChoice), ...ModelSettings.fields });
+const EditVia = Schema.Struct({
+  agent: Schema.optional(AgentChoice),
+  delivery: Schema.optional(Delivery),
+  ...ModelSettings.fields,
+});
 
 const RunBody = Schema.Struct({
   feedbackId: Schema.NonEmptyString,
@@ -70,7 +74,7 @@ const editRoute = Effect.gen(function* () {
 
   const request = yield* HttpServerRequest.HttpServerRequest;
   const body = yield* request.json;
-  const { agent, ...settings } = yield* decodeEditVia(body);
+  const { agent, delivery, ...settings } = yield* decodeEditVia(body);
   const input = yield* decodeFeedbackInput(body);
   const via = agent ?? ws.config.agent.default;
 
@@ -78,16 +82,21 @@ const editRoute = Effect.gen(function* () {
   return yield* runs.exclusive(
     id,
     Effect.gen(function* () {
-      const { requested, dispatched } = yield* sendEdit(id, input, via, settings);
+      const { requested, dispatched } = yield* sendEdit(id, input, via, settings, delivery);
 
-      yield* trackUsage("edit_requested", { versions: input.variants ?? 1 });
+      if (dispatched.steered !== true)
+        yield* trackUsage("edit_requested", { versions: input.variants ?? 1 });
 
       return {
         item: yield* itemDetail(requested.item),
         feedbackId: requested.feedback.id,
         sent: dispatched.sent,
+        steered: dispatched.steered,
         warnings: [...requested.warnings, ...dispatched.warnings],
-        prompt: yield* buildEditPrompt(requested.item, requested.feedback),
+        prompt:
+          dispatched.steered === true
+            ? input.body
+            : yield* buildEditPrompt(requested.item, requested.feedback),
       };
     }),
   );

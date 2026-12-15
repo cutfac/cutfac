@@ -6,6 +6,7 @@ import type { Path } from "effect/Path";
 
 import { readAppFile, writeAppFile } from "../src/core/appData.ts";
 import { PLATFORMS, PURPOSES } from "../src/core/brief.ts";
+import { Delivery } from "../src/core/schema.ts";
 import { LicenseRecord, savedLicenseOf } from "../src/license.ts";
 import type { OnboardingDraft as Draft, OnboardingStep } from "../web/src/desktop.ts";
 import { LOCALES, type Locale } from "../web/src/i18n/locale.ts";
@@ -40,6 +41,7 @@ interface Saved {
   library: string;
   port: number;
   locale: Locale;
+  followUp: Delivery;
   licenseKey: string | undefined;
   license: typeof LicenseRecord.Encoded | undefined;
   /** This Mac's activation of a perpetual license, which the app sends with each check. */
@@ -70,6 +72,8 @@ const decodePort = Schema.decodeUnknownOption(
 );
 
 const decodeLocale = Schema.decodeUnknownOption(Schema.Literals(LOCALES));
+
+const decodeDelivery = Schema.decodeUnknownOption(Delivery);
 
 const decodePage = Schema.decodeUnknownOption(Page);
 
@@ -176,6 +180,12 @@ export const savePort = (port: number) => save({ port });
 export const loadLocale = Effect.map(saved("locale"), decodeLocale);
 
 export const saveLocale = (locale: Locale) => save({ locale });
+
+export const loadFollowUp = Effect.map(saved("followUp"), (value) =>
+  Option.getOrElse(decodeDelivery(value), () => "steer" as const),
+);
+
+export const saveFollowUp = (followUp: Delivery) => save({ followUp });
 
 const loadSeenVersion = Effect.map(saved("seenVersion"), decodeText);
 

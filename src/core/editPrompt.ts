@@ -11,7 +11,7 @@ import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import { SCENE_HINT } from "./sceneRender.ts";
 import { sceneAddress } from "./sceneSchema.ts";
-import type { Feedback } from "./schema.ts";
+import type { Feedback, FollowUp } from "./schema.ts";
 import { isoMillis } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -32,7 +32,7 @@ export function formatTimecode(seconds: number): string {
 }
 
 /** Human description of what a request points at, shared by the prompt and the UI copy. */
-export function describeTarget(f: Feedback): string {
+export function describeTarget(f: FollowUp): string {
   const parts: string[] = [];
 
   if (f.timecode !== undefined) {
@@ -131,7 +131,7 @@ const sourceLines = Effect.fnUntraced(function* (item: Item) {
  * The pictures an agent should see with a request, as absolute paths: the marked frame, then the
  * attached images. A picture removed from the references while the request waited is left out.
  */
-export const editImages = Effect.fn("edits.editImages")(function* (item: Item, f: Feedback) {
+export const editImages = Effect.fn("edits.editImages")(function* (item: Item, f: FollowUp) {
   const ws = yield* Workspace;
 
   const pictures = [
@@ -156,7 +156,7 @@ const answerLines = (item: Item, f: Feedback) => {
   ];
 };
 
-const attachmentLines = Effect.fnUntraced(function* (item: Item, f: Feedback) {
+const attachmentLines = Effect.fnUntraced(function* (item: Item, f: FollowUp) {
   if (f.attachments === undefined || f.attachments.length === 0) return [];
 
   const attached = yield* Effect.forEach(f.attachments, (path) => itemAbs(item, path));
@@ -231,10 +231,9 @@ const missingLines = (notes: FormatNotes | undefined) => {
   ];
 };
 
-const mediaTargetLines = Effect.fnUntraced(function* (item: Item, f: Feedback, media: string) {
-  const ws = yield* Workspace;
+const mediaLines = Effect.fnUntraced(function* (item: Item, f: FollowUp, media: string) {
   const lines = [`- Media: ${yield* itemAbs(item, media)}`, `- Where: ${describeTarget(f)}`];
-  const { clip, frame, before } = f.context ?? {};
+  const { clip, frame } = f.context ?? {};
 
   if (clip !== undefined) lines.push(`- Clip of the range: ${yield* itemAbs(item, clip)}`);
 
@@ -242,6 +241,14 @@ const mediaTargetLines = Effect.fnUntraced(function* (item: Item, f: Feedback, m
     const marked = f.region === undefined ? "" : " (the red box marks the area)";
     lines.push(`- Frame${marked}: ${yield* itemAbs(item, frame)} — open it`);
   }
+
+  return lines;
+});
+
+const mediaTargetLines = Effect.fnUntraced(function* (item: Item, f: Feedback, media: string) {
+  const ws = yield* Workspace;
+  const lines = yield* mediaLines(item, f, media);
+  const { clip, frame, before } = f.context ?? {};
 
   if (before !== undefined) {
     lines.push(`- Saved copy of the media as it is now: ${yield* itemAbs(item, before)}`);
@@ -331,6 +338,23 @@ const closingLines = (language: string) => [
   "Put two or three likely answers, and nothing after the block.",
 ];
 
+export const followUpPrompt = Effect.fn("edits.followUpPrompt")(function* (
+  item: Item,
+  message: FollowUp,
+  versions = 1,
+) {
+  const target = message.media === undefined ? [] : yield* mediaLines(item, message, message.media);
+
+  return [
+    message.body,
+    ...target,
+    ...(yield* attachmentLines(item, message)),
+    ...versionLines(versions, "the user's language"),
+  ]
+    .join("\n")
+    .trim();
+});
+
 /** The message an agent receives for one request, headless or pasted by the user. */
 export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   item: Item,
@@ -366,6 +390,11 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const purpose = yield* workspaceBriefLines();
   const about = yield* aboutLines();
   const target = yield* targetLines(item, f, format);
+
+  const followUps = yield* Effect.forEach(f.followUps ?? [], (message) =>
+    followUpPrompt(item, message),
+  );
+
   const scene = sceneAddress(item.id);
 
   return [
@@ -380,6 +409,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...missingLines(notes),
     "Target:",
     ...target,
+    ...followUps.map((text) => `User follow-up: ${text}`),
     ...Option.toArray(
       Option.map(
         scene,

@@ -1,6 +1,6 @@
 import { Match, Option } from "effect";
 import { ChevronRightIcon, CircleStopIcon, WrenchIcon } from "lucide-react";
-import { useState } from "react";
+import { Fragment, type ReactNode, useState } from "react";
 
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
@@ -43,12 +43,14 @@ function runningText(run: RunView, rendering: string | undefined, t: Messages) {
  */
 export function RunReport({
   run,
+  followUps = [],
   statuses,
   onStop,
   onAnswer,
   onReply,
 }: {
   run: RunView;
+  followUps?: ReadonlyArray<{ id: string; after: number; content: ReactNode }> | undefined;
   /** What the agents list, to name the model the run used. */
   statuses?: ReadonlyArray<AgentStatus> | undefined;
   onStop: () => void;
@@ -62,11 +64,22 @@ export function RunReport({
   const rendering = useRenderLine();
   const agentName = Option.getOrElse(run.agent, (): AgentName => "claude");
   const agent = t.setup.agents[agentName];
+  const remaining = steps.slice(followUps.at(-1)?.after ?? 0);
 
   return (
     <>
       <MessageHeader>{answerer(run.agent, run.settings, statuses, t)}</MessageHeader>
-      {steps.length > 0 ? <Steps steps={steps} running={run.running} /> : null}
+      {followUps.map(({ id, after, content }, index) => {
+        const before = steps.slice(followUps[index - 1]?.after ?? 0, after);
+
+        return (
+          <Fragment key={id}>
+            {before.length > 0 ? <Steps steps={before} running={false} /> : null}
+            {content}
+          </Fragment>
+        );
+      })}
+      {remaining.length > 0 ? <Steps steps={remaining} running={run.running} /> : null}
       {Option.isSome(reply) ? <ClosingReply text={reply.value} onAnswer={onReply} /> : null}
       {onAnswer === undefined
         ? null

@@ -28,6 +28,7 @@ import {
   type AgentChoice,
   type AgentStatus,
   type Feedback,
+  type FollowUp,
   type ItemDetail,
   type Media,
 } from "../../api.ts";
@@ -55,7 +56,7 @@ interface ChatProps {
   onItem: (item: ItemDetail) => void;
   onRun: OnRun;
   /** Show where a past request pointed: its media, its moment, its outline. */
-  onShow: (feedback: Feedback) => void;
+  onShow: (feedback: FollowUp) => void;
   /** Point the composer at a past request's target again, to follow up on it. */
   onRetarget: (feedback: Feedback) => void;
   /** A comparison opened; the editor's own playback should stop talking over it. */
@@ -200,7 +201,12 @@ export function Chat({
           </MessageScrollerViewport>
           <MessageScrollerButton />
         </MessageScroller>
-        <FollowNewRequests count={requests.length} />
+        <FollowNewRequests
+          count={requests.reduce(
+            (count, request) => count + 1 + (request.followUps?.length ?? 0),
+            0,
+          )}
+        />
       </MessageScrollerProvider>
       {linePaused(item, run) ? (
         <Paused
@@ -217,7 +223,7 @@ export function Chat({
   );
 }
 
-type ChatComposerProps = Omit<ComposerProps, "running" | "answering" | "onStop"> & {
+type ChatComposerProps = Omit<ComposerProps, "running" | "steering" | "answering" | "onStop"> & {
   run: LiveRun;
 };
 
@@ -230,16 +236,24 @@ export function ChatComposer({ run, ...props }: ChatComposerProps) {
   const { item } = props;
   const running = item.running || run.status === "running";
 
-  const answering =
-    !running &&
-    inOrder(item).some((feedback) =>
-      asksUser(item, feedback, runView(feedback.run, Option.none(), false)),
-    );
+  const steering =
+    running && props.agent !== "queue" && (run.agent === undefined || run.agent === props.agent);
+
+  const answering = running
+    ? steering &&
+      run.approvals.some(
+        (approval) =>
+          approval.kind === "question" && !approval.questions?.some((question) => question.secret),
+      )
+    : inOrder(item).some((feedback) =>
+        asksUser(item, feedback, runView(feedback.run, Option.none(), false)),
+      );
 
   return (
     <Composer
       {...props}
       running={running}
+      steering={steering}
       answering={answering}
       onStop={() => {
         api.stopEdit(item.id).catch(sendFailed);

@@ -8,7 +8,9 @@ import {
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 
 import { useMessages } from "../../i18n/index.ts";
-import { EDIT_KEYS, SHIFT_KEY } from "../../lib/edit-commands.ts";
+import { EDIT_KEYS, MOD_KEY, SHIFT_KEY } from "../../lib/edit-commands.ts";
+import { useFollowUp } from "../../lib/follow-up.ts";
+import { alternateDelivery } from "../../lib/utils.ts";
 
 interface ShortcutsDialogProps {
   open: boolean;
@@ -18,6 +20,7 @@ interface ShortcutsDialogProps {
 /** Every key the editor answers to, opened with `?`. */
 export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
   const t = useMessages();
+  const mode = useFollowUp();
 
   const groups: ReadonlyArray<{ title: string; rows: ReadonlyArray<[string, string[]]> }> = [
     {
@@ -52,7 +55,8 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
     {
       title: t.shortcuts.request,
       rows: [
-        [t.shortcuts.send, ["Enter"]],
+        [t.shortcuts[mode], ["Enter"]],
+        [t.shortcuts[alternateDelivery(mode)], [`${MOD_KEY}Enter`]],
         [t.shortcuts.newLine, [`${SHIFT_KEY}Enter`]],
       ],
     },

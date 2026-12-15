@@ -1,6 +1,7 @@
 import { Option } from "effect";
 
 import type { Feedback, ItemDetail, Variant } from "../api.ts";
+import { replyBlocks } from "./replyBlocks.ts";
 import { liveFor, runView, type LiveRun, type RunView } from "./run.ts";
 
 /** The item's requests in the order they were made, which is how the chat numbers them. */
@@ -77,19 +78,20 @@ export function hasResult(
   return current !== undefined && current.mtime > Date.parse(feedback.baseline ?? feedback.at);
 }
 
-/**
- * The agent's run ended with the request still open and nothing to look at: it asked the user and
- * waits for the answer, which goes to it as the next request.
- */
+/** An open request alone can't tell a closing question from a text-only summary. */
+const closingQuestion = (reply: string) =>
+  /[?？؟](?:\s|$|[*_])/u.test(reply) || replyBlocks(reply).question !== undefined;
+
 export const asksUser = (
   item: Pick<ItemDetail, "media">,
   feedback: Feedback,
-  run: Pick<RunView, "status" | "running">,
+  run: Pick<RunView, "status" | "running" | "reply">,
 ) =>
   feedback.status === "open" &&
   feedback.decision === undefined &&
   !run.running &&
   Option.contains(run.status, "done") &&
+  (Option.isNone(run.reply) || closingQuestion(run.reply.value)) &&
   !hasResult(item, feedback, false);
 
 /**
