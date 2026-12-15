@@ -102,8 +102,13 @@ what should change. Your agent gets the clip, the marked frame and the timecodes
 and streams its steps into the chat. Then compare and keep or restore. Set how many versions to
 make next to the message box to compare several takes.
 
-Requests made while the agent works line up and run in turn. Every change can be undone, and the
-History tab keeps each saved version. Press `?` for shortcuts.
+While the agent works, press Enter to steer the current edit or answer a question in your own
+words. Press Command-Enter (Ctrl-Enter on Windows and Linux) to queue a separate request. Switch
+the two shortcuts in Settings → Chat. Tool permissions still need a separate decision.
+
+When a video renders scene by scene, you can edit a finished scene while the others render.
+Apply the edits to the full video once rendering finishes. Open version history in the toolbar
+to preview or restore a saved version. Press `?` for shortcuts.
 
 In the Mac app, click the microphone or press Control-Shift-M in a request box. Click the check
 mark to finish, or press Esc to cancel. Review the text and press Enter to send. The app uses
