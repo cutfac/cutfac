@@ -291,7 +291,7 @@ const finishTurn = Effect.fnUntraced(function* (
 });
 
 /**
- * Run one recorded turn of an import through the user's agent CLI, resuming the import's session.
+ * Run one recorded turn of an import through the user's agent CLI.
  * However the turn ends, what the agent installed is recorded before the turn is, so the board
  * sees both when it hears the run ended. Only the agent's part can be stopped; once it is over,
  * the turn is always recorded.

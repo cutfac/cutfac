@@ -3,7 +3,7 @@
  * still speak what Cutfac expects. Each one runs headless in a throwaway workspace, built with the
  * same command lines a board run uses, and makes one call to this workspace's MCP server. The
  * output must give Cutfac's parsers a session id, a reply and a tool event, and a second turn must
- * resume the first one. It makes real model calls. Passing, it saves the raw output as fixtures
+ * continue the first one. It makes real model calls. Passing, it saves the raw output as fixtures
  * in test/fixtures/, which the unit tests parse; `--no-save` leaves them alone.
  */
 // @effect-diagnostics strictEffectProvide:off
@@ -24,7 +24,6 @@ import { codexServers } from "../src/core/mcpServers.ts";
 import { which } from "../src/core/process.ts";
 import { AGENTS, type AgentName } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
-import { forgetSession } from "./checkForget.ts";
 import { TURN_TIMEOUT_SECONDS, type TurnReading, runTurn } from "./checkTurn.ts";
 import { runScript, scriptLog } from "./script.ts";
 
@@ -221,14 +220,19 @@ const checkTurn = Effect.fnUntraced(function* (
   bin: string,
   workspace: string,
   name: CheckedTurn["name"],
-  sessionId: string | undefined,
+  previous?: TurnReading,
 ) {
   const crypto = yield* Crypto.Crypto;
 
   const invocation = agentInvocation(agent, {
     bin,
-    prompt: name === "first" ? FIRST_PROMPT : RESUME_PROMPT,
-    sessionId,
+    prompt:
+      previous === undefined
+        ? FIRST_PROMPT
+        : agent === "codex"
+          ? `Your previous reply: ${previous.reply}\n${RESUME_PROMPT}`
+          : RESUME_PROMPT,
+    sessionId: agent === "claude" ? previous?.sessionId : undefined,
     newSessionId: yield* Effect.orDie(crypto.randomUUIDv4()),
     ...(yield* serverOptions(agent, bin, workspace)),
   });
@@ -311,19 +315,15 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const workspace = yield* checkWorkspace;
-      const first = yield* checkTurn(agent, bin, workspace, "first", undefined);
-      const resumed = first.problems.length === 0 ? first.reading.sessionId : undefined;
+      const first = yield* checkTurn(agent, bin, workspace, "first");
 
-      const forget = forgetSession(agent, bin, first.reading.sessionId, workspace, log);
-
-      if (resumed === undefined) {
+      if (first.problems.length > 0) {
         yield* log("  resume turn skipped: the first turn failed");
-        yield* forget;
 
         return false;
       }
 
-      const second = yield* checkTurn(agent, bin, workspace, "resume", resumed);
+      const second = yield* checkTurn(agent, bin, workspace, "resume", first.reading);
       const passed = second.problems.length === 0;
 
       if (passed && save) {
@@ -336,8 +336,6 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
           yield* log(`  saved ${path.relative(root, file)}`);
         }
       }
-
-      yield* forget;
 
       return passed;
     }),

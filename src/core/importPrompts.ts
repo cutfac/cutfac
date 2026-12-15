@@ -222,7 +222,7 @@ export function freshPrompt(doc: ImportDoc, turn: ImportTurn, folder: string): s
   return [
     startPrompt(doc, folder),
     "",
-    "Your earlier session is gone. The conversation so far:",
+    "The conversation so far:",
     "",
     ...earlier.flatMap((entry) => transcriptLines(entry, folder)),
     "",

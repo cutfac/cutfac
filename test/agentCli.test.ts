@@ -22,7 +22,7 @@ describe("agent CLIs", () => {
     expect(next.args.slice(-2)).toEqual(["--resume", "s1"]);
   });
 
-  test("codex opens an app-server connection, which then starts or resumes the thread", () => {
+  test("codex opens an app-server connection for the turn", () => {
     const first = agentInvocation("codex", { ...opts, sessionId: undefined });
 
     expect(first.command).toBe("/bin/x");

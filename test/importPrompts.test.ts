@@ -142,7 +142,6 @@ test("without a session, the prompt carries the conversation so far", () => {
 
   const prompt = freshPrompt(docWith({ allowed: true, turns }), next, FOLDER);
 
-  expect(prompt).toContain("Your earlier session is gone.");
   expect(prompt).toContain("You: It needs one skill.");
   expect(prompt).toContain("User: (pressed Allow)");
   expect(prompt).toContain("You: Installed.");

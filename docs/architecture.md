@@ -55,10 +55,13 @@ with ffmpeg and the skill.
    relative when inside the workspace and absolute outside it (`src/core/sources.ts`). Nothing is
    read when they are saved; the agent says when one is gone.
 3. **Run.** `src/core/agentRun.ts` runs `claude -p` or `codex app-server` headless in the
-   workspace, one session per item, and streams its steps over SSE (`/api/item/run`). The command
+   workspace and streams its steps over SSE (`/api/item/run`). Claude resumes the item's session.
+   Codex uses the user's usual settings and memories. Each run starts an ephemeral thread so it
+   stays out of the Codex sidebar. The prompt carries recent Codex requests, follow-ups and
+   replies from the item's feedback. Older Codex thread IDs are ignored. The command
    lines are built in `agentCommand.ts`. Claude's stream-json output is read in `claudeStream.ts`;
    Codex is spoken to over the app-server's stdio JSON-RPC (`codexAppServer.ts`, with the messages
-   in `codexProtocol.ts`): `initialize`, `thread/start` or `thread/resume`, then `turn/start`, until
+   in `codexProtocol.ts`): `initialize`, `thread/start`, then `turn/start`, until
    `turn/completed`. `runRegistry.ts` keeps one run per item. A request may name the model and
    effort (`claude --model --effort`; the thread's `model` and the turn's `effort` for Codex); left
    out, each CLI uses its own default. Both agents ask the board, as they would ask in a terminal,
@@ -112,8 +115,8 @@ the user's consent; the core never downloads or installs anything. Edit requests
 the template's README, skills and the files of the item's chosen inputs.
 
 The board can run that agent for the user (`src/core/imports.ts`, `src/core/importRun.ts`). An
-import is a conversation stored in `.cutfac/imports/<id>.yaml`; each turn resumes the same agent
-session, or replays the conversation when the session is gone. Consent is enforced by what the CLI
+import is a conversation stored in `.cutfac/imports/<id>.yaml`. Each turn resumes Claude's session
+if available. Codex and fresh Claude sessions replay the conversation. Consent is enforced by what the CLI
 may run, not by asking the agent. Until the user presses Allow, Claude Code gets read tools only and
 Codex its read-only sandbox, and the workspace's MCP write tools are off. After Allow, Claude Code
 may also edit the workspace and run commands that fetch and move files, inside its sandbox and

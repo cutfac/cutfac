@@ -46,7 +46,7 @@ interface Progress {
   readonly reply: string;
   readonly error: string | undefined;
   readonly signedOut: boolean;
-  /** The session the agent reported, once it has been saved to the item. */
+  /** The session the agent reported for this run. */
   readonly session: string | undefined;
   /** Whether any line gave a session or a reply, which says the output could be read at all. */
   readonly understood: boolean;
@@ -186,8 +186,8 @@ const attendedInput = Effect.fnUntraced(function* (
 });
 
 /**
- * Spawn the agent, stream its stdout through `parse`, and save its session the moment it is known
- * so a stop or crash still leaves the next request in the same conversation. Closing the scope
+ * Spawn the agent, stream its stdout through `parse`, and save Claude's session as soon as it
+ * is known so a stop or crash still leaves the next request in the same conversation. Closing the scope
  * (a stop) terminates the agent's whole process group, and takes back anything it still asks.
  */
 const attemptAgent = Effect.fnUntraced(function* <R>(
@@ -224,7 +224,7 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
     if (parsed.control !== undefined) yield* input.onControl(parsed.control);
     const { session } = yield* Ref.get(progress);
 
-    if (parsed.sessionId !== undefined && parsed.sessionId !== session) {
+    if (agent === "claude" && parsed.sessionId !== undefined && parsed.sessionId !== session) {
       yield* save(parsed.sessionId);
     }
 
@@ -301,7 +301,7 @@ const failureOf = (agent: AgentName, attempt: Attempt) => {
   return detail === "" ? `${agent} exited with code ${attempt.code}` : detail;
 };
 
-/** One turn of a conversation with an agent that keeps its session somewhere persistent. */
+/** One turn of a conversation. Only Claude keeps a resumable session. */
 export interface Conversation<R> {
   readonly agent: AgentName;
   /** The session to resume, if there is one. */
@@ -335,8 +335,10 @@ export const converse = Effect.fnUntraced(function* <R>(conversation: Conversati
     return yield* attemptAgent(agent, invocation, sessionId, conversation);
   });
 
-  // Only a session the agent made goes back to it; anything else is replaced by a new one.
-  const resumed = stored !== undefined && isSessionId(stored) ? stored : undefined;
+  // Older workspaces hold Codex thread IDs. Resuming one brings it back into the user's sidebar.
+  const resumed =
+    agent === "claude" && stored !== undefined && isSessionId(stored) ? stored : undefined;
+
   const first = yield* attempt(resumed);
 
   // A resumed session the agent no longer has fails before the agent says anything: start fresh.

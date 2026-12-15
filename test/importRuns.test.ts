@@ -14,7 +14,6 @@ import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import {
   type CodexReceived,
-  FAKE_THREAD,
   FakeAgentDir,
   codexAppServer,
   codexItem,
@@ -225,9 +224,12 @@ describe("running a turn", () => {
       const [first, second] = yield* codexRuns;
 
       expect(turnInput(first).map((part) => part.type)).toEqual(["text"]);
-      expect(codexParams(second, "thread/resume")).toMatchObject({ threadId: FAKE_THREAD });
+      expect(codexParams(second, "thread/start")).toMatchObject({ ephemeral: true });
+      expect((yield* getImport(started.id)).doc.session).toBeUndefined();
 
       const [text, ...pictures] = turnInput(second);
+      expect(text?.text).toContain("https://example.com");
+      expect(text?.text).toContain("Done.");
 
       expect(pictures).toEqual([
         { type: "localImage", path: yield* absolute(`${dir}/files/logo.png`) },

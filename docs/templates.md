@@ -219,8 +219,9 @@ reviews the frames.
 ## Bringing one in from a link
 
 On the Templates page, "Add from link" takes a link and runs your agent on it, Claude Code or
-Codex. The import opens as a chat: you see what the agent does, answer its questions, and it carries
-on in the same session. "Copy prompt" hands the same request to an agent you run yourself instead.
+Codex. The import opens as a chat. You see what the agent does and answer its questions in Cutfac.
+Codex gets the conversation so far with each turn, keeping the chat out of its sidebar.
+"Copy prompt" hands the same request to an agent you run yourself instead.
 
 The board holds the line on consent, not the agent:
 

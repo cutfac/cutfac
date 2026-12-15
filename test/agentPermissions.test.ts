@@ -318,7 +318,7 @@ describe("an edit run", () => {
 
       yield* edit("codex");
 
-      expect(yield* threadParams).toEqual({ sandbox: "workspace-write" });
+      expect(yield* threadParams).toEqual({ sandbox: "workspace-write", ephemeral: true });
     }),
   );
 
@@ -331,6 +331,7 @@ describe("an edit run", () => {
       yield* edit("codex");
 
       expect(yield* threadParams).toEqual({
+        ephemeral: true,
         sandbox: "danger-full-access",
         approvalPolicy: "never",
       });

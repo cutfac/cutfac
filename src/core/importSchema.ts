@@ -54,7 +54,7 @@ export const ImportDoc = Schema.Struct({
     describe("the user allowed the agent to install and write; until then it only reads"),
   ).pipe(withDefault(false)),
   session: Schema.optional(
-    Schema.String.annotate(describe("the agent's session, resumed each turn")),
+    Schema.String.annotate(describe("a saved session, resumed only by Claude Code")),
   ),
   turns: Schema.Array(ImportTurn).pipe(withDefault([])),
   baseline: Schema.optional(ImportBaseline),

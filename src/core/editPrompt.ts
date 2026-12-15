@@ -11,7 +11,7 @@ import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import { SCENE_HINT } from "./sceneRender.ts";
 import { sceneAddress } from "./sceneSchema.ts";
-import type { Feedback, FollowUp } from "./schema.ts";
+import type { AgentName, Feedback, FollowUp } from "./schema.ts";
 import { isoMillis } from "./time.ts";
 import { isVideoLink } from "./videoLinks.ts";
 import { Workspace } from "./workspace.ts";
@@ -355,10 +355,60 @@ export const followUpPrompt = Effect.fn("edits.followUpPrompt")(function* (
     .trim();
 });
 
+const CODEX_HISTORY_CHARS = 24_000;
+
+const priorMessage = (message: FollowUp) => ({
+  text: message.body,
+  question: message.question,
+  media: message.media,
+  target: message.media === undefined ? undefined : describeTarget(message),
+  attachments: message.attachments,
+});
+
+const codexHistory = (item: Item, current: Feedback): string[] => {
+  const lines: string[] = [];
+  let remaining = CODEX_HISTORY_CHARS;
+
+  for (const entry of item.doc.feedback.toReversed()) {
+    if (entry.id === current.id || entry.run?.agent !== "codex" || entry.run.status === "running")
+      continue;
+
+    const line = JSON.stringify({
+      request: entry.id,
+      user: priorMessage(entry),
+      followUps: entry.followUps?.map(priorMessage),
+      status: entry.run.status,
+      reply: entry.run.reply,
+      decision: entry.decision,
+      picked: entry.variants?.picked,
+    });
+
+    remaining -= line.length;
+
+    if (remaining < 0) {
+      lines.push(
+        `For older context, look up Codex request ${entry.id} and earlier Codex edits in ${item.dir}/item.yaml.`,
+      );
+      break;
+    }
+
+    lines.push(line);
+  }
+
+  return lines.length === 0
+    ? []
+    : [
+        "Previous Codex edits on this item, for context only. Do not repeat them.",
+        ...lines.toReversed(),
+        "",
+      ];
+};
+
 /** The message an agent receives for one request, headless or pasted by the user. */
 export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   item: Item,
   f: Feedback,
+  agent?: AgentName,
 ) {
   const ws = yield* Workspace;
 
@@ -369,6 +419,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const header = [
     `Request ${f.id} on content item "${item.id}" (${item.doc.title}) in the Cutfac workspace at ${ws.root}. Follow the cutfac skill.`,
     "",
+    ...(agent === "codex" ? codexHistory(item, f) : []),
     `Request: ${f.body}`,
     ...Option.toArray(
       Option.map(

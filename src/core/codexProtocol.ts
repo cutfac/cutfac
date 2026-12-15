@@ -13,8 +13,6 @@ export interface CodexPermissions {
 /** One turn of a Codex conversation, as `codex app-server` runs it. */
 export interface CodexRun {
   readonly prompt: string;
-  /** The thread to resume, or none to start one. */
-  readonly sessionId: string | undefined;
   /** Pictures Codex should see, by absolute path. */
   readonly images: ReadonlyArray<string>;
   readonly model: string | undefined;
@@ -32,12 +30,12 @@ export const TURN = 3;
 /** The id of the one request a sign-in check makes, on a connection of its own. */
 export const ACCOUNT = 2;
 
-/** The id of the one request that deletes a thread, on a connection of its own. */
-export const DELETE = 2;
-
 export type RequestId = string | number;
 
-type ThreadParams = CodexPermissions & { readonly model?: string | undefined };
+type ThreadParams = CodexPermissions & {
+  readonly ephemeral: true;
+  readonly model?: string | undefined;
+};
 
 type TurnInput =
   | { readonly type: "text"; readonly text: string; readonly text_elements: readonly [] }
@@ -95,11 +93,6 @@ type ClientMessage =
     }
   | { readonly id: typeof THREAD; readonly method: "thread/start"; readonly params: ThreadParams }
   | {
-      readonly id: typeof THREAD;
-      readonly method: "thread/resume";
-      readonly params: ThreadParams & { readonly threadId: string; readonly excludeTurns: true };
-    }
-  | {
       readonly id: typeof TURN;
       readonly method: "turn/start";
       readonly params: {
@@ -116,11 +109,6 @@ type ClientMessage =
         readonly expectedTurnId: string;
         readonly input: ReadonlyArray<TurnInput>;
       };
-    }
-  | {
-      readonly id: typeof DELETE;
-      readonly method: "thread/delete";
-      readonly params: { readonly threadId: string };
     }
   | { readonly id: RequestId; readonly result: ServerResult }
   | { readonly id: RequestId; readonly error: { readonly code: number; readonly message: string } };
@@ -155,17 +143,11 @@ export const stringsOf = (json: Schema.JsonObject, key: string) =>
 export const shown = (text: string | undefined, root: string | undefined) =>
   text === undefined ? undefined : shownText(text, root);
 
-export function threadRequest(run: CodexRun): ClientMessage {
-  const params = { ...run.permissions, model: run.model };
-
-  return run.sessionId === undefined
-    ? { id: THREAD, method: "thread/start", params }
-    : {
-        id: THREAD,
-        method: "thread/resume",
-        params: { ...params, threadId: run.sessionId, excludeTurns: true },
-      };
-}
+export const threadRequest = (run: CodexRun): ClientMessage => ({
+  id: THREAD,
+  method: "thread/start",
+  params: { ...run.permissions, model: run.model, ephemeral: true },
+});
 
 const turnInput = (text: string, images: ReadonlyArray<string>): ReadonlyArray<TurnInput> => [
   { type: "text", text, text_elements: [] },

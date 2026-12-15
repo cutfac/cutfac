@@ -146,7 +146,7 @@ const performEdit = Effect.fnUntraced(function* (
   const { item, feedback: f } = yield* beginEdit(itemId, feedbackId);
   const bin = yield* agentBin(agent);
   const trust = yield* requireTrust(agent);
-  const prompt = yield* buildEditPrompt(item, f);
+  const prompt = yield* buildEditPrompt(item, f, agent);
   const servers = yield* runServers(cli, agent, bin);
   const permissions = yield* runPermissions(agent);
   const images = yield* editImages(item, f);
@@ -199,8 +199,8 @@ const performEdit = Effect.fnUntraced(function* (
 });
 
 /**
- * Run one edit request through the user's agent CLI, resuming the item's session, with `ask` taking
- * what the agent asks before a tool. Failures are recorded on the request and reported as an
+ * Run one edit request through the user's agent CLI, with `ask` taking what the agent asks
+ * before a tool. Failures are recorded on the request and reported as an
  * `error` event; a stop keeps whatever the agent already wrote as the "after" side.
  */
 export const runEdit = (cli: CliEntry | undefined) =>

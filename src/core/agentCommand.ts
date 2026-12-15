@@ -148,7 +148,6 @@ export function codexInvocation(options: InvocationOptions): AgentInvocation {
     attended: true,
     parse: codexTurn({
       prompt: options.prompt,
-      sessionId: options.sessionId,
       images,
       model: options.model,
       effort: options.effort,
@@ -157,10 +156,7 @@ export function codexInvocation(options: InvocationOptions): AgentInvocation {
   };
 }
 
-/**
- * The command line for one edit request, resuming the item's session when it has one. Both agents
- * ask the board what they would ask the user in a terminal.
- */
+/** Both agents ask the board what they would ask the user in a terminal. */
 export function agentInvocation(agent: AgentName, options: InvocationOptions): AgentInvocation {
   const { bin, prompt, mcpConfig, env, model, effort, permissions = [] } = options;
 

@@ -25,7 +25,6 @@ const it = testEffect(Layer.merge(tempWorkspace("Codex asks"), fakeAgents));
 
 const RUN: CodexRun = {
   prompt: "Trim the intro.",
-  sessionId: undefined,
   images: [],
   model: undefined,
   effort: undefined,
@@ -73,21 +72,9 @@ describe("a Codex turn's connection", () => {
       {
         id: 2,
         method: "thread/start",
-        params: { sandbox: "workspace-write", model: "gpt-5.5" },
+        params: { sandbox: "workspace-write", model: "gpt-5.5", ephemeral: true },
       },
     ]);
-  });
-
-  test("resumes the item's thread without loading its turns", () => {
-    const [, thread] = sent(
-      codexTurn({ ...RUN, sessionId: THREAD })(send({ id: 1, result: {} }), undefined).control,
-    );
-
-    expect(thread).toEqual({
-      id: 2,
-      method: "thread/resume",
-      params: { sandbox: "workspace-write", threadId: THREAD, excludeTurns: true },
-    });
   });
 
   test("starts the turn on the thread, with the prompt, the pictures and the effort", () => {
@@ -313,20 +300,17 @@ const answer = (id: number) =>
 describe("a Codex run that asks", () => {
   const turn = Effect.fnUntraced(function* (turnScript: string, ask: Ask) {
     const fakes = yield* FakeAgentDir;
-    const saved = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
     const bin = yield* fakes.bin("codex", codexAppServer(fakes.calls, turnScript));
 
-    const result = yield* converse({
+    return yield* converse({
       agent: "codex",
       stored: undefined,
       invocation: (args) =>
         Effect.succeed(agentInvocation("codex", { bin, prompt: "do it", ...args })),
-      save: (sessionId) => Ref.update(saved, (all) => [...all, sessionId]),
+      save: () => Effect.void,
       emit: () => Effect.void,
       ask,
     });
-
-    return { result, saved: yield* Ref.get(saved) };
   });
 
   it.live("gets the board's answer back as soon as it is given, and goes on", () =>
@@ -335,7 +319,7 @@ describe("a Codex run that asks", () => {
       const asked = yield* Ref.make<ReadonlyArray<Approval>>([]);
       const readAnswer = `IFS= read -r answer; printf '%s\\n' "$answer" >> "${fakes.calls}/stdin"`;
 
-      const { result, saved } = yield* turn(
+      const result = yield* turn(
         [
           request(7, "item/commandExecution/requestApproval", {
             command: "ffmpeg -i a.mp4 b.mp4",
@@ -359,7 +343,6 @@ describe("a Codex run that asks", () => {
       );
 
       expect(result).toMatchObject({ reply: "Cut.", failure: undefined });
-      expect(saved).toEqual([FAKE_THREAD]);
       expect((yield* Ref.get(asked)).map((approval) => approval.id)).toEqual(["7"]);
       expect(yield* answer(7)).toEqual({
         id: 7,
@@ -381,7 +364,7 @@ describe("a Codex run that asks", () => {
       const asked = join(fakes.dir, "asked");
       const interrupted = join(fakes.dir, "interrupted");
 
-      const { result } = yield* turn(
+      const result = yield* turn(
         [
           request(7, "item/fileChange/requestApproval", { itemId: "c1" }),
           `while [ ! -f "${asked}" ]; do sleep 0.02; done`,

@@ -320,9 +320,7 @@ export const ItemDoc = Schema.Struct({
   hook: Schema.optional(Schema.String),
   feedback: Schema.Array(Feedback).pipe(withDefault([])),
   sessions: Schema.Record(AgentName, Schema.optional(Schema.String))
-    .annotate(
-      describe("headless agent session per CLI, resumed for every edit request on this item"),
-    )
+    .annotate(describe("saved CLI sessions; only Claude Code resumes its session on this item"))
     .pipe(withDefault({})),
   notes: Schema.optional(Schema.String),
   inputs: Schema.optional(
