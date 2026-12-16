@@ -124,7 +124,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
           )}
           {editing !== undefined ? (
             // Keyed by item so the selection, playback and chat start fresh for each one.
-            <ItemView key={editing} id={editing} defaultAgent={ws?.config.agent.default} />
+            <ItemView key={editing} id={editing} workspace={ws} />
           ) : view === "new" ? (
             <NewVideo defaultAgent={ws?.config.agent.default} />
           ) : (

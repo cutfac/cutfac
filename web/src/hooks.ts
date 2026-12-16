@@ -1,21 +1,14 @@
 import { Option, Schema } from "effect";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
-import { Effort, ModelName } from "../../src/core/schema.ts";
-import {
-  api,
-  onWorkspaceChange,
-  type AgentName,
-  type AgentStatus,
-  type ModelSettings,
-  type Plan,
-} from "./api.ts";
+import { api, onWorkspaceChange, type AgentChoice, type AgentStatus, type Plan } from "./api.ts";
 import { desktop } from "./desktop.ts";
 import { failedAfter, LiveState, shownOf } from "./lib/live.ts";
-import { modelPicks, type ModelPicks } from "./lib/models.ts";
+import { modelPreferences } from "./lib/model-preferences.ts";
+import type { ModelPicks, PickModel } from "./lib/models.ts";
 import { errorText } from "./lib/notify.ts";
 import { routeOf, type Route } from "./lib/route.ts";
-import { readStored, removeStored, writeStored } from "./lib/storage.ts";
+import { readStored, writeStored } from "./lib/storage.ts";
 
 const LOADING = LiveState.Loading();
 
@@ -162,45 +155,28 @@ export function useHashRoute(): Route {
 export const href = (view: string, id?: string) =>
   id === undefined ? `#/${view}` : `#/${view}/${encodeURIComponent(id)}`;
 
-/** Where this browser keeps one part of an agent's pick, such as `cutfac.model.claude`. */
-const pickKey = (agent: AgentName, part: keyof ModelSettings) => `cutfac.${part}.${agent}`;
-
-const decodeModel = Schema.decodeUnknownOption(ModelName);
-
-const decodeEffort = Schema.decodeUnknownOption(Effort);
-
-function readPick(agent: AgentName): ModelSettings {
-  const model = decodeModel(readStored(pickKey(agent, "model")));
-  const effort = decodeEffort(readStored(pickKey(agent, "effort")));
-
-  return {
-    ...(Option.isSome(model) && { model: model.value }),
-    ...(Option.isSome(effort) && { effort: effort.value }),
-  };
-}
-
 /** Browser preferences seed new chats. A choice in this composer survives catalog refreshes. */
-export function useModelPicks(statuses: ReadonlyArray<AgentStatus> | undefined) {
-  const [saved] = useState(() => ({
-    claude: readPick("claude"),
-    codex: readPick("codex"),
-    opencode: readPick("opencode"),
-  }));
-
+export function useModelPicks(
+  statuses: ReadonlyArray<AgentStatus> | undefined,
+  root?: string,
+  id?: string,
+) {
+  const preferences = useMemo(() => modelPreferences(root, id), [root, id]);
+  const [chosen, setChosen] = useState<AgentChoice>();
   const [picks, setPicks] = useState<Partial<ModelPicks>>({});
 
-  const pick = (agent: AgentName, settings: ModelSettings) => {
-    setPicks({ ...picks, [agent]: settings });
+  const pick: PickModel = (agent, settings) => {
+    setChosen(agent);
 
-    for (const part of ["model", "effort"] as const) {
-      const value = settings[part];
-
-      if (value === undefined) removeStored(pickKey(agent, part));
-      else writeStored(pickKey(agent, part), value);
-    }
+    if (settings !== undefined) setPicks((previous) => ({ ...previous, [agent]: settings }));
+    preferences.save(agent, settings);
   };
 
-  return [{ ...modelPicks(statuses, saved), ...picks }, pick] as const;
+  return {
+    chosen: chosen ?? preferences.chosen,
+    picks: { ...preferences.picks(statuses), ...picks },
+    pick,
+  };
 }
 
 const SIDEBAR_OPEN_KEY = "cutfac.sidebar.open";

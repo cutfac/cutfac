@@ -5,7 +5,14 @@ import { Option } from "effect";
 import type { AgentStatus } from "../web/src/api.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { ko } from "../web/src/i18n/ko.tsx";
-import { effortsFor, modelPicks, settingsLabels, usableSettings } from "../web/src/lib/models.ts";
+import { modelPreferences } from "../web/src/lib/model-preferences.ts";
+import {
+  chatSelection,
+  effortsFor,
+  modelPicks,
+  settingsLabels,
+  usableSettings,
+} from "../web/src/lib/models.ts";
 
 const codex: AgentStatus = {
   agent: "codex",
@@ -33,6 +40,37 @@ const claude: AgentStatus = {
 };
 
 describe("picking a model and effort", () => {
+  test("a switch before sending survives reopening only that workspace's video", () => {
+    const entries = new Map<string, string>();
+    const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+    Object.assign(globalThis, {
+      localStorage: {
+        getItem: (key: string) => entries.get(key) ?? null,
+        setItem: (key: string, value: string) => entries.set(key, value),
+        removeItem: (key: string) => entries.delete(key),
+      },
+    });
+
+    try {
+      const open = (root: string, id: string) => {
+        const { chosen, picks } = modelPreferences(root, id);
+        const current = { agent: "claude", model: "sonnet" } as const;
+        const next = chatSelection(chosen, "claude", picks([codex]), current, []);
+
+        return { agent: next.agent, ...next.picks[next.agent] };
+      };
+
+      modelPreferences("/one", "clip").save("codex", { model: "gpt-a", effort: "high" });
+      modelPreferences("/one", "other").save("codex", { model: "gpt-b", effort: "low" });
+      expect(open("/one", "clip")).toEqual({ agent: "codex", model: "gpt-a", effort: "high" });
+      expect(open("/two", "clip")).toMatchObject({ agent: "claude", model: "sonnet" });
+    } finally {
+      if (original) Object.defineProperty(globalThis, "localStorage", original);
+      else Reflect.deleteProperty(globalThis, "localStorage");
+    }
+  });
+
   test("the efforts offered follow the picked model, else suit the agent's own pick", () => {
     expect(effortsFor(codex, "gpt-a")).toEqual(["low", "medium", "high", "ultra"]);
     expect(effortsFor(codex, undefined)).toEqual(["low", "medium"]);

@@ -8,7 +8,7 @@ import type { DroppedFile } from "@/components/ui/dropzone";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-import { api, onAgentRun, type AgentChoice, type Feedback, type FollowUp } from "../api.ts";
+import { api, onAgentRun, type Feedback, type FollowUp, type WorkspaceInfo } from "../api.ts";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
   detachEverywhere,
@@ -59,7 +59,7 @@ import {
 
 interface ItemViewProps {
   id: string;
-  defaultAgent: AgentChoice | undefined;
+  workspace: WorkspaceInfo | undefined;
 }
 
 /**
@@ -67,7 +67,7 @@ interface ItemViewProps {
  * on the frame, say what should change, and an agent makes the edit; the chat keeps each
  * request with its result to keep or undo.
  */
-export function ItemView({ id, defaultAgent }: ItemViewProps) {
+export function ItemView({ id, workspace }: ItemViewProps) {
   const { state: load, data: item, setData, reload } = useLive(`item:${id}`, () => api.item(id));
   const [player] = useState(() => new Player());
   const [mediaName, setMediaName] = useState<string | undefined>(undefined);
@@ -78,8 +78,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
   const [shortcuts, setShortcuts] = useState(false);
   const [tab, setTab] = useState<string>("chat");
   const statuses = useAgentStatuses();
-  const [chosen, setChosen] = useState<AgentChoice | undefined>(undefined);
-  const [defaults, setPick] = useModelPicks(statuses);
+  const { chosen, picks: defaults, pick: pickModel } = useModelPicks(statuses, workspace?.root, id);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const reuse = useRef<(body: string) => void>(null);
   const versionView = useVersionPreview(item, player, setMediaName);
@@ -242,7 +241,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
   }
 
   const pins = preview === undefined ? pinsOn(item, media?.name, run) : [];
-  const fallback = preferredAgent(defaultAgent, statuses);
+  const fallback = preferredAgent(workspace?.config.agent.default, statuses);
   const latest = run.agent === undefined ? item.active : run;
   const { agent, picks } = chatSelection(chosen, fallback, defaults, latest, item.doc.feedback);
 
@@ -434,7 +433,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                         statuses={statuses}
                         agent={agent}
                         picks={picks}
-                        onAgent={setChosen}
+                        onAgent={(runner) => pickModel(runner, picks[runner])}
                         inputRef={inputRef}
                         onItem={setData}
                         onRun={setRun}
@@ -465,9 +464,8 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
                 statuses={statuses}
                 agent={agent}
                 steering={steering}
-                onAgent={setChosen}
                 picks={picks}
-                onPick={setPick}
+                onPick={pickModel}
                 run={run}
                 inputRef={inputRef}
                 files={chatFiles}

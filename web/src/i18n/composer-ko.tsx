@@ -47,7 +47,9 @@ export const composerKo: ComposerMessages = {
     agent: "보낼 곳",
     models: {
       model: "모델",
+      search: (agent: string) => `${agent} 모델 검색`,
       effort: "추론 강도",
+      defaultEffort: "기본값",
       defaultModel: "기본 모델",
       efforts: {
         none: "없음",

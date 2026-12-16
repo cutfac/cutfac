@@ -18,18 +18,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/u
 import { TrustNote } from "@/components/workspace-trust";
 import { alternateDelivery, blurOnEscape, composing, sendEditOnEnter } from "@/lib/utils";
 
-import type {
-  AgentChoice,
-  AgentName,
-  AgentStatus,
-  Delivery,
-  Media,
-  ModelSettings,
-} from "../../api.ts";
+import type { AgentChoice, AgentStatus, Delivery, Media } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
-import { statusOf, type ModelPicks } from "../../lib/models.ts";
+import { statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
 import { MAX_VARIANTS, type PromptSuggestion } from "../../lib/requests.ts";
 import { describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { useDictation } from "./dictation.tsx";
@@ -114,9 +107,8 @@ export interface ComposerBoxProps {
   onVersions: (versions: number) => void;
   statuses: ReadonlyArray<AgentStatus> | undefined;
   agent: AgentChoice;
-  onAgent: (agent: AgentChoice) => void;
   picks: ModelPicks;
-  onPick: (agent: AgentName, settings: ModelSettings) => void;
+  onPick: PickModel;
   inputRef: RefObject<HTMLTextAreaElement | null>;
 }
 
@@ -145,7 +137,6 @@ export function ComposerBox({
   onVersions,
   statuses,
   agent,
-  onAgent,
   picks,
   onPick,
   inputRef,
@@ -340,13 +331,7 @@ export function ComposerBox({
         <div className="-mt-1 flex min-w-0 items-center gap-1">
           <VersionsPicker value={versions} onChange={onVersions} />
           <div className="ml-auto flex min-w-0 items-center gap-1">
-            <ModelPicker
-              statuses={statuses}
-              agent={agent}
-              picks={picks}
-              onAgent={onAgent}
-              onPick={onPick}
-            />
+            <ModelPicker statuses={statuses} agent={agent} picks={picks} onPick={onPick} />
           </div>
         </div>
         {typingFeedbackCommand(body) ? <SlashFeedbackHint /> : null}

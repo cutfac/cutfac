@@ -1,0 +1,69 @@
+import { Option, Schema } from "effect";
+
+import { AgentName, Effort, ModelName, ModelSettings } from "../../../src/core/schema.ts";
+import type { AgentStatus } from "../api.ts";
+import { modelPicks, type PickModel } from "./models.ts";
+import { readStored, removeStored, writeStored } from "./storage.ts";
+
+const pickKey = (agent: AgentName, part: keyof ModelSettings) => `cutfac.${part}.${agent}`;
+
+const decodeModel = Schema.decodeUnknownOption(ModelName);
+
+const decodeEffort = Schema.decodeUnknownOption(Effort);
+
+const decodeChoice = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ agent: AgentName, settings: Schema.optionalKey(ModelSettings) }),
+  ),
+);
+
+function readPick(agent: AgentName): ModelSettings {
+  const model = decodeModel(readStored(pickKey(agent, "model")));
+  const effort = decodeEffort(readStored(pickKey(agent, "effort")));
+
+  return {
+    ...(Option.isSome(model) && { model: model.value }),
+    ...(Option.isSome(effort) && { effort: effort.value }),
+  };
+}
+
+export function modelPreferences(root?: string, id?: string) {
+  const key =
+    root === undefined || id === undefined
+      ? undefined
+      : `cutfac.chatModel.${JSON.stringify([root, id])}`;
+
+  const choice =
+    key === undefined ? undefined : Option.getOrUndefined(decodeChoice(readStored(key)));
+
+  const saved = {
+    claude: readPick("claude"),
+    codex: readPick("codex"),
+    opencode: readPick("opencode"),
+  };
+
+  const save: PickModel = (agent, settings) => {
+    if (agent === "queue") return;
+
+    if (key !== undefined) writeStored(key, JSON.stringify({ agent, settings }));
+
+    if (settings === undefined) return;
+
+    for (const part of ["model", "effort"] as const) {
+      const value = settings[part];
+
+      if (value === undefined) removeStored(pickKey(agent, part));
+      else writeStored(pickKey(agent, part), value);
+    }
+  };
+
+  const picks = (statuses: ReadonlyArray<AgentStatus> | undefined) => {
+    const defaults = modelPicks(statuses, saved);
+
+    if (choice?.settings !== undefined) defaults[choice.agent] = choice.settings;
+
+    return defaults;
+  };
+
+  return { chosen: choice?.agent, picks, save };
+}

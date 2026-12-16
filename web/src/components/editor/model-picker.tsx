@@ -1,242 +1,252 @@
 import { Option } from "effect";
-import { ChevronDownIcon } from "lucide-react";
-import { Fragment } from "react";
+import { CheckIcon, ChevronDownIcon, RefreshCwIcon } from "lucide-react";
+import { useRef, useState } from "react";
 
+import { AgentLogo } from "@/components/agent-logo";
+import { Button } from "@/components/ui/button";
+import {
+  Command,
+  CommandEmpty,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command";
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { InputGroupButton } from "@/components/ui/input-group";
-import { cn } from "@/lib/utils";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-import type { AgentChoice, AgentName, AgentStatus, ModelSettings } from "../../api.ts";
-import { agentInstalled } from "../../hooks.ts";
-import { useMessages, type Messages } from "../../i18n/index.ts";
+import { api, type AgentChoice, type AgentName, type AgentStatus } from "../../api.ts";
+import { agentInstalled, publishAgentStatuses } from "../../hooks.ts";
+import { useMessages } from "../../i18n/index.ts";
 import {
   AGENTS,
+  agentLabel,
   effortLabel,
   effortsFor,
+  modelLabel,
   statusOf,
   usableSettings,
   type ModelPicks,
+  type PickModel,
 } from "../../lib/models.ts";
-
-interface Option {
-  value: string;
-  label: string;
-  disabled?: boolean;
-}
-
-/** Options listed together, under a heading when they have one. */
-interface OptionGroup<O extends Option = Option> {
-  id: string;
-  label?: string;
-  options: ReadonlyArray<O>;
-}
-
-/**
- * One quiet setting under the composer: its value by name, opening a list to pick from that scrolls
- * once it runs long. A `bare` one shows its chevron only while pointed at or open, so the model
- * reads as a plain name.
- */
-function Setting({
-  label,
-  value,
-  groups,
-  bare = false,
-  onPick,
-}: {
-  label: string;
-  value: string | undefined;
-  groups: ReadonlyArray<OptionGroup>;
-  bare?: boolean;
-  onPick: (value: string) => void;
-}) {
-  const shown =
-    groups.flatMap((group) => group.options).find((option) => option.value === value)?.label ??
-    value ??
-    "";
-
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        // In a narrow chat the name gives way first, so the send button stays in view.
-        render={
-          <InputGroupButton
-            title={`${label}: ${shown}`}
-            aria-label={`${label}: ${shown}`}
-            className={cn(
-              "group/setting min-w-0 shrink",
-              bare && "-mr-1.5 hover:mr-0 data-popup-open:mr-0",
-            )}
-          />
-        }
-      >
-        <span className="truncate">{shown}</span>
-        {bare ? (
-          <span className="-ml-1 flex w-0 overflow-hidden opacity-0 transition-all duration-200 ease-out group-hover/setting:ml-0 group-hover/setting:w-3.5 group-hover/setting:opacity-100 group-data-popup-open/setting:ml-0 group-data-popup-open/setting:w-3.5 group-data-popup-open/setting:opacity-100">
-            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          </span>
-        ) : (
-          <ChevronDownIcon className="text-muted-foreground" />
-        )}
-      </DropdownMenuTrigger>
-      <DropdownMenuContent
-        side="top"
-        align="end"
-        className="max-h-[min(var(--available-height),20rem)] w-auto min-w-40"
-      >
-        <DropdownMenuRadioGroup value={value ?? ""} onValueChange={onPick}>
-          {groups.map((group, index) => (
-            <Fragment key={group.id}>
-              {index > 0 ? <DropdownMenuSeparator /> : null}
-              <DropdownMenuGroup>
-                {group.label === undefined ? null : (
-                  <DropdownMenuLabel>{group.label}</DropdownMenuLabel>
-                )}
-                {group.options.map((option) => (
-                  <DropdownMenuRadioItem
-                    key={option.value}
-                    value={option.value}
-                    disabled={option.disabled ?? false}
-                  >
-                    {option.label}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuGroup>
-            </Fragment>
-          ))}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
-/** A place to send a request: an agent, on one of its models when it lists them. */
-interface Destination extends Option {
-  agent: AgentChoice;
-  model?: string;
-}
-
-/**
- * Where a request can go, in one list as Aside and the Codex app have it: each agent's models under
- * its name. An agent that lists no models shows by name, and one that is not installed shows but
- * cannot be picked. Copying a prompt shows only while it is the choice, as it is when no agent is
- * installed, so the picker still names it.
- */
-function destinations(
-  statuses: ReadonlyArray<AgentStatus> | undefined,
-  chosen: AgentChoice,
-  t: Messages,
-): ReadonlyArray<OptionGroup<Destination>> {
-  const agents = AGENTS.map(({ agent, label }): OptionGroup<Destination> => {
-    const models = Option.match(statusOf(statuses, agent), {
-      onNone: () => [],
-      onSome: (status) => status.models,
-    });
-
-    const installed = agentInstalled(statuses, agent);
-
-    if (!installed || models.length === 0) {
-      return { id: agent, options: [{ value: agent, label, agent, disabled: !installed }] };
-    }
-
-    return {
-      id: agent,
-      label,
-      options: models.map((option) => ({
-        value: `${agent}/${option.id}`,
-        label: option.label,
-        agent,
-        model: option.id,
-      })),
-    };
-  });
-
-  if (chosen !== "queue") return agents;
-
-  return [
-    ...agents,
-    { id: "queue", options: [{ value: "queue", label: t.composer.queue, agent: "queue" }] },
-  ];
-}
+import { sendFailed } from "../../lib/notify.ts";
 
 interface ModelPickerProps {
   statuses: ReadonlyArray<AgentStatus> | undefined;
   agent: AgentChoice;
   picks: ModelPicks;
-  onAgent: (agent: AgentChoice) => void;
-  onPick: (agent: AgentName, settings: ModelSettings) => void;
+  onPick: PickModel;
 }
 
-/**
- * Where a request goes, by the model's name alone, and the reasoning effort it runs with. Picking
- * another agent's model sends to that agent, and a model that does not take the chosen effort moves
- * the effort to one it does.
- */
-export function ModelPicker({ statuses, agent, picks, onAgent, onPick }: ModelPickerProps) {
+function matchModel(id: string, query: string, names: string[] = []) {
+  const label = [id, ...names].join(" ").toLowerCase();
+
+  return Number(
+    query
+      .toLowerCase()
+      .split(/\s+/)
+      .every((word) => label.includes(word)),
+  );
+}
+
+export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps) {
   const t = useMessages();
   const m = t.composer.models;
-  const groups = destinations(statuses, agent, t);
-  const runner = agent === "queue" ? undefined : agent;
+  const [open, setOpen] = useState(false);
+  const search = useRef<HTMLInputElement>(null);
   const status = statusOf(statuses, agent);
   const settings = picks[agent];
+
+  const initial =
+    agent !== "queue" && agentInstalled(statuses, agent)
+      ? agent
+      : AGENTS.find((entry) => agentInstalled(statuses, entry.agent))?.agent;
+
+  const shown =
+    agent === "queue"
+      ? t.composer.queue
+      : settings.model === undefined
+        ? (Option.getOrUndefined(status)?.defaultModel ?? m.defaultModel)
+        : modelLabel(status, settings.model);
+
+  const destination = agent === "queue" ? shown : `${agentLabel(agent)} · ${shown}`;
+
+  const title = `${t.composer.agent}: ${destination}`;
 
   const efforts = Option.match(status, {
     onNone: () => [],
     onSome: (known) => effortsFor(known, settings.model),
   });
 
-  function send(value: string) {
-    const picked = groups
-      .flatMap((group) => group.options)
-      .find((option) => option.value === value);
+  function choose(runner: AgentName, model?: string) {
+    const known = statusOf(statuses, runner);
+    const next = model === undefined ? {} : { ...picks[runner], model };
 
-    if (picked === undefined) return;
-    onAgent(picked.agent);
-
-    if (picked.agent !== "queue" && picked.model !== undefined) {
-      const next = { ...picks[picked.agent], model: picked.model };
-
-      onPick(picked.agent, usableSettings(statusOf(statuses, picked.agent), next));
-    }
+    onPick(runner, Option.isSome(known) ? usableSettings(known, next) : undefined);
+    setOpen(false);
   }
 
   return (
     <>
-      <Setting
-        label={t.composer.agent}
-        value={
-          runner === undefined || settings.model === undefined
-            ? agent
-            : `${agent}/${settings.model}`
-        }
-        groups={groups}
-        bare
-        onPick={send}
-      />
-      {runner !== undefined && Option.isSome(status) && efforts.length > 0 ? (
-        <Setting
-          label={m.effort}
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger
+          render={<InputGroupButton title={title} aria-label={title} className="min-w-0 shrink" />}
+        >
+          {agent !== "queue" ? <AgentLogo agent={agent} className="size-3.5" /> : null}
+          <span className="truncate">{shown}</span>
+          <ChevronDownIcon className="text-muted-foreground" />
+        </PopoverTrigger>
+        <PopoverContent
+          side="top"
+          align="end"
+          tight
+          aria-label={m.model}
+          initialFocus={search}
+          className="max-h-(--available-height) w-80 max-w-(--available-width)"
+        >
+          <Tabs key={initial} defaultValue={initial} className="min-h-0">
+            <TabsList aria-label={t.composer.agent} className="w-full shrink-0">
+              {AGENTS.map(({ agent: runner, label }) => (
+                <TabsTrigger
+                  key={runner}
+                  value={runner}
+                  disabled={!agentInstalled(statuses, runner)}
+                >
+                  <AgentLogo agent={runner} className="size-3.5" />
+                  {label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            {AGENTS.map(({ agent: runner, label }) => {
+              if (!agentInstalled(statuses, runner)) return null;
+
+              const known = statuses?.find((entry) => entry.agent === runner);
+              const selected = agent === runner ? settings.model : undefined;
+
+              return (
+                <TabsContent key={runner} value={runner} className="min-h-0">
+                  {known === undefined || known.models.length === 0 ? (
+                    <div className="flex items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="flex-1"
+                        onClick={() => choose(runner)}
+                      >
+                        {known?.defaultModel ?? m.defaultModel}
+                      </Button>
+                      <CheckAgain />
+                    </div>
+                  ) : (
+                    <Command
+                      label={m.search(label)}
+                      defaultValue={selected ?? ""}
+                      filter={matchModel}
+                    >
+                      <CommandInput ref={search} placeholder={m.search(label)} />
+                      <CommandList className="mt-1 h-64">
+                        <CommandEmpty>{t.palette.empty}</CommandEmpty>
+                        {known.models.map(({ id, label: name }) => (
+                          <CommandItem
+                            key={id}
+                            value={id}
+                            title={id}
+                            keywords={[name]}
+                            aria-current={id === selected}
+                            onSelect={() => choose(runner, id)}
+                          >
+                            <span className="truncate">{name}</span>
+                            {id === selected ? <CheckIcon className="ml-auto" /> : null}
+                          </CommandItem>
+                        ))}
+                      </CommandList>
+                    </Command>
+                  )}
+                </TabsContent>
+              );
+            })}
+            {initial === undefined ? (
+              <div className="flex items-center justify-between gap-1 pl-2">
+                <span className="text-sm text-muted-foreground">{t.setup.agentMissing}</span>
+                <CheckAgain />
+              </div>
+            ) : null}
+          </Tabs>
+        </PopoverContent>
+      </Popover>
+      {agent !== "queue" && efforts.length > 0 ? (
+        <EffortPicker
+          efforts={efforts}
           value={settings.effort}
-          groups={[
-            {
-              id: "efforts",
-              options: efforts.map((effort) => ({ value: effort, label: effortLabel(effort, t) })),
-            },
-          ]}
-          onPick={(effort) => {
-            onAgent(runner);
-            onPick(runner, { ...settings, effort });
-          }}
+          onPick={(effort) => onPick(agent, { ...settings, effort })}
         />
       ) : null}
     </>
+  );
+}
+
+function CheckAgain() {
+  const label = useMessages().onboarding.agent.checkAgain;
+  const [checking, setChecking] = useState(false);
+
+  function retry() {
+    setChecking(true);
+    void api
+      .agents()
+      .then(publishAgentStatuses, sendFailed)
+      .finally(() => setChecking(false));
+  }
+
+  return (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      title={label}
+      aria-label={label}
+      disabled={checking}
+      onClick={retry}
+    >
+      <RefreshCwIcon className={checking ? "animate-spin" : undefined} />
+    </Button>
+  );
+}
+
+function EffortPicker({
+  efforts,
+  value,
+  onPick,
+}: {
+  efforts: ReadonlyArray<string>;
+  value: string | undefined;
+  onPick: (value: string) => void;
+}) {
+  const t = useMessages();
+  const m = t.composer.models;
+  const shown = value === undefined ? m.defaultEffort : effortLabel(value, t);
+  const title = `${m.effort}: ${shown}`;
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<InputGroupButton title={title} aria-label={title} />}>
+        {shown}
+        <ChevronDownIcon className="text-muted-foreground" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side="top" align="end" className="w-auto min-w-40">
+        <DropdownMenuRadioGroup value={value ?? ""} onValueChange={onPick}>
+          {efforts.map((effort) => (
+            <DropdownMenuRadioItem key={effort} value={effort} closeOnClick>
+              {effortLabel(effort, t)}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

@@ -1,5 +1,6 @@
 import { Array, Option } from "effect";
 
+import { AGENTS as AGENT_NAMES } from "../../../src/core/schema.ts";
 import type {
   AgentChoice,
   AgentName,
@@ -15,15 +16,15 @@ import type { LiveRun } from "./run.ts";
 /** The model and effort picked for each agent; one left out runs on the agent's own default. */
 export type ModelPicks = Record<AgentChoice, ModelSettings>;
 
+export type PickModel = (agent: AgentChoice, settings?: ModelSettings) => void;
+
 const LABELS: Record<AgentName, string> = {
   claude: "Claude",
   codex: "Codex",
   opencode: "OpenCode",
 };
 
-export const AGENTS: ReadonlyArray<{ agent: AgentName; label: string }> = (
-  ["claude", "codex", "opencode"] as const
-).map((agent) => ({ agent, label: LABELS[agent] }));
+export const AGENTS = AGENT_NAMES.map((agent) => ({ agent, label: LABELS[agent] }));
 
 export const agentLabel = (agent: AgentName) => LABELS[agent];
 
@@ -141,7 +142,7 @@ function latestRun(feedback: ReadonlyArray<Feedback>): Option.Option<AgentRun> {
 }
 
 /** A model's name as its agent lists it, or its id when the list does not have it. */
-const modelLabel = (status: Option.Option<AgentStatus>, model: string) =>
+export const modelLabel = (status: Option.Option<AgentStatus>, model: string) =>
   Option.flatMap(status, ({ models }) => Array.findFirst(models, ({ id }) => id === model)).pipe(
     Option.match({ onNone: () => model, onSome: ({ label }) => label }),
   );

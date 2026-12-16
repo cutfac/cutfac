@@ -40,9 +40,8 @@ import { NO_TARGET } from "../lib/target.ts";
 export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefined }) {
   const t = useMessages();
   const statuses = useAgentStatuses();
-  const [chosen, setChosen] = useState<AgentChoice | undefined>(undefined);
+  const { chosen, picks, pick } = useModelPicks(statuses);
   const agent = chosen ?? preferredAgent(defaultAgent, statuses);
-  const [picks, setPick] = useModelPicks(statuses);
   const [body, setBody] = useState(heldDraft);
   const [picked, setPicked] = useState<PickedIdea>();
   const [versions, setVersions] = useState(1);
@@ -112,7 +111,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
               <ChatTabs details={false} grip />
               <div className="mx-4 flex min-h-0 flex-1 flex-col overflow-y-auto">
                 {desktop && statuses && !statuses.some((status) => status.installed) ? (
-                  <AgentPrompt onboarding={desktop.onboarding} onAgent={setChosen} />
+                  <AgentPrompt onboarding={desktop.onboarding} onAgent={pick} />
                 ) : (
                   <Welcome hasMedia={false} />
                 )}
@@ -140,9 +139,8 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
               onVersions={setVersions}
               statuses={statuses}
               agent={agent}
-              onAgent={setChosen}
               picks={picks}
-              onPick={setPick}
+              onPick={pick}
               inputRef={inputRef}
             />
           </aside>

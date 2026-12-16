@@ -55,7 +55,9 @@ export const composerEn = {
     /** The model and reasoning effort the agent runs with; a default is the agent's own pick. */
     models: {
       model: "Model",
+      search: (agent: string) => `Search ${agent} models…`,
       effort: "Reasoning effort",
+      defaultEffort: "Default",
       defaultModel: "Default model",
       /** Efforts the agents take; one not listed shows as the agent names it. */
       efforts: {

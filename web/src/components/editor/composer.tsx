@@ -9,7 +9,6 @@ import { useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 import {
   api,
   type AgentChoice,
-  type AgentName,
   type AgentStatus,
   type Delivery,
   type EditInput,
@@ -24,7 +23,7 @@ import { copyPrompt } from "../../lib/clipboard.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
-import type { ModelPicks } from "../../lib/models.ts";
+import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
@@ -146,10 +145,9 @@ export interface ComposerProps {
   statuses: ReadonlyArray<AgentStatus> | undefined;
   /** Where requests go; the frame's box prompt sends to the same one. */
   agent: AgentChoice;
-  onAgent: (agent: AgentChoice) => void;
   /** The model and effort picked for each agent. */
   picks: ModelPicks;
-  onPick: (agent: AgentName, settings: ModelSettings) => void;
+  onPick: PickModel;
   /** An agent is working on this item, so an empty composer offers to stop it. */
   running: boolean;
   steering: boolean;
@@ -176,7 +174,6 @@ export function Composer({
   target,
   statuses,
   agent,
-  onAgent,
   picks,
   onPick,
   running,
@@ -285,7 +282,6 @@ export function Composer({
       onVersions={setVersions}
       statuses={statuses}
       agent={agent}
-      onAgent={onAgent}
       picks={picks}
       onPick={onPick}
       inputRef={inputRef}
