@@ -35,7 +35,9 @@ export const requester = (
   );
 };
 
-export const boardServer = (options: { readonly desktopData?: string } = {}) =>
+export const boardServer = (
+  options: { readonly desktopData?: string; readonly webDir?: string } = {},
+) =>
   Effect.gen(function* () {
     const base = yield* Effect.context<Workspace | BunServices.BunServices>();
 
@@ -49,7 +51,7 @@ export const boardServer = (options: { readonly desktopData?: string } = {}) =>
       ),
     );
 
-    const app = routes({}).pipe(
+    const app = routes({ webDir: options.webDir }).pipe(
       Layer.provide(Layer.merge(Layer.succeedContext(base), BunHttpPlatform.layer)),
     );
 

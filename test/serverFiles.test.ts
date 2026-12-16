@@ -33,6 +33,21 @@ describe("parseRange", () => {
 });
 
 describe("routes", () => {
+  it.live("revalidates the board HTML before reusing it with a new server", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+
+      yield* ws.writeText("web/index.html", "<title>Board</title>");
+
+      const { send } = yield* boardServer({ webDir: yield* ws.abs("web") });
+      const page = yield* send("/?v=1");
+
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("cache-control")).toBe("no-cache");
+    }),
+  );
+
   it.live("uploads media and refuses files that are not media", () =>
     Effect.gen(function* () {
       const { send, sendJson } = yield* boardServer();

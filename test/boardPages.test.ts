@@ -5,11 +5,24 @@ import { Option } from "effect";
 import {
   BOARD_URL,
   boardFile,
+  boardPage,
   ONBOARDING_STEPS,
   onboardingPage,
   onboardingStep,
   originOf,
 } from "../electron/boardPages.ts";
+
+test("an update bypasses the cached board while keeping the origin and open video", () => {
+  const base = "http://127.0.0.1:4317/";
+  const hash = "#/item/a%20video";
+  const page = new URL(boardPage(base, hash, "0.4.20"));
+
+  expect(page.origin).toBe(new URL(base).origin);
+  expect(page.hash).toBe(hash);
+  page.hash = "";
+  expect(page.href).not.toBe(base);
+  expect(page.href).not.toBe(boardPage(base, "", "0.4.19"));
+});
 
 describe("originOf", () => {
   test("keeps the board's own scheme apart from other pages", () => {

@@ -12,6 +12,15 @@ export const SCHEME = "cutfac";
  */
 export const BOARD_URL = `${SCHEME}://app/`;
 
+// The same port keeps the user's preferences, but may still have an older release's HTML cached.
+export function boardPage(base: string, hash: string, version: string) {
+  const page = new URL(hash, base);
+
+  page.searchParams.set("v", version);
+
+  return page.href;
+}
+
 /**
  * A URL's origin as the board's own checks compare it. Node calls the origin of a custom scheme
  * "null", which would match any other; this spells it out for every scheme.

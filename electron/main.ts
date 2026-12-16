@@ -9,7 +9,7 @@ import { Delivery } from "../src/core/schema.ts";
 import type { AppCommand, EditCommand, OnboardingStep } from "../web/src/desktop.ts";
 import { LOCALES, resolveLocale } from "../web/src/i18n/locale.ts";
 import { handleAttention } from "./attention.ts";
-import { BOARD_URL, onboardingPage, originOf } from "./boardPages.ts";
+import { BOARD_URL, boardPage, onboardingPage, originOf } from "./boardPages.ts";
 import { registerBoardScheme, serveBoard } from "./boardProtocol.ts";
 import {
   bringToFront,
@@ -382,7 +382,7 @@ const open = Effect.fn("main.open")(
 
     const origin = Option.getOrElse(devUrl, () => served.value.url);
 
-    yield* show(new URL(page, origin).href, path.basename(workspace));
+    yield* show(boardPage(origin, page, app.getVersion()), path.basename(workspace));
 
     return true;
   },
@@ -393,7 +393,7 @@ const open = Effect.fn("main.open")(
 const showOnboarding = Effect.fn("main.showOnboarding")(function* (step: OnboardingStep) {
   yield* Effect.flatMap(WorkspaceServer, (server) => server.stop);
   yield* Ref.set(appState.workspace, Option.none());
-  yield* show(new URL(onboardingPage(step), boardUrl).href, "Cutfac");
+  yield* show(boardPage(boardUrl, onboardingPage(step), app.getVersion()), "Cutfac");
 });
 
 const windowNow = Effect.gen(function* () {
