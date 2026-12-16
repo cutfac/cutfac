@@ -80,3 +80,13 @@ Engineering:
 - Work directly in this checkout. Do not create git worktrees unless the user explicitly asks.
 - Commits use Conventional Commits and stay atomic.
 - New dependencies need a quick license, maintenance, and adoption check.
+
+## Mac releases
+
+- Include the website changelog in every production release. Prepare matching English and Korean
+  entries in `../cutfac-landing/src/content/changelog/{en,ko}.ts` and update the changelog date in
+  `src/lib/pages.ts` there. Follow the landing project's instructions and keep its commit limited
+  to the release notes. Check the last published entry for missed versions.
+- Once the signed update and GitHub release are live, publish the changelog within the user's
+  authorized scope. Verify the version, date and release link on both `cutfac.com/changelog` and
+  `cutfac.com/ko/changelog`. Report any pending website step separately from the app release.
