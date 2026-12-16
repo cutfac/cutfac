@@ -151,7 +151,7 @@ export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps
                       filter={matchModel}
                     >
                       <CommandInput ref={search} placeholder={m.search(label)} />
-                      <CommandList className="mt-1 h-64">
+                      <CommandList className="mt-1 h-60">
                         <CommandEmpty>{t.palette.empty}</CommandEmpty>
                         {known.models.map(({ id, label: name }) => (
                           <CommandItem
