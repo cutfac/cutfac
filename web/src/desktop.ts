@@ -8,7 +8,14 @@ export type { UpdateNotice, UpdateStatus };
 export type EditCommand = "undo" | "redo";
 
 /** What the app menu asks of the board, beyond Undo and Redo: a dialog, the sidebar, or a page. */
-export type AppCommand = "palette" | "newVideo" | "toggleSidebar" | "board" | "learn" | "templates";
+export type AppCommand =
+  | "palette"
+  | "newVideo"
+  | "toggleSidebar"
+  | "board"
+  | "learn"
+  | "templates"
+  | "setup";
 
 /** A new video a `cutfac://new` link on a web page asks for, for the user to look over and send. */
 export interface NewVideoLink {

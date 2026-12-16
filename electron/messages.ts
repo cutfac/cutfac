@@ -2,6 +2,7 @@ import type { Locale } from "../web/src/i18n/locale.ts";
 
 const en = {
   about: "About Cutfac",
+  settings: "Settings…",
   services: "Services",
   hide: "Hide Cutfac",
   hideOthers: "Hide Others",
@@ -73,6 +74,7 @@ export const MESSAGES: Record<Locale, Messages> = {
   en,
   ko: {
     about: "컷팩에 관하여",
+    settings: "설정…",
     services: "서비스",
     hide: "컷팩 가리기",
     hideOthers: "기타 가리기",

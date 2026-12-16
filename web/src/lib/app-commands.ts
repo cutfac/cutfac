@@ -11,6 +11,7 @@ export type { AppCommand } from "../desktop.ts";
 export const APP_KEYS: Partial<Record<AppCommand, string>> = desktop
   ? {
       palette: `${MOD_KEY}K`,
+      setup: `${MOD_KEY},`,
       newVideo: `${MOD_KEY}N`,
       toggleSidebar: `${MOD_KEY}B`,
       board: `${MOD_KEY}1`,

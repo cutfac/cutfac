@@ -99,6 +99,7 @@ function PaletteCommands({ editing, onChoose }: PaletteCommandsProps) {
           <CommandItem onSelect={choose(() => go("setup"))}>
             <PlugZapIcon />
             {t.nav.setup}
+            <Keys command="setup" />
           </CommandItem>
         </CommandGroup>
         {videos.length > 0 ? (
@@ -136,7 +137,10 @@ export function CommandPalette({ editing }: { editing: string | undefined }) {
     if (command === "palette") setOpen((was) => !was);
     else if (command === "newVideo") openNewVideo();
     else if (command === "toggleSidebar") toggleSidebar();
-    else go(command);
+    else {
+      setOpen(false);
+      go(command);
+    }
   });
 
   useEffect(() => onAppCommand((command) => run(command)), []);

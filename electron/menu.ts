@@ -35,6 +35,13 @@ export function menuTemplate(actions: MenuActions): MenuItemConstructorOptions[]
   const isMac = process.platform === "darwin";
   const t = actions.messages;
   const separator = { type: "separator" } as const;
+
+  const settings = {
+    label: t.settings,
+    accelerator: "CmdOrCtrl+,",
+    click: () => actions.appCommand("setup"),
+  };
+
   const template: MenuItemConstructorOptions[] = [];
 
   if (isMac) {
@@ -42,6 +49,8 @@ export function menuTemplate(actions: MenuActions): MenuItemConstructorOptions[]
       role: "appMenu",
       submenu: [
         { role: "about", label: t.about },
+        separator,
+        settings,
         ...(actions.updatesEnabled
           ? [
               { label: t.checkForUpdates, click: actions.checkForUpdates },
@@ -71,6 +80,7 @@ export function menuTemplate(actions: MenuActions): MenuItemConstructorOptions[]
           click: () => actions.appCommand("newVideo"),
         },
         { label: t.openWorkspace, accelerator: "CmdOrCtrl+O", click: actions.openWorkspace },
+        ...(!isMac ? [settings] : []),
         separator,
         isMac ? { role: "close", label: t.closeWindow } : { role: "quit", label: t.quit },
       ],

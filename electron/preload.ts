@@ -87,6 +87,7 @@ const SYSTEM_NAMES: Partial<Record<NodeJS.Platform, string>> = {
 /** Every command the menu may send, to check what arrives by name. */
 const APP_COMMANDS: Record<AppCommand, true> = {
   palette: true,
+  setup: true,
   newVideo: true,
   toggleSidebar: true,
   board: true,

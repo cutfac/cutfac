@@ -321,7 +321,11 @@ export function AppSidebar({ ws, plan, view, id, width, onWidth }: AppSidebarPro
         <UpdateCard />
         <PlanCard plan={plan.data} />
         <SidebarMenu>
-          <LinkRow to={href("setup")} active={view === "setup"} tooltip={t.nav.setup}>
+          <LinkRow
+            to={href("setup")}
+            active={view === "setup"}
+            tooltip={withKeys(t.nav.setup, APP_KEYS.setup)}
+          >
             <PlugZapIcon />
             <span>{t.nav.setup}</span>
           </LinkRow>
