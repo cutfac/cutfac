@@ -182,3 +182,18 @@ from the released app's, so the two can run at once and the Dev Panel's Start ov
 released app as it was. The server, agent tools and `cutfac init` run from source keep their records
 there too, such as which workspaces are trusted. Its icon is the Cutfac icon with a DEV band across the bottom, compiled with
 Xcode 26's `actool`; without it the app keeps Electron's icon.
+
+### Workspace switching smoke test
+
+Use Argent against a cold launch of the bundled Electron main process with a temporary
+`--user-data-dir`. Set its `settings.json` to a temporary `library` and the absolute `workspace`
+path of A. Create A and B under `library/workspaces/` with `bun src/cli.ts init <path> --no-connect`.
+
+1. From A's workspace menu, select B. Check that B becomes current.
+2. Create C from the menu. Check that C becomes current, even if its folder already appeared
+   before navigation finished.
+3. Open A with Command-O. Cancel a second open and check that A stays current.
+4. Relaunch with the same profile and verify A opens. Check the main log for IPC errors.
+
+Opening the saved workspace alone misses a handler registered before its activation callback
+was initialized. Check the board's current workspace after each switch.

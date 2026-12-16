@@ -119,9 +119,6 @@ app.setName(app.isPackaged ? "Cutfac" : DEV_APP.name);
 
 const guardWindow = Ref.makeUnsafe<(window: BrowserWindow) => void>(() => undefined);
 
-if (!app.requestSingleInstanceLock()) app.quit();
-else start();
-
 function start(): void {
   registerBoardScheme();
   app.on("second-instance", bringToFront);
@@ -448,3 +445,6 @@ const showCrash = (message: string) =>
   Effect.promise(() =>
     dialog.showMessageBox({ type: "error", message: messages().serverStopped, detail: message }),
   ).pipe(Effect.andThen(Effect.sync(() => app.quit())));
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else start();
