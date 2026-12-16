@@ -41,6 +41,12 @@ items/<id>/review/      frames, a contact sheet and cut strips of each video, fr
 items/<id>/history/     history.yaml: the undo stack and every saved version of the media
 ```
 
+## Opening a video
+
+The editor shares one SSE connection at `/api/events?id=<item>`. Named events carry workspace
+changes, the current render and the agent's replay and live output. Other pages can listen
+for workspace changes at `/api/events`. The separate item run and render routes remain available.
+
 ## Editing by chat
 
 Users do not edit video themselves. The item editor only says where and what; agents do the editing
@@ -55,7 +61,7 @@ with ffmpeg and the skill.
    relative when inside the workspace and absolute outside it (`src/core/sources.ts`). Nothing is
    read when they are saved; the agent says when one is gone.
 3. **Run.** `src/core/agentRun.ts` runs `claude -p`, `codex app-server` or `opencode acp` in the
-   workspace and streams steps over SSE (`/api/item/run`). Claude and OpenCode resume the item's session.
+   workspace and streams steps over the editor's SSE connection. Claude and OpenCode resume the item's session.
    OpenCode uses ACP over stdio (`openCodeAcp.ts`). A new or resumed session receives only Cutfac's
    MCP server and selects the exact provider/model ID before the prompt. The board uses a dedicated
    config directory and disables project configuration. It answers ACP permissions and questions in

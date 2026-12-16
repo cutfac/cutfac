@@ -5,29 +5,12 @@ import { apiUrl, q } from "./client.ts";
 
 export type RunMessage = RunEvent | { readonly type: "run"; readonly subject: string };
 
-export function eventData(event: Event): string {
-  // SAFETY: EventSource dispatches named server-sent events as MessageEvents with string data.
-  return (event as MessageEvent<string>).data;
-}
+type Listener = (event: MessageEvent<string>) => void;
 
-export const openEvents = (path: string) => new EventSource(apiUrl(path));
-
-/**
- * How long a stream may stay quiet, pings included, before it counts as dead: more than twice the
- * server's ping interval. A proxied stream goes quiet without closing when the server behind it
- * restarts, as under `desktop:dev`.
- */
+/** More than twice the server's ping interval. A proxy can go quiet without closing the stream. */
 export const SILENT_MS = 60_000;
 
-/**
- * `path`'s stream, opened again when it goes quiet. `onReopen` hears each connection after the
- * first, as what was sent while it was down went unheard.
- */
-function watchedStream(
-  path: string,
-  listen: (source: EventSource, heard: () => void) => void,
-  onReopen: () => void = () => {},
-) {
+function watchedStream(path: string, receive: Listener, onReopen: () => void = () => {}) {
   let source: EventSource | undefined;
   let silence: ReturnType<typeof setTimeout> | undefined;
   let connected = false;
@@ -39,15 +22,30 @@ function watchedStream(
 
   function open() {
     source?.close();
-    source = openEvents(path);
-    source.addEventListener("open", () => {
+    const next = new EventSource(apiUrl(path));
+    source = next;
+
+    next.addEventListener("open", () => {
+      if (source !== next) return;
+
       if (connected) onReopen();
 
       connected = true;
       heard();
     });
-    source.addEventListener("ping", heard);
-    listen(source, heard);
+
+    const message = (event: MessageEvent<string>) => {
+      if (source !== next) return;
+
+      heard();
+
+      if (event.type !== "ping") receive(event);
+    };
+
+    for (const name of ["ping", "change", "run", "agent", "render"]) {
+      next.addEventListener(name, message);
+    }
+
     heard();
   }
 
@@ -56,64 +54,99 @@ function watchedStream(
   return () => {
     clearTimeout(silence);
     source?.close();
+    source = undefined;
   };
 }
 
 const decodeRunEvent = Schema.decodeUnknownOption(Schema.fromJsonString(RunEvent));
 
-// A run's stream starts by replaying the run so far, so one opened again catches up by itself.
-const onRun = (path: string, listener: (message: RunMessage) => void) =>
-  watchedStream(path, (source, heard) => {
-    source.addEventListener("run", (e) => {
-      heard();
-      listener({ type: "run", subject: eventData(e) });
-    });
+const runListener =
+  (listener: (message: RunMessage) => void): Listener =>
+  (event) => {
+    if (event.type === "run") listener({ type: "run", subject: event.data });
 
-    source.addEventListener("agent", (e) => {
-      heard();
+    if (event.type !== "agent") return;
 
-      const event = decodeRunEvent(eventData(e));
+    const message = decodeRunEvent(event.data);
 
-      if (Option.isSome(event)) listener(event.value);
-    });
-  });
-
-export const onAgentRun = (id: string, listener: (message: RunMessage) => void) =>
-  onRun(`/api/item/run${q(id)}`, listener);
+    if (Option.isSome(message)) listener(message.value);
+  };
 
 export const onImportRun = (id: string, listener: (message: RunMessage) => void) =>
-  onRun(`/api/import/run${q(id)}`, listener);
+  watchedStream(`/api/import/run${q(id)}`, runListener(listener));
 
-// Subscribers share one EventSource: browsers allow only six HTTP/1.1 connections per origin.
-const changeListeners = new Set<() => void>();
+const changes = new Set<() => void>();
 
-const notifyAll = () => {
-  for (const notify of changeListeners) notify();
+const notify = () => {
+  for (const listener of changes) listener();
 };
 
-const connectChanges = () =>
-  watchedStream(
-    "/api/events",
-    (source, heard) =>
-      source.addEventListener("change", () => {
-        heard();
-        notifyAll();
-      }),
-    notifyAll,
-  );
+interface Feed {
+  listeners: Set<Listener>;
+  close: () => void;
+}
 
-let closeChanges: (() => void) | undefined;
+const editors = new Map<string, Feed>();
+
+let closeWorkspace: (() => void) | undefined;
+
+// An open editor already carries workspace changes on its connection.
+function syncWorkspace() {
+  if (editors.size === 0 && changes.size > 0) {
+    // React mounts the workspace and editor subscribers in the same turn.
+    queueMicrotask(() => {
+      if (editors.size === 0 && changes.size > 0) {
+        closeWorkspace ??= watchedStream("/api/events", notify, notify);
+      }
+    });
+  } else {
+    closeWorkspace?.();
+    closeWorkspace = undefined;
+  }
+}
 
 export function onWorkspaceChange(listener: () => void): () => void {
-  changeListeners.add(listener);
-  closeChanges ??= connectChanges();
+  changes.add(listener);
+  syncWorkspace();
 
   return () => {
-    changeListeners.delete(listener);
-
-    if (changeListeners.size === 0) {
-      closeChanges?.();
-      closeChanges = undefined;
-    }
+    changes.delete(listener);
+    syncWorkspace();
   };
 }
+
+function editorFeed(id: string): Feed {
+  const listeners = new Set<Listener>();
+
+  const close = watchedStream(
+    `/api/events${q(id)}`,
+    (event) => {
+      if (event.type === "change") return notify();
+
+      for (const listener of listeners) listener(event);
+    },
+    notify,
+  );
+
+  const feed = { listeners, close };
+  editors.set(id, feed);
+  syncWorkspace();
+
+  return feed;
+}
+
+export function onItemEvent(id: string, listener: Listener) {
+  const feed = editors.get(id) ?? editorFeed(id);
+  feed.listeners.add(listener);
+
+  return () => {
+    if (!feed.listeners.delete(listener) || feed.listeners.size > 0) return;
+
+    feed.close();
+    editors.delete(id);
+    syncWorkspace();
+  };
+}
+
+export const onAgentRun = (id: string, listener: (message: RunMessage) => void) =>
+  onItemEvent(id, runListener(listener));

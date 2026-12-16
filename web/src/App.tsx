@@ -17,7 +17,15 @@ import { cn } from "@/lib/utils";
 import { api } from "./api.ts";
 import { briefApi } from "./briefApi.ts";
 import { desktop, insetTitleBar } from "./desktop.ts";
-import { href, useHashRoute, useLive, usePlan, useSidebarOpen, useSidebarWidth } from "./hooks.ts";
+import {
+  checkAgents,
+  href,
+  useHashRoute,
+  useLive,
+  usePlan,
+  useSidebarOpen,
+  useSidebarWidth,
+} from "./hooks.ts";
 import { useMessages } from "./i18n/index.ts";
 import { LiveState } from "./lib/live.ts";
 import {
@@ -162,7 +170,7 @@ function useConnectAgents(root: string | undefined, skipped: boolean): void {
 
     if (setupDeferred(root)) return;
 
-    void api.agents().then(
+    void checkAgents().then(
       (statuses) => {
         if (statuses.some((status) => status.connected)) return;
 

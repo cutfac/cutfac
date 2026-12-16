@@ -8,6 +8,23 @@ import { eventStream, sseEvent } from "./sse.ts";
 
 const encodeRunEvent = Schema.encodeEffect(Schema.fromJsonString(RunEvent));
 
+// Subscribe inside the stream so the subscription lives exactly as long as the response.
+export const runEvents = <I>(runs: Runs<I>, id: string) =>
+  Stream.unwrap(
+    Effect.map(runs.subscribe(id), (subscription) => {
+      const head = Option.match(subscription.subject, {
+        onNone: () => Stream.empty,
+        onSome: (subject) => Stream.make(sseEvent("run", subject)),
+      });
+
+      const body = Stream.mapEffect(subscription.events, (event) =>
+        Effect.map(encodeRunEvent(event), (data) => sseEvent("agent", data)),
+      );
+
+      return Stream.concat(head, body);
+    }),
+  );
+
 /**
  * The latest run on the queried key: a `run` event naming what it is about (an item's request, an
  * import's turn), its events so far, then live ones. `find` turns away keys that name nothing, so
@@ -26,22 +43,6 @@ export const runStream = <I, R, E extends Failure, R2>(
       const id = yield* queryId;
       yield* find(id);
 
-      // Subscribe inside the stream so the subscription lives exactly as long as the response.
-      const events = Stream.unwrap(
-        Effect.map(runs.subscribe(id), (subscription) => {
-          const head = Option.match(subscription.subject, {
-            onNone: () => Stream.empty,
-            onSome: (subject) => Stream.make(sseEvent("run", subject)),
-          });
-
-          const body = Stream.mapEffect(subscription.events, (event) =>
-            Effect.map(encodeRunEvent(event), (data) => sseEvent("agent", data)),
-          );
-
-          return Stream.concat(head, body);
-        }),
-      );
-
-      return eventStream(events);
+      return eventStream(runEvents(runs, id));
     }),
   );

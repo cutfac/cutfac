@@ -3,7 +3,7 @@ import { HttpRouter } from "effect/http";
 
 import { getItem } from "../core/items.ts";
 import { readRender, RENDERS_DIR, requestStop, runningRenders } from "../core/render.ts";
-import { Workspace } from "../core/workspace.ts";
+import { Workspace, type WorkspaceService } from "../core/workspace.ts";
 import { json, raw, withId } from "./respond.ts";
 import { eventStream, sseEvent } from "./sse.ts";
 
@@ -17,19 +17,22 @@ const POLL_EVERY = "500 millis";
  * The item's latest render as it changes: a `render` event with it as JSON, or `null` while the
  * item has none.
  */
+export const renderEvents = (ws: WorkspaceService, id: string) =>
+  Stream.tick(POLL_EVERY).pipe(
+    Stream.mapEffect(() =>
+      Effect.provideService(readRender(id), Workspace, ws).pipe(Effect.option),
+    ),
+    Stream.filter(Option.isSome),
+    Stream.map(({ value }) => JSON.stringify(Option.getOrNull(value))),
+    Stream.changes,
+    Stream.map((data) => sseEvent("render", data)),
+  );
+
 const renderStream = withId((id) =>
   Effect.gen(function* () {
     yield* getItem(id);
-    const ws = yield* Workspace;
 
-    return eventStream(
-      Stream.tick(POLL_EVERY).pipe(
-        Stream.mapEffect(() => Effect.provideService(readRender(id), Workspace, ws)),
-        Stream.map((state) => JSON.stringify(Option.getOrNull(state))),
-        Stream.changes,
-        Stream.map((data) => sseEvent("render", data)),
-      ),
-    );
+    return eventStream(renderEvents(yield* Workspace, id));
   }),
 );
 

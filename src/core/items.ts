@@ -102,7 +102,7 @@ export const listItemIds = Effect.fn("items.listItemIds")(function* () {
   return ids.toSorted((a, b) => a.localeCompare(b));
 });
 
-export const getItem = Effect.fn("items.getItem")(function* (id: string) {
+export const requireItemDir = Effect.fn("items.requireItemDir")(function* (id: string) {
   const ws = yield* Workspace;
   yield* checkItemId(id);
   const dir = itemDir(ws, id);
@@ -111,6 +111,12 @@ export const getItem = Effect.fn("items.getItem")(function* (id: string) {
     return yield* new NotFound({ message: `Item not found: ${id}` });
   }
 
+  return dir;
+});
+
+export const getItem = Effect.fn("items.getItem")(function* (id: string) {
+  const ws = yield* Workspace;
+  const dir = yield* requireItemDir(id);
   const entries = yield* ws.list(dir);
   const media = toMediaFiles(entries);
 

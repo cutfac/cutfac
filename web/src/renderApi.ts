@@ -1,6 +1,6 @@
 import { Option, Schema } from "effect";
 
-import { eventData, openEvents, q, send } from "./api.ts";
+import { onItemEvent, q, send } from "./api.ts";
 import { RenderState } from "./lib/render.ts";
 
 const NullableRender = Schema.NullOr(RenderState);
@@ -9,15 +9,13 @@ const decodeRender = Schema.decodeUnknownOption(Schema.fromJsonString(NullableRe
 
 /** The item's latest render as it goes, `undefined` until it has one. */
 export function onItemRender(id: string, listener: (render: RenderState | undefined) => void) {
-  const source = openEvents(`/api/item/render${q(id)}`);
+  return onItemEvent(id, (event) => {
+    if (event.type !== "render") return;
 
-  source.addEventListener("render", (e) => {
-    const render = decodeRender(eventData(e));
+    const render = decodeRender(event.data);
 
     if (Option.isSome(render)) listener(render.value ?? undefined);
   });
-
-  return () => source.close();
 }
 
 /** Ask the agent's server to stop the item's render. */

@@ -88,6 +88,16 @@ export function usePlan(): Live<Plan> {
 // The last list read, so a page that opens shows the agents at once while it checks again.
 let knownStatuses: ReadonlyArray<AgentStatus> | undefined;
 
+let checkingAgents: ReturnType<typeof api.agents> | undefined;
+
+export function checkAgents() {
+  checkingAgents ??= api.agents().finally(() => {
+    checkingAgents = undefined;
+  });
+
+  return checkingAgents;
+}
+
 const agentListeners = new Set<(list: ReadonlyArray<AgentStatus>) => void>();
 
 export function publishAgentStatuses(list: ReadonlyArray<AgentStatus>) {
@@ -113,7 +123,7 @@ export function useAgentStatuses(): ReadonlyArray<AgentStatus> | undefined {
     };
 
     agentListeners.add(receive);
-    api.agents().then(
+    checkAgents().then(
       (list) => {
         if (current) publishAgentStatuses(list);
       },
