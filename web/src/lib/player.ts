@@ -3,6 +3,8 @@ import { useSyncExternalStore } from "react";
 export interface PlayerState {
   readonly time: number;
   readonly duration: number;
+  /** Once the first frame is available or the file failed, other media work can start. */
+  readonly settledSrc: string | undefined;
   readonly paused: boolean;
   readonly muted: boolean;
   /** Width over height of the frame, once the video's metadata has loaded. */
@@ -24,6 +26,7 @@ interface Resume {
 const INITIAL: PlayerState = {
   time: 0,
   duration: 0,
+  settledSrc: undefined,
   paused: true,
   muted: false,
   ratio: undefined,
@@ -101,27 +104,40 @@ export class Player {
 
     const onTime = () => this.#read();
 
+    const settled = () =>
+      this.#set({ ...this.#state, settledSrc: video.getAttribute("src") ?? undefined });
+
+    const reset = () => this.#read(true);
+
+    reset();
+
+    if (video.readyState >= video.HAVE_CURRENT_DATA || video.error) settled();
+
     video.addEventListener("loadedmetadata", onMetadata);
+    video.addEventListener("loadeddata", settled);
+    video.addEventListener("error", settled);
     video.addEventListener("durationchange", onTime);
     video.addEventListener("play", onPlay);
     video.addEventListener("pause", onStop);
     video.addEventListener("ended", onStop);
     video.addEventListener("timeupdate", onTime);
     video.addEventListener("seeked", onTime);
-    video.addEventListener("emptied", onTime);
+    video.addEventListener("emptied", reset);
     video.addEventListener("volumechange", onTime);
 
     return () => {
       cancelAnimationFrame(this.#frame);
       this.#resume = { path: pathOf(video.currentSrc), time: video.currentTime };
       video.removeEventListener("loadedmetadata", onMetadata);
+      video.removeEventListener("loadeddata", settled);
+      video.removeEventListener("error", settled);
       video.removeEventListener("durationchange", onTime);
       video.removeEventListener("play", onPlay);
       video.removeEventListener("pause", onStop);
       video.removeEventListener("ended", onStop);
       video.removeEventListener("timeupdate", onTime);
       video.removeEventListener("seeked", onTime);
-      video.removeEventListener("emptied", onTime);
+      video.removeEventListener("emptied", reset);
       video.removeEventListener("volumechange", onTime);
 
       if (this.#video === video) this.#video = undefined;
@@ -209,7 +225,7 @@ export class Player {
   }
 
   /** Copy the element's state, wrapping a playing loop that ran past its end. */
-  #read() {
+  #read(reset = false) {
     const video = this.#video;
 
     if (video === undefined) return;
@@ -224,6 +240,7 @@ export class Player {
 
     this.#set({
       time: video.currentTime,
+      settledSrc: reset ? undefined : this.#state.settledSrc,
       duration: Number.isFinite(video.duration) ? video.duration : 0,
       paused: video.paused,
       muted: video.muted,
@@ -237,6 +254,7 @@ export class Player {
     if (
       prev.time === next.time &&
       prev.duration === next.duration &&
+      prev.settledSrc === next.settledSrc &&
       prev.paused === next.paused &&
       prev.muted === next.muted &&
       prev.ratio === next.ratio
@@ -259,4 +277,8 @@ export function usePlayer<T extends number | boolean | undefined>(
   select: (state: PlayerState) => T,
 ): T {
   return useSyncExternalStore(player.subscribe, () => select(player.getState()));
+}
+
+export function useWaitingForFrame(player: Player, src: string | undefined) {
+  return usePlayer(player, (state) => src !== undefined && state.settledSrc !== src);
 }

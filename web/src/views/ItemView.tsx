@@ -39,11 +39,10 @@ import { useAgentStatuses, useLive, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { useEditCommands, type EditCommand } from "../lib/edit-commands.ts";
 import { usePlaybackKeys } from "../lib/editor-keys.ts";
-import { useFrameRate } from "../lib/frame-rate.ts";
 import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
 import { chatSelection } from "../lib/models.ts";
-import { Player, usePlayer } from "../lib/player.ts";
+import { Player } from "../lib/player.ts";
 import { renderedName, shellRender } from "../lib/render.ts";
 import { pinsOn } from "../lib/requests.ts";
 import { askingOf, NO_RUN, reduceRun, type LiveRun } from "../lib/run.ts";
@@ -56,6 +55,7 @@ import {
   withRegion,
   type Target,
 } from "../lib/target.ts";
+import { useVideoPreview } from "../lib/video-preview.ts";
 
 interface ItemViewProps {
   id: string;
@@ -113,13 +113,11 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     renderView.render?.first && renderView.render.status === "running" ? undefined : selected;
 
   const video = media?.kind === "video";
-  const fps = useFrameRate(id, media);
-  const videoRatio = usePlayer(player, (state) => state.ratio);
-  const duration = usePlayer(player, (state) => state.duration);
-  // The server refuses to step through the history while an agent writes to the item.
+  const videoSrc = video && item ? versionView.src(item, media) : undefined;
+  const playback = useVideoPreview(id, media, player, videoSrc, preview !== undefined);
+  const ratio = (video ? playback.ratio : undefined) ?? aspectRatio(media?.aspect);
   const running = item !== undefined && (item.running || run.status === "running");
   const history = useItemHistory(setData);
-  // The files going with the chat's next request, and with the next request about a box.
   const chatFiles = useAttachments(id, setData);
   const boxFiles = useAttachments(id, setData);
   const guide = useSampleGuide(id, player, target.region);
@@ -130,7 +128,6 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     [id],
   );
 
-  // The player wraps playback inside the selection while the loop is on.
   useEffect(() => {
     const { start, end } = target;
 
@@ -147,7 +144,6 @@ export function ItemView({ id, workspace }: ItemViewProps) {
 
   const focusComposer = () => inputRef.current?.focus({ preventScroll: true });
 
-  /** Attach files to the next request and put the cursor in the box it is written in. */
   function attachToChat(files: ReadonlyArray<DroppedFile>) {
     chatFiles.add(files);
     focusComposer();
@@ -166,7 +162,6 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     else player.seek(at);
   }
 
-  /** Point the next request at `next` and show where it starts. */
   function retarget(next: Target, name?: string) {
     goTo(name, anchorOf(next));
     point(() => next);
@@ -174,7 +169,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
 
   const replyTimes: ReplyTimes | undefined = video
     ? {
-        duration,
+        duration: playback.duration,
         onPick: (from, to) => {
           retarget(withRange(NO_TARGET, from, to));
           focusComposer();
@@ -198,7 +193,6 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     clear();
   }
 
-  /** Undo or redo a change to the item, when there is one to take back or make again. */
   function edit(command: EditCommand) {
     if (item === undefined || running) return;
 
@@ -212,7 +206,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
   usePlaybackKeys({
     player,
     video,
-    fps,
+    fps: playback.fps,
     target,
     point,
     clear,
@@ -295,7 +289,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 )}
                 <RenderFrame
                   view={renderView}
-                  ratio={(video ? videoRatio : undefined) ?? aspectRatio(media.aspect) ?? 9 / 16}
+                  ratio={ratio ?? 9 / 16}
                   previous={
                     renderView.render?.status === "running" &&
                     Option.contains(renderedName(renderView.render, item.dir), media.name)
@@ -304,8 +298,9 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                   <Stage
                     player={player}
                     src={versionView.src(item, media)}
+                    poster={playback.cached?.poster}
                     kind={media.kind}
-                    ratio={aspectRatio(media.aspect)}
+                    ratio={ratio}
                     region={preview === undefined ? target.region : undefined}
                     ghost={preview === undefined ? ghost?.region : undefined}
                     onRegion={(region) => point((current) => withRegion(current, region))}
@@ -357,6 +352,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                     <Timeline
                       player={player}
                       src={versionView.src(item, media)}
+                      playback={playback}
                       target={target}
                       ghost={ghost}
                       onRange={(from, to) => point((current) => withRange(current, from, to))}
@@ -364,7 +360,13 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                       onUnmarked={() => point(withoutRange)}
                       pins={pins}
                     />
-                    <Transport player={player} target={target} loop={loop} onLoop={setLoop} />
+                    <Transport
+                      duration={playback.duration}
+                      player={player}
+                      target={target}
+                      loop={loop}
+                      onLoop={setLoop}
+                    />
                   </>
                 ) : (
                   <p className="text-center text-xs text-muted-foreground">{t.item.imageHint}</p>
@@ -396,6 +398,8 @@ export function ItemView({ id, workspace }: ItemViewProps) {
               <MediaStrip
                 item={item}
                 shown={media}
+                waiting={playback.waiting || playback.pending}
+                poster={playback.cached?.poster}
                 onPick={pick}
                 onItem={setData}
                 onUploaded={setMediaName}

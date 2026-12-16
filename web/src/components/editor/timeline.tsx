@@ -4,7 +4,7 @@ import { useCallback, useState, useSyncExternalStore, type PointerEvent } from "
 import type { Region } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { filmstrips, type Frames } from "../../lib/filmstrip.ts";
-import { usePlayer, type Player } from "../../lib/player.ts";
+import { usePlayer, useWaitingForFrame, type Player } from "../../lib/player.ts";
 import type { Pin } from "../../lib/requests.ts";
 import {
   anchorOf,
@@ -15,6 +15,7 @@ import {
   type Target,
 } from "../../lib/target.ts";
 import { formatTime } from "../../lib/time.ts";
+import type { Preview } from "../../lib/video-preview.ts";
 import { PinBadge } from "./pin.tsx";
 
 /** Each slot of `strip`, or of `under` until its frame is drawn. */
@@ -25,15 +26,21 @@ const overlay = (strip: Frames, under: Frames): Frames =>
  * Frames of `src` along the track, each as soon as it is drawn. Until the new file's frames
  * arrive, the previous file's stay under them, so an agent's rewrite does not blank the track.
  */
-function useFilmstrip(src: string): Frames {
-  const watch = useCallback((onChange: () => void) => filmstrips.watch(src, onChange), [src]);
+function useFilmstrip(src: string, waiting: boolean, { cached, pending, save }: Preview): Frames {
+  const ready = !waiting && !pending && !cached;
+
+  const watch = useCallback(
+    (onChange: () => void) => (ready ? filmstrips.watch(src, onChange, save) : () => undefined),
+    [src, ready, save],
+  );
+
   const frames = useSyncExternalStore(watch, () => filmstrips.frames(src));
   const [under, setUnder] = useState<{ src: string; frames: Frames }>({ src, frames: [] });
 
   if (under.src !== src)
     setUnder({ src, frames: overlay(filmstrips.frames(under.src), under.frames) });
 
-  return overlay(frames, under.frames);
+  return cached ? cached.frames.map((frame) => Option.some(frame)) : overlay(frames, under.frames);
 }
 
 interface Scrub {
@@ -88,6 +95,7 @@ function pinnedAt(scrub: Scrub | undefined, target: Target): number | undefined 
 interface TimelineProps {
   player: Player;
   src: string;
+  playback: Preview;
   target: Target;
   /** A past request's range and box, drawn dashed while the user looks at it. */
   ghost: Target | undefined;
@@ -109,6 +117,7 @@ interface TimelineProps {
 export function Timeline({
   player,
   src,
+  playback,
   target,
   ghost,
   onRange,
@@ -117,7 +126,8 @@ export function Timeline({
   pins,
 }: TimelineProps) {
   const duration = usePlayer(player, (state) => state.duration);
-  const frames = useFilmstrip(src);
+  const waiting = useWaitingForFrame(player, src);
+  const frames = useFilmstrip(src, waiting, playback);
   const [scrub, setScrub] = useState<Scrub | undefined>(undefined);
   const [hover, setHover] = useState<number | undefined>(undefined);
 

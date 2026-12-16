@@ -39,9 +39,23 @@ formats/<id>/           format.yaml, README.md, previews and choice files, optio
 items/<id>/             item.yaml, brief.md, shotlist.md, [9x16] video.mp4, [9x16] cover.jpg, …
 items/<id>/review/      frames, a contact sheet and cut strips of each video, from review_media
 items/<id>/history/     history.yaml: the undo stack and every saved version of the media
+.cutfac/previews/       disposable posters, timeline frames and video metadata
 ```
 
 ## Opening a video
+
+The editor starts the playable file through `/files/` with HTTP byte ranges. A separate
+`/api/item/preview` request supplies the poster, 16 timeline frames, dimensions, duration and
+frame rate when available. Playback can start while that request is still in flight.
+The editor checks the workspace-relative path, size and modification time. A missing or
+unreadable cache falls back to the video. Once the first frame loads, the editor can sample
+the timeline and probe the frame rate in parallel, then save the complete preview atomically.
+The server checks the source version again before writing. Each new version replaces the
+previous cache for that path. Removing the preview directory leaves the original files intact.
+
+After a successful render with a named video output, the render process gives the editor a
+chance to save its frames first. It fills a missing preview with ffmpeg in the background
+while the process remains open. A failed preview never changes the render result.
 
 The editor shares one SSE connection at `/api/events?id=<item>`. Named events carry workspace
 changes, the current render and the agent's replay and live output. Other pages can listen

@@ -1,10 +1,17 @@
 import { Option } from "effect";
 
-/** Thumbnails along the track; enough to recognise a scene, few enough to grab in a second. */
-export const FRAMES = 16;
+import {
+  FRAME_HEIGHT,
+  POSTER_EDGE,
+  PREVIEW_FRAMES as FRAMES,
+  type VideoPreview,
+} from "../../../src/core/videoPreviewSchema.ts";
 
-/** Thumbnail height in pixels, about twice the track's so it stays sharp on dense screens. */
-const FRAME_HEIGHT = 112;
+export { FRAMES };
+
+type Still = Omit<VideoPreview, "fps" | "frames">;
+
+export type SaveStrip = (preview: VideoPreview) => void;
 
 /** Strips kept for videos no timeline shows, so going back to one shows its frames at once. */
 const KEPT = 24;
@@ -23,7 +30,7 @@ export type Grab = (
   slots: ReadonlyArray<number>,
   onFrame: (slot: number, frame: string) => void,
   wanted: () => boolean,
-) => Promise<void>;
+) => Promise<Still | void>;
 
 interface Strip {
   frames: Frames;
@@ -59,7 +66,7 @@ export function filmstripStore(grab: Grab) {
     }
   }
 
-  function fill(src: string, strip: Strip) {
+  function fill(src: string, strip: Strip, save: SaveStrip | undefined) {
     const slots = missing(strip.frames);
 
     if (strip.grabbing || strip.failed || slots.length === 0 || strip.watchers.size === 0) return;
@@ -73,10 +80,15 @@ export function filmstripStore(grab: Grab) {
     };
 
     grab(src, slots, onFrame, () => strip.watchers.size > 0).then(
-      () => {
+      (still) => {
         strip.grabbing = false;
+
+        if (still && save && missing(strip.frames).length === 0) {
+          save({ ...still, frames: strip.frames.flatMap(Option.toArray) });
+        }
+
         // Watched again just after the last watcher left, too late for the grab to carry on.
-        fill(src, strip);
+        fill(src, strip, save);
       },
       // A file the browser cannot decode or draw just has no filmstrip; the track still works.
       () => {
@@ -89,7 +101,7 @@ export function filmstripStore(grab: Grab) {
   return {
     frames: (src: string): Frames => strips.get(src)?.frames ?? EMPTY,
 
-    watch(src: string, onChange: () => void): () => void {
+    watch(src: string, onChange: () => void, save?: SaveStrip): () => void {
       const strip = strips.get(src) ?? {
         frames: EMPTY,
         watchers: new Set(),
@@ -99,7 +111,7 @@ export function filmstripStore(grab: Grab) {
 
       strip.watchers.add(onChange);
       touch(src, strip);
-      fill(src, strip);
+      fill(src, strip, save);
 
       return () => {
         strip.watchers.delete(onChange);
@@ -149,8 +161,17 @@ const grabFrames: Grab = async (src, slots, onFrame, wanted) => {
       throw new Error(`No frames to draw in ${src}`);
     }
 
+    const { videoWidth: width, videoHeight: height } = video;
+    const scale = Math.min(1, POSTER_EDGE / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    video.currentTime = 0;
+    await once(video, "seeked");
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const poster = canvas.toDataURL("image/jpeg", 0.8);
+
     canvas.height = FRAME_HEIGHT;
-    canvas.width = Math.round((FRAME_HEIGHT * video.videoWidth) / video.videoHeight);
+    canvas.width = Math.max(1, Math.min(224, Math.round((FRAME_HEIGHT * width) / height)));
 
     for (const slot of slots) {
       if (!wanted()) return;
@@ -160,6 +181,8 @@ const grabFrames: Grab = async (src, slots, onFrame, wanted) => {
       context.drawImage(video, 0, 0, canvas.width, canvas.height);
       onFrame(slot, canvas.toDataURL("image/jpeg", 0.6));
     }
+
+    return { poster, duration, width, height };
   } finally {
     // Let the browser drop the decoder now rather than whenever the element is collected.
     video.removeAttribute("src");

@@ -16,9 +16,11 @@ import {
 } from "../src/core/media.ts";
 import { frameTimes } from "../src/core/preprocess.ts";
 import { runChecked } from "../src/core/process.ts";
+import { makeRenders } from "../src/core/render.ts";
 import { frameRate, verifyItem } from "../src/core/verify.ts";
+import { readPreview } from "../src/core/videoPreview.ts";
 import { Workspace } from "../src/core/workspace.ts";
-import { testEffect } from "./effect.ts";
+import { eventually, testEffect } from "./effect.ts";
 import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(tempWorkspace());
@@ -232,6 +234,31 @@ describe("media in a workspace", () => {
         expect(reports[0]?.checks.find((check) => check.name === "resolution")?.ok).toBe(false);
       }),
     20_000,
+  );
+
+  liveWithFfmpeg(
+    "a finished render prepares the first frame and timeline without opening the editor",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const item = yield* createItem({ title: "Clip" });
+        const output = `${item.dir}/final.mp4`;
+        const jobs = yield* makeRenders;
+        yield* makeVideo(join(ws.root, "original.mp4"));
+        yield* jobs.start({ item: item.id, command: `cp original.mp4 ${output}`, output });
+        expect(Option.getOrThrow(yield* jobs.wait(item.id, "5 seconds")).status).toBe("done");
+
+        const key = { id: item.id, file: "final.mp4", ...(yield* ws.stat(output)) };
+        yield* eventually(Effect.map(readPreview(key), Option.isSome)).pipe(
+          Effect.timeout("6 seconds"),
+        );
+        const saved = Option.getOrThrow(yield* readPreview(key));
+
+        expect(saved).toMatchObject({ width: 180, height: 320, fps: 30, duration: 2 });
+        expect(new Set(saved.frames).size).toBeGreaterThan(1);
+        expect(saved.poster).not.toBe(saved.frames[0]);
+      }),
+    15000,
   );
 
   liveWithFfmpeg(

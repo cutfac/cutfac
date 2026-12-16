@@ -15,6 +15,7 @@ import { Hint, keepFocus } from "./hint.tsx";
 const POINTED_KEY = "cutfac.editor.pointed";
 
 interface TransportProps {
+  duration: number;
   player: Player;
   target: Target;
   loop: boolean;
@@ -25,7 +26,7 @@ interface TransportProps {
  * Play, mute, and loop the selection; I and O mark the selection at the playhead from the keyboard.
  * The selection itself shows in the composer, where it goes with the request.
  */
-export function Transport({ player, target, loop, onLoop }: TransportProps) {
+export function Transport({ duration, player, target, loop, onLoop }: TransportProps) {
   const paused = usePlayer(player, (state) => state.paused);
   const muted = usePlayer(player, (state) => state.muted);
   const empty = isEmptyTarget(target);
@@ -51,7 +52,7 @@ export function Transport({ player, target, loop, onLoop }: TransportProps) {
           {paused ? <PlayIcon /> : <PauseIcon />}
         </Button>
       </Hint>
-      <Clock player={player} />
+      <Clock player={player} duration={duration} />
       <div className="mx-1 h-5 w-px bg-border" />
       <Hint label={muted ? t.transport.unmute : t.transport.mute} keys="M">
         <Toggle
@@ -86,9 +87,8 @@ export function Transport({ player, target, loop, onLoop }: TransportProps) {
 }
 
 /** Its own component, so only the numbers re-render while the video plays. */
-function Clock({ player }: { player: Player }) {
+function Clock({ player, duration }: { player: Player; duration: number }) {
   const time = usePlayer(player, (state) => state.time);
-  const duration = usePlayer(player, (state) => state.duration);
 
   return (
     <span className="text-sm text-muted-foreground tabular-nums">

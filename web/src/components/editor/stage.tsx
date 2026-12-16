@@ -1,7 +1,8 @@
 import { XIcon } from "lucide-react";
-import { useState, type PointerEvent, type ReactNode, type Ref } from "react";
+import { useCallback, useState, type PointerEvent, type ReactNode, type Ref } from "react";
 
 import { Dropzone, type DroppedFile } from "@/components/ui/dropzone";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
 import type { Feedback, Region } from "../../api.ts";
@@ -15,7 +16,7 @@ import {
   type Handle,
   type Point,
 } from "../../lib/box.ts";
-import { usePlayer, type Player } from "../../lib/player.ts";
+import { usePlayer, useWaitingForFrame, type Player } from "../../lib/player.ts";
 import type { Pin } from "../../lib/requests.ts";
 import { clampUnit, percent, roundTime } from "../../lib/target.ts";
 import { formatTime } from "../../lib/time.ts";
@@ -73,6 +74,7 @@ export function aspectRatio(aspect: string | undefined): number | undefined {
 interface StageProps {
   player: Player;
   src: string;
+  poster: string | undefined;
   kind: "video" | "image";
   /** Width over height to lay the frame out with until the file reports its own. */
   ratio: number | undefined;
@@ -100,6 +102,7 @@ interface StageProps {
 export function Stage({
   player,
   src,
+  poster,
   kind,
   ratio,
   region,
@@ -116,7 +119,10 @@ export function Stage({
   /** The box the request box was opened for; it stays open only while that box is the one set. */
   const [asking, setAsking] = useState<Region | undefined>(undefined);
   const [anchor, setAnchor] = useState<HTMLDivElement | null>(null);
+  const attach = useCallback((node: HTMLVideoElement | null) => player.attach(node), [player]);
+
   const videoRatio = usePlayer(player, (state) => state.ratio);
+  const waiting = useWaitingForFrame(player, kind === "video" ? src : undefined);
   const frameRatio = (kind === "video" ? videoRatio : imageRatio) ?? ratio ?? 9 / 16;
   const t = useMessages();
 
@@ -232,8 +238,9 @@ export function Stage({
             // oxlint-disable-next-line jsx-a11y/media-has-caption -- the user's own footage in edit; there is no caption track to offer yet
             <video
               key={src}
-              ref={(video) => player.attach(video)}
+              ref={attach}
               src={src}
+              poster={poster}
               playsInline
               preload="auto"
               className="size-full object-contain"
@@ -250,6 +257,11 @@ export function Stage({
               }}
             />
           )}
+          {waiting && !poster ? (
+            <div className="pointer-events-none absolute inset-0 grid animate-in place-items-center delay-300 duration-200 fill-mode-backwards fade-in">
+              <Spinner className="size-6" />
+            </div>
+          ) : null}
           <div
             aria-hidden="true"
             className={cn("absolute inset-0", drawable && "cursor-crosshair")}

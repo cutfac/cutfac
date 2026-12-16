@@ -13,6 +13,7 @@ import {
   ModelSettings,
   type Region,
 } from "../../../src/core/schema.ts";
+import { VideoPreview } from "../../../src/core/videoPreviewSchema.ts";
 import { RenderState } from "../lib/render.ts";
 import { Ok, q, request, send, uploadForm, type Upload } from "./client.ts";
 
@@ -160,6 +161,13 @@ const Prompt = Schema.Struct({ prompt: Schema.String });
 
 const Added = Schema.Struct({ item: ItemDetail, added: Schema.Array(Schema.String) });
 
+export interface PreviewKey {
+  id: string;
+  file: string;
+  size: number;
+  mtime: number;
+}
+
 export const itemApi = {
   trimScene: (id: string, version: number, start: number, end: number) =>
     send(Ok, "POST", `/api/item/scene/trim${q(id)}`, { version, start, end }),
@@ -216,6 +224,17 @@ export const itemApi = {
   restoreVersion: (id: string, versionId: string) =>
     send(ItemDetail, "POST", `/api/item/history/version${q(id)}`, { versionId }),
   verify: (id: string) => request(Schema.Array(MediaReport), `/api/item/verify${q(id)}`),
+  preview: ({ id, file, size, mtime }: PreviewKey, signal: AbortSignal) =>
+    request(
+      Schema.NullOr(VideoPreview),
+      `/api/item/preview${q(id)}&file=${encodeURIComponent(file)}&size=${size}&mtime=${mtime}`,
+      { signal },
+    ),
+  savePreview: (key: PreviewKey, preview: VideoPreview) =>
+    send(Schema.Struct({ saved: Schema.Boolean }), "POST", "/api/item/preview", {
+      ...key,
+      preview,
+    }),
   frameRate: (id: string, file: string) =>
     request(
       Schema.Struct({ fps: Schema.Finite }),

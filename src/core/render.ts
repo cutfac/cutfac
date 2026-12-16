@@ -20,6 +20,7 @@ import { CommandFailed, Conflict } from "./errors.ts";
 import { fileKey } from "./fileName.ts";
 import { getItem, type Item } from "./items.ts";
 import { commandOptions, spawnFailure, STOP_GRACE } from "./process.ts";
+import { prepareRenderPreview } from "./renderPreview.ts";
 import {
   appendLog,
   previewJpeg,
@@ -371,6 +372,13 @@ export const makeRenders = Effect.gen(function* () {
       }));
 
       yield* Effect.ignore(provide(writeRender(state)));
+
+      if (state.status === "done" && state.output !== undefined) {
+        yield* prepareRenderPreview(state.item, state.output).pipe(
+          Effect.provideContext(context),
+          Effect.forkIn(scope),
+        );
+      }
     });
 
   const start: RenderJobs["start"] = (input) =>

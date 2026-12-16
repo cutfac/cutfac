@@ -33,7 +33,7 @@ export function shownMedia(item: ItemDetail, name: string | undefined): Media | 
 }
 
 export const mediaUrl = (item: ItemDetail, media: Media) =>
-  fileUrl(`${item.dir}/${media.name}`, media.mtime);
+  `${fileUrl(`${item.dir}/${media.name}`, media.mtime)}&size=${media.size}`;
 
 /** Upload a file as new media of the item; the server names it with its aspect. */
 function useUpload(
@@ -164,12 +164,16 @@ export function EmptyStage({
 export function MediaStrip({
   item,
   shown,
+  waiting,
+  poster,
   onPick,
   onItem,
   onUploaded,
 }: {
   item: ItemDetail;
   shown: Media;
+  waiting: boolean;
+  poster: string | undefined;
   onPick: (name: string) => void;
   onItem: (item: ItemDetail) => void;
   onUploaded: (name: string) => void;
@@ -196,7 +200,12 @@ export function MediaStrip({
           className="group/media flex w-20 shrink-0 flex-col gap-1 rounded-2xl p-1 text-left outline-none select-none hover:bg-muted focus-visible:bg-muted"
           onClick={() => onPick(media.name)}
         >
-          <Thumbnail src={mediaUrl(item, media)} media={media} />
+          <Thumbnail
+            src={mediaUrl(item, media)}
+            media={media}
+            waiting={waiting}
+            poster={media.name === shown.name ? poster : undefined}
+          />
           <span className="truncate text-xs text-muted-foreground group-aria-pressed/media:font-medium group-aria-pressed/media:text-foreground">
             {media.name}
           </span>
@@ -206,12 +215,26 @@ export function MediaStrip({
   );
 }
 
-function Thumbnail({ src, media }: { src: string; media: Media }) {
+function Thumbnail({
+  src,
+  media,
+  waiting,
+  poster,
+}: {
+  src: string;
+  media: Media;
+  waiting: boolean;
+  poster: string | undefined;
+}) {
   const frame =
     "aspect-square w-full rounded-2xl bg-muted object-cover group-aria-pressed/media:ring-2 group-aria-pressed/media:ring-selection";
+
+  if (poster) return <img src={poster} alt="" className={frame} />;
 
   if (media.kind === "image") return <img src={src} alt="" loading="lazy" className={frame} />;
 
   // `#t` shows a frame a little in, past a black first frame.
-  return <video src={`${src}#t=0.5`} muted preload="metadata" className={frame} />;
+  return (
+    <video src={`${src}#t=0.5`} muted preload={waiting ? "none" : "metadata"} className={frame} />
+  );
 }
