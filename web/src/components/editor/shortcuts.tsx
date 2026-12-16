@@ -65,6 +65,8 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
           : []),
         [t.shortcuts[mode], ["Enter"]],
         [t.shortcuts[alternateDelivery(mode)], [`${MOD_KEY}Enter`]],
+        [t.composer.acceptSuggestion, ["Tab"]],
+        [t.composer.dismissSuggestion, ["Esc"]],
         [t.shortcuts.newLine, [`${SHIFT_KEY}Enter`]],
       ],
     },

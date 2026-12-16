@@ -223,7 +223,7 @@ export const FAKE_THREAD = "0f9d3c1e-8b2a-4c5d-9e6f-7a8b9c0d1e2f";
 
 /** A line a fake Codex writes on its own thread's turn: an item done, as `item/completed`. */
 export const codexItem = (item: Schema.JsonObject) =>
-  `echo '${JSON.stringify({ method: "item/completed", params: { threadId: FAKE_THREAD, turnId: "turn-1", item } })}'`;
+  `printf '%s\\n' '${JSON.stringify({ method: "item/completed", params: { threadId: FAKE_THREAD, turnId: "turn-1", item } })}'`;
 
 /** A fake Codex's answer to the run's request `id`. */
 const answered = (id: number, result: Schema.JsonObject) =>

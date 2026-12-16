@@ -71,12 +71,15 @@ esac
 exit 1
 `;
 
+const SUGGESTION = "```suggestion\nHold the title a little longer\n```";
+
 const CLAUDE = `case "$1" in
   --version) echo "2.0.0 (Claude Code)"; exit 0 ;;
 esac
 head -n 1 > /dev/null
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
-echo '{"type":"result","subtype":"success","session_id":"sess-1","result":"Done."}'
+printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Done."},{"type":"text","text":${JSON.stringify(SUGGESTION)}}]}}'
+printf '%s\\n' '{"type":"result","subtype":"success","session_id":"sess-1","result":${JSON.stringify("Done.\n" + SUGGESTION)}}'
 `;
 
 export class StreamSource {

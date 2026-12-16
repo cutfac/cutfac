@@ -21,7 +21,11 @@ export const RunEvent = Schema.Union([
     name: Schema.String,
     detail: Schema.optional(Schema.String),
   }),
-  Schema.Struct({ type: Schema.Literal("done"), reply: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("done"),
+    reply: Schema.String,
+    suggestion: Schema.optional(Schema.String),
+  }),
   Schema.Struct({ type: Schema.Literal("stopped") }),
   Schema.Struct({
     type: Schema.Literal("error"),

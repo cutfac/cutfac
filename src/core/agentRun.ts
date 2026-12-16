@@ -13,6 +13,7 @@ import { converse, noteCompaction } from "./agentTurn.ts";
 import type { Ask } from "./approval.ts";
 import { newUuid } from "./crypto.ts";
 import { buildEditPrompt, editImages } from "./editPrompt.ts";
+import { editReply } from "./editReply.ts";
 import { resolveEdit } from "./edits.ts";
 import { baselineMillis, snapshotAfter } from "./editSnapshots.ts";
 import { pendingVariants } from "./editVariants.ts";
@@ -70,7 +71,10 @@ const failedBefore = (doc: ItemDoc): number => {
 };
 
 /** Where a run stands, as each save of it says. */
-type RunState = Pick<AgentRun, "status" | "reply" | "error" | "signedOut" | "effortKeepsCache">;
+type RunState = Pick<
+  AgentRun,
+  "status" | "reply" | "suggestion" | "error" | "signedOut" | "effortKeepsCache"
+>;
 
 /** Saves the run as it stands now, with what every save of it carries. */
 type RecordRun = (state: RunState) => ReturnType<typeof setRun>;
@@ -89,7 +93,7 @@ const settleFeedback = Effect.fnUntraced(function* (input: RunInput, reply: stri
   const item = yield* snapshotAfter(itemId, feedbackId);
   const f = yield* findFeedback(item, feedbackId);
 
-  if (f.status !== "open") return;
+  if (f.status !== "open") return Option.fromUndefinedOr(f.run?.suggestion);
   const since = baselineMillis(f);
 
   const changed =
@@ -99,6 +103,8 @@ const settleFeedback = Effect.fnUntraced(function* (input: RunInput, reply: stri
       : f.context.after !== undefined);
 
   if (changed) yield* resolveEdit(itemId, feedbackId, firstLine(reply) || "Edited by agent");
+
+  return Option.none<string>();
 });
 
 /**
@@ -175,27 +181,35 @@ const performEdit = Effect.fnUntraced(function* (
             }),
           ),
         save: (sessionId) => saveSession(itemId, agent, sessionId),
-        emit,
+        emit: (event) => {
+          if (event.type !== "text") return emit(event);
+          const { reply: text } = editReply(event.text);
+
+          return text === "" ? Effect.void : emit({ type: "text", text });
+        },
         ask: asking,
         ready,
       }),
   );
+
+  const result = editReply(reply);
 
   if (failure !== undefined) {
     yield* record({
       status: "failed",
       error: failure,
       signedOut,
-      reply: reply === "" ? undefined : reply,
+      reply: result.reply === "" ? undefined : result.reply,
       effortKeepsCache,
     });
 
     return yield* emit({ type: "error", error: failure, signedOut });
   }
 
-  yield* settleFeedback(input, reply);
-  yield* record({ status: "done", reply, effortKeepsCache });
-  yield* emit({ type: "done", reply });
+  const draft = yield* settleFeedback(input, result.reply);
+  const completed = Option.isSome(draft) ? { ...result, suggestion: draft.value } : result;
+  yield* record({ status: "done", ...completed, effortKeepsCache });
+  yield* emit({ type: "done", ...completed });
 });
 
 /**

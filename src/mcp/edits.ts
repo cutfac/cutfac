@@ -29,11 +29,22 @@ const ListOpenFeedback = tool("list_open_feedback", {
 
 const ResolveFeedback = tool("resolve_feedback", {
   description:
-    "Mark a requested edit or reference download as complete and describe what changed. " +
+    "Mark a request as complete and describe what you delivered, including text-only answers, edits and reference downloads. " +
     "When you need the user's answer, ask in your reply and leave the request open. " +
     "Only edited media gets an 'after' version to compare and approve. Leave a downloaded reference in references/. " +
     "With versions saved by save_variant, the media goes back to how it was until the user picks one on the board.",
-  parameters: Schema.Struct({ item: Id, feedbackId: Schema.String, resolution: Schema.String }),
+  parameters: Schema.Struct({
+    item: Id,
+    feedbackId: Schema.String,
+    resolution: Schema.String,
+    suggestion: Schema.optional(
+      Schema.String.annotate(
+        describe(
+          "For the board's composer, one likely next message in the user's own words. Include for creative drafts, even one-line copy. Omit when finished or waiting for review.",
+        ),
+      ),
+    ),
+  }),
   success: Ok,
 });
 
@@ -84,8 +95,10 @@ export const editsHandlers = EditsToolkit.toLayer(
           }),
         ),
 
-      resolve_feedback: ({ item, feedbackId, resolution }) =>
-        run(Effect.as(resolveEdit(item, feedbackId, resolution), { ok: true } as const)),
+      resolve_feedback: ({ item, feedbackId, resolution, suggestion }) =>
+        run(
+          Effect.as(resolveEdit(item, feedbackId, resolution, suggestion), { ok: true } as const),
+        ),
 
       save_variant: ({ item, feedbackId, label, media }) =>
         run(

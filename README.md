@@ -106,6 +106,9 @@ While the agent works, press Enter to steer the current edit or answer a questio
 words. Press Command-Enter (Ctrl-Enter on Windows and Linux) to queue a separate request. Switch
 the two shortcuts in Settings → Chat. Tool permissions still need a separate decision.
 
+When the empty chat box suggests a follow-up, press Tab or click the Tab key in the box to
+edit it before sending. Press Esc to dismiss it, or start typing your own message.
+
 When a video renders scene by scene, you can edit a finished scene while the others render.
 Apply the edits to the full video once rendering finishes. Open version history in the toolbar
 to preview or restore a saved version. Press `?` for shortcuts.

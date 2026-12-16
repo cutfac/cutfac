@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { ArrowUpIcon, LayersIcon, ListPlusIcon, PlusIcon, SquareIcon, XIcon } from "lucide-react";
-import { useRef, type ReactNode, type RefObject } from "react";
+import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
 import { FirstIdeaChips, type PickedIdea } from "@/components/first-ideas";
@@ -13,9 +13,10 @@ import {
   InputGroupButton,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
+import { Kbd } from "@/components/ui/kbd";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { TrustNote } from "@/components/workspace-trust";
-import { alternateDelivery, blurOnEscape, sendEditOnEnter } from "@/lib/utils";
+import { alternateDelivery, blurOnEscape, composing, sendEditOnEnter } from "@/lib/utils";
 
 import type {
   AgentChoice,
@@ -29,7 +30,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import { statusOf, type ModelPicks } from "../../lib/models.ts";
-import { MAX_VARIANTS } from "../../lib/requests.ts";
+import { MAX_VARIANTS, type PromptSuggestion } from "../../lib/requests.ts";
 import { describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { useDictation } from "./dictation.tsx";
 import { ModelPicker } from "./model-picker.tsx";
@@ -99,6 +100,7 @@ export interface ComposerBoxProps {
   /** One of the first videos the agent suggests was picked, and fills the box. */
   onIdea: (idea: PickedIdea) => void;
   placeholder: string;
+  suggestion?: PromptSuggestion | undefined;
   /** The files going with the request, in the box above what is written. */
   chips: ReactNode;
   onFiles: (files: ReadonlyArray<DroppedFile>) => void;
@@ -131,6 +133,7 @@ export function ComposerBox({
   onBody,
   onIdea,
   placeholder,
+  suggestion,
   chips,
   onFiles,
   ready,
@@ -153,6 +156,12 @@ export function ComposerBox({
   const status = statusOf(statuses, agent);
   const stop = body.trim() === "" ? onStop : Option.none();
   const voice = useDictation({ body, onBody, agent, inputRef, enabled: !sending });
+  const [dismissed, setDismissed] = useState<string>();
+
+  const shown =
+    body === "" && !voice.locked && !sending && suggestion?.id !== dismissed
+      ? suggestion
+      : undefined;
 
   const send = (delivery: Delivery) => {
     if (voice.locked || !ready) return;
@@ -164,8 +173,40 @@ export function ComposerBox({
   const live = followUp !== undefined && !typingFeedbackCommand(body);
   const primary = live ? followUp : "steer";
   const alternate = alternateDelivery(primary);
-  const onKeyDown = sendEditOnEnter(primary, send, blurOnEscape);
+  const sendKey = sendEditOnEnter(primary, send, blurOnEscape);
   const sendLabel = live ? `${t.composer.delivery[primary]} (Enter)` : t.composer.send;
+
+  function accept() {
+    const input = inputRef.current;
+
+    if (!shown || !input || input.value !== "") return;
+
+    setDismissed(shown.id);
+    input.focus();
+
+    // Inserting as a native edit lets Undo remove the suggestion in one step.
+    if (!document.execCommand("insertText", false, shown.text)) onBody(shown.text);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (
+      !shown ||
+      composing(event) ||
+      event.shiftKey ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    )
+      return sendKey(event);
+
+    if (event.key === "Tab") {
+      event.preventDefault();
+      accept();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      setDismissed(shown.id);
+    } else sendKey(event);
+  }
 
   return (
     <Dropzone paste label={t.attachments.drop.composer} openRef={openFiles} onFiles={onFiles}>
@@ -214,19 +255,39 @@ export function ComposerBox({
         <InputGroup variant="floating">
           {/* Files sent with the request sit in the box, as in Claude and ChatGPT. */}
           {chips === null ? null : <InputGroupAddon align="block-start">{chips}</InputGroupAddon>}
-          <InputGroupTextarea
-            ref={inputRef}
-            value={body}
-            rows={1}
-            placeholder={placeholder}
-            aria-label={t.composer.request}
-            readOnly={voice.locked}
-            onChange={(event) => {
-              voice.cancel();
-              onBody(event.target.value);
-            }}
-            onKeyDown={onKeyDown}
-          />
+          <div className="flex w-full items-start">
+            <InputGroupTextarea
+              ref={inputRef}
+              value={body}
+              rows={1}
+              placeholder={shown?.text ?? placeholder}
+              aria-label={t.composer.request}
+              aria-description={
+                shown
+                  ? `${shown.text} · ${t.composer.acceptSuggestion} (Tab) · ${t.composer.dismissSuggestion} (Esc)`
+                  : undefined
+              }
+              readOnly={voice.locked}
+              onChange={(event) => {
+                voice.cancel();
+                onBody(event.target.value);
+              }}
+              onKeyDown={onKeyDown}
+            />
+            {shown ? (
+              <button
+                type="button"
+                tabIndex={-1}
+                className="mt-2.5 mr-3 flex shrink-0 items-center rounded-lg p-0.5 hover:bg-muted focus-visible:bg-muted"
+                aria-keyshortcuts="Tab"
+                aria-label={t.composer.acceptSuggestion}
+                title={t.composer.acceptSuggestion}
+                onClick={accept}
+              >
+                <Kbd>Tab</Kbd>
+              </button>
+            ) : null}
+          </div>
           <InputGroupAddon align="block-end">
             <InputGroupButton
               variant="quiet"

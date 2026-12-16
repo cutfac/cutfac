@@ -1,6 +1,7 @@
 import { Effect, Option, Path, Schema } from "effect";
 
 import { newUuid } from "./crypto.ts";
+import { suggestedPrompt } from "./editReply.ts";
 import { InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
 import { inputFieldsOf, resolveInputs } from "./formatSpec.ts";
 import { aspectOf, extension, type MediaFile, mediaKind, probe, toMediaFiles } from "./media.ts";
@@ -341,7 +342,12 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   return { item, feedback: entry };
 });
 
-export const resolveFeedback = (id: string, feedbackId: string, resolution: string) =>
+export const resolveFeedback = (
+  id: string,
+  feedbackId: string,
+  resolution: string,
+  suggestion?: string,
+) =>
   Effect.flatMap(nowIso, (resolvedAt) =>
     mutateItem(id, (doc) =>
       updateFeedback(doc, id, feedbackId, (entry) => ({
@@ -349,6 +355,10 @@ export const resolveFeedback = (id: string, feedbackId: string, resolution: stri
         status: "resolved",
         resolution,
         resolvedAt,
+        run:
+          entry.run?.status === "running"
+            ? { ...entry.run, suggestion: Option.getOrUndefined(suggestedPrompt(suggestion)) }
+            : entry.run,
       })),
     ),
   );

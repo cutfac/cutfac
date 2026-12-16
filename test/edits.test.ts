@@ -4,12 +4,27 @@ import { Schema } from "effect";
 
 import { clipArgs, drawboxFilter, frameArgs } from "../src/core/editContext.ts";
 import { describeTarget, formatTimecode } from "../src/core/editPrompt.ts";
+import { editReply } from "../src/core/editReply.ts";
 import { baselineMillis } from "../src/core/editSnapshots.ts";
 import { Feedback, FeedbackInput } from "../src/core/schema.ts";
 
 const base = { id: "a", at: "2026-01-01T00:00:00Z", body: "x" };
 
 const decodeFeedback = Schema.decodeUnknownSync(Feedback);
+
+test("only a complete, final suggestion is separate from an edit reply", () => {
+  const example = "Example:\n```suggestion\nTry a shorter pause\n```\nMore text.";
+  const partial = "Done.\n```suggestion\nTry a shorter pause";
+  const question = "Pick one.\n```question\nWhere?\n- Above\n- Below\n```";
+
+  for (const text of [example, partial, question]) expect(editReply(text)).toEqual({ reply: text });
+
+  for (const text of ["  /feedback private", "  ", "a".repeat(121), "Hide\u202ethis"]) {
+    expect(editReply(`Done.\r\n\r\n\`\`\`suggestion\r\n${text}\r\n\`\`\`\r\n`)).toEqual({
+      reply: "Done.",
+    });
+  }
+});
 
 describe("edit targets", () => {
   test("accepts a range with a region", () => {

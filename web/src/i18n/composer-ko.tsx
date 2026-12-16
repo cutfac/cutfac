@@ -23,6 +23,9 @@ export const composerKo: ComposerMessages = {
     promptReady: "프롬프트를 복사할 준비가 됐어요",
     clear: "선택 해제",
     request: "편집 요청",
+    recommend: "어떤 게 좋을지 추천하고 이유도 알려 줘",
+    acceptSuggestion: "추천 문구 입력",
+    dismissSuggestion: "추천 문구 숨기기",
     dictation: {
       start: "음성 입력",
       shortcut: "입력창에서 녹음 시작 또는 완료",

@@ -2,6 +2,7 @@ import { Effect, Option, Path } from "effect";
 
 import { ABOUT_FILE } from "./about.ts";
 import { BRIEF_FILE, briefLines, readBrief } from "./brief.ts";
+import { suggestionLines } from "./editReply.ts";
 import { checkFormatDoc, itemFormat } from "./formatSpec.ts";
 import type { Item } from "./items.ts";
 import { languageName } from "./language.ts";
@@ -326,16 +327,18 @@ const versionLines = (wanted: number, language: string) =>
       ]
     : [];
 
-const closingLines = (language: string) => [
+const closingLines = (language: string, onBoard: boolean) => [
   "Only for requested media changes, run ffmpeg or the format's render command through the render tool. Call it again with just the id while it is running. Afterwards run verify_item. For a video, call review_media with `times` in and around the changed part and go through its checklist. For an image, open it at phone size.",
-  `When a requested edit or reference download is complete, call resolve_feedback with this feedback id and one line on what changed, in ${language}.`,
-  `Finish with a short, plain summary for someone who does not use video editors, written in ${language}, as any question you ask is. If the request is unclear, ask instead of guessing. If you have the AskUserQuestion or request_user_input tool, ask with it: the user answers on the board and you go on in the same run. Otherwise leave the feedback open and end your reply with the question in this block; the board shows each \`- \` line as an answer to pick with one click, and the user's answer comes back as the next request:`,
+  `When the request is complete, call resolve_feedback with this feedback id and one line on what changed, in ${language}. Do this before your final reply even when the result is just text, such as a caption that ends in a question mark. Leave it open if you still need the user's answer or could not finish.`,
+  ...(onBoard ? suggestionLines(language) : []),
+  `Write your reply and any question in ${language}. Respect the requested format, including copy alone. For edits, give a short, plain summary for someone who does not use video editors.`,
+  "If the request is unclear, ask instead of guessing. If you have the AskUserQuestion or request_user_input tool, ask with it: the user answers on the board and you go on in the same run. Otherwise leave the feedback open and end your reply with the question in this block; the board shows each `- ` line as an answer to pick with one click, and the user's answer comes back as the next request:",
   "```question",
   "Should the caption sit above or below the face?",
   "- Above",
   "- Below",
   "```",
-  "Put two or three likely answers, and nothing after the block.",
+  "Offer two or three likely answers, the most useful first. Put nothing after the block.",
 ];
 
 export const followUpPrompt = Effect.fn("edits.followUpPrompt")(function* (
@@ -469,6 +472,6 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
       ),
     ),
     ...versionLines(versionsWanted(f), writtenIn),
-    ...closingLines(writtenIn),
+    ...closingLines(writtenIn, agent !== undefined),
   ].join("\n");
 });

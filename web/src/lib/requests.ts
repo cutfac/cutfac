@@ -1,5 +1,6 @@
 import { Option } from "effect";
 
+import { suggestedPrompt } from "../../../src/core/editReply.ts";
 import type { Feedback, ItemDetail, Variant } from "../api.ts";
 import { replyBlocks } from "./replyBlocks.ts";
 import { liveFor, runView, type LiveRun, type RunView } from "./run.ts";
@@ -83,21 +84,102 @@ export function hasResult(
   );
 }
 
-/** An open request alone can't tell a closing question from a text-only summary. */
-const closingQuestion = (reply: string) =>
-  /[?？؟](?:\s|$|[*_])/u.test(reply) || replyBlocks(reply).question !== undefined;
+/** A caption can contain a question mark, even at the end of a finished answer. */
+const closingQuestion = (reply: string, suggestion: Option.Option<string>) =>
+  replyBlocks(reply).question !== undefined ||
+  (Option.isNone(suggestion) && /[?？؟][*_]*\s*$/u.test(reply));
 
 export const asksUser = (
   item: Pick<ItemDetail, "media">,
   feedback: Feedback,
-  run: Pick<RunView, "status" | "running" | "reply">,
+  run: Pick<RunView, "status" | "running" | "reply" | "suggestion">,
 ) =>
   feedback.status === "open" &&
   feedback.decision === undefined &&
   !run.running &&
   Option.contains(run.status, "done") &&
-  (Option.isNone(run.reply) || closingQuestion(run.reply.value)) &&
+  (Option.isNone(run.reply) || closingQuestion(run.reply.value, run.suggestion)) &&
   !hasResult(item, feedback, false);
+
+export interface PromptSuggestion {
+  readonly id: string;
+  readonly text: string;
+}
+
+export interface ChatPrompt {
+  readonly answering: boolean;
+  readonly suggestion: Option.Option<PromptSuggestion>;
+}
+
+const suggest = (id: string, value: string) =>
+  Option.map(suggestedPrompt(value), (text) => ({ id, text }));
+
+// A retry stays in its original place in the chat.
+const turnAt = (entry: Feedback) => entry.run?.startedAt ?? entry.at;
+
+/** Only the question being answered or the most recent reply can fill the empty composer. */
+export function chatPrompt(
+  item: ItemDetail,
+  run: LiveRun,
+  steering: boolean,
+  media: string | undefined,
+  recommend: string,
+): ChatPrompt {
+  const none = Option.none<PromptSuggestion>();
+
+  if (item.running || run.status === "running") {
+    const ask = run.approvals.find((approval) => approval.kind === "question");
+    const questions = ask?.questions ?? [];
+    const [question] = questions;
+
+    if (!steering || !ask || questions.some((entry) => entry.secret))
+      return { answering: false, suggestion: none };
+
+    const single =
+      run.approvals.length === 1 && questions.length === 1 && question && !question.multiple;
+
+    return {
+      answering: true,
+      suggestion: single
+        ? suggest(`${run.subject}:${ask.id}`, question.options[0]?.label ?? recommend)
+        : none,
+    };
+  }
+
+  const requests = item.doc.feedback.toSorted(
+    (a, b) => turnAt(a).localeCompare(turnAt(b)) || a.at.localeCompare(b.at),
+  );
+
+  const last = requests.at(-1);
+
+  const asked = requests.findLast((feedback) =>
+    asksUser(item, feedback, runView(feedback.run, liveFor(run, feedback), false)),
+  );
+
+  const answering = asked !== undefined;
+
+  if (
+    !last ||
+    run.sending ||
+    (run.subject !== undefined && run.subject !== last.id) ||
+    requests.some(isWaiting) ||
+    (answering && asked !== last) ||
+    (last.media !== undefined && last.media !== media) ||
+    last.decision === "restored" ||
+    versionsOf(last).length > 0
+  )
+    return { answering, suggestion: none };
+
+  const source = run.subject === last.id ? run : last.run;
+
+  if (source?.status !== "done" || !source.reply) return { answering, suggestion: none };
+
+  const text = answering
+    ? (replyBlocks(source.reply).question?.answers[0] ?? recommend)
+    : source.suggestion;
+
+  return { answering, suggestion: text === undefined ? none : suggest(last.id, text) };
+}
 
 /**
  * How the chat offers to run an open request: to send it, when nothing ran it yet; to run it

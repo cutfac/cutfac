@@ -37,6 +37,7 @@ export interface LiveRun {
   /** The agent is compacting the conversation right now. */
   readonly compacting?: boolean;
   readonly reply?: string;
+  readonly suggestion?: string | undefined;
   readonly error?: string;
   readonly signedOut?: boolean | undefined;
   /** A request on its way to an agent that the server has not answered yet. */
@@ -106,7 +107,13 @@ export function reduceRun(run: LiveRun, message: RunMessage): LiveRun {
 
     // Nothing waits on an answer once the run is over.
     case "done":
-      return { ...run, status: "done", reply: message.reply, approvals: [] };
+      return {
+        ...run,
+        status: "done",
+        reply: message.reply,
+        suggestion: message.suggestion,
+        approvals: [],
+      };
 
     case "stopped":
       return { ...run, status: "stopped", approvals: [] };
@@ -309,6 +316,7 @@ export interface RunView {
   /** What the agent waits on the user's answer to; only a streamed run asks. */
   readonly approvals: ReadonlyArray<Approval>;
   readonly reply: Option.Option<string>;
+  readonly suggestion: Option.Option<string>;
   readonly error: Option.Option<string>;
   readonly signedOut: boolean;
   /** When the saved run started, which tells it apart from the item's other runs. */
@@ -343,6 +351,7 @@ export function runView(
     steps: streamed?.steps ?? (saved?.compacted === true ? [COMPACTION] : []),
     approvals: running ? (streamed?.approvals ?? []) : [],
     reply: Option.fromUndefinedOr(streamed?.reply ?? saved?.reply),
+    suggestion: Option.fromUndefinedOr(named?.suggestion),
     error: Option.fromUndefinedOr(streamed?.error ?? saved?.error),
     signedOut: named?.signedOut === true,
     startedAt: Option.fromUndefinedOr(saved?.startedAt),

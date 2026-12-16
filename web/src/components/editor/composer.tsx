@@ -27,6 +27,7 @@ import { useFollowUp } from "../../lib/follow-up.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import type { ChatPrompt } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
@@ -152,8 +153,7 @@ export interface ComposerProps {
   /** An agent is working on this item, so an empty composer offers to stop it. */
   running: boolean;
   steering: boolean;
-  /** The agent asked something and waits, so what the user writes next is the answer. */
-  answering: boolean;
+  prompt: ChatPrompt;
   reuse: ReuseMessage;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   /** Files going with the next request. */
@@ -181,7 +181,7 @@ export function Composer({
   onPick,
   running,
   steering,
-  answering,
+  prompt: { answering, suggestion },
   inputRef,
   reuse,
   files,
@@ -256,6 +256,11 @@ export function Composer({
       onClearTarget={onClearTarget}
       body={body}
       onBody={setBody}
+      suggestion={
+        !isEmptyTarget(target) || attaching || (steering && mode === "queue")
+          ? undefined
+          : Option.getOrUndefined(suggestion)
+      }
       onIdea={(idea) => {
         setBody(idea.prompt);
         setPicked(idea);

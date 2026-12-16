@@ -30,6 +30,9 @@ export const composerEn = {
     promptReady: "The prompt is ready to copy",
     clear: "Clear the selection",
     request: "Edit request",
+    recommend: "What would you recommend, and why?",
+    acceptSuggestion: "Use suggested prompt",
+    dismissSuggestion: "Dismiss suggestion",
     dictation: {
       start: "Dictate",
       shortcut: "Start or finish dictation in a text box",

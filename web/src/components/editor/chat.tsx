@@ -1,4 +1,3 @@
-import { Option } from "effect";
 import { CrosshairIcon, HourglassIcon, PlayIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, type RefObject } from "react";
 import { toast } from "sonner";
@@ -37,8 +36,8 @@ import { useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
-import { asksUser, inOrder, linePaused, savedVersions, waitingLine } from "../../lib/requests.ts";
-import { liveFor, runView, type LiveRun, type OnRun } from "../../lib/run.ts";
+import { chatPrompt, inOrder, linePaused, savedVersions, waitingLine } from "../../lib/requests.ts";
+import { liveFor, type LiveRun, type OnRun } from "../../lib/run.ts";
 import { targetOf } from "../../lib/target.ts";
 import { Composer, type ComposerProps, editInput, sendRequest } from "./composer.tsx";
 import { SectionGrip } from "./dock-grip.tsx";
@@ -225,7 +224,7 @@ export function Chat({
   );
 }
 
-type ChatComposerProps = Omit<ComposerProps, "running" | "answering" | "onStop"> & {
+type ChatComposerProps = Omit<ComposerProps, "running" | "prompt" | "onStop"> & {
   run: LiveRun;
 };
 
@@ -236,23 +235,14 @@ type ChatComposerProps = Omit<ComposerProps, "running" | "answering" | "onStop">
  */
 export function ChatComposer({ run, ...props }: ChatComposerProps) {
   const { item } = props;
+  const t = useMessages();
   const running = item.running || run.status === "running";
-
-  const answering = running
-    ? props.steering &&
-      run.approvals.some(
-        (approval) =>
-          approval.kind === "question" && !approval.questions?.some((question) => question.secret),
-      )
-    : inOrder(item).some((feedback) =>
-        asksUser(item, feedback, runView(feedback.run, Option.none(), false)),
-      );
 
   return (
     <Composer
       {...props}
       running={running}
-      answering={answering}
+      prompt={chatPrompt(item, run, props.steering, props.media?.name, t.composer.recommend)}
       onStop={() => {
         api.stopEdit(item.id).catch(sendFailed);
       }}

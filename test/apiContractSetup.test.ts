@@ -334,15 +334,22 @@ describe("the board's API client against the server's routes: agents, settings a
     source?.emit("agent", JSON.stringify({ type: "text", text: "Late word" }));
     stopWatching();
 
+    const suggestion = "Hold the title a little longer";
     expect(heard).toMatchObject([
       { type: "run", subject: asked.feedbackId },
       { type: "start", subject: asked.feedbackId, agent: "claude" },
-      { type: "done", reply: "Done." },
+      { type: "text", text: "Done." },
+      { type: "done", reply: "Done.", suggestion },
       { type: "text", text: "Late word" },
     ]);
 
     const [feedback] = (await api.item(reel.id)).doc.feedback;
 
-    expect(feedback?.run).toMatchObject({ agent: "claude", status: "done", reply: "Done." });
+    expect(feedback?.run).toMatchObject({
+      agent: "claude",
+      status: "done",
+      reply: "Done.",
+      suggestion,
+    });
   });
 });

@@ -182,6 +182,7 @@ export const AgentRun = Schema.Struct({
   startedAt: Schema.String,
   finishedAt: Schema.optional(Schema.String),
   reply: Schema.optional(Schema.String),
+  suggestion: Schema.optional(Schema.String),
   error: Schema.optional(Schema.String),
   /** It failed because the agent isn't signed in, or its sign-in stopped working. */
   signedOut: Schema.optional(Schema.Boolean),

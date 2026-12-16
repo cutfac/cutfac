@@ -140,10 +140,11 @@ export const resolveEdit = Effect.fn("edits.resolveEdit")(function* (
   id: string,
   feedbackId: string,
   resolution: string,
+  suggestion?: string,
 ) {
   yield* snapshotAfter(id, feedbackId);
 
-  return yield* resolveFeedback(id, feedbackId, resolution);
+  return yield* resolveFeedback(id, feedbackId, resolution, suggestion);
 });
 
 /** The user keeps the result. */
