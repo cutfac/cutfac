@@ -19,7 +19,8 @@ export const composerKo: ComposerMessages = {
       answer: "에이전트에게 보낼 답을 적으세요…",
       new: "원하는 영상을 설명하세요…",
     },
-    promptCopied: "프롬프트를 복사했어요. 이 워크스페이스의 Claude Code나 Codex에 붙여넣으세요.",
+    promptCopied:
+      "프롬프트를 복사했어요. 이 워크스페이스의 Claude Code, Codex, OpenCode 중 하나에 붙여넣으세요.",
     promptReady: "프롬프트를 복사할 준비가 됐어요",
     clear: "선택 해제",
     request: "편집 요청",

@@ -29,7 +29,7 @@ export function SignInAgain({
 }) {
   const t = useMessages();
   const copy = t.signIn;
-  const onboarding = desktop?.onboarding;
+  const onboarding = agent === "opencode" ? undefined : desktop?.onboarding;
 
   const [state, setState] = useState<SignIn>(
     onboarding === undefined

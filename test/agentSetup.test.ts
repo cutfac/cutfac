@@ -87,6 +87,7 @@ describe("agents on this machine", () => {
           fix: SIGN_IN_COMMAND.claude,
         },
         { agent: "codex", state: "missing", fix: INSTALL_COMMAND.codex },
+        { agent: "opencode", state: "missing", fix: INSTALL_COMMAND.opencode },
       ]);
     }),
   );
@@ -161,9 +162,13 @@ describe("agents on this machine", () => {
       yield* fakes.bin("claude", answering("99.0.0 (Claude Code)", `echo '{"loggedIn": true}'\n`));
       yield* fakes.bin("codex", answering("codex-cli 99.0.0", "echo 'Logged in using ChatGPT'\n"));
 
+      yield* fakes.bin(
+        "opencode",
+        answering("opencode v2.4.5", `[ "$1" = models ] && echo 'opencode/sample-free'`),
+      );
       const setups = yield* agentSetup();
 
-      expect(setups.map((setup) => setup.state)).toEqual(["ready", "ready"]);
+      expect(setups.map((setup) => setup.state)).toEqual(["ready", "ready", "ready"]);
       expect(setups.every((setup) => setup.fix === undefined)).toBe(true);
     }),
   );

@@ -98,7 +98,7 @@ export async function makeFakeAgents(): Promise<FakeAgents> {
   const layer = ConfigProvider.layer(ConfigProvider.fromEnv({ env: { PATH: join(dir, "bin") } }));
   const remove = () => rm(dir, { recursive: true, force: true });
 
-  const found = Effect.forEach(["claude", "codex"], which).pipe(
+  const found = Effect.forEach(["claude", "codex", "opencode"], which).pipe(
     Effect.provide([layer, BunServices.layer]),
   );
 
@@ -137,7 +137,10 @@ export const fakeAgents = Layer.unwrap(
     yield* fs.makeDirectory(calls);
 
     const path = ConfigProvider.layer(ConfigProvider.fromEnv({ env: { PATH: join(dir, "bin") } }));
-    const found = yield* Effect.forEach(["claude", "codex"], which).pipe(Effect.provide(path));
+
+    const found = yield* Effect.forEach(["claude", "codex", "opencode"], which).pipe(
+      Effect.provide(path),
+    );
 
     if (found.some(Option.isSome)) {
       return yield* Effect.die(

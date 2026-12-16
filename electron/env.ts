@@ -85,6 +85,7 @@ export function cleanEnv(
       path.join(account.home, ".bun", "bin"),
       // Where the Claude Code and Codex installers put their programs, before a new shell has it.
       path.join(account.home, ".local", "bin"),
+      path.join(account.home, ".opencode", "bin"),
     ),
   };
 

@@ -32,7 +32,7 @@ export const chatKo: ChatMessages = {
     failed: "에이전트가 실패했어요.",
     stopped: "끝나기 전에 중지했어요.",
     notSent:
-      "아직 에이전트에게 보내지 않았어요. 여기서 실행하거나 프롬프트를 복사해서 Claude Code나 Codex에 붙여넣으세요.",
+      "아직 에이전트에게 보내지 않았어요. 여기서 실행하거나 프롬프트를 복사해서 Claude Code, Codex, OpenCode 중 하나에 붙여넣으세요.",
     showSteps: (count) => `단계 ${count}개 보기`,
     toolSummary: (counts) => counts.map(({ kind, count }) => TOOL_PHRASES[kind](count)).join(", "),
     runWith: (agent) => `${agent}로 실행`,

@@ -98,7 +98,7 @@ const isAppCommand = (command: string): command is AppCommand =>
   Object.hasOwn(APP_COMMANDS, command);
 
 /** Every agent the app runs, to check what a fix's output names by name. */
-const AGENT_NAMES: Record<AgentName, true> = { claude: true, codex: true };
+const AGENT_NAMES: Record<AgentName, true> = { claude: true, codex: true, opencode: true };
 
 const isAgentName = (agent: string): agent is AgentName => Object.hasOwn(AGENT_NAMES, agent);
 

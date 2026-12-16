@@ -12,7 +12,7 @@ unfinished answers and sharing choices behind, skips the sample offer and leaves
 connections alone. It creates no video until the first request.
 
 You can add footage, write a request and copy the prompt right away. To generate a video inside
-Cutfac you need a current, signed-in Claude Code or Codex. When neither is installed, **Set up an
+Cutfac you need Claude Code, Codex or OpenCode ready to run. When none is installed, **Set up an
 agent** in the chat opens the same setup controls without losing the draft. The brief and the
 template are optional.
 
@@ -33,7 +33,7 @@ under the two ways to start. The following steps keep the language menu in the t
 | Step            | Shows                                                       | Continue with                 |
 | --------------- | ----------------------------------------------------------- | ----------------------------- |
 | 1. Welcome      | A short introduction to Cutfac                              | Get started                   |
-| 2. Agent        | Claude Code and Codex, with an action for each missing step  | Next or Set up later          |
+| 2. Agent        | Claude Code, Codex and OpenCode with setup actions           | Next or Set up later          |
 | 3. What to make | Purpose, website, folder, platforms and additional details   | Next or Skip on each question |
 | 4. Permissions  | Screen Recording and Accessibility, with Turn on for each    | Next or Skip for now          |
 | 5. Ready        | The workspace location and separate optional sharing choices | Start making                  |
@@ -76,9 +76,10 @@ workspace will share.
 The guided path checks for an agent before creating a workspace. If the check fails, the user can
 retry it or continue and set up an agent in the editor.
 
-- installed and version: the binary on the user's shell `PATH`, as today;
+- Installation and version come from the CLI on `PATH`. Cutfac also checks `~/.opencode/bin`.
 - signed in: `claude auth status --json` (`loggedIn`) and `codex login status`, neither of which
-  calls a model.
+  calls a model. For OpenCode, `opencode models --standalone` must list a model. Free models can
+  work without a provider login.
 
 Fixing is a button, not a command to copy, since the people Cutfac is for find a terminal
 uncomfortable:
@@ -90,12 +91,13 @@ uncomfortable:
 - When one of them fails, the step shows the command to run in a terminal, with Copy and Check
   again.
 
-With neither agent on the Mac, Claude Code is the one offered first, and Codex sits below it as the
-alternative. One line says that either needs its own subscription, and to pick the one the user
-already pays for.
+When no agent is installed, Claude Code appears first. With several agents ready, the user
+chooses one. OpenCode can offer free models. Use `opencode auth login` in a terminal to
+select a provider and add credentials.
 
 Connecting needs the workspace: Claude Code reads the workspace's `.mcp.json`, and Codex gets a
-server entry per workspace. So step 2 only checks, and step 5 connects every agent that is ready,
+server entry per workspace. OpenCode uses `opencode mcp add` in the workspace for terminal
+sessions. Step 2 only checks, and step 5 connects every agent that is ready,
 as the Connect button does today.
 
 ### Permissions

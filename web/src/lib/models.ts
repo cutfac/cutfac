@@ -15,10 +15,14 @@ import type { LiveRun } from "./run.ts";
 /** The model and effort picked for each agent; one left out runs on the agent's own default. */
 export type ModelPicks = Record<AgentChoice, ModelSettings>;
 
-const LABELS: Record<AgentName, string> = { claude: "Claude", codex: "Codex" };
+const LABELS: Record<AgentName, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  opencode: "OpenCode",
+};
 
 export const AGENTS: ReadonlyArray<{ agent: AgentName; label: string }> = (
-  ["claude", "codex"] as const
+  ["claude", "codex", "opencode"] as const
 ).map((agent) => ({ agent, label: LABELS[agent] }));
 
 export const agentLabel = (agent: AgentName) => LABELS[agent];
@@ -100,6 +104,7 @@ export const modelPicks = (
 ): ModelPicks => ({
   claude: usableSettings(statusOf(statuses, "claude"), saved.claude),
   codex: usableSettings(statusOf(statuses, "codex"), saved.codex),
+  opencode: usableSettings(statusOf(statuses, "opencode"), saved.opencode),
   queue: {},
 });
 

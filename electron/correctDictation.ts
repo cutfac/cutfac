@@ -112,7 +112,7 @@ export function safeCorrection(original: string, output: string) {
 
 export const correctDictation = Effect.fn("dictation.correct")(
   function* ({ agent, text }: typeof Correction.Type) {
-    if (!(yield* loadAutoCorrect)) return Option.none<string>();
+    if (agent === "opencode" || !(yield* loadAutoCorrect)) return Option.none<string>();
 
     const env = yield* ServerEnv;
     const bin = yield* whichIn(agent, env["PATH"] ?? "");

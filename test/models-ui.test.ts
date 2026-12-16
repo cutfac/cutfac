@@ -80,6 +80,7 @@ describe("picking a model and effort", () => {
     expect(modelPicks([claude, codex], picks)).toEqual({
       codex: picks.codex,
       claude: {},
+      opencode: {},
       queue: {},
     });
     expect(modelPicks(undefined, picks).codex).toEqual({});

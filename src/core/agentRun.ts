@@ -22,6 +22,7 @@ import type { CutfacError } from "./errors.ts";
 import { findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
 import { approvedClaudeServers, approvedCodexServers } from "./mcpApprovals.ts";
 import { codexServers } from "./mcpServers.ts";
+import { openCodeEnv } from "./openCode.ts";
 import {
   type Emit,
   type RunSpec,
@@ -119,6 +120,8 @@ const runServers = Effect.fnUntraced(function* (
 ) {
   const ws = yield* Workspace;
   const launch = cli === undefined ? undefined : mcpLaunch(cli, ws.root);
+
+  if (agent === "opencode") return { openCodeLaunch: launch, env: yield* openCodeEnv };
 
   if (agent === "codex") {
     const ours = codexServerName(ws.config.name);

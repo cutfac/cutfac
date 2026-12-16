@@ -78,6 +78,8 @@ export interface ParsedLine {
   readonly effortKeepsCache?: boolean | undefined;
   /** The agent's result for the turn, after which it takes no more input. */
   readonly ended?: true | undefined;
+  readonly cancelled?: true | undefined;
+  readonly sessionMissing?: true | undefined;
 }
 
 export const NOTHING: ParsedLine = { events: [] };
@@ -92,7 +94,7 @@ const DetailValue = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 
 const decodeDetail = Schema.decodeUnknownOption(DetailValue);
 
-const DETAIL_KEYS = ["command", "file_path", "path", "pattern", "url"] as const;
+const DETAIL_KEYS = ["command", "file_path", "filePath", "path", "pattern", "url"] as const;
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 

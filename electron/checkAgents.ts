@@ -1,5 +1,5 @@
 /**
- * `bun run check:agents [--no-save] [claude] [codex]` checks that the agent CLIs installed here
+ * `bun run check:agents [--no-save] [claude] [codex] [opencode]` checks that the agent CLIs installed here
  * still speak what Cutfac expects. Each one runs headless in a throwaway workspace, built with the
  * same command lines a board run uses, and makes one call to this workspace's MCP server. The
  * output must give Cutfac's parsers a session id, a reply and a tool event, and a second turn must
@@ -21,6 +21,7 @@ import {
 } from "../src/core/agents.ts";
 import { detectAgentRelease, outdatedAgent, versionOf } from "../src/core/agentVersion.ts";
 import { codexServers } from "../src/core/mcpServers.ts";
+import { openCodeEnv } from "../src/core/openCode.ts";
 import { which } from "../src/core/process.ts";
 import { AGENTS, type AgentName } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -74,7 +75,7 @@ export function checkArgs(args: ReadonlyArray<string>): Option.Option<CheckArgs>
   }
 
   return Option.some({
-    agents: agents.length === 0 ? AGENTS : [...new Set(agents)],
+    agents: agents.length === 0 ? ["claude", "codex"] : [...new Set(agents)],
     save: flags.length === 0,
   });
 }
@@ -199,6 +200,8 @@ const serverOptions = Effect.fnUntraced(
       workspace,
     );
 
+    if (agent === "opencode") return { openCodeLaunch: launch, env: yield* openCodeEnv };
+
     if (agent === "claude") return { mcpConfig: yield* runMcpConfig(launch) };
 
     const listed = yield* codexServers(bin);
@@ -232,7 +235,7 @@ const checkTurn = Effect.fnUntraced(function* (
         : agent === "codex"
           ? `Your previous reply: ${previous.reply}\n${RESUME_PROMPT}`
           : RESUME_PROMPT,
-    sessionId: agent === "claude" ? previous?.sessionId : undefined,
+    sessionId: agent !== "codex" ? previous?.sessionId : undefined,
     newSessionId: yield* Effect.orDie(crypto.randomUUIDv4()),
     ...(yield* serverOptions(agent, bin, workspace)),
   });
@@ -326,7 +329,7 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
       const second = yield* checkTurn(agent, bin, workspace, "resume", first.reading);
       const passed = second.problems.length === 0;
 
-      if (passed && save) {
+      if (passed && save && agent !== "opencode") {
         yield* fs.makeDirectory(FIXTURES, { recursive: true });
 
         for (const turn of [first, second]) {

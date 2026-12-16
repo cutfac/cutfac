@@ -36,6 +36,8 @@ import type { ImportDoc } from "./importSchema.ts";
 import { shortId } from "./items.ts";
 import { type CodexListed, codexServers } from "./mcpServers.ts";
 import { mediaKind } from "./media.ts";
+import { openCodeEnv } from "./openCode.ts";
+import { openCodeInvocation } from "./openCodeAcp.ts";
 import { type ReferenceUpload, addReferences } from "./references.ts";
 import { type Emit, type RunSpec, type Runner, type Runs, runsLayer } from "./runRegistry.ts";
 import { nowIso } from "./time.ts";
@@ -238,8 +240,6 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
   const { owner } = importFiles(importId);
   const folder = yield* ws.abs(owner);
 
-  // Codex is handed the pictures that came with this message; Claude opens them with Read, so
-  // only a Codex run looks for them.
   const pictures =
     agent === "claude"
       ? []
@@ -249,7 +249,9 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
         );
 
   const codexConfig =
-    agent === "claude" ? [] : codexImportConfig(phase, server, ours, yield* codexServers(bin));
+    agent === "codex" ? codexImportConfig(phase, server, ours, yield* codexServers(bin)) : [];
+
+  const env = agent === "opencode" ? yield* openCodeEnv : IMPORT_ENV;
 
   // Without a session to resume, the prompt carries the conversation so far.
   const prompt = (session: SessionArgs) =>
@@ -257,22 +259,40 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
       ? freshPrompt(doc, turn, folder)
       : turnMessage(doc, turn, folder);
 
-  const invocation = (session: SessionArgs) =>
-    agent === "claude"
-      ? claudeCommand(bin, prompt(session), claudeImportFlags(phase, server, doc.link), session)
-      : codexInvocation({
-          ...session,
-          bin,
-          prompt: prompt(session),
-          codexConfig,
-          codexPermissions: codexImportPermissions(phase),
-          images: pictures.map((path) => `${folder}/${path}`),
-        });
+  const invocation = (session: SessionArgs) => {
+    const message = prompt(session);
+    const images = pictures.map((path) => `${folder}/${path}`);
+
+    if (agent === "opencode")
+      return openCodeInvocation({
+        ...session,
+        bin,
+        env,
+        prompt: message,
+        openCodeLaunch: server,
+        openCodeImport: phase,
+        images,
+      });
+
+    const command =
+      agent === "claude"
+        ? claudeCommand(bin, message, claudeImportFlags(phase, server, doc.link), session)
+        : codexInvocation({
+            ...session,
+            bin,
+            prompt: message,
+            codexConfig,
+            codexPermissions: codexImportPermissions(phase),
+            images,
+          });
+
+    return { ...command, env };
+  };
 
   return yield* converse({
     agent,
     stored: doc.session,
-    invocation: (session) => Effect.succeed({ ...invocation(session), env: IMPORT_ENV }),
+    invocation: (session) => Effect.succeed(invocation(session)),
     save: (sessionId) => saveImportSession(importId, sessionId),
     emit,
   });

@@ -27,6 +27,7 @@ type Options<T extends string> = ReadonlyArray<readonly [T, string]>;
 const AGENTS: Options<AgentName> = [
   ["claude", "Claude Code"],
   ["codex", "Codex"],
+  ["opencode", "OpenCode"],
 ];
 
 const AGENT_FAKES: Options<AgentFake> = [

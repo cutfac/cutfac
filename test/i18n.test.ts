@@ -12,6 +12,7 @@ const SAME_EVERYWHERE = new Set([
   "nav.appName",
   "setup.agents.claude",
   "setup.agents.codex",
+  "setup.agents.opencode",
   "start.whatToMake.material.placeholder",
 ]);
 

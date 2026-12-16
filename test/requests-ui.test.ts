@@ -78,7 +78,13 @@ const live = (subject: string, status: LiveRun["status"]): LiveRun => ({
 });
 
 describe("the next message in a chat", () => {
-  const defaults = { claude: { model: "opus" }, codex: { model: "gpt-b" }, queue: {} };
+  const defaults = {
+    claude: { model: "opus" },
+    codex: { model: "gpt-b" },
+    opencode: {},
+    queue: {},
+  };
+
   const first = { agent: "codex", model: "gpt-a", effort: "high" } as const;
   const previous = request("first", 1, { run: { ...saved("done"), ...first } });
 

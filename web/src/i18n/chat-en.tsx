@@ -33,7 +33,8 @@ export const chatEn = {
     stop: "Stop",
     failed: "The agent failed.",
     stopped: "Stopped before it finished.",
-    notSent: "Not sent to an agent yet. Run it here, or copy the prompt into Claude Code or Codex.",
+    notSent:
+      "Not sent to an agent yet. Run it here, or copy the prompt into Claude Code, Codex, or OpenCode.",
     showSteps: (count: number) => (count === 1 ? "Show 1 step" : `Show ${count} steps`),
     /** Sums up tool calls in a row, as in "Read 3 files, ran 2 commands". */
     toolSummary: (counts: ReadonlyArray<ToolCount>) =>

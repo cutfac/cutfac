@@ -102,7 +102,7 @@ export const MakingWorkspace = Schema.Struct({
 const MAX_TRIES = 9;
 
 /** The agents in the order the first one ready runs the reading. */
-const ORDER: ReadonlyArray<AgentName> = ["claude", "codex"];
+const ORDER: ReadonlyArray<AgentName> = ["claude", "codex", "opencode"];
 
 /** `name`, then `name 2`, `name 3` and on. */
 export const candidateNames = (name: string): string[] =>

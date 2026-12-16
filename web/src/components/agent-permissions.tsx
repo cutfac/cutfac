@@ -50,7 +50,8 @@ export function AgentPermissions({ view }: { view: PermissionView }) {
   const mode = busy ?? shown.mode;
   const access = mode === "follow" ? shown.follows : mode;
   const agent = t.setup.agents[view.agent];
-  const items = MODES.map((value) => ({ value, label: t.permissions.modes[value] }));
+  const modes: ReadonlyArray<PermissionMode> = view.agent === "opencode" ? ["edit", "full"] : MODES;
+  const items = modes.map((value) => ({ value, label: t.permissions.modes[value] }));
 
   const choose = (next: PermissionMode) => {
     setBusy(next);

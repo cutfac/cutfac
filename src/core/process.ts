@@ -48,12 +48,19 @@ export const whichIn = (name: string, searchPath: string) =>
  * a test can point it at fake programs.
  */
 export const which = (name: string) =>
-  Effect.flatMap(envVar("PATH"), (PATH) =>
-    whichIn(
+  Effect.gen(function* () {
+    const found = yield* whichIn(
       name,
-      Option.getOrElse(PATH, () => ""),
-    ),
-  );
+      Option.getOrElse(yield* envVar("PATH"), () => ""),
+    );
+
+    if (name !== "opencode" || Option.isSome(found)) return found;
+    const home = yield* envVar("HOME");
+
+    if (Option.isNone(home)) return Option.none<string>();
+
+    return yield* whichIn(name, (yield* Path.Path).join(home.value, ".opencode", "bin"));
+  });
 
 /** Where the program at `bin` really lives, past the links that put it on PATH; `bin` if unreadable. */
 export const realProgram = Effect.fnUntraced(function* (bin: string) {

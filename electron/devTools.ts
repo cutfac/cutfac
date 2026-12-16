@@ -65,7 +65,11 @@ const Fake = Schema.Literals(["real", "missing", "outdated", "signedOut", "ready
 
 const FAKES = {
   schema: Schema.Struct({
-    agents: Schema.Struct({ claude: Fake, codex: Fake }),
+    agents: Schema.Struct({
+      claude: Fake,
+      codex: Fake,
+      opencode: Fake.pipe(Schema.withDecodingDefaultKey(Effect.succeed("real" as const))),
+    }),
     fixesFail: Schema.Boolean,
     access: Schema.Literals(["real", "granted", "denied"]),
     freshFolder: Schema.Boolean,

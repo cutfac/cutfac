@@ -46,6 +46,7 @@ interface Progress {
   readonly reply: string;
   readonly error: string | undefined;
   readonly signedOut: boolean;
+  readonly sessionMissing: boolean;
   /** The session the agent reported for this run. */
   readonly session: string | undefined;
   /** Whether any line gave a session or a reply, which says the output could be read at all. */
@@ -186,7 +187,7 @@ const attendedInput = Effect.fnUntraced(function* (
 });
 
 /**
- * Spawn the agent, stream its stdout through `parse`, and save Claude's session as soon as it
+ * Spawn the agent, stream its stdout through `parse`, and save a resumable session as soon as it
  * is known so a stop or crash still leaves the next request in the same conversation. Closing the scope
  * (a stop) terminates the agent's whole process group, and takes back anything it still asks.
  */
@@ -204,6 +205,7 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
     reply: "",
     error: undefined,
     signedOut: false,
+    sessionMissing: false,
     session: storedSession,
     understood: false,
     effortKeepsCache: undefined,
@@ -224,7 +226,7 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
     if (parsed.control !== undefined) yield* input.onControl(parsed.control);
     const { session } = yield* Ref.get(progress);
 
-    if (agent === "claude" && parsed.sessionId !== undefined && parsed.sessionId !== session) {
+    if (agent !== "codex" && parsed.sessionId !== undefined && parsed.sessionId !== session) {
       yield* save(parsed.sessionId);
     }
 
@@ -232,16 +234,19 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
       reply: parsed.reply ?? state.reply,
       error: parsed.error ?? state.error,
       signedOut: state.signedOut || parsed.signedOut === true,
+      sessionMissing: state.sessionMissing || parsed.sessionMissing === true,
       session: parsed.sessionId ?? state.session,
       // Claude ends a resume of a session it doesn't have by echoing that session back, unread.
       understood:
         state.understood ||
-        (parsed.sessionId !== undefined && parsed.ended !== true) ||
+        (agent !== "opencode" && parsed.sessionId !== undefined && parsed.ended !== true) ||
         parsed.reply !== undefined,
       effortKeepsCache: parsed.effortKeepsCache ?? state.effortKeepsCache,
     }));
 
     if (parsed.ended === true) yield* input.end(parsed.error !== undefined);
+
+    if (parsed.cancelled === true) return yield* Effect.interrupt;
   });
 
   const exit = yield* Effect.scoped(
@@ -301,7 +306,7 @@ const failureOf = (agent: AgentName, attempt: Attempt) => {
   return detail === "" ? `${agent} exited with code ${attempt.code}` : detail;
 };
 
-/** One turn of a conversation. Only Claude keeps a resumable session. */
+/** One turn of a conversation. */
 export interface Conversation<R> {
   readonly agent: AgentName;
   /** The session to resume, if there is one. */
@@ -337,13 +342,18 @@ export const converse = Effect.fnUntraced(function* <R>(conversation: Conversati
 
   // Older workspaces hold Codex thread IDs. Resuming one brings it back into the user's sidebar.
   const resumed =
-    agent === "claude" && stored !== undefined && isSessionId(stored) ? stored : undefined;
+    stored !== undefined &&
+    ((agent === "claude" && isSessionId(stored)) ||
+      (agent === "opencode" && /^ses_[a-zA-Z0-9_-]{1,128}$/.test(stored)))
+      ? stored
+      : undefined;
 
   const first = yield* attempt(resumed);
 
   // A resumed session the agent no longer has fails before the agent says anything: start fresh.
   const staleSession =
     resumed !== undefined &&
+    (agent !== "opencode" || first.sessionMissing) &&
     !first.understood &&
     !first.unreadable &&
     failureOf(agent, first) !== undefined;

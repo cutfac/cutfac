@@ -184,6 +184,7 @@ export function useModelPicks(statuses: ReadonlyArray<AgentStatus> | undefined) 
   const [saved] = useState(() => ({
     claude: readPick("claude"),
     codex: readPick("codex"),
+    opencode: readPick("opencode"),
   }));
 
   const [picks, setPicks] = useState<Partial<ModelPicks>>({});

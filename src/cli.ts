@@ -66,7 +66,7 @@ const connectAgents = Effect.fn("cli.connectAgents")(function* () {
   const launch = mcpLaunch(CLI, ws.root);
   yield* Console.log("\nConnecting agents:");
 
-  for (const agent of ["claude", "codex"] as const) {
+  for (const agent of AGENTS) {
     const connection = yield* connectAgent(agent, launch);
     yield* Console.log(`  ${connection.ok ? "✓" : "–"} ${agent.padEnd(7)} ${connection.detail}`);
   }
@@ -77,11 +77,18 @@ const printAgentSetup = Effect.fn("cli.printAgentSetup")(function* () {
   const launch = mcpLaunch(CLI, ws.root);
   const args = launch.args.map(tomlString).join(", ");
 
+  const shellCommand = [launch.command, ...launch.args]
+    .map((arg) => (/^[\w./-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'"))
+    .join(" ");
+
   yield* Console.log(`
 Connect your agent (run inside ${ws.root}):
 
   Claude Code:
-    claude mcp add --scope project ${SERVER_NAME} -- ${[launch.command, ...launch.args].join(" ")}
+    claude mcp add --scope project ${SERVER_NAME} -- ${shellCommand}
+
+  OpenCode (project):
+    opencode mcp add ${SERVER_NAME} -- ${shellCommand}
 
   Codex (~/.codex/config.toml):
     [mcp_servers.${codexServerName(ws.config.name)}]
@@ -99,7 +106,7 @@ const SKILL_REPORT = {
   current: () => undefined,
 };
 
-/** Bring the agent skill up to date for Claude Code and Codex-style agents, and say what changed. */
+/** Bring the agent skill up to date for Claude Code, Codex and OpenCode-style agents, and say what changed. */
 const syncSkillCopies = Effect.fn("cli.syncSkillCopies")(function* () {
   for (const { path, state } of yield* syncSkill()) {
     const line = SKILL_REPORT[state](path);
@@ -132,7 +139,9 @@ const init = Command.make(
       Flag.optional,
     ),
     connect: Flag.Boolean("connect").pipe(
-      Flag.withDescription("Connect Claude Code and Codex; --no-connect prints the setup instead"),
+      Flag.withDescription(
+        "Connect Claude Code, Codex and OpenCode; --no-connect prints the setup instead",
+      ),
       Flag.withDefault(true),
     ),
     agent: Flag.Literals("agent", AGENTS).pipe(
@@ -239,7 +248,9 @@ const mcp = Command.make("mcp", { workspace: workspaceFlag }, ({ workspace }) =>
   Layer.launch(
     mcpLayer.pipe(Layer.provide([appData, Workspace.layer(workspace), processLog("mcp")])),
   ),
-).pipe(Command.withDescription("Run the MCP server over stdio for Claude Code and Codex"));
+).pipe(
+  Command.withDescription("Run the MCP server over stdio for Claude Code, Codex and OpenCode"),
+);
 
 const learnCommand = Command.make(
   "learn",
@@ -272,7 +283,9 @@ const agentSetupCommand = Command.make(
   {
     workspace: workspaceFlag,
     connect: Flag.Boolean("connect").pipe(
-      Flag.withDescription("Connect Claude Code and Codex instead of printing the commands"),
+      Flag.withDescription(
+        "Connect Claude Code, Codex and OpenCode instead of printing the commands",
+      ),
       Flag.withDefault(false),
     ),
   },
@@ -281,7 +294,9 @@ const agentSetupCommand = Command.make(
       Effect.provide(Workspace.layer(workspace)),
     ),
 ).pipe(
-  Command.withDescription("Connect Claude Code and Codex, or print the commands to do it yourself"),
+  Command.withDescription(
+    "Connect Claude Code, Codex and OpenCode, or print the commands to do it yourself",
+  ),
 );
 
 const READINESS = {
@@ -311,7 +326,7 @@ const agents = Command.make(
       yield* Console.log(fix === undefined ? line : `${line}: ${fix}`);
     }
   }),
-).pipe(Command.withDescription("Check that Claude Code and Codex are installed and signed in"));
+).pipe(Command.withDescription("Check that Claude Code, Codex and OpenCode are ready to run"));
 
 const cutfac = Command.make("cutfac").pipe(
   Command.withDescription("Cutfac — make short-form videos with your own agent"),

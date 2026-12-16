@@ -206,12 +206,17 @@ const chosenMode = Effect.fnUntraced(function* (agent: AgentName) {
   const record = (yield* peekAppStore(STORE_FILE))[agent];
   const mode = isJsonObject(record) ? decodeMode(record.permissions) : Option.none();
 
+  if (agent === "opencode")
+    return Option.contains(mode, "full") ? ("full" as const) : ("edit" as const);
+
   return Option.getOrElse(mode, (): PermissionMode => "follow");
 });
 
 /** Claude's permission flags, or how a Codex run may act, for a run of `agent`. */
 export const runPermissions = Effect.fn("agentPermissions.run")(function* (agent: AgentName) {
   const mode = yield* chosenMode(agent);
+
+  if (agent === "opencode") return { openCodeMode: mode };
 
   if (agent === "claude") return { permissions: claudePermissionFlags(mode) };
 
@@ -223,6 +228,8 @@ export const runPermissions = Effect.fn("agentPermissions.run")(function* (agent
 
 const permissionView = Effect.fnUntraced(function* (agent: AgentName) {
   const mode = yield* chosenMode(agent);
+
+  if (agent === "opencode") return { agent, mode, follows: "edit" as const };
 
   if (agent === "claude") {
     const user = yield* claudeSettings;

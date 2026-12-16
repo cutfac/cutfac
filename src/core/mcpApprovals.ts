@@ -205,14 +205,19 @@ const claudeOffered = Effect.map(
 );
 
 /** Every server and plugin the user could turn on here for `agent`. */
-const offeredBy = (agent: AgentName) =>
-  agent === "claude"
+const offeredBy = (agent: AgentName) => {
+  if (agent === "opencode") return Effect.succeed(NONE);
+
+  return agent === "claude"
     ? ifInstalled("claude", NONE, () => claudeOffered)
     : ifInstalled("codex", NONE, listedCodex);
+};
 
 /** `agent`'s plugins with MCP servers, read without starting it. */
 const pluginsOf = (agent: AgentName) =>
-  ifInstalled(agent, [], () => (agent === "claude" ? claudePlugins() : codexPlugins()));
+  agent === "opencode"
+    ? Effect.succeed([])
+    : ifInstalled(agent, [], () => (agent === "claude" ? claudePlugins() : codexPlugins()));
 
 /** The user's home folder, which what a server starts is shown from as `~`. */
 const homeFolder = Effect.map(envVar("HOME"), Option.getOrUndefined);

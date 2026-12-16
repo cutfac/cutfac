@@ -249,6 +249,7 @@ export function ItemView({ id, defaultAgent }: ItemViewProps) {
   const steering =
     running &&
     agent !== "queue" &&
+    agent !== "opencode" &&
     (!latest || (latest.agent === agent && latest.model === picks[agent].model));
 
   return (

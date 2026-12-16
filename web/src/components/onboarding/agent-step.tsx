@@ -31,8 +31,7 @@ type FixRun = { status: "running"; line?: string } | { status: "failed"; command
 
 type Runs = Partial<Record<AgentName, FixRun>>;
 
-/** Claude Code first: with neither on the Mac, it is the one offered. */
-const ORDER: ReadonlyArray<AgentName> = ["claude", "codex"];
+const ORDER: ReadonlyArray<AgentName> = ["claude", "codex", "opencode"];
 
 /** How close each state is to ready, so the main button goes to the shortest way there. */
 const DISTANCE: Record<AgentSetup["state"], number> = {
@@ -49,8 +48,8 @@ const nearest = (setups: ReadonlyArray<AgentSetup>) =>
   setups.toSorted((a, b) => DISTANCE[a.state] - DISTANCE[b.state] || byOrder(a, b))[0]?.agent;
 
 /**
- * Claude Code and Codex as found on this Mac, each with the one button that fixes it. Checks again
- * when the window comes back to the front, in case the user fixed one in a terminal. Once either is
+ * Shows the agents on this Mac and the action to get each ready. Checks again
+ * when the window comes back to the front, in case the user fixed one in a terminal. Once one is
  * ready it waits for the user to move on, so they see what was found before the step leaves.
  */
 export function AgentStep({
@@ -76,7 +75,6 @@ export function AgentStep({
   );
 
   const working = workingAgent(readyAgents, picked);
-  // With one ready there is nothing to pick; with both, the one the user pays for makes the videos.
   const choosing = readyAgents.length > 1;
 
   const pick = (agent: AgentName) => {
@@ -173,7 +171,6 @@ export function AgentStep({
           </div>
         </div>
       ) : setups === undefined ? (
-        // The two apps as they will show, so nothing moves when they are found.
         <ItemGroup aria-busy="true" aria-label={t.checking}>
           {CHECKED.map((agent) => (
             <AgentShell key={agent} agent={agent} lit={false}>
@@ -240,16 +237,18 @@ interface Choice {
 }
 
 /** The agents the step looks for, in the order it shows them. */
-const CHECKED = ["claude", "codex"] as const satisfies ReadonlyArray<AgentName>;
+const CHECKED = ["claude", "codex", "opencode"] as const satisfies ReadonlyArray<AgentName>;
 
 /** The glow behind each agent's mark, in its own colors. */
 const GLOW = {
+  opencode: "bg-foreground",
   claude: "bg-claude",
   codex: "bg-linear-to-br from-codex-from via-codex-via to-codex-to",
 } satisfies Record<AgentName, string>;
 
 /** A faint wash of the same color across the whole row, fading out only at its far end. */
 const WASH = {
+  opencode: "from-foreground/15 via-foreground/5",
   claude: "from-claude/22 via-claude/10",
   codex: "from-codex-via/22 via-codex-via/10",
 } satisfies Record<AgentName, string>;

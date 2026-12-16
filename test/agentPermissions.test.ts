@@ -162,6 +162,7 @@ describe("the user's choice", () => {
       expect(yield* inApp(agentPermissions())).toEqual([
         { agent: "claude", mode: "follow", follows: "auto", setting: "auto" },
         { agent: "codex", mode: "follow", follows: "full", setting: "danger-full-access" },
+        { agent: "opencode", mode: "edit", follows: "edit" },
       ]);
     }),
   );
@@ -198,7 +199,7 @@ describe("the user's choice", () => {
 
       const views = yield* inApp(agentPermissions());
 
-      expect(views.map((view) => view.mode)).toEqual(["follow", "full"]);
+      expect(views.map((view) => view.mode)).toEqual(["follow", "full", "edit"]);
     }),
   );
 

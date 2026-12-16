@@ -22,6 +22,16 @@ const CODEX_GLYPH =
 export function AgentLogo({ agent, className }: { agent: AgentName; className?: string }) {
   const gradient = useId();
 
+  if (agent === "opencode")
+    return (
+      <svg aria-hidden viewBox="0 0 24 24" className={cn("shrink-0", className)}>
+        <g fill="currentColor">
+          <path fillRule="evenodd" d="M3 1h18v22H3zM7 5v14h10V5z" />
+          <path opacity=".4" d="M7 11h10v8H7z" />
+        </g>
+      </svg>
+    );
+
   return (
     <svg aria-hidden viewBox="0 0 24 24" className={cn("shrink-0", className)}>
       {agent === "claude" ? (

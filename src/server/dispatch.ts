@@ -68,6 +68,7 @@ export const sendEdit = Effect.fnUntraced(function* (
 
   if (
     delivery === "steer" &&
+    via !== "opencode" &&
     Option.isSome(active) &&
     active.value.input.agent === via &&
     (settings.model === undefined || settings.model === active.value.input.model)

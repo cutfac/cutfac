@@ -27,5 +27,7 @@ const fromText =
 /** A TOML document, such as Codex's `config.toml`, decoded with `schema`. */
 export const fromTomlString = fromText("TOML document", (text) => Bun.TOML.parse(text));
 
+export const fromJsoncString = fromText("JSONC document", (text) => Bun.JSONC.parse(text));
+
 /** A YAML document, such as a file's front matter, decoded with `schema`. */
 export const fromYamlString = fromText("YAML document", (text) => parseYaml(text));

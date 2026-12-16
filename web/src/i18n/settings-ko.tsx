@@ -8,6 +8,7 @@ export const settingsKo: SettingsMessages = {
     agents: {
       claude: "Claude Code",
       codex: "Codex",
+      opencode: "OpenCode",
       queue: "복사해서 붙여넣기",
     },
     connectTitle: "에이전트",
@@ -28,7 +29,7 @@ export const settingsKo: SettingsMessages = {
       title: "음성 입력",
       correct: "AI로 받아쓰기 자동 교정",
       description:
-        "녹음은 이 Mac에서만 처리해요. 켜면 녹음이 끝날 때마다 선택한 에이전트에 받아쓴 문장만 보내서 다듬어요. 에이전트 사용량에 포함될 수 있어요.",
+        "녹음은 이 Mac에서만 처리해요. Claude Code나 Codex를 선택하면 새로 받아쓴 문장만 보내서 다듬어요. 에이전트 사용량에 포함될 수 있어요. OpenCode에서는 자동 교정을 건너뛰어요.",
     },
     workspaceTitle: "워크스페이스",
     workspaceBody:

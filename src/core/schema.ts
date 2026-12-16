@@ -48,7 +48,7 @@ export const Aspect = Schema.Literals(ASPECTS);
 
 export type Aspect = typeof Aspect.Type;
 
-export const AGENTS = ["claude", "codex"] as const;
+export const AGENTS = ["claude", "codex", "opencode"] as const;
 
 export const AgentName = Schema.Literals(AGENTS);
 
@@ -65,7 +65,7 @@ export type Delivery = typeof Delivery.Type;
 
 /** A model as its agent CLI names it: an alias such as `opus`, or a full id. */
 export const ModelName = Schema.String.check(
-  Schema.isPattern(/^[A-Za-z0-9][\w.:[\]-]*$/),
+  Schema.isPattern(/^[A-Za-z0-9][\w.:[\]-]*(?:\/[A-Za-z0-9][\w.:[\]-]*)*$/),
   Schema.isMaxLength(100),
 );
 
@@ -321,7 +321,9 @@ export const ItemDoc = Schema.Struct({
   hook: Schema.optional(Schema.String),
   feedback: Schema.Array(Feedback).pipe(withDefault([])),
   sessions: Schema.Record(AgentName, Schema.optional(Schema.String))
-    .annotate(describe("saved CLI sessions; only Claude Code resumes its session on this item"))
+    .annotate(
+      describe("saved CLI sessions; Claude Code and OpenCode resume their sessions on this item"),
+    )
     .pipe(withDefault({})),
   notes: Schema.optional(Schema.String),
   inputs: Schema.optional(

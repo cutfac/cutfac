@@ -26,7 +26,7 @@ export const composerEn = {
       answer: "Write your answer to the agent…",
       new: "Describe the video you want…",
     },
-    promptCopied: "Prompt copied. Paste it into Claude Code or Codex in this workspace.",
+    promptCopied: "Prompt copied. Paste it into Claude Code, Codex, or OpenCode in this workspace.",
     promptReady: "The prompt is ready to copy",
     clear: "Clear the selection",
     request: "Edit request",

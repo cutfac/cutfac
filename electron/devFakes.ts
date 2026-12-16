@@ -5,7 +5,7 @@ import type { DevFakes } from "../web/src/desktop.ts";
 type Fixable = Exclude<AgentSetup["state"], "ready">;
 
 export const NO_FAKES: DevFakes = {
-  agents: { claude: "real", codex: "real" },
+  agents: { claude: "real", codex: "real", opencode: "real" },
   fixesFail: false,
   access: "real",
   freshFolder: true,

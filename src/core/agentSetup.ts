@@ -11,13 +11,15 @@ import {
 } from "./agentVersion.ts";
 import { parseClaudeLine } from "./claudeStream.ts";
 import { ACCOUNT, CODEX_INITIALIZE, line as codexLine } from "./codexProtocol.ts";
+import { openCodeModels } from "./openCode.ts";
 import { commandOptions, run, which } from "./process.ts";
 import { AGENTS, type AgentName } from "./schema.ts";
 
-/** Each agent's official installer, which puts the program in ~/.local/bin. */
+/** Each agent's official installer. */
 export const INSTALL_COMMAND: Readonly<Record<AgentName, string>> = {
   claude: "curl -fsSL https://claude.ai/install.sh | bash",
   codex: CODEX_INSTALLER,
+  opencode: "curl -fsSL https://opencode.ai/v2/install | bash",
 };
 
 /** Checking the sign-in reads local credentials and calls no model; one that hangs is skipped. */
@@ -136,6 +138,7 @@ const signedInLocally = (agent: AgentName, bin: string) =>
  * up: a run that needs the sign-in says so itself.
  */
 const checkSignIn = Effect.fnUntraced(function* (agent: AgentName, bin: string) {
+  if (agent === "opencode") return (yield* openCodeModels(bin)).models.length > 0;
   const signedIn = yield* signedInLocally(agent, bin);
 
   if (signedIn !== true) return signedIn;

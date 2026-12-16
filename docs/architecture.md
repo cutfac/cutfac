@@ -9,7 +9,7 @@
    on, and the agent asks the user only for decisions and consent.
 2. **Local first.** The workspace is a folder on the user's machine and the files are the source of
    truth. Agents edit the same files directly; the server indexes on demand (no database).
-3. **Bring your own agent.** Claude Code and Codex connect through the stdio MCP server and the
+3. **Bring your own agent.** Claude Code, Codex and OpenCode connect through the stdio MCP server and the
    bundled `cutfac` skill. Cutfac does deterministic work (probe, cuts, frames,
    checks). Agents do interpretation and production.
 4. **Pull-based feedback.** Comments left on the board are stored in `item.yaml`. The agent reads
@@ -54,8 +54,12 @@ with ffmpeg and the skill.
    and lists the item's `sources`: folders, files, and http(s) links the user wants read, stored
    relative when inside the workspace and absolute outside it (`src/core/sources.ts`). Nothing is
    read when they are saved; the agent says when one is gone.
-3. **Run.** `src/core/agentRun.ts` runs `claude -p` or `codex app-server` headless in the
-   workspace and streams its steps over SSE (`/api/item/run`). Claude resumes the item's session.
+3. **Run.** `src/core/agentRun.ts` runs `claude -p`, `codex app-server` or `opencode acp` in the
+   workspace and streams steps over SSE (`/api/item/run`). Claude and OpenCode resume the item's session.
+   OpenCode uses ACP over stdio (`openCodeAcp.ts`). A new or resumed session receives only Cutfac's
+   MCP server and selects the exact provider/model ID before the prompt. The board uses a dedicated
+   config directory and disables project configuration. It answers ACP permissions and questions in
+   `openCodeRequests.ts`. Subsequent edits wait in the item's queue.
    Codex uses the user's usual settings and memories. Each run starts an ephemeral thread so it
    stays out of the Codex sidebar. The prompt carries recent Codex requests, follow-ups and
    replies from the item's feedback. Older Codex thread IDs are ignored. The command
@@ -64,7 +68,7 @@ with ffmpeg and the skill.
    in `codexProtocol.ts`): `initialize`, `thread/start`, then `turn/start`, until
    `turn/completed`. `runRegistry.ts` keeps one run per item. A request may name the model and
    effort (`claude --model --effort`; the thread's `model` and the turn's `effort` for Codex); left
-   out, each CLI uses its own default. Both agents ask the board, as they would ask in a terminal,
+   out, each CLI uses its own default. The agents ask the board, as they would ask in a terminal,
    before they use a tool the user's settings don't allow (`approval.ts`): Claude through its
    permission prompt, Codex through the app-server's approval requests (`codexApprovals.ts`).
    Always allow keeps the rule the agent offers, and the workspace stays trusted for it. Codex works in its own sandbox and searches the web when
@@ -115,16 +119,17 @@ the user's consent; the core never downloads or installs anything. Edit requests
 the template's README, skills and the files of the item's chosen inputs.
 
 The board can run that agent for the user (`src/core/imports.ts`, `src/core/importRun.ts`). An
-import is a conversation stored in `.cutfac/imports/<id>.yaml`. Each turn resumes Claude's session
-if available. Codex and fresh Claude sessions replay the conversation. Consent is enforced by what the CLI
+import is a conversation stored in `.cutfac/imports/<id>.yaml`. Claude and OpenCode resume a
+session when available. Fresh sessions and Codex replay the conversation. Consent is enforced by what the CLI
 may run, not by asking the agent. Until the user presses Allow, Claude Code gets read tools only and
 Codex its read-only sandbox, and the workspace's MCP write tools are off. After Allow, Claude Code
 may also edit the workspace and run commands that fetch and move files, inside its sandbox and
 without credentials in their environment, and Codex gets its workspace-write sandbox with network
 access. In both phases Claude Code is kept from reading outside the workspace, credentials and
 `.env` files (`claudeImportSettings`). Codex has no such limit: its sandboxes restrict writes and,
-after Allow, nothing stops its shell from running what it fetched. Either way only the workspace's
-MCP server is loaded. When a run after Allow ends, `settleInstalls` copies each new skill to the
+after Allow, nothing stops its shell from running what it fetched. OpenCode denies shell and external directory
+access throughout import. Allow enables workspace edits and `save_format`. Imports that require
+shell commands need another agent. Imports load only the workspace's MCP server. When a run after Allow ends, `settleInstalls` copies each new skill to the
 skill folder it is missing from (`mirrorSkills`) and records the skills and formats the import added
 since Allow.
 

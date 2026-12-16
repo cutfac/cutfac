@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://cutfac.com">Cutfac</a> is a local-first studio for short-form videos, with a video editing MCP server for Claude Code and Codex. Your own coding agent makes them; you point at what to change.</strong>
+  <strong><a href="https://cutfac.com">Cutfac</a> is a local-first studio for short-form videos, with a video editing MCP server for Claude Code, Codex and OpenCode. Your own coding agent makes them; you point at what to change.</strong>
 </p>
 
 <p align="center">
@@ -47,6 +47,7 @@
   <img src="https://img.shields.io/badge/YouTube%20Shorts-FF0000?logo=youtubeshorts&logoColor=white" alt="YouTube Shorts">
   <img src="https://img.shields.io/badge/Claude%20Code-D97757?logo=claude&logoColor=white" alt="Claude Code">
   <img src="https://img.shields.io/badge/Codex-000000" alt="Codex">
+  <img src="https://img.shields.io/badge/OpenCode-292524" alt="OpenCode">
 </p>
 
 <p align="center">
@@ -61,7 +62,7 @@
 - **One board for every video**, from drafting to review to done.
 - **Templates from any link.** Turn a post, a repo or an Agent Skill into a reusable template.
 - **Teach it your product.** Paste a link or pick a folder, and every video after fits it.
-- **Your own agent.** Claude Code or Codex runs on your machine through the built-in MCP server.
+- **Your own agent.** Claude Code, Codex or OpenCode runs on your machine through the built-in MCP server.
 - **Plain files.** A workspace is folders and YAML, so Git, Finder and your editor all work.
 - **English and Korean.**
 
@@ -91,9 +92,15 @@ bun src/cli.ts init ~/my-videos                       # make a workspace and con
 bun src/cli.ts serve --workspace ~/my-videos          # open http://localhost:4317
 ```
 
-`init` connects Claude Code (a `.mcp.json` in the workspace) and Codex (`codex mcp add`); pass
-`--no-connect` to only print the commands. Optional: `yt-dlp` to learn from video links and
-`whisper` for transcripts.
+`init` connects Claude Code (`.mcp.json`), Codex (`codex mcp add`) and OpenCode
+(`opencode mcp add` in the workspace). Pass `--no-connect` to print the commands instead.
+Add `yt-dlp` to learn from video links and `whisper` for transcripts.
+
+To start with [OpenCode](https://opencode.ai/docs/) 2.4.5 or newer, pass `--agent opencode`
+to `init` or pick a model under OpenCode in the editor. The picker lists models from
+`opencode models --standalone`, with OpenCode's `-free` entries first. Use `opencode auth login`
+in a terminal to connect a provider. Board runs use a separate OpenCode configuration and
+supply the workspace's Cutfac MCP server directly, even with `--no-connect`.
 
 ## Editing a video
 
@@ -104,7 +111,8 @@ make next to the message box to compare several takes.
 
 While the agent works, press Enter to steer the current edit or answer a question in your own
 words. Press Command-Enter (Ctrl-Enter on Windows and Linux) to queue a separate request. Switch
-the two shortcuts in Settings → Chat. Tool permissions still need a separate decision.
+the two shortcuts in Settings → Chat. OpenCode queues follow-up edits until the current one
+finishes. Answer questions and approve tools directly in the chat.
 
 When the empty chat box suggests a follow-up, press Tab or click the Tab key in the box to
 edit it before sending. Press Esc to dismiss it, or start typing your own message.
@@ -139,11 +147,12 @@ and it's free, with no limit. If you'd rather skip the build, the signed Mac app
 - The Mac app keeps a log in `~/Library/Logs/Cutfac` to help trace problems. It stays on your Mac
   unless you send it with feedback, and entries older than 7 days are deleted
   ([details](docs/desktop.md#logs)).
-- Agents run with your own Claude Code or Codex login. Cutfac never sees your API keys.
+- Claude Code, Codex and OpenCode handle their own provider credentials.
 - Dictation runs on your Mac. macOS may download a language pack. By default, when you finish
-  recording, Cutfac sends the new transcript to your selected agent for proofreading, before
-  you send the edit request. This can count toward your plan. Audio stays on the Mac. Turn off
-  automatic correction or choose the copy-paste queue to keep the transcript local too.
+  recording with Claude Code or Codex selected, Cutfac sends the new transcript to that agent
+  for proofreading before you send the edit request. This can count toward your plan. OpenCode
+  skips automatic proofreading. Audio stays on the Mac. Turn off automatic correction or choose
+  the copy-paste queue to keep the transcript local too.
 - The server listens on `127.0.0.1` unless you pass `--host`, and refuses requests from other
   websites.
 - Learning from a link and sending feedback also use the network. The Mac app checks for

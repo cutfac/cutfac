@@ -269,7 +269,6 @@ const TOOL_KIND_ORDER = ["read", "search", "edit", "command", "other"] as const;
 
 export type ToolKind = (typeof TOOL_KIND_ORDER)[number];
 
-/** Claude Code's tools, then the names Codex's events get; anything else is `other`. */
 const TOOL_KINDS = new Map<string, ToolKind>([
   ["Read", "read"],
   ["NotebookRead", "read"],
@@ -284,6 +283,12 @@ const TOOL_KINDS = new Map<string, ToolKind>([
   ["NotebookEdit", "edit"],
   ["Bash", "command"],
   ["BashOutput", "command"],
+  ["read", "read"],
+  ["glob", "search"],
+  ["grep", "search"],
+  ["webfetch", "search"],
+  ["websearch", "search"],
+  ["write", "edit"],
   ["shell", "command"],
   ["edit", "edit"],
 ]);

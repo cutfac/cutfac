@@ -1,11 +1,14 @@
 import { Effect, Option } from "effect";
 
 import type { ParsedLine } from "./agentParse.ts";
+import type { PermissionMode } from "./agentPermissions.ts";
+import type { McpLaunch } from "./agents.ts";
 import { MCP_READ_TOOLS, MCP_USER_ONLY_TOOLS, MCP_WRITE_TOOLS, claudeMcpTool } from "./agents.ts";
 import { claudeMessage, parseClaudeLine } from "./claudeStream.ts";
 import { codexTurn } from "./codexAppServer.ts";
 import { CODEX_INITIALIZE, type CodexPermissions } from "./codexProtocol.ts";
 import { CommandFailed } from "./errors.ts";
+import { openCodeInvocation } from "./openCodeAcp.ts";
 import { which } from "./process.ts";
 import type { AgentName } from "./schema.ts";
 
@@ -17,6 +20,9 @@ export interface SessionArgs {
 
 export interface InvocationOptions extends SessionArgs {
   readonly bin: string;
+  readonly openCodeMode?: PermissionMode;
+  readonly openCodeImport?: "read" | "install";
+  readonly openCodeLaunch?: McpLaunch | undefined;
   readonly prompt: string;
   /** Claude's permission flags for how much the run may do; Claude's own settings when left out. */
   readonly permissions?: ReadonlyArray<string> | undefined;
@@ -27,7 +33,7 @@ export interface InvocationOptions extends SessionArgs {
   /** Codex config entries that point its MCP server at this workspace. */
   readonly codexConfig?: ReadonlyArray<string> | undefined;
   /** Added to the environment the agent inherits, such as the secrets `mcpConfig` names. */
-  readonly env?: Readonly<Record<string, string>> | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   /** Pictures the agent should see: the marked frame and any the user attached. */
   readonly images?: ReadonlyArray<string> | undefined;
   /** Hosts of the web pages the user pointed the item at, which Codex then searches the web for. */
@@ -43,13 +49,13 @@ export interface AgentInvocation {
   readonly stdin: string;
   /**
    * Whether stdin stays open for what the agent asks and the answers to it, until its result:
-   * Claude's stream-json control requests, or Codex's app-server connection.
+   * Claude's stream-json control requests, Codex's app-server connection or OpenCode's ACP.
    */
   readonly attended?: true;
   /** Reads one line the agent writes; paths under `root` show relative to it. */
   readonly parse: (line: string, root: string | undefined) => ParsedLine;
   /** Added to the environment the agent inherits. */
-  readonly env?: Readonly<Record<string, string>>;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 /**
@@ -156,8 +162,9 @@ export function codexInvocation(options: InvocationOptions): AgentInvocation {
   };
 }
 
-/** Both agents ask the board what they would ask the user in a terminal. */
+/** The agents ask the board what they would ask the user in a terminal. */
 export function agentInvocation(agent: AgentName, options: InvocationOptions): AgentInvocation {
+  if (agent === "opencode") return openCodeInvocation(options);
   const { bin, prompt, mcpConfig, env, model, effort, permissions = [] } = options;
 
   const invocation =

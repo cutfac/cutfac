@@ -8,6 +8,7 @@ export const settingsEn = {
     agents: {
       claude: "Claude Code",
       codex: "Codex",
+      opencode: "OpenCode",
       queue: "Copy-paste queue",
     } satisfies Record<AgentChoice, string>,
     connectTitle: "Your agents",
@@ -30,7 +31,7 @@ export const settingsEn = {
       title: "Dictation",
       correct: "Automatically correct dictation with AI",
       description:
-        "Audio stays on this Mac. When you finish dictating, only the new transcript goes to your selected agent for correction. This may count toward your usage.",
+        "Audio stays on this Mac. With Claude Code or Codex selected, only the new transcript goes to that agent for correction. This may count toward your usage. OpenCode skips automatic correction.",
     },
     workspaceTitle: "Your workspace",
     workspaceBody:

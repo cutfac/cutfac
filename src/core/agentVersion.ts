@@ -19,12 +19,14 @@ export const MIN_AGENT_VERSION: Readonly<Record<AgentName, string>> = {
   // elicitations, and a server's per-tool `approval_mode`. `codex debug models`, which the model
   // picker reads, is older.
   codex: "0.128.0",
+  opencode: "2.4.5",
 };
 
 /** How each agent is named to the people reading a warning. */
 export const AGENT_TITLE: Readonly<Record<AgentName, string>> = {
   claude: "Claude Code",
   codex: "Codex",
+  opencode: "OpenCode",
 };
 
 /** A three-part release number on its own, not a piece of an address or a longer number. */
@@ -67,6 +69,8 @@ function updateArgs(agent: AgentName, release: AgentRelease): readonly [string, 
   if (name !== undefined && /^[a-z0-9][a-z0-9@+._-]*$/i.test(name)) {
     return kind === "Caskroom" ? ["brew", "upgrade", "--cask", name] : ["brew", "upgrade", name];
   }
+
+  if (agent === "opencode") return [agent, "upgrade"];
 
   if (agent === "claude" || !isOlderVersion(release.version, CODEX_UPDATES_ITSELF)) {
     return [agent, "update"];

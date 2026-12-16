@@ -6,6 +6,7 @@ import { AgentName } from "./schema.ts";
 export const SIGN_IN_COMMAND: Readonly<Record<AgentName, string>> = {
   claude: "claude auth login --claudeai",
   codex: "codex login",
+  opencode: "opencode auth login",
 };
 
 /**

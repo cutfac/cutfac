@@ -18,6 +18,7 @@ import {
   codexDefaultModel,
   codexModels,
 } from "./models.ts";
+import { connectOpenCode, openCodeConnected, openCodeModels } from "./openCode.ts";
 import { run, which } from "./process.ts";
 import type { AgentName } from "./schema.ts";
 import { Workspace, slugify } from "./workspace.ts";
@@ -346,8 +347,9 @@ export const connectCodex = Effect.fn("agents.connectCodex")(function* (launch: 
   return connection;
 });
 
-export const connectAgent = (agent: AgentName, launch: McpLaunch) =>
-  agent === "claude" ? connectClaude(launch) : connectCodex(launch);
+const connectors = { claude: connectClaude, codex: connectCodex, opencode: connectOpenCode };
+
+export const connectAgent = (agent: AgentName, launch: McpLaunch) => connectors[agent](launch);
 
 /**
  * Whether each supported agent CLI is installed and already pointed at this workspace, and the
@@ -364,6 +366,15 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
 
   const claude = yield* which("claude");
   const codex = yield* which("codex");
+  const openCode = yield* which("opencode");
+
+  const openCodeStatus = Option.match(openCode, {
+    onNone: () => Effect.succeed([false, NO_MODELS, Option.none<AgentRelease>()] as const),
+    onSome: (bin) =>
+      Effect.all([openCodeConnected, openCodeModels(bin), detectAgentRelease(bin)], {
+        concurrency: "unbounded",
+      }),
+  });
 
   const claudeStatus = Option.match(claude, {
     onNone: () => Effect.succeed([NO_MODELS, Option.none<AgentRelease>()] as const),
@@ -404,8 +415,11 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
       ),
   });
 
-  const [[claudeOffers, claudeRelease], [codexConnected, codexOffers, codexRelease]] =
-    yield* Effect.all([claudeStatus, codexStatus], { concurrency: "unbounded" });
+  const [
+    [claudeOffers, claudeRelease],
+    [codexConnected, codexOffers, codexRelease],
+    [ocConnected, ocOffers, ocRelease],
+  ] = yield* Effect.all([claudeStatus, codexStatus, openCodeStatus], { concurrency: "unbounded" });
 
   const status: ReadonlyArray<AgentStatus> = [
     {
@@ -423,6 +437,14 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
       version: versionOf(codexRelease),
       outdated: Option.getOrUndefined(outdatedAgent("codex", codexRelease)),
       ...codexOffers,
+    },
+    {
+      agent: "opencode",
+      installed: Option.isSome(openCode),
+      connected: ocConnected,
+      version: versionOf(ocRelease),
+      outdated: Option.getOrUndefined(outdatedAgent("opencode", ocRelease)),
+      ...ocOffers,
     },
   ];
 

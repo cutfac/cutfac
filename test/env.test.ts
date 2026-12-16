@@ -52,7 +52,7 @@ describe("the server's environment in the packaged app", () => {
       LOGNAME: "ada",
       SHELL: "/bin/zsh",
       TMPDIR: "/var/folders/xy/T/",
-      PATH: "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:/Users/ada/.bun/bin:/Users/ada/.local/bin",
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:/Users/ada/.bun/bin:/Users/ada/.local/bin:/Users/ada/.opencode/bin",
       SSH_AUTH_SOCK: "/private/tmp/com.apple.launchd.abc/Listeners",
     });
     expect(
@@ -109,7 +109,7 @@ describe("the server's environment in the packaged app", () => {
     ]);
     // The shell's order first, then what it lacked, each once.
     expect(env.PATH).toBe(
-      "/Users/ada/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/Users/ada/.bun/bin",
+      "/Users/ada/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/Users/ada/.bun/bin:/Users/ada/.opencode/bin",
     );
   });
 

@@ -22,8 +22,11 @@ import { testEffect } from "./effect.ts";
 const it = testEffect(BunServices.layer);
 
 describe("check:agents arguments", () => {
-  test("checks every agent and saves fixtures, unless told otherwise", () => {
+  test("keeps the release checks and lets developers opt into an OpenCode run", () => {
     expect(checkArgs([])).toEqual(Option.some({ agents: ["claude", "codex"], save: true }));
+    expect(checkArgs(["--no-save", "opencode"])).toEqual(
+      Option.some({ agents: ["opencode"], save: false }),
+    );
     expect(checkArgs(["codex"])).toEqual(Option.some({ agents: ["codex"], save: true }));
     expect(checkArgs(["--no-save", "claude", "claude"])).toEqual(
       Option.some({ agents: ["claude"], save: false }),
