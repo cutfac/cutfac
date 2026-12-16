@@ -87,19 +87,22 @@ describe("the workspace's server", () => {
       }),
   );
 
-  it.live("stops the server it had before serving another workspace", () =>
+  it.live("switching workspaces stops the previous server and retires its playback URLs", () =>
     Effect.gen(function* () {
       const { dir, fake, folder } = yield* fakeSidecar;
       const a = yield* folder("a", ["cutfac.yaml"]);
       const b = yield* folder("b", ["cutfac.yaml"]);
 
       yield* Effect.gen(function* () {
-        yield* served(a);
-
+        const server = yield* WorkspaceServer;
+        const previous = yield* served(a);
         const next = yield* served(b);
+        const active = Option.getOrThrow(yield* server.active);
 
         expect(yield* stoppedIn(a)).toBe(true);
         expect(yield* answers(next.url)).toBe(true);
+        expect(active.playbackId).not.toBe(previous.playbackId);
+        expect(active.playbackId).toBe(next.playbackId);
       }).pipe(Effect.provide(serverFor(dir, fake)));
     }),
   );

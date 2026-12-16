@@ -5,6 +5,7 @@ import { Dropzone, type DroppedFile } from "@/components/ui/dropzone";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
+import { PLAYBACK_SCHEME } from "../../../../src/playback.ts";
 import type { Feedback, Region } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import {
@@ -239,6 +240,7 @@ export function Stage({
             <video
               key={src}
               ref={attach}
+              crossOrigin={src.startsWith(`${PLAYBACK_SCHEME}:`) ? "anonymous" : undefined}
               src={src}
               poster={poster}
               playsInline

@@ -9,6 +9,7 @@ import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
 import { api, onAgentRun, type Feedback, type FollowUp, type WorkspaceInfo } from "../api.ts";
+import { playbackUrl } from "../api/client.ts";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
   detachEverywhere,
@@ -113,7 +114,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     renderView.render?.first && renderView.render.status === "running" ? undefined : selected;
 
   const video = media?.kind === "video";
-  const videoSrc = video && item ? versionView.src(item, media) : undefined;
+  const videoSrc = video && item ? playbackUrl(versionView.src(item, media)) : undefined;
   const playback = useVideoPreview(id, media, player, videoSrc, preview !== undefined);
   const ratio = (video ? playback.ratio : undefined) ?? aspectRatio(media?.aspect);
   const running = item !== undefined && (item.running || run.status === "running");
@@ -297,7 +298,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 >
                   <Stage
                     player={player}
-                    src={versionView.src(item, media)}
+                    src={videoSrc ?? versionView.src(item, media)}
                     poster={playback.cached?.poster}
                     kind={media.kind}
                     ratio={ratio}

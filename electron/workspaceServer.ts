@@ -13,6 +13,7 @@ import {
 import type { HttpClient } from "effect/http";
 import type { ChildProcessSpawner } from "effect/process";
 
+import { newUuid } from "../src/core/crypto.ts";
 import type { AgentName } from "../src/core/schema.ts";
 import { AppState } from "./appState.ts";
 import type { PortTaken } from "./ports.ts";
@@ -25,9 +26,13 @@ import {
   type SidecarFailed,
 } from "./sidecar.ts";
 
+interface ActiveServer extends Sidecar {
+  readonly playbackId: string;
+}
+
 interface Served {
   readonly workspace: string;
-  readonly sidecar: Sidecar;
+  readonly sidecar: ActiveServer;
 }
 
 export class WorkspaceServer extends Context.Service<
@@ -37,7 +42,8 @@ export class WorkspaceServer extends Context.Service<
     serve(
       workspace: string,
       agent?: AgentName,
-    ): Effect.Effect<Option.Option<Sidecar>, SidecarFailed | PortTaken | SettingsNotSaved>;
+    ): Effect.Effect<Option.Option<ActiveServer>, SidecarFailed | PortTaken | SettingsNotSaved>;
+    readonly active: Effect.Effect<Option.Option<ActiveServer>>;
     readonly stop: Effect.Effect<void>;
     readonly kill: Effect.Effect<void>;
     readonly crashes: Queue.Dequeue<string>;
@@ -76,7 +82,7 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => stopCurrent);
 
   const start = Effect.fnUntraced(function* (workspace: string, agent: AgentName | undefined) {
-    const sidecar = yield* startSidecar({
+    const server = yield* startSidecar({
       workspace,
       agent,
       env: Option.match(yield* Ref.get(freeVersionData), {
@@ -90,11 +96,12 @@ const make = Effect.gen(function* () {
     });
 
     if (yield* Ref.get(quitting)) {
-      yield* sidecar.stop;
+      yield* server.stop;
 
-      return Option.none<Sidecar>();
+      return Option.none<ActiveServer>();
     }
 
+    const sidecar = { ...server, playbackId: yield* newUuid };
     yield* Ref.set(current, Option.some({ workspace, sidecar }));
 
     if (Option.isNone(devPort)) yield* savePort(sidecar.port);
@@ -122,5 +129,16 @@ const make = Effect.gen(function* () {
     Option.match({ onNone: () => Effect.void, onSome: ({ sidecar }) => sidecar.kill }),
   );
 
-  return WorkspaceServer.of({ serve, stop: lock.withPermits(1)(stopCurrent), kill, crashes });
+  const active = Effect.map(
+    Ref.get(current),
+    Option.map(({ sidecar }) => sidecar),
+  );
+
+  return WorkspaceServer.of({
+    serve,
+    active,
+    stop: lock.withPermits(1)(stopCurrent),
+    kill,
+    crashes,
+  });
 });

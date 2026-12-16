@@ -8,6 +8,7 @@ import { type Player, usePlayer, useWaitingForFrame } from "./player.ts";
 const ASSUMED_FPS = 30;
 
 export interface Preview {
+  readonly waiting: boolean;
   readonly cached: VideoPreview | undefined;
   readonly save: SaveStrip | undefined;
   readonly pending: boolean;

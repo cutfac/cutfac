@@ -4,7 +4,7 @@ import { useCallback, useState, useSyncExternalStore, type PointerEvent } from "
 import type { Region } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { filmstrips, type Frames } from "../../lib/filmstrip.ts";
-import { usePlayer, useWaitingForFrame, type Player } from "../../lib/player.ts";
+import { usePlayer, type Player } from "../../lib/player.ts";
 import type { Pin } from "../../lib/requests.ts";
 import {
   anchorOf,
@@ -26,7 +26,7 @@ const overlay = (strip: Frames, under: Frames): Frames =>
  * Frames of `src` along the track, each as soon as it is drawn. Until the new file's frames
  * arrive, the previous file's stay under them, so an agent's rewrite does not blank the track.
  */
-function useFilmstrip(src: string, waiting: boolean, { cached, pending, save }: Preview): Frames {
+function useFilmstrip(src: string, { cached, pending, save, waiting }: Preview): Frames {
   const ready = !waiting && !pending && !cached;
 
   const watch = useCallback(
@@ -126,8 +126,7 @@ export function Timeline({
   pins,
 }: TimelineProps) {
   const duration = usePlayer(player, (state) => state.duration);
-  const waiting = useWaitingForFrame(player, src);
-  const frames = useFilmstrip(src, waiting, playback);
+  const frames = useFilmstrip(src, playback);
   const [scrub, setScrub] = useState<Scrub | undefined>(undefined);
   const [hover, setHover] = useState<number | undefined>(undefined);
 

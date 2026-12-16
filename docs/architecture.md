@@ -61,6 +61,13 @@ The editor shares one SSE connection at `/api/events?id=<item>`. Named events ca
 changes, the current render and the agent's replay and live output. Other pages can listen
 for workspace changes at `/api/events`. The separate item run and render routes remain available.
 
+In Electron, the editor reads the item, its saved preview and the video's byte ranges through
+`cutfac-playback://`. A separate Electron session sends those reads to the same workspace server
+so they can start even when all the board's HTTP/1.1 connections are busy. The handler checks
+the initiating board origin and a new ID for each server lifetime. It returns the original
+streaming response so a seek or a change of video can cancel the previous read. The workspace
+server still checks every file path. Browsers use the regular HTTP routes.
+
 ## Editing by chat
 
 Users do not edit video themselves. The item editor only says where and what; agents do the editing

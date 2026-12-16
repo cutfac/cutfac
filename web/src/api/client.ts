@@ -1,12 +1,22 @@
 import { Option, Schema } from "effect";
 
+import { isPlaybackInfo, PLAYBACK_SCHEME } from "../../../src/playback.ts";
 import { readStored, writeStored } from "../lib/storage.ts";
 import { FreeLimitReached } from "./errors.ts";
 
+const params = new URLSearchParams(location.search);
+
 const API_BASE = readApiBase();
 
+const playbackId = params.get("playback");
+
+const playbackBase =
+  globalThis.window?.cutfacDesktop && Schema.is(Schema.String.check(Schema.isUUID(4)))(playbackId)
+    ? `${PLAYBACK_SCHEME}://${playbackId}`
+    : "";
+
 function readApiBase(): string {
-  const fromQuery = new URLSearchParams(location.search).get("api");
+  const fromQuery = params.get("api");
 
   if (fromQuery !== null) writeStored("cutfac.api", fromQuery);
 
@@ -14,6 +24,9 @@ function readApiBase(): string {
 }
 
 export const apiUrl = (path: string) => `${API_BASE}${path}`;
+
+export const playbackUrl = (src: string) =>
+  playbackBase && src.startsWith("/") ? playbackBase + src : src;
 
 export function fileUrl(rel: string, version?: number): string {
   const path = rel.split("/").map(encodeURIComponent).join("/");
@@ -45,7 +58,9 @@ export async function request<A>(
   path: string,
   init?: RequestInit,
 ): Promise<A> {
-  const res = await fetch(apiUrl(path), init);
+  const url = apiUrl(path);
+  const playback = (init?.method ?? "GET") === "GET" && isPlaybackInfo(path.split("?")[0] ?? "");
+  const res = await fetch(playback ? playbackUrl(url) : url, init);
 
   if (!res.ok) throw await failure(res);
 

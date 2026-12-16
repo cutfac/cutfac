@@ -13,10 +13,12 @@ export const SCHEME = "cutfac";
 export const BOARD_URL = `${SCHEME}://app/`;
 
 // The same port keeps the user's preferences, but may still have an older release's HTML cached.
-export function boardPage(base: string, hash: string, version: string) {
+export function boardPage(base: string, hash: string, version: string, playbackId?: string) {
   const page = new URL(hash, base);
 
   page.searchParams.set("v", version);
+
+  if (playbackId) page.searchParams.set("playback", playbackId);
 
   return page.href;
 }

@@ -10,7 +10,7 @@ import type { AppCommand, EditCommand, OnboardingStep } from "../web/src/desktop
 import { LOCALES, resolveLocale } from "../web/src/i18n/locale.ts";
 import { handleAttention } from "./attention.ts";
 import { BOARD_URL, boardPage, onboardingPage, originOf } from "./boardPages.ts";
-import { registerBoardScheme, serveBoard } from "./boardProtocol.ts";
+import { registerBoardScheme, serveBoard, servePlayback } from "./boardProtocol.ts";
 import {
   bringToFront,
   createBoardWindow,
@@ -315,6 +315,7 @@ const boot = Effect.fn("main.boot")(function* (setMenu: Effect.Effect<void, neve
 
   // In dev, Vite serves the board instead.
   if (Option.isNone(devUrl)) serveBoard(boardDir());
+  servePlayback();
 
   const saved = yield* loadWorkspace;
 
@@ -379,7 +380,10 @@ const open = Effect.fn("main.open")(
 
     const origin = Option.getOrElse(devUrl, () => served.value.url);
 
-    yield* show(boardPage(origin, page, app.getVersion()), path.basename(workspace));
+    yield* show(
+      boardPage(origin, page, app.getVersion(), served.value.playbackId),
+      path.basename(workspace),
+    );
 
     return true;
   },

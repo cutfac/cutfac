@@ -11,7 +11,6 @@ import {
   firstWorkspacePlan,
   type FirstWorkspaceInput,
 } from "../electron/firstWorkspace.ts";
-import type { Sidecar } from "../electron/sidecar.ts";
 import { WorkspaceServer } from "../electron/workspaceServer.ts";
 import { testEffect } from "./effect.ts";
 
@@ -77,7 +76,8 @@ const fakeApi = (api: Ref.Ref<Api>) =>
 const alwaysServing = Effect.gen(function* () {
   const crashes = yield* Queue.unbounded<string>();
 
-  const sidecar: Sidecar = {
+  const sidecar = {
+    playbackId: "first",
     url: URL_BASE,
     port: 4317,
     stop: Effect.void,
@@ -86,6 +86,7 @@ const alwaysServing = Effect.gen(function* () {
 
   return WorkspaceServer.of({
     serve: () => Effect.succeedSome(sidecar),
+    active: Effect.succeedSome(sidecar),
     stop: Effect.void,
     kill: Effect.void,
     crashes,

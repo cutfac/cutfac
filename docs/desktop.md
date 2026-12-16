@@ -197,3 +197,23 @@ path of A. Create A and B under `library/workspaces/` with `bun src/cli.ts init 
 
 Opening the saved workspace alone misses a handler registered before its activation callback
 was initialized. Check the board's current workspace after each switch.
+
+### Playback under load
+
+Launch a muted test instance (`--mute-audio`) with a temporary profile and workspace. Use Argent
+to open an item with an existing MP4. Start each case in a fresh process.
+
+1. Hold five additional `EventSource` connections to `/api/events` open in the editor. Wait for
+   all five and the editor's own stream to open. A fresh `/api/health` request must stay pending
+   until a connection closes.
+2. Test both sides of the item read. First hold the connections before the editor requests
+   `/api/item`. Then repeat with the item response already received, holding it back from the
+   editor until all six streams open. The player must have no buffered video at the start.
+3. Click Play as soon as the button appears. Before closing any stream, check for a presented
+   frame with `requestVideoFrameCallback`, a `playing` event and advancing `currentTime`.
+   A poster or a strip of thumbnails alone cannot prove playback.
+4. With a long MP4, seek outside `video.buffered` and check for a fresh range response (206)
+   and a frame at the target time. Repeat more than six times across different positions and
+   videos. Check that abandoned reads are cancelled and a new read can still start.
+5. Close the five extra streams and confirm the pending health request completes. Relaunch
+   with and without a saved preview. In a browser, check playback through the HTTP routes.
