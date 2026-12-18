@@ -1,0 +1,135 @@
+import { Option } from "effect";
+import { PanelsTopLeftIcon, ScanIcon } from "lucide-react";
+import { useRef, useState } from "react";
+
+import { SelectionArea } from "@/components/selection-area";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+
+import type { CreativeRequest } from "../../../../src/core/creative.ts";
+import type { Feedback, ItemDetail } from "../../api.ts";
+import { useMessages } from "../../i18n/index.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
+import { sceneTarget, type Beat } from "../../lib/storyboard.ts";
+import { PlanPreview } from "./plan-preview.tsx";
+import type { RequestActions } from "./request.tsx";
+
+export function ProductionPlan({
+  item,
+  feedback,
+  creative,
+  actions,
+}: {
+  actions: Pick<RequestActions, "film" | "point" | "compare">;
+  item: ItemDetail;
+  feedback: Feedback;
+  creative: CreativeRequest;
+}) {
+  const { creative: t } = useMessages();
+  const [open, setOpen] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [, pick] = useSessionField("storyPick");
+  const [history] = useSessionField("history");
+  const [editing] = useSessionField("caption");
+  const { plan, outline, ideas = [], base } = creative;
+  const [first, ...rest] = ideas;
+  const versions = item.planning?.versions ?? [];
+  const version = versions.find((v) => v.id === base);
+  const draft = item.planning?.drafts.find((d) => d.base === base);
+
+  const files = new Set(
+    item.history.versions
+      .filter((v) => v.feedbackId === feedback.id && (v.cause === "edit" || v.cause === "original"))
+      .map((v) => v.media),
+  );
+
+  function shotAction({ shot, number }: Beat) {
+    const film = actions.film;
+
+    if (!film || !files.has(film.output) || !shot.id || history || editing) return null;
+    const target = sceneTarget(film, shot.id);
+
+    if (Option.isNone(target)) return null;
+
+    return (
+      <Button
+        className="mt-2"
+        size="xs"
+        variant="outline"
+        aria-label={t.jumpToShot(number)}
+        onClick={() => {
+          setOpen(false);
+          actions.point(target.value, film.output);
+        }}
+      >
+        <ScanIcon />
+        {t.selectInVideo}
+      </Button>
+    );
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (next) actions.compare();
+        setOpen(next);
+      }}
+    >
+      <DialogTrigger render={<Button variant="outline" size="sm" />}>
+        <PanelsTopLeftIcon />
+        {t.viewPlan}
+        {version && (
+          <span className="text-muted-foreground tabular-nums">
+            {t.version(versions.indexOf(version) + 1)}
+          </span>
+        )}
+      </DialogTrigger>
+      {open && (
+        <DialogContent
+          initialFocus={heading}
+          className="max-h-[88dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-3xl"
+        >
+          <DialogTitle ref={heading} tabIndex={-1}>
+            {t.selectedVersion}
+          </DialogTitle>
+          <SelectionArea className="grid min-w-0 gap-3 overflow-y-auto pr-1 text-sm">
+            {files.size > 0 && (
+              <p className="text-muted-foreground">{Array.from(files).join(" · ")}</p>
+            )}
+            {plan && <PlanPreview value={{ kind: "board", plan }} shotAction={shotAction} />}
+            {outline && (
+              <details open={!plan}>
+                <summary className="mb-2 text-muted-foreground hover:text-foreground">
+                  {t.outline}
+                </summary>
+                <PlanPreview value={{ kind: "outline", outline }} />
+              </details>
+            )}
+            {first && (
+              <details open={!plan && !outline}>
+                <summary className="mb-2 text-muted-foreground hover:text-foreground">
+                  {t.ideas}
+                </summary>
+                <PlanPreview value={{ kind: "ideas", ideas: [first, ...rest] }} />
+              </details>
+            )}
+          </SelectionArea>
+          <div className="flex justify-end">
+            {version && (
+              <Button
+                disabled={history || !!editing}
+                onClick={() => {
+                  setOpen(false);
+                  pick({ id: version.feedbackId, index: version.index, version: version.id });
+                }}
+              >
+                {draft && draft.value.kind !== "ideas" ? t.openDraft : t.open}
+              </Button>
+            )}
+          </div>
+        </DialogContent>
+      )}
+    </Dialog>
+  );
+}

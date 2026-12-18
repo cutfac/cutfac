@@ -21,15 +21,16 @@ import type {
 } from "../../api.ts";
 import { agentInstalled, href } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
-import { creativeWork, isPlanning } from "../../lib/creative.ts";
+import { isPlanning } from "../../lib/creative.ts";
 import { AGENTS, agentTitle, answerer } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { asksUser, hasResult, runOffer } from "../../lib/requests.ts";
 import { closingReply, runView, type LiveRun } from "../../lib/run.ts";
-import { describeTarget, isEmptyTarget, targetOf } from "../../lib/target.ts";
+import { describeTarget, isEmptyTarget, targetOf, type Target } from "../../lib/target.ts";
 import { clockTime } from "../../lib/time.ts";
 import type { OnAnswer } from "./approval-card.tsx";
 import { SentAttachments } from "./attachments.tsx";
+import { ProductionPlan } from "./production-plan.tsx";
 import { namedFile, Outcome, Result } from "./request-outcome.tsx";
 import { RunReport } from "./run-report.tsx";
 import { Storyboard } from "./storyboard.tsx";
@@ -40,6 +41,7 @@ export interface RequestActions {
   reuse: ReuseMessage;
   show: (feedback: FollowUp) => void;
   retarget: (feedback: Feedback) => void;
+  point: (target: Target, name?: string) => void;
   compare: () => void;
   run: (feedback: Feedback, agent: AgentName) => void;
   copy: (feedback: Feedback) => void;
@@ -79,7 +81,12 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
   const result = hasResult(item, feedback, state.running);
   const open = feedback.status === "open" && feedback.decision === undefined;
   const offer = runOffer(open, state, result);
-  const replied = Option.isSome(closingReply(state.steps, state.reply).reply);
+
+  const versions =
+    item.planning?.versions.filter((v) => v.feedbackId === feedback.id && !v.manual) ?? [];
+
+  const planned = versions.length > 0;
+  const replied = planned || Option.isSome(closingReply(state.steps, state.reply).reply);
   const asks = asksUser(item, feedback, state);
   const t = useMessages();
   const positions = Option.getOrUndefined(live)?.followUpAt;
@@ -113,15 +120,13 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
               <RunReport
                 run={state}
                 renderReply={
-                  (isPlanning(feedback) ||
-                    (feedback.creative?.kind === "auto" &&
-                      Option.isSome(state.reply) &&
-                      Option.isSome(creativeWork(feedback, state.reply.value)))) &&
-                  Option.contains(state.status, "done")
+                  planned ||
+                  (!asks && isPlanning(feedback) && Option.contains(state.status, "done"))
                     ? (text) => (
                         <Storyboard
                           latest={feedback.id === item.doc.feedback.at(-1)?.id}
                           feedback={feedback}
+                          versions={versions}
                           text={text}
                           retry={() => actions.reuse.current?.(feedback.body)}
                         />
@@ -164,6 +169,14 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
               ahead={ahead}
               onReword={edit}
               onCancel={cancel}
+            />
+          )}
+          {feedback.creative?.kind === "produce" && (
+            <ProductionPlan
+              item={item}
+              feedback={feedback}
+              creative={feedback.creative}
+              actions={actions}
             />
           )}
           {result ? <Result item={item} feedback={feedback} actions={actions} /> : null}

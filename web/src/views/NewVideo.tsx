@@ -36,6 +36,7 @@ import { editInput, postRequest, preferredAgent } from "../components/editor/com
 import { type CutfacOnboarding, desktop } from "../desktop.ts";
 import { href, publishAgentStatuses, useAgentStatuses, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
+import { initialStage } from "../lib/creative.ts";
 import { feedbackCommand } from "../lib/feedback.ts";
 import { draftTitle, heldDraft, takeDrafts } from "../lib/newVideo.ts";
 import { sendFailed } from "../lib/notify.ts";
@@ -124,7 +125,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
     const creative: CreativeRequest | undefined =
       kind === "direct" || text.startsWith("/") || (kind === "auto" && versions > 1)
         ? undefined
-        : { kind };
+        : { kind: kind === "auto" ? initialStage(text) : kind };
 
     const planning = planningOnly(creative);
     setSending(true);

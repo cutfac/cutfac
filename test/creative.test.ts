@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Option, Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import { createItem, getItem } from "../src/core/items.ts";
+import { planContext } from "../src/core/planning.ts";
+import { replyPlans } from "../src/core/planningResult.ts";
 import type { Feedback } from "../src/core/schema.ts";
 import {
   actionFor,
   chatAction,
-  contextOf,
-  creativeWork,
   previousWork,
   type CreativeRequest,
 } from "../web/src/lib/creative.ts";
@@ -60,11 +60,12 @@ test("brainstorming keeps alternate ideas in history and accepts a new stage onl
 
   expect(previousWork([feedback])[0]?.title).toBe("Wind · Sun");
   const answer = JSON.stringify({ outline });
-  expect(Option.isNone(creativeWork(feedback, answer))).toBe(true);
+  expect(replyPlans(feedback, answer)).toHaveLength(0);
   const developed = chatAction({ kind: "ideas", options: [idea] }, "Develop the first idea");
-  expect(
-    Option.getOrThrow(creativeWork({ ...feedback, creative: developed }, answer)),
-  ).toMatchObject({ kind: "outline", outline: { script: "Just in time" } });
+  expect(replyPlans({ ...feedback, creative: developed }, answer)[0]).toMatchObject({
+    kind: "outline",
+    outline: { script: "Just in time" },
+  });
 });
 
 test("planning chat cannot promote a question or a request to hold production into a render", () => {
@@ -74,10 +75,19 @@ test("planning chat cannot promote a question or a request to hold production in
     "만들어 줘도 될지 검토만 해 줘",
     "Make the video shorter in the script",
     "만들어 줘?",
+    "이대로 영상 만들어 주세요. 아직은 연습이야",
+    "다른 대본을 만들어 주세요.",
     "Don't render it",
   ])
     expect(chatAction(context, message).kind).toBe("board");
-  expect(chatAction(context, "좋아. 이대로 만들어 줘.").kind).toBe("produce");
+
+  for (const text of [
+    "좋아. 이대로 만들어 줘.",
+    "좋아요, 이대로 영상 만들어 주세요.",
+    "이대로 제작해줘",
+    "Please make this video.",
+  ])
+    expect(chatAction(context, text).kind).toBe("produce");
   expect(chatAction({ kind: "ideas", options: [idea] }, "Make the video").kind).toBe("ideas");
 });
 
@@ -112,7 +122,7 @@ it.live(
       const edited = feedback.at(-1)!;
 
       const production = actionFor(
-        { ...contextOf(feedback, edited), kind: "board", plan },
+        { ...planContext(feedback, edited), kind: "board", plan },
         "produce",
       );
 
@@ -166,14 +176,29 @@ test("reopening a work in progress keeps incomplete text and a shot draft separa
   const editor = sessions.open(item.id);
   editor.rememberItem(item);
   editor.set("outlineDrafts", new Map([["script", { ...outline, hook: "" }]]));
+  editor.set(
+    "storyRequests",
+    new Map([["shots", { text: "Tighter", target: { selected: [1], shotIds: ["opening"] } }]]),
+  );
   editor.set("storyDrafts", new Map([["shots", plan]]));
   editor.set("storyPick", { id: "ideas", index: 0, selected: [0, 2] });
+
+  for (let i = 0; i < 48; i++) {
+    const id = "other-" + i;
+    const other = sessions.open(id);
+    sessions.activate(id);
+    other.rememberItem({ ...item, id });
+    other.set("tab", "details");
+  }
+
   await Promise.resolve();
   const restored = new EditorSessions("studio", saved).open(item.id);
   restored.rememberItem(item);
   expect(restored.get("outlineDrafts").get("script")?.hook).toBe("");
+  expect(restored.get("storyRequests").get("shots")?.text).toBe("Tighter");
   expect(restored.get("storyDrafts").get("shots")?.shots[0]?.line).toBe("Made it");
   expect(restored.get("storyPick")?.selected).toEqual([0, 2]);
+  expect(sessions.drafts().has(item.id)).toBe(true);
   const other = new EditorSessions("other", saved).open(item.id);
   other.rememberItem(item);
   expect(other.get("storyDrafts").size).toBe(0);

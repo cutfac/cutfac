@@ -5,7 +5,6 @@ import {
   ReactFlowProvider,
   useReactFlow,
   useViewportStore,
-  type Viewport,
 } from "@xyflow/react";
 import {
   HandIcon,
@@ -16,13 +15,10 @@ import {
   PlusIcon,
   SquareIcon,
   Columns2Icon,
-  ListIcon,
   MessageSquarePlusIcon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
@@ -37,12 +33,15 @@ import {
   type Shot,
   type StoryTarget,
 } from "../../lib/storyboard.ts";
-import { CanvasExit, useCanvasWindow } from "./canvas-window.tsx";
+import { CanvasExit } from "./canvas-window.tsx";
 import type { BoardPage } from "./creative-page.ts";
+import { usePlanning } from "./planning-context.ts";
 import { AreaMark } from "./stage-marks.tsx";
 import { StoryPrompt } from "./story-prompt.tsx";
+import { StoryScript } from "./story-script.tsx";
 import { useStoryControls, useStorySelection } from "./story-selection.ts";
 import { HEIGHT, WIDTH, shotTypes, type ShotNode } from "./story-shot.tsx";
+import { overview as fit, useStoryViewport } from "./story-viewport.ts";
 import { StoryVoice } from "./story-voice.tsx";
 
 interface Props {
@@ -65,8 +64,6 @@ export default function StoryCanvas(props: Props) {
     </ReactFlowProvider>
   );
 }
-
-const fit = { padding: 24, maxZoom: 1.2 };
 
 const GAP = 36;
 
@@ -106,10 +103,9 @@ function Canvas({
 }: Props) {
   const t = useMessages().story;
   const { creative: c, composer } = useMessages();
+  const { show } = usePlanning()!;
   const flow = useReactFlow<ShotNode>();
   const { state, dispatch, width, height, panButtons } = useStoryControls(fit);
-  const { document } = useCanvasWindow();
-  const list = state.matches({ ready: "script" });
   const { index } = state.context;
   const submitting = state.matches("submitting");
   const asking = state.matches({ ready: "asking" });
@@ -125,8 +121,8 @@ function Canvas({
   const total = beats.at(-1)!.end;
   const columns = columnsFor(beats.length, width, height);
   const valid = validPlan(plan);
-  const blocked = busy || page.pending || submitting || comparing;
-  const locked = blocked || playing;
+  const blocked = busy || page.pending || page.queued || submitting || comparing;
+  const locked = blocked || playing || !page.version;
   const cancel = () => dispatch({ type: "cancel" });
 
   function choose(target: StoryTarget | undefined) {
@@ -136,7 +132,6 @@ function Canvas({
       return;
     }
 
-    if (flow.getZoom() < 0.65 && target.selected.length === 1) focus(target.selected[0]);
     dispatch({ type: "select", target });
   }
 
@@ -148,60 +143,31 @@ function Canvas({
     marking,
   );
 
-  function focus(number: number) {
-    void flow.fitView({ nodes: [{ id: String(number) }], padding: 30, maxZoom: 1.45 });
-  }
-
-  const startView = useRef<{ viewport: Viewport; width: number; height: number } | null>(null);
-  const idle = state.matches({ ready: "idle" });
-
-  const frameBeat = useEffectEvent(() => {
-    if (playing) {
-      startView.current ??= { viewport: flow.getViewport(), width, height };
-      focus(index + 1);
-
-      return;
-    }
-
-    if (!idle || !startView.current) return;
-    const previous = startView.current;
-    startView.current = null;
-
-    if (width === previous.width && height === previous.height)
-      void flow.setViewport(previous.viewport);
-    else void flow.fitView(fit);
-  });
-
-  useEffect(() => frameBeat(), [index, playing, idle]);
-
-  useEffect(() => {
-    if (!playing) return;
-
-    const stop = () => {
-      if (document.hidden) dispatch({ type: "cancel" });
-    };
-
-    document.addEventListener("visibilitychange", stop);
-
-    return () => document.removeEventListener("visibilitychange", stop);
-  }, [document, playing, dispatch]);
-
   function direct(i: number) {
     dispatch({ type: "edit", index: i });
-    focus(i + 1);
   }
 
   function insert(i: number) {
-    const blank: Shot = { seconds: 2, sketch: "", visual: "", line: "", purpose: "" };
+    const blank: Shot = {
+      id: crypto.randomUUID(),
+      seconds: 2,
+      sketch: "",
+      visual: "",
+      line: "",
+      purpose: "",
+    };
+
     change({ ...plan, shots: plan.shots.toSpliced(i + 1, 0, blank) });
-    direct(i + 1);
+    dispatch({ type: "edit", index: i + 1 });
   }
 
   const nodes: ShotNode[] = beats.map(({ start, end, shot }, i) => {
     const number = i + 1;
 
     const changed =
-      edit?.plan.shots.length === shown.shots.length && edit.selected.includes(number);
+      shot.id && edit?.shotIds
+        ? edit.shotIds.includes(shot.id)
+        : edit?.plan.shots.length === shown.shots.length && edit.selected.includes(number);
 
     const active = playing
       ? index === i
@@ -210,7 +176,7 @@ function Canvas({
         : changed && (!updated || comparing);
 
     return {
-      id: String(number),
+      id: shot.id ?? String(number),
       type: "shot",
       position: { x: (i % columns) * (WIDTH + GAP), y: Math.floor(i / columns) * (HEIGHT + GAP) },
       width: WIDTH,
@@ -242,6 +208,8 @@ function Canvas({
       },
     };
   });
+
+  const bounds = useStoryViewport(nodes, width, height, attachments.length > 0);
 
   return (
     <section aria-label={t.board} className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
@@ -331,20 +299,35 @@ function Canvas({
             attachments={attachments}
             agent={agent}
             blocked={!valid || busy}
-            bounds={flow.getNodesBounds(selection.selected.map(String))}
+            bounds={bounds}
           />
         )}
         {page.pending && edit && (
           <output className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover px-3 py-2 text-sm whitespace-nowrap shadow">
             <Spinner />
             {t.revising}
+            {page.parent && (
+              <Button size="xs" variant="quiet" onClick={() => show(page.parent!)}>
+                {c.turnBack}
+              </Button>
+            )}
           </output>
         )}
       </div>
+      {state.matches({ ready: "lost" }) && (
+        <p role="alert" className="text-center text-sm break-keep">
+          {c.lost}
+        </p>
+      )}
       {edit && !updated && !page.pending && (
         <div className="flex items-center gap-2 text-sm">
-          <span>{page.queued ? t.queued : t.failed}</span>
-          {!page.queued && plan === page.base && !busy && (
+          <span>{page.queued ? t.queued : page.question ? c.answer : t.failed}</span>
+          {page.parent && (
+            <Button size="xs" variant="outline" onClick={() => show(page.parent!)}>
+              {c.turnBack}
+            </Button>
+          )}
+          {!page.queued && !page.question && plan === page.base && !busy && (
             <Button
               size="xs"
               variant="outline"
@@ -420,51 +403,13 @@ function Canvas({
         </div>
         <div className="flex items-center gap-1">
           <StoryVoice shot={playing ? beats[index]?.shot : undefined} index={index} />
-          <Dialog
-            open={list}
-            onOpenChange={(open) => (open ? dispatch({ type: "script" }) : cancel())}
-          >
-            <DialogTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={t.all}
-                  title={t.all}
-                  disabled={locked}
-                />
-              }
-            >
-              <ListIcon />
-            </DialogTrigger>
-            {list && (
-              <DialogContent
-                container={document.body}
-                className="max-h-[86dvh] grid-rows-[auto_minmax(0,1fr)] sm:max-w-3xl"
-              >
-                <DialogTitle>{t.all}</DialogTitle>
-                <div className="overflow-auto">
-                  {beats.map(({ shot, start, end }, i) => (
-                    <button
-                      key={i}
-                      className="grid w-full grid-cols-[6rem_1fr_1fr] gap-3 border-t py-3 text-left wrap-anywhere hover:bg-muted"
-                      onClick={() => {
-                        focus(i + 1);
-                        choose({ selected: [i + 1] });
-                      }}
-                    >
-                      <span className="tabular-nums">
-                        {start}–{end}
-                        {t.seconds}
-                      </span>
-                      <span>{shot.line || "—"}</span>
-                      <span>{shot.visual}</span>
-                    </button>
-                  ))}
-                </div>
-              </DialogContent>
-            )}
-          </Dialog>
+          <StoryScript
+            beats={beats}
+            locked={locked}
+            choose={(number) => {
+              choose({ selected: [number] });
+            }}
+          />
           <Button
             size="sm"
             variant="outline"

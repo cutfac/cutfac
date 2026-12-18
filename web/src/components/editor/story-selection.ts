@@ -1,4 +1,4 @@
-import { useReactFlow, useViewportStore } from "@xyflow/react";
+import { useReactFlow, useViewportStore, type Node } from "@xyflow/react";
 import { useEffect, useEffectEvent, useState, type PointerEvent } from "react";
 
 import { MIN_BOX, boxBetween, type Box, type Point } from "../../lib/box.ts";
@@ -15,12 +15,14 @@ export function useStoryControls(fit: { padding: number; maxZoom: number }) {
   const height = useViewportStore((s) => s.height);
 
   const resize = useEffectEvent(() => {
-    const single = state.matches({ ready: "playing" }) || state.matches({ ready: "editing" });
-    void flow.fitView(
-      single
-        ? { nodes: [{ id: String(state.context.index + 1) }], padding: 30, maxZoom: 1.45 }
-        : fit,
-    );
+    if (
+      state.matches({ ready: "asking" }) ||
+      state.matches({ ready: "playing" }) ||
+      state.matches({ ready: "editing" }) ||
+      state.matches("submitting")
+    )
+      return;
+    void flow.fitView(fit);
   });
 
   useEffect(() => {
@@ -88,7 +90,7 @@ export function useStorySelection(
   mark: () => void,
   marking: boolean,
 ) {
-  const flow = useReactFlow();
+  const flow = useReactFlow<Node<{ number: number }>>();
   const [drag, setDrag] = useState<Drag>();
   const [outline, draw] = useState<Box>();
 
@@ -153,7 +155,7 @@ export function useStorySelection(
     const numbers =
       click && drag.number
         ? [drag.number]
-        : nodes.map((node) => Number(node.id)).toSorted((a, b) => a - b);
+        : nodes.map((node) => node.data.number).toSorted((a, b) => a - b);
 
     const [first, ...rest] = numbers;
 

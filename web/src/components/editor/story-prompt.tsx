@@ -19,6 +19,7 @@ import { feedbackCommand } from "../../lib/feedback.ts";
 import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
 import type { StorySend, StoryState, SubmitStory } from "../../lib/story-machine.ts";
+import { shotNumbers } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 
 export function StoryPrompt({
@@ -87,7 +88,7 @@ export function StoryPrompt({
           <InputGroupAddon align="block-start">
             <ScanIcon />
             <span className="truncate font-medium text-foreground">
-              {t.story.selection(selection.selected.join(", "))}
+              {t.story.selection(shotNumbers(selection.selected))}
               {selection.region && ` · ${t.story.region} ${selection.subjects ?? ""}`}
             </span>
             <Button

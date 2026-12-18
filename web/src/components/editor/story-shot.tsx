@@ -43,6 +43,8 @@ export type ShotNode = Node<
 function ShotCard({ data }: NodeProps<ShotNode>) {
   const t = useMessages().story;
   const compact = useViewportStore((s) => s.transform[2] < 0.65);
+  const small = useViewportStore((s) => s.transform[2] < 0.43);
+  const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked } = data;
 
   return (
@@ -59,13 +61,23 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
           className={cn(
             "rounded-lg px-2 py-1 font-semibold",
             compact && "text-2xl",
+            small && "text-4xl",
+            tiny && "text-6xl",
             active || editing ? "bg-brand text-brand-foreground" : "bg-muted",
           )}
         >
           {String(number).padStart(2, "0")}
         </span>
-        <span className={cn("mr-auto text-muted-foreground", compact && "text-xl")}>
-          {start}–{end}
+        <span
+          className={cn(
+            "mr-auto text-muted-foreground",
+            compact && "text-xl",
+            small && "text-3xl",
+            tiny && "hidden",
+          )}
+          title={start + "–" + end + t.seconds}
+        >
+          {small ? shot.seconds : start + "–" + end}
           {t.seconds}
         </span>
         {data.changed && (
@@ -79,6 +91,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
           <Button
             size="icon-xs"
             variant="ghost"
+            className={small ? "sr-only focus:not-sr-only" : undefined}
             aria-label={t.edit}
             title={t.edit}
             onClick={data.edit}
@@ -151,10 +164,11 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
             onClick={(event) => {
               if (event.detail === 0) data.choose();
             }}
-            title={shot.purpose}
+            title={small ? [shot.line, shot.visual].filter(Boolean).join("\n") : shot.purpose}
             className={cn(
               "relative mb-3 flex h-32 shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
               compact ? "text-6xl" : "text-5xl",
+              tiny && "mb-0 h-auto flex-1 text-8xl",
             )}
           >
             {validDrawing(shot.drawing) ? (
@@ -171,9 +185,18 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
             )}
             {data.region && <AreaMark box={data.region} look="set" />}
           </button>
-          <div className="grid min-h-0 content-start gap-1.5 wrap-anywhere break-keep">
+          <div
+            className={cn(
+              "grid min-h-0 content-start gap-1.5 wrap-anywhere break-keep",
+              tiny && "sr-only",
+            )}
+          >
             <p
-              className={cn("line-clamp-2 font-semibold", compact ? "text-2xl" : "text-base")}
+              className={cn(
+                "line-clamp-2 font-semibold",
+                compact ? "text-2xl" : "text-base",
+                small && "text-3xl leading-tight",
+              )}
               title={shot.line}
             >
               {shot.line || (compact ? shot.visual : "…")}

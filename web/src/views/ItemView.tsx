@@ -8,7 +8,7 @@ import type { DroppedFile } from "@/components/ui/dropzone";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-import { api, onAgentRun, type Feedback, type WorkspaceInfo } from "../api.ts";
+import { api, onAgentRun, type WorkspaceInfo } from "../api.ts";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
   detachEverywhere,
@@ -47,7 +47,7 @@ import { chatSelection } from "../lib/models.ts";
 import { renderedName } from "../lib/render.ts";
 import { pinsOn } from "../lib/requests.ts";
 import { askingOf, NO_RUN, reduceRun, type LiveRun } from "../lib/run.ts";
-import { NO_TARGET, targetOf, withoutRange, withRange, withRegion } from "../lib/target.ts";
+import { NO_TARGET, withoutRange, withRange, withRegion } from "../lib/target.ts";
 
 export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
   const session = useEditorSession();
@@ -208,21 +208,23 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
         />
       </InTitleBar>
       <ItemDock
-        page={page}
+        planning={
+          page
+            ? {
+                page,
+                item,
+                onItem: setData,
+                onRun: setRun,
+                agent,
+                settings: picks[agent],
+                busy: running,
+              }
+            : undefined
+        }
         attention={!!askingOf(run)}
         stage={
           page ? (
-            <StoryStage
-              page={page}
-              item={item}
-              onItem={setData}
-              onRun={setRun}
-              agent={agent}
-              settings={picks[agent]}
-              busy={running}
-              clear={clear}
-              reuse={reuse}
-            />
+            <StoryStage />
           ) : (
             <>
               <CompositionBar
@@ -431,9 +433,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                         onRun={setRun}
                         film={film}
                         onShow={show}
-                        onRetarget={(feedback: Feedback) =>
-                          retarget(targetOf(feedback, film), feedback.media)
-                        }
+                        onRetarget={retarget}
                         onCompare={() => player.pause()}
                         onApplied={applied}
                       />
@@ -452,8 +452,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 </output>
               )}
               <ChatComposer
-                creative={page?.creative}
-                blocked={editing || preview !== undefined || !!target.lost}
+                blocked={editing || preview !== undefined || (!page && !!target.lost)}
                 reuse={reuse}
                 item={item}
                 media={preview ? rendered : media}
@@ -471,10 +470,11 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 files={chatFiles}
                 onItem={setData}
                 onRun={setRun}
-                onClearTarget={page ? clear : clearSubmitted}
+                onClearTarget={clearSubmitted}
                 onSent={() => {
                   setTab("chat");
-                  session.set("storyPick", undefined);
+
+                  if (!page) session.set("storyPick", undefined);
                 }}
               />
             </div>

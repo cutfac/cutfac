@@ -1,14 +1,21 @@
 import { expect, test } from "bun:test";
 
-import { Option, Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { createActor, waitFor } from "xstate";
 
+import type { Composition } from "../src/core/composition.ts";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
 import { requestEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
+import { replyPlans } from "../src/core/planningResult.ts";
 import { composerEn } from "../web/src/i18n/composer-en.tsx";
 import { storyMachine, type SubmitStory } from "../web/src/lib/story-machine.ts";
-import { productionRequest, storyboard } from "../web/src/lib/storyboard.ts";
+import {
+  compareShots,
+  productionRequest,
+  followShots,
+  sceneTarget,
+} from "../web/src/lib/storyboard.ts";
 import { testEffect } from "./effect.ts";
 import { boardServer, decodedOf } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
@@ -41,8 +48,12 @@ test("a selected concept carries revised timings and silent shots into productio
     JSON.stringify({ concepts: [{ ...concept, shots: [{ ...shot, seconds: first }] }, concept] }) +
     "\n```";
 
-  expect(Option.isNone(storyboard(reply(-1)))).toBe(true);
-  const plan = Option.getOrThrow(storyboard(reply(2)))[1]!;
+  const request = { body: "/storyboard" };
+  expect(replyPlans(request, reply(-1))).toHaveLength(0);
+  const value = replyPlans(request, reply(2))[1]!;
+
+  if (value.kind !== "board") throw new Error("Missing concept");
+  const plan = value.plan;
 
   const body = productionRequest(
     { ...plan, shots: [{ ...shot, seconds: 0.7 }, plan.shots[1]!] },
@@ -124,18 +135,83 @@ test("revisions follow shot numbers and never apply a partial or out-of-scope re
   const edit = { plan, selected: [1, 3] as const };
 
   const reply = (...numbers: number[]) =>
-    storyboard(
+    replyPlans(
+      { body: "Revise", storyboard: edit },
       JSON.stringify({
         changes: numbers.map((number) => ({ ...opening, number, line: "Take " + number })),
       }),
-      edit,
     );
 
-  const next = Option.getOrThrow(reply(3, 1))[0]!;
-  expect(next.shots.map((s) => s.line)).toEqual(["Take 1", "Keep this line", "Take 3"]);
-  expect(Option.isNone(reply(1))).toBe(true);
-  expect(Option.isNone(reply(1, 2, 3))).toBe(true);
-  expect(Option.isNone(reply(1, 1))).toBe(true);
+  const next = reply(3, 1)[0]!;
+
+  if (next.kind !== "board") throw new Error("Missing revision");
+  expect(next.plan.shots.map((s) => s.line)).toEqual(["Take 1", "Keep this line", "Take 3"]);
+  expect(reply(1)).toHaveLength(0);
+  expect(reply(1, 2, 3)).toHaveLength(0);
+  expect(reply(1, 1)).toHaveLength(0);
+});
+
+test("comparing an inserted shot keeps the other shots lined up with their own timing", () => {
+  const a = { ...opening, id: "a" };
+  const b = { ...opening, id: "b" };
+  const c = { ...opening, id: "c" };
+
+  const comparison = compareShots(
+    [a, b, c],
+    [a, { ...opening, id: "inserted" }, b, { ...c, line: "Again" }],
+  );
+
+  expect(
+    comparison.filter((r) => r.changed).map(({ left, right }) => [left?.shot.id, right?.shot.id]),
+  ).toEqual([
+    [undefined, "inserted"],
+    ["c", "c"],
+  ]);
+  expect(comparison[2]?.left?.start).toBe(1);
+  expect(comparison[2]?.right?.start).toBe(2);
+  expect(
+    compareShots([a, b, c], [a, c])
+      .filter((r) => r.changed)
+      .map((r) => r.left?.shot.id),
+  ).toEqual(["b"]);
+});
+
+test("a marked region follows its shot across insertions and cannot silently target its replacement", () => {
+  const shot = { ...opening, id: "original" };
+  const marker = { selected: [1] as const, region: { x: 0.2, y: 0.3, w: 0.1, h: 0.4 } };
+  const picked = Option.getOrThrow(followShots([shot], marker));
+  const other = { ...shot, id: "other" };
+  const moved = Option.getOrThrow(followShots([other, shot], picked));
+  expect(moved.selected).toEqual([2]);
+  expect(moved.region).toEqual(marker.region);
+  expect(Option.isNone(followShots([other, { ...other, id: "replacement" }], moved))).toBe(true);
+});
+
+const scene = (id: string, frames: number, from?: number) => ({
+  id,
+  frames,
+  layers: [],
+  background: "#151622",
+  ...(from !== undefined && { clip: { id: "turn", from, until: from + frames } }),
+});
+
+test("a storyboard jump uses the current video range, without including an unrelated clip between pieces", () => {
+  const a = scene("opening", 15);
+  const b = scene("split-one", 7, 0);
+  const c = scene("split-two", 8, 7);
+
+  const film: Composition = {
+    version: 1,
+    width: 180,
+    height: 320,
+    fps: { num: 30, den: 1 },
+    scenes: [a, b, c],
+    output: "sample.mp4",
+  };
+
+  expect(Option.getOrThrow(sceneTarget(film, "turn"))).toEqual({ start: 0.5, end: 1 });
+  expect(Option.isNone(sceneTarget({ ...film, scenes: [b, a, c] }, "turn"))).toBe(true);
+  expect(Option.isNone(sceneTarget(film, "missing"))).toBe(true);
 });
 
 test("double submit sends once and a failed request can retry with the same selection and text", async () => {

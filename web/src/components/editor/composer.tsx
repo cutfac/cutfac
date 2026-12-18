@@ -21,7 +21,7 @@ import { agentInstalled } from "../../hooks.ts";
 import { currentLocale, useMessages } from "../../i18n/index.ts";
 import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
-import { chatAction, validOutline, type CreativeRequest } from "../../lib/creative.ts";
+import { validOutline, type CreativeRequest } from "../../lib/creative.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
@@ -31,10 +31,11 @@ import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
-import { validPlan } from "../../lib/storyboard.ts";
+import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
 import { isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
+import { usePlanning } from "./planning-context.ts";
 import { useSelectedShots } from "./story-interaction.tsx";
 
 /** The agent to send to: the workspace default if it is installed, else one that is. */
@@ -151,7 +152,6 @@ function nameUntitled(item: ItemDetail, request: string, onItem: (item: ItemDeta
 
 export interface ComposerProps {
   blocked?: boolean;
-  creative?: CreativeRequest | undefined;
   item: ItemDetail;
   media: Media | undefined;
   revision?: string | undefined;
@@ -186,7 +186,6 @@ export interface ComposerProps {
  */
 export function Composer({
   blocked,
-  creative,
   item,
   media,
   revision,
@@ -210,6 +209,8 @@ export function Composer({
   onSent,
 }: ComposerProps) {
   const [draft, setBody] = useMessageDraft(reuse, inputRef);
+  const controller = usePlanning();
+  const creative = controller?.page.creative;
   const marked = useSelectedShots();
   const shots = !answering && creative?.plan ? marked : undefined;
   const body = shots?.text ?? draft;
@@ -246,6 +247,7 @@ export function Composer({
     text !== "" &&
     !sending &&
     files.uploading === 0 &&
+    (!planning || !controller?.disabled) &&
     (!shots || (!shots.pending && !running && Option.isNone(feedbackCommand(text))));
 
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
@@ -254,6 +256,22 @@ export function Composer({
   async function send(delivery: Delivery) {
     if (!ready) return;
 
+    if (controller && planning && Option.isNone(feedbackCommand(text))) {
+      if (shots) {
+        shots.dispatch({ type: "submit", send: controller.revise });
+
+        return;
+      }
+
+      try {
+        if (await controller.chat(text)) setBody((value) => (value === body ? "" : value));
+      } catch (error) {
+        sendFailed(error);
+      }
+
+      return;
+    }
+
     setSending(true);
 
     try {
@@ -261,24 +279,7 @@ export function Composer({
 
       const sentTo = await sendRequest(
         item,
-        planning
-          ? {
-              body: text,
-              agent,
-              ...settings,
-              ...(shots && planning.plan
-                ? {
-                    storyboard: {
-                      plan: planning.plan,
-                      ...(planning.parent && { parent: planning.parent }),
-                      ...shots.selection,
-                    },
-                  }
-                : { creative: chatAction(planning, text) }),
-              delivery: "queue",
-              attachments: attached,
-            }
-          : editInput(text, agent, settings, media, target, versions, attached, delivery, revision),
+        editInput(text, agent, settings, media, target, versions, attached, delivery, revision),
         onItem,
         onRun,
         prepare,
@@ -317,7 +318,7 @@ export function Composer({
       target={target}
       selectionLabel={
         shots
-          ? t.story.selection(shots.selection.selected.join(", ")) +
+          ? t.story.selection(shotNumbers(shots.selection.selected)) +
             (shots.selection.region ? " · " + t.story.region : "")
           : undefined
       }

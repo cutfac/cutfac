@@ -9,6 +9,7 @@ import { createItem, getItem } from "../src/core/items.ts";
 import { Planning } from "../src/core/planning.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
+import { newestPlanning } from "../web/src/lib/creative.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer } from "./mcpClient.ts";
 import { boardServer, decodedOf } from "./routeSupport.ts";
@@ -125,6 +126,7 @@ it.effect(
       expect((yield* Effect.flip(resolve(plan.shots[1]!.id!)))._tag).toBe("InvalidRequest");
       const updated = yield* readPlanning(yield* resolve(plan.shots[0]!.id!));
       expect(updated.current).toBe(current.current);
+      expect(newestPlanning(updated, current).versions.at(-1)?.feedbackId).toBe(feedback.id);
       const proposal = updated.versions.at(-1)!;
       expect(proposal.parent).toBe(base);
       expect(proposal.value).toMatchObject({

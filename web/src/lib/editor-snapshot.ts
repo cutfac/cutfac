@@ -1,9 +1,9 @@
 import { Option, Schema } from "effect";
 
 import { Caption, FrameRange, LiveComposition } from "../../../src/core/composition.ts";
-import { Outline } from "../../../src/core/creative.ts";
+import { DraftPlan, DraftOutline } from "../../../src/core/planning.ts";
 import { MAX_VARIANTS } from "../../../src/core/schema.ts";
-import { Concept, Shot } from "../../../src/core/storyboard.ts";
+import { StorySelection } from "../../../src/core/storyboard.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import { SavedSelection, selected } from "./selection-memory.ts";
 import type { Target } from "./target.ts";
@@ -44,38 +44,45 @@ export function saveCaption(edit: CaptionEdit, previous: Target): CaptionDraft {
   };
 }
 
-const draftShot = Schema.Struct({ ...Shot.fields, seconds: Schema.Finite, visual: Schema.String });
+const savedRequest = Schema.Struct({ text, target: StorySelection });
 
-const draftPlan = Schema.Struct({
-  ...Concept.fields,
-  title: Schema.String,
-  shots: Schema.Array(draftShot).check(Schema.isMinLength(1)),
-});
+export type StoryRequest = typeof savedRequest.Type;
 
-const draftOutline = Schema.Struct({
-  ...Outline.fields,
-  title: Schema.String,
-  hook: Schema.String,
-  story: Schema.String,
-  cast: Schema.String,
-  look: Schema.String,
-  script: Schema.String,
-});
+export function planningSnapshot(fields: {
+  storyRequests: ReadonlyMap<string, StoryRequest>;
+  draftTokens: ReadonlyMap<string, string | null>;
+  storyPick: EditorSnapshot["storyPick"];
+  storyDrafts: ReadonlyMap<string, typeof DraftPlan.Type>;
+  outlineDrafts: ReadonlyMap<string, typeof DraftOutline.Type>;
+}) {
+  return {
+    ...(fields.storyRequests.size && { storyRequests: [...fields.storyRequests] }),
+    ...(fields.draftTokens.size && { draftTokens: [...fields.draftTokens] }),
+    ...(fields.storyPick !== undefined && { storyPick: fields.storyPick }),
+    ...(fields.storyDrafts.size && { storyDrafts: [...fields.storyDrafts] }),
+    ...(fields.outlineDrafts.size && { outlineDrafts: [...fields.outlineDrafts] }),
+  };
+}
 
 const index = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 const snapshot = Schema.Struct({
+  storyRequests: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, savedRequest]))),
+  draftTokens: Schema.optionalKey(
+    Schema.Array(Schema.Tuple([Schema.String, Schema.NullOr(Schema.String)])),
+  ),
   storyPick: Schema.optionalKey(
     Schema.NullOr(
       Schema.Struct({
         id: Schema.String,
         index,
         selected: Schema.optionalKey(Schema.Array(index)),
+        version: Schema.optionalKey(Schema.NonEmptyString),
       }),
     ),
   ),
-  storyDrafts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, draftPlan]))),
-  outlineDrafts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, draftOutline]))),
+  storyDrafts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, DraftPlan]))),
+  outlineDrafts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, DraftOutline]))),
   id: Schema.NonEmptyString,
   created: Schema.optional(Schema.String),
   time: seconds,
@@ -122,6 +129,9 @@ export function readSessions(workspace: string, json: string | null) {
 
 export function hasDraft(item: EditorSnapshot) {
   return (
+    !!item.storyRequests?.length ||
+    !!item.storyDrafts?.length ||
+    !!item.outlineDrafts?.length ||
     item.caption !== undefined ||
     !!item.message.trim() ||
     !!item.boxMessage.trim() ||

@@ -37,12 +37,50 @@ about.md                what agents read about the product, audience, and voice,
 learned/<id>/           learned.yaml and a first look: pictures, or a video with frames/, contact.jpg, audio.wav
 formats/<id>/           format.yaml, README.md, previews and choice files, optional template/
 items/<id>/             item.yaml, brief.md, shotlist.md, [9x16] video.mp4, [9x16] cover.jpg, …
+items/<id>/planning.json     optional ideas, scripts, storyboards, drafts and the current choice
+items/<id>/history/planning/ production inputs by feedback id
 items/<id>/composition.json  optional editable film, with frame-based shots and layers
 items/<id>/review/      frames, a contact sheet and cut strips of each video, from review_media
 items/<id>/history/     history.yaml: the undo stack and every saved version of the media
 .cutfac/previews/       disposable posters, timeline frames and video metadata
 .cutfac/segments/       disposable H.264 segments and AAC mixes, keyed by content
 ```
+
+## Planning a video
+
+The user can go straight to production, bring a script, or start with a blank request for
+ideas. A planning session belongs to one item. Suggestions, scripts and storyboards are
+versions of that item's plan. Choosing another version keeps the alternatives available.
+
+| Owner | Responsibility |
+| --- | --- |
+| `src/core/planning.ts` and `planningStore.ts` | Keep the version tree, current choice, draft tokens and production snapshots. Serialize writes per item across board and MCP processes. |
+| `src/core/planningResult.ts` | Decode the agent's result, match it to the request, and apply a complete set of changes to the selected shots. |
+| `RunRegistry` and feedback | Schedule agent work, stream progress and keep the request and its immutable input in `item.yaml`. |
+| `PlanningProvider` | Save any pending edits before dispatch. Send the same selection, references and version through the canvas or chat. Preserve the user's location when a reply arrives late. |
+| `storyMachine` and React Flow | XState owns selection, editing, playback and submission. React Flow draws the current version. The separate window hosts the same React tree and shares the main window's session. |
+
+The board saves partial edits with `POST /api/item/planning`. Each draft names its base
+version and the token the writer saw. Another writer changing that token causes a conflict.
+The author can keep a separate version or reload. A document revision orders incoming saves.
+The editor session keeps unacknowledged changes and unsent prompts locally. A shot selection
+follows stable IDs across insertions. Removing a selected shot pauses the request until the
+user chooses a new target.
+
+An agent reads the request via `list_open_feedback` and its context via `get_item`. Return one
+result in `resolve_feedback.planning` using `ideas`, `outline`, `concepts` or `changes`. The same
+decoder accepts older fenced replies. Results are keyed by request and alternative. An
+identical retry is safe. A late proposal remains a separate version if the user has moved on.
+Opening older items derives versions from feedback until the first planning write. A damaged
+plan reports an error and leaves the video editor available.
+
+Production checks the submitted material against the saved plan. A complete draft becomes a
+version first. The new feedback contains the chosen material, instructions and attachments,
+with a recovery copy in `history/planning/`. A full film saved through `compose` can name that
+production `feedbackId`. Its media history then points back to the exact request. For a
+one-to-one shot and scene, keep the shot ID as the scene ID. The production plan can jump
+to its current frame range, including adjacent pieces after a split. A missing or
+discontinuous match has no jump action.
 
 ## Opening a video
 

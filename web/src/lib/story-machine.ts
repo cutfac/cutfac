@@ -15,6 +15,7 @@ interface Context {
 
 type StoryEvent =
   | { type: "mark" }
+  | { type: "lost" }
   | { type: "select"; target: StoryTarget; text?: string }
   | { type: "write"; text: string }
   | { type: "submit"; send: SubmitStory }
@@ -81,6 +82,7 @@ export const storyMachine = setup({
       states: {
         idle: { entry: assign({ selection: undefined }) },
         marking: {},
+        lost: {},
         panning: {},
         comparing: {},
         script: {},
@@ -100,6 +102,7 @@ export const storyMachine = setup({
         },
         asking: {
           on: {
+            lost: { target: "lost" },
             write: { actions: assign({ text: ({ event }) => event.text, error: undefined }) },
             submit: { target: "#story.submitting", guard: ({ context }) => !!context.text.trim() },
           },

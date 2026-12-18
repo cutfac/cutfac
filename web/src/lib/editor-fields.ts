@@ -1,0 +1,60 @@
+import type { CaptionEdit } from "./caption-edit.ts";
+import type { Outline } from "./creative.ts";
+import type { StoryRequest } from "./editor-snapshot.ts";
+import type { Concept, StoryPick } from "./storyboard.ts";
+import { NO_TARGET, type Target } from "./target.ts";
+import type { TimelineWindow } from "./timeline-window.ts";
+
+export interface SessionFields {
+  storyRequests: ReadonlyMap<string, StoryRequest>;
+  draftTokens: ReadonlyMap<string, string | null>;
+  storyPick: StoryPick | null | undefined;
+  storyDrafts: ReadonlyMap<string, Concept>;
+  outlineDrafts: ReadonlyMap<string, Outline>;
+  caption: CaptionEdit | undefined;
+  target: Target;
+  loop: boolean;
+  zoom: TimelineWindow | undefined;
+  media: string | undefined;
+  tab: string;
+  history: boolean;
+  previewId: string | undefined;
+  message: string;
+  versions: number;
+  boxMessage: string;
+  boxVersions: number;
+  attachments: readonly string[];
+  boxAttachments: readonly string[];
+  sending: boolean;
+  sendingBox: boolean;
+  uploading: number;
+  uploadingBox: number;
+  uploadingReference: number;
+}
+
+export const initialFields = (): SessionFields => ({
+  storyRequests: new Map(),
+  draftTokens: new Map(),
+  storyPick: undefined,
+  storyDrafts: new Map(),
+  outlineDrafts: new Map(),
+  caption: undefined,
+  target: NO_TARGET,
+  loop: true,
+  zoom: undefined,
+  media: undefined,
+  tab: "chat",
+  history: false,
+  previewId: undefined,
+  message: "",
+  versions: 1,
+  boxMessage: "",
+  boxVersions: 1,
+  attachments: [],
+  boxAttachments: [],
+  sending: false,
+  sendingBox: false,
+  uploading: 0,
+  uploadingBox: 0,
+  uploadingReference: 0,
+});

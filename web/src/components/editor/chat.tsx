@@ -40,7 +40,7 @@ import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { chatPrompt, inOrder, linePaused, savedVersions, waitingLine } from "../../lib/requests.ts";
 import { liveFor, type LiveRun, type OnRun } from "../../lib/run.ts";
-import { targetOf } from "../../lib/target.ts";
+import { targetOf, type Target } from "../../lib/target.ts";
 import { Composer, type ComposerProps, editInput, sendRequest } from "./composer.tsx";
 import { SectionGrip } from "./dock-grip.tsx";
 import { Request, type RequestActions } from "./request.tsx";
@@ -62,7 +62,7 @@ interface ChatProps {
   /** Show where a past request pointed: its media, its moment, its outline. */
   onShow: (feedback: FollowUp) => void;
   /** Point the composer at a past request's target again, to follow up on it. */
-  onRetarget: (feedback: Feedback) => void;
+  onRetarget: (target: Target, name?: string) => void;
   /** A comparison opened; the editor's own playback should stop talking over it. */
   onCompare: () => void;
   /** A request's media changed by the user's choice: play the part it was about. */
@@ -102,14 +102,17 @@ export function Chat({
     return place < 0 ? undefined : place + (running ? 1 : 0);
   };
 
+  const point = (target: Target, name?: string) => {
+    onRetarget(target, name);
+    inputRef.current?.focus();
+  };
+
   const actions: RequestActions = {
     film,
     show: onShow,
     reuse,
-    retarget: (feedback) => {
-      onRetarget(feedback);
-      inputRef.current?.focus();
-    },
+    point,
+    retarget: (feedback) => point(targetOf(feedback, film), feedback.media),
     compare: onCompare,
     run: (feedback, runner) => {
       if (runner !== agent) onAgent(runner);

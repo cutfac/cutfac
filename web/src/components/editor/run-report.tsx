@@ -82,9 +82,11 @@ export function RunReport({
         );
       })}
       {remaining.length > 0 ? <Steps steps={remaining} running={run.running} /> : null}
-      {Option.isSome(reply)
-        ? (renderReply?.(reply.value) ?? <ClosingReply text={reply.value} onAnswer={onReply} />)
-        : null}
+      {renderReply ? (
+        renderReply(Option.getOrElse(reply, () => ""))
+      ) : Option.isSome(reply) ? (
+        <ClosingReply text={reply.value} onAnswer={onReply} />
+      ) : null}
       {onAnswer === undefined
         ? null
         : run.approvals.map((approval) => {

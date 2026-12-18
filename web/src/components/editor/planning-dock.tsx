@@ -8,22 +8,29 @@ import { cn } from "@/lib/utils";
 import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { CanvasHost, useDetachedCanvas } from "./canvas-window.tsx";
-import type { CreativePage } from "./creative-page.ts";
 import { EditorDock, type EditorDockProps } from "./dock.tsx";
+import { PlanningProvider, type PlanningProps } from "./planning-controller.tsx";
 import { StoryProvider } from "./story-interaction.tsx";
 
 interface Props extends EditorDockProps {
-  page: CreativePage | undefined;
+  planning: PlanningProps | undefined;
   attention: boolean;
 }
 
-export function ItemDock({ page, attention, ...panels }: Props) {
-  if (!page) return <EditorDock {...panels} />;
+export function ItemDock({ planning, attention, ...panels }: Props) {
+  if (!planning) return <EditorDock {...panels} />;
 
-  return <PlanningDock page={page} attention={attention} {...panels} />;
+  return <PlanningDock planning={planning} attention={attention} {...panels} />;
 }
 
-function PlanningDock({ page, attention, chat, strips, stage }: Props & { page: CreativePage }) {
+function PlanningDock({
+  planning,
+  attention,
+  chat,
+  strips,
+  stage,
+}: Props & { planning: PlanningProps }) {
+  const { page } = planning;
   const { creative: t } = useMessages();
   const title = page.creative.plan?.title ?? page.creative.outline?.title ?? t.ideas;
   const { child, open, dock } = useDetachedCanvas(title);
@@ -32,7 +39,9 @@ function PlanningDock({ page, attention, chat, strips, stage }: Props & { page: 
   const [tab, setTab] = useSessionField("tab");
   const panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const needsReply = attention || page.queued || (page.kind === "waiting" && !page.pending);
+
+  const needsReply =
+    attention || page.question || page.queued || (page.kind === "waiting" && !page.pending);
 
   useEffect(() => {
     if (!needsReply) return;
@@ -114,41 +123,45 @@ function PlanningDock({ page, attention, chat, strips, stage }: Props & { page: 
           )}
         </div>
       </InTitleBar>
-      <StoryProvider key={page.key}>
-        <div className="@container/desk relative flex min-h-0 min-w-0 flex-1 gap-3 px-4 pt-1 pb-3">
-          <CanvasHost child={child}>{stage}</CanvasHost>
-          <section
-            aria-label={t.askAgent}
-            ref={panel}
-            id="planning-chat"
-            className={cn(
-              "min-h-0 min-w-0 flex-col overflow-hidden rounded-3xl border bg-background",
-              visible ? "flex" : "hidden",
-              child
-                ? "mx-auto w-full max-w-3xl"
-                : "w-[clamp(19rem,30%,24rem)] shrink-0 @max-3xl/desk:absolute @max-3xl/desk:inset-y-2 @max-3xl/desk:right-3 @max-3xl/desk:z-20 @max-3xl/desk:max-w-[calc(100%-1.5rem)] @max-3xl/desk:shadow-xl",
-            )}
-          >
-            {child && (
-              <div className="flex items-center gap-2 border-b px-4 py-3 text-sm">
-                <PinIcon className="size-4 shrink-0 text-muted-foreground" />
-                <span className="truncate">
-                  {page.kind === "ideas" && page.selected.length
-                    ? page.selected.map((idea) => idea.title).join(" · ")
-                    : title}
-                </span>
-                <span className="ml-auto shrink-0 text-xs text-muted-foreground">{t.detached}</span>
-              </div>
-            )}
-            {strips.references && tab === "chat" && (
-              <div className="flex min-h-0 max-w-full shrink-0 border-b px-3 pt-2 pb-1">
-                {strips.references}
-              </div>
-            )}
-            {chat}
-          </section>
-        </div>
-      </StoryProvider>
+      <PlanningProvider key={page.key} options={planning}>
+        <StoryProvider>
+          <div className="@container/desk relative flex min-h-0 min-w-0 flex-1 gap-3 px-4 pt-1 pb-3">
+            <CanvasHost child={child}>{stage}</CanvasHost>
+            <section
+              aria-label={t.askAgent}
+              ref={panel}
+              id="planning-chat"
+              className={cn(
+                "min-h-0 min-w-0 flex-col overflow-hidden rounded-3xl border bg-background",
+                visible ? "flex" : "hidden",
+                child
+                  ? "mx-auto w-full max-w-3xl"
+                  : "w-[clamp(19rem,30%,24rem)] shrink-0 @max-3xl/desk:absolute @max-3xl/desk:inset-y-2 @max-3xl/desk:right-3 @max-3xl/desk:z-20 @max-3xl/desk:max-w-[calc(100%-1.5rem)] @max-3xl/desk:shadow-xl",
+              )}
+            >
+              {child && (
+                <div className="flex items-center gap-2 border-b px-4 py-3 text-sm">
+                  <PinIcon className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="truncate">
+                    {page.kind === "ideas" && page.selected.length
+                      ? page.selected.map((idea) => idea.title).join(" · ")
+                      : title}
+                  </span>
+                  <span className="ml-auto shrink-0 text-xs text-muted-foreground">
+                    {t.detached}
+                  </span>
+                </div>
+              )}
+              {strips.references && tab === "chat" && (
+                <div className="flex min-h-0 max-w-full shrink-0 border-b px-3 pt-2 pb-1">
+                  {strips.references}
+                </div>
+              )}
+              {chat}
+            </section>
+          </div>
+        </StoryProvider>
+      </PlanningProvider>
     </>
   );
 }

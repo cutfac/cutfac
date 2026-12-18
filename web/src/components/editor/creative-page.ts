@@ -1,67 +1,104 @@
 import { Option } from "effect";
 import { useMemo } from "react";
 
-import { planningOnly } from "../../../../src/core/creative.ts";
+import { planningOnly, type CreativeRequest } from "../../../../src/core/creative.ts";
+import {
+  creativeFor,
+  latestVersion,
+  planContext,
+  priorPlanning,
+} from "../../../../src/core/planning.ts";
 import type { ItemDetail } from "../../api.ts";
-import { contextOf, creativeWork, type CreativeRequest } from "../../lib/creative.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { asksUser } from "../../lib/requests.ts";
 import { liveFor, runView, type LiveRun } from "../../lib/run.ts";
 
 export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked: boolean) {
   const [pick] = useSessionField("storyPick");
   const [drafts] = useSessionField("storyDrafts");
   const [outlines] = useSessionField("outlineDrafts");
-  const entry = pick ? item?.doc.feedback.find((f) => f.id === pick.id) : item?.doc.feedback.at(-1);
-  const index = pick?.index ?? 0;
-  const edit = entry?.storyboard;
-  const state = entry && runView(entry.run, liveFor(run, entry), !!item?.running);
+  const [draftTokens] = useSessionField("draftTokens");
 
-  const reply =
-    state && Option.contains(state.status, "done") ? Option.getOrUndefined(state.reply) : undefined;
-
-  const work = useMemo(
-    () => (reply && entry ? Option.getOrUndefined(creativeWork(entry, reply)) : undefined),
-    [entry, reply],
+  const book = useMemo(
+    () =>
+      item?.planning ??
+      (item ? priorPlanning(item.doc.created ?? "", item.doc.feedback) : undefined),
+    [item],
   );
 
-  if (!item || !entry || blocked || pick === null) return;
+  if (!item || !book || item.planningError || blocked || pick === null) return;
+  const last = item.doc.feedback.at(-1);
+  const current = book.versions.find((v) => v.id === book.current);
+  const chosen = pick?.version ? book.versions.find((v) => v.id === pick.version) : undefined;
 
-  const key = `${entry.id}/${index}/${work ? "result" : "source"}`;
+  const resume =
+    !pick && last && book.versions.some((v) => v.feedbackId === last.id) ? current : undefined;
+
+  const entryId = pick?.id ?? resume?.feedbackId ?? last?.id;
+  const entry = item.doc.feedback.find((f) => f.id === entryId);
+
+  if (!entry) return;
+  const index = pick?.index ?? resume?.index ?? 0;
+  const result = Option.getOrUndefined(latestVersion(book, entry.id, index));
+  const version = chosen ?? resume ?? result;
+  const work = version?.value;
+  const edit = entry.storyboard;
+  const state = runView(entry.run, liveFor(run, entry), item.running);
+  const key = version?.id ?? `${entry.id}/${index}/source`;
+  const saved = book.drafts.find((d) => d.base === key);
+  const parentId = version?.parent ?? edit?.base ?? entry.creative?.base;
+  const parent = book.versions.find((v) => v.id === parentId);
 
   const info = {
     feedback: entry,
     key,
-    pending: !!entry.waiting || !!state?.running,
-    queued: !entry.waiting && !entry.run && !state?.running && !work,
+    version,
+    saved,
+    book,
+    parent,
+    question: !work && asksUser(item, entry, state),
+    pending: !!entry.waiting || state.running,
+    queued: entry.status === "open" && !entry.waiting && !entry.run && !state.running && !work,
   };
 
-  const context = contextOf(item.doc.feedback, entry);
+  const selectedIds =
+    saved?.value.kind === "ideas" && !draftTokens.has(key) ? saved.value.selected : pick?.selected;
 
-  if (work?.kind === "ideas") {
-    const selected = work.ideas.filter((_, i) => pick?.selected?.includes(i));
+  const origin = version ?? (edit ? parent : undefined);
 
-    const creative: CreativeRequest = {
-      parent: entry.id,
-      seed: context.seed,
-      kind: selected.length ? "outline" : "ideas",
-      ...(selected.length ? { ideas: selected } : { options: work.ideas }),
+  const context = origin
+    ? Option.getOrUndefined(creativeFor(origin, item.doc.feedback, selectedIds))
+    : undefined;
+
+  if (work?.kind === "ideas" && context) {
+    return {
+      ...info,
+      kind: "ideas" as const,
+      ideas: work.ideas,
+      selected: context.ideas ?? [],
+      creative: context,
     };
-
-    return { ...info, kind: "ideas" as const, ideas: work.ideas, selected, creative };
   }
 
   if (work?.kind === "outline") {
-    const outline = outlines.get(key) ?? work.outline;
+    const local = outlines.get(key);
+    const outline = local ?? (saved?.value.kind === "outline" ? saved.value.outline : work.outline);
     const creative: CreativeRequest = { ...context, kind: "outline", outline };
 
     return { ...info, kind: "outline" as const, outline, creative };
   }
 
-  const base = (work?.kind === "board" ? work.plans[index] : undefined) ?? edit?.plan;
+  const base = work?.kind === "board" ? work.plan : edit?.plan;
 
   if (base) {
-    const plan = drafts.get(key) ?? base;
-    const creative: CreativeRequest = { ...context, kind: "board", plan };
+    const local = drafts.get(key);
+    const plan = local ?? (saved?.value.kind === "board" ? saved.value.plan : base);
+
+    const creative: CreativeRequest = {
+      ...(context ?? planContext(item.doc.feedback, entry)),
+      kind: "board",
+      plan,
+    };
 
     return {
       ...info,

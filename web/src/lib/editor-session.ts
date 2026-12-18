@@ -10,11 +10,13 @@ import {
 import type { LiveComposition } from "../../../src/core/composition.ts";
 import type { ItemDetail } from "../api.ts";
 import { captionTarget, retimeCaption, type CaptionEdit } from "./caption-edit.ts";
-import type { Outline } from "./creative.ts";
 import { EditorContext } from "./editor-context.ts";
+import { type SessionFields, initialFields } from "./editor-fields.ts";
 import { EditorPreviews } from "./editor-previews.ts";
 import {
   hasDraft,
+  planningSnapshot,
+  type StoryRequest,
   readSessions,
   saveCaption,
   writeSessions,
@@ -23,59 +25,7 @@ import {
 } from "./editor-snapshot.ts";
 import { Player } from "./player.ts";
 import { followTarget, rememberTarget } from "./selection-memory.ts";
-import type { Concept, StoryPick } from "./storyboard.ts";
 import { NO_TARGET, type Target } from "./target.ts";
-import type { TimelineWindow } from "./timeline-window.ts";
-
-interface SessionFields {
-  storyPick: StoryPick | null | undefined;
-  storyDrafts: ReadonlyMap<string, Concept>;
-  outlineDrafts: ReadonlyMap<string, Outline>;
-  caption: CaptionEdit | undefined;
-  target: Target;
-  loop: boolean;
-  zoom: TimelineWindow | undefined;
-  media: string | undefined;
-  tab: string;
-  history: boolean;
-  previewId: string | undefined;
-  message: string;
-  versions: number;
-  boxMessage: string;
-  boxVersions: number;
-  attachments: readonly string[];
-  boxAttachments: readonly string[];
-  sending: boolean;
-  sendingBox: boolean;
-  uploading: number;
-  uploadingBox: number;
-  uploadingReference: number;
-}
-
-const initialFields = (): SessionFields => ({
-  storyPick: undefined,
-  storyDrafts: new Map(),
-  outlineDrafts: new Map(),
-  caption: undefined,
-  target: NO_TARGET,
-  loop: true,
-  zoom: undefined,
-  media: undefined,
-  tab: "chat",
-  history: false,
-  previewId: undefined,
-  message: "",
-  versions: 1,
-  boxMessage: "",
-  boxVersions: 1,
-  attachments: [],
-  boxAttachments: [],
-  sending: false,
-  sendingBox: false,
-  uploading: 0,
-  uploadingBox: 0,
-  uploadingReference: 0,
-});
 
 export class EditorSession {
   readonly player = new Player();
@@ -140,11 +90,7 @@ export class EditorSession {
 
     return {
       ...this.#owner,
-      ...(this.#fields.storyPick !== undefined && { storyPick: this.#fields.storyPick }),
-      ...(this.#fields.storyDrafts.size > 0 && { storyDrafts: [...this.#fields.storyDrafts] }),
-      ...(this.#fields.outlineDrafts.size > 0 && {
-        outlineDrafts: [...this.#fields.outlineDrafts],
-      }),
+      ...planningSnapshot(this.#fields),
       selection: this.#selection,
       time: this.player.position,
       muted: this.player.getState().muted,
@@ -204,6 +150,8 @@ export class EditorSession {
       } = saved;
 
       Object.assign(this.#fields, {
+        storyRequests: new Map(saved.storyRequests),
+        draftTokens: new Map(saved.draftTokens),
         storyPick: saved.storyPick,
         storyDrafts: new Map(saved.storyDrafts),
         outlineDrafts: new Map(saved.outlineDrafts),
@@ -272,6 +220,9 @@ export class EditorSession {
 
     return (
       this.#restoring !== undefined ||
+      f.storyRequests.size > 0 ||
+      f.storyDrafts.size > 0 ||
+      f.outlineDrafts.size > 0 ||
       f.caption !== undefined ||
       f.message.trim() !== "" ||
       f.attachments.length > 0 ||
@@ -328,6 +279,18 @@ export class EditorSession {
 
     return () => this.#listeners.delete(onChange);
   };
+
+  rememberRequest(base: string, request?: StoryRequest) {
+    const existing = this.#fields.storyRequests;
+    const previous = existing.get(base);
+
+    if (previous?.text === request?.text && previous?.target === request?.target) return;
+    const next = new Map(existing);
+
+    if (request) next.set(base, request);
+    else next.delete(base);
+    this.set("storyRequests", next);
+  }
 
   get<K extends keyof SessionFields>(key: K) {
     return this.#fields[key];
