@@ -8,7 +8,12 @@ import {
   type TimelineFrame,
 } from "../../../src/core/composition.ts";
 import type { ClipSpan } from "../../../src/core/compositionTime.ts";
-import { madeBy, type HistoryDoc, type MediaVersion } from "../../../src/core/historySchema.ts";
+import {
+  madeBy,
+  type HistoryDoc,
+  type HistoryEntry,
+  type MediaVersion,
+} from "../../../src/core/historySchema.ts";
 import type { Feedback } from "../../../src/core/schema.ts";
 import type { Concept, Shot } from "../../../src/core/storyboard.ts";
 import { frameInFilm } from "../../../src/core/styleFrameCheck.ts";
@@ -29,11 +34,47 @@ export interface Production {
   readonly plan: Concept;
 }
 
+function lineageProduction(
+  history: HistoryDoc,
+  media: string,
+  head: MediaVersion,
+  candidates: ReadonlySet<string>,
+): string | undefined {
+  const versions = history.versions;
+  const applied = history.entries.slice(0, history.cursor);
+
+  const versionOf = (id: string | undefined) =>
+    versions.find((version) => version.id === id && version.media === media);
+
+  const seen = new Set<string>();
+
+  let current: MediaVersion | undefined = head;
+
+  while (current !== undefined && !seen.has(current.id)) {
+    const { id, source }: MediaVersion = current;
+    const made = madeBy(versions, current).feedbackId;
+
+    if (made !== undefined && candidates.has(made)) return made;
+    seen.add(id);
+
+    const entry = applied.findLast(
+      (candidate): candidate is Extract<HistoryEntry, { kind: "media" }> =>
+        candidate.kind === "media" && candidate.media === media && candidate.to === id,
+    );
+
+    current = versionOf(source) ?? versionOf(entry?.from);
+  }
+
+  return undefined;
+}
+
 /**
  * The production whose storyboard made this film. Among productions covering the most of the
- * film's cuts, prefers the head's production, then the newest that made a version of this media,
- * then the newest. When none covers a cut, prefers the head's production, then the newest that
- * made a version of it, whose cuts then show as missing on this earlier film.
+ * film's cuts, prefers the head's production or the nearest candidate ancestor on its version
+ * lineage (through edits, edit requests and restores, never undone versions), then the newest
+ * that made a version of this media, then the newest. When none covers a cut, prefers the same
+ * lineage, then the newest that made a version of it, whose cuts then show as missing on this
+ * earlier film.
  */
 export function productionFor(
   feedback: readonly Feedback[],
@@ -64,20 +105,27 @@ export function productionFor(
     );
 
   const head = headOf(history, film.output);
-  const headFeedbackId = head === undefined ? undefined : madeBy(versions, head).feedbackId;
+
+  const behindHead = (group: typeof candidates) => {
+    if (head === undefined) return undefined;
+    const groupIds = new Set(group.map(({ feedback: entry }) => entry.id));
+    const made = lineageProduction(history, film.output, head, groupIds);
+
+    return group.find(({ feedback: entry }) => entry.id === made);
+  };
+
   const top = Math.max(...candidates.map(({ covered }) => covered));
 
   if (top > 0) {
     const best = candidates.filter(({ covered }) => covered === top);
-    const atHead = best.find(({ feedback: entry }) => entry.id === headFeedbackId);
     const madeBest = best.findLast(({ feedback: entry }) => madeFilm(entry.id));
 
-    return Option.some(atHead ?? madeBest ?? best.at(-1)!);
+    return Option.some(behindHead(best) ?? madeBest ?? best.at(-1)!);
   }
 
-  const headProduction = candidates.find(({ feedback: entry }) => entry.id === headFeedbackId);
+  const lineal = behindHead(candidates);
 
-  if (headProduction !== undefined) return Option.some(headProduction);
+  if (lineal !== undefined) return Option.some(lineal);
 
   const made = candidates.filter(({ feedback: entry }) => madeFilm(entry.id));
 

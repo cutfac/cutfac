@@ -4,7 +4,7 @@ import { Option } from "effect";
 
 import { sliceClip, retimeClip } from "../src/core/clipSlice.ts";
 import { defineVideo, type Composition, type Scene } from "../src/core/composition.ts";
-import type { HistoryDoc, MediaVersion } from "../src/core/historySchema.ts";
+import type { HistoryDoc, MediaChange, MediaVersion } from "../src/core/historySchema.ts";
 import type { Concept, Shot } from "../src/core/storyboard.ts";
 import { frameInFilm } from "../src/core/styleFrameCheck.ts";
 import type { Feedback } from "../web/src/api.ts";
@@ -78,9 +78,34 @@ const editedVersion = (id: string): MediaVersion => ({
   cause: "edit",
 });
 
-const historyDoc = (versions: readonly MediaVersion[], head: string): HistoryDoc => ({
-  cursor: 0,
-  entries: [],
+const mediaChange = (
+  id: string,
+  from: string,
+  to: string,
+  cause: "edit" | "version",
+  feedbackId?: string,
+): MediaChange => {
+  const change: MediaChange = {
+    kind: "media",
+    id,
+    at: "2026-01-01T00:00:00.000Z",
+    media: "Output.mp4",
+    from,
+    to,
+    cause,
+  };
+
+  return feedbackId === undefined ? change : { ...change, feedbackId };
+};
+
+const historyDoc = (
+  versions: readonly MediaVersion[],
+  head: string,
+  entries: readonly MediaChange[] = [],
+  cursor = entries.length,
+): HistoryDoc => ({
+  cursor,
+  entries: [...entries],
   versions,
   heads: { "Output.mp4": { version: head, size: 1, mtime: 1 } },
 });
@@ -270,6 +295,32 @@ describe("cut map", () => {
     const history = historyDoc([videoVersion("v1", "p1"), editedVersion("v2")], "v2");
 
     expect(Option.getOrThrow(productionFor([p1, p2], history, film)).feedback.id).toBe("p1");
+  });
+
+  test("productionFor follows the head's lineage past a production whose version was undone", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const p1 = production("p1", ["a", "b"]);
+    const p2 = production("p2", ["a", "b", "c"]);
+    const versions = [videoVersion("v1", "p1"), videoVersion("v2", "r1"), videoVersion("v3", "p2")];
+
+    const edits = [
+      mediaChange("e1", "v1", "v2", "edit", "r1"),
+      mediaChange("e2", "v2", "v3", "edit", "p2"),
+    ];
+
+    const undone = historyDoc(versions, "v2", edits, 1);
+
+    const restored = historyDoc(
+      [...versions, restoredVersion("v4", "v2")],
+      "v4",
+      [...edits, mediaChange("e3", "v3", "v4", "version")],
+      edits.length + 1,
+    );
+
+    expect({
+      undone: Option.getOrThrow(productionFor([p1, p2], undone, film)).feedback.id,
+      restored: Option.getOrThrow(productionFor([p1, p2], restored, film)).feedback.id,
+    }).toEqual({ undone: "p1", restored: "p1" });
   });
 
   test("productionFor prefers the production covering more of the film over a newer overlapping one", () => {
