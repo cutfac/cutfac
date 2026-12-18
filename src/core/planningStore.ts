@@ -244,81 +244,85 @@ export const changePlanning = Effect.fn("planning.change")(
 
 const sameValue = Schema.toEquivalence(PlanValue);
 
-const recordPlanning = Effect.fn("planning.record")(
-  function* (id: string, feedbackId: string, result: PlanningResult) {
-    const item = yield* getItem(id);
-    const entry = yield* findFeedback(item, feedbackId);
+const recordPlanning = (save: boolean) =>
+  Effect.fn(save ? "planning.record" : "planning.check")(
+    function* (id: string, feedbackId: string, result: PlanningResult) {
+      const item = yield* getItem(id);
+      const entry = yield* findFeedback(item, feedbackId);
 
-    const works: readonly PlanValue[] =
-      "frames" in result && entry.storyboard?.styleFrames === true
-        ? [
-            {
-              kind: "board",
-              plan: yield* colorBoard(item, feedbackId, entry.storyboard, result.frames),
-            },
-          ]
-        : plansFrom(entry, result);
+      const works: readonly PlanValue[] =
+        "frames" in result && entry.storyboard?.styleFrames === true
+          ? [
+              {
+                kind: "board",
+                plan: yield* colorBoard(item, feedbackId, entry.storyboard, result.frames),
+              },
+            ]
+          : plansFrom(entry, result);
 
-    if (works.length === 0)
-      return yield* invalid(
-        "The result does not match this planning request. Only change the requested shots.",
+      if (works.length === 0)
+        return yield* invalid(
+          "The result does not match this planning request. Only change the requested shots.",
+        );
+
+      const book = yield* readPlanning(item);
+      const existing = book.versions.filter((v) => v.feedbackId === entry.id && v.manual !== true);
+      const parent = entry.storyboard?.parent ?? entry.creative?.parent;
+
+      const base =
+        entry.storyboard?.base ??
+        entry.creative?.base ??
+        (parent !== undefined ? Option.getOrUndefined(latestVersion(book, parent))?.id : undefined);
+
+      const versions = works.map((value, index) =>
+        asVersion(entry, index, value, `${feedbackId}/${index}/result`, base),
       );
-    const book = yield* readPlanning(item);
-    const existing = book.versions.filter((v) => v.feedbackId === entry.id && v.manual !== true);
-    const parent = entry.storyboard?.parent ?? entry.creative?.parent;
 
-    const base =
-      entry.storyboard?.base ??
-      entry.creative?.base ??
-      (parent !== undefined ? Option.getOrUndefined(latestVersion(book, parent))?.id : undefined);
+      if (existing.length > 0) {
+        if (
+          existing.length !== versions.length ||
+          !versions.every((v, i) => sameValue(v.value, existing[i]!.value))
+        )
+          return yield* conflict();
 
-    const versions = works.map((value, index) =>
-      asVersion(entry, index, value, `${feedbackId}/${index}/result`, base),
-    );
+        return book;
+      }
 
-    if (existing.length > 0) {
-      if (
-        existing.length !== versions.length ||
-        !versions.every((v, i) => sameValue(v.value, existing[i]!.value))
-      )
-        return yield* conflict();
+      if (!save) return;
 
-      return book;
-    }
+      const boards = versions.length > 0 && versions.every((v) => v.value.kind === "board");
+      const multi = versions.length > 1 && boards;
+      const pending = book.drafts.some((d) => d.base === base && d.value.kind !== "ideas");
+      const advance = book.current === undefined || (book.current === base && !pending);
 
-    const boards = versions.length > 0 && versions.every((v) => v.value.kind === "board");
-    const multi = versions.length > 1 && boards;
-    const pending = book.drafts.some((d) => d.base === base && d.value.kind !== "ideas");
-    const advance = book.current === undefined || (book.current === base && !pending);
+      const advanced =
+        base !== undefined && !pending && !multi && book.canvas !== undefined
+          ? advanceRows(book.canvas, base, versions[0]!.id)
+          : book.canvas;
 
-    const advanced =
-      base !== undefined && !pending && !multi && book.canvas !== undefined
-        ? advanceRows(book.canvas, base, versions[0]!.id)
-        : book.canvas;
+      const baseVersion = base === undefined ? undefined : book.versions.find((v) => v.id === base);
 
-    const baseVersion = base === undefined ? undefined : book.versions.find((v) => v.id === base);
+      const newBoards =
+        multi || (boards && (base === undefined || baseVersion?.value.kind !== "board"));
 
-    const newBoards =
-      multi || (boards && (base === undefined || baseVersion?.value.kind !== "board"));
+      const canvas =
+        newBoards && (book.canvas !== undefined || multi)
+          ? placeRows(
+              advanced ?? canvasOf(book),
+              versions.map((v) => ({ id: "row-" + slugify(v.id), version: v.id })),
+              (book.revision ?? 0) + 1,
+            )
+          : advanced;
 
-    const canvas =
-      newBoards && (book.canvas !== undefined || multi)
-        ? placeRows(
-            advanced ?? canvasOf(book),
-            versions.map((v) => ({ id: "row-" + slugify(v.id), version: v.id })),
-            (book.revision ?? 0) + 1,
-          )
-        : advanced;
-
-    return yield* write(item, {
-      ...book,
-      versions: [...book.versions, ...versions],
-      ...(advance && { current: versions[0]!.id }),
-      ...(canvas !== undefined && { canvas }),
-    });
-  },
-  (effect, id) => withItemLock("planning", { id }, effect),
-);
+      return yield* write(item, {
+        ...book,
+        versions: [...book.versions, ...versions],
+        ...(advance && { current: versions[0]!.id }),
+        ...(canvas !== undefined && { canvas }),
+      });
+    },
+    (effect, id) => withItemLock("planning", { id }, effect),
+  );
 
 /** Whether a planning request ends with a plan: one given, one in the reply, or one saved before. */
 export const planningResultFound = Effect.fn("planning.resultFound")(function* (
@@ -332,31 +336,36 @@ export const planningResultFound = Effect.fn("planning.resultFound")(function* (
   return Option.isSome(latestVersion(yield* readPlanning(item), feedbackId));
 });
 
-export const finishPlanning = Effect.fn("planning.finish")(function* (
-  id: string,
-  feedbackId: string,
-  text: string,
-  provided?: PlanningResult,
-) {
-  const item = yield* getItem(id);
-  const entry = yield* findFeedback(item, feedbackId);
+const finishPlanningResult = (save: boolean) =>
+  Effect.fn(save ? "planning.finish" : "planning.validate")(function* (
+    id: string,
+    feedbackId: string,
+    text: string,
+    provided?: PlanningResult,
+  ) {
+    const item = yield* getItem(id);
+    const entry = yield* findFeedback(item, feedbackId);
 
-  if (!isPlanning(entry) && entry.creative?.kind !== "auto") {
-    if (provided !== undefined) return yield* invalid("This request is not a planning request.");
+    if (!isPlanning(entry) && entry.creative?.kind !== "auto") {
+      if (provided !== undefined) return yield* invalid("This request is not a planning request.");
 
-    return false;
-  }
+      return false;
+    }
 
-  const result = provided !== undefined ? Option.some(provided) : planningResult(text);
+    const result = provided !== undefined ? Option.some(provided) : planningResult(text);
 
-  if (Option.isSome(result)) {
-    yield* recordPlanning(id, feedbackId, result.value);
+    if (Option.isSome(result)) {
+      yield* recordPlanning(save)(id, feedbackId, result.value);
 
-    return true;
-  }
+      return true;
+    }
 
-  return yield* planningResultFound(item, feedbackId, text);
-});
+    return yield* planningResultFound(item, feedbackId, text);
+  });
+
+export const validatePlanning = finishPlanningResult(false);
+
+export const finishPlanning = finishPlanningResult(true);
 
 const samePlan = Schema.toEquivalence(Concept);
 

@@ -35,6 +35,7 @@ import {
   freezeProduction,
   finishPlanning,
   planningResultFound,
+  validatePlanning,
 } from "./planningStore.ts";
 import { feedbackForKey } from "./requestKey.ts";
 import type { Steer } from "./runRegistry.ts";
@@ -314,12 +315,17 @@ export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(fu
         "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, changes, or frames as requested.",
     });
 
+  const resolvesPlanning =
+    isPlanning(entry) || entry.creative?.kind === "auto" || planning !== undefined;
+
+  if (resolvesPlanning) yield* validatePlanning(id, feedbackId, resolution, planning);
+
   const applied =
     canvas === undefined || entry.canvas === undefined
       ? undefined
       : yield* applyAgentCanvas(id, feedbackId, entry.canvas, canvas);
 
-  if (isPlanning(entry) || entry.creative?.kind === "auto" || planning !== undefined) {
+  if (resolvesPlanning) {
     if (yield* finishPlanning(id, feedbackId, resolution, planning)) {
       const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
 
