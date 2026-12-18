@@ -133,6 +133,30 @@ test("plan reuses untouched scenes after the edit returns as JSON", () => {
   expect(next).toEqual(plan(copy, 1, PREVIEW_BYTES));
 });
 
+test("plan reuses scene layers by id when inserted scenes shift later shots", () => {
+  const doc = fixture();
+  const previous = plan(doc, 1, PREVIEW_BYTES);
+
+  const film = {
+    ...doc.film,
+    scenes: [
+      ...doc.film.scenes.slice(0, 3),
+      defineScene({ id: "scene-split-a", frames: 30, background: "#101f3b", layers: [] }),
+      defineScene({ id: "scene-split-b", frames: 60, background: "#101f3b", layers: [] }),
+      ...doc.film.scenes.slice(3),
+    ],
+  };
+
+  const next: LiveFilm = JSON.parse(JSON.stringify({ ...doc, film }));
+  const planned = plan(next, 1, PREVIEW_BYTES, previous);
+  const previousLayers = new Set(previous.map((shot) => shot.layers));
+  const reused = planned.filter((shot) => previousLayers.has(shot.layers)).length;
+
+  expect(planned).toHaveLength(12);
+  expect(reused).toBe(10);
+  expect(planned).toEqual(plan(next, 1, PREVIEW_BYTES));
+});
+
 test("plan replans only the scene whose image asset stamp changed", () => {
   const doc = fixture();
   const previous = plan(doc, 1, PREVIEW_BYTES);

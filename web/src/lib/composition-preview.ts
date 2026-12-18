@@ -124,6 +124,7 @@ export class CompositionPreview {
     const same = scale === this.#rasterScale && this.#doc?.film.width === doc.film.width;
 
     const previous = same ? this.#shots : undefined;
+    const previousLayers = previous ? new Set(previous.map((shot) => shot.layers)) : undefined;
     const start = timingEnabled ? performance.now() : 0;
 
     this.#rasterScale = scale;
@@ -132,7 +133,7 @@ export class CompositionPreview {
     if (timingEnabled && this.budget === PREVIEW_BYTES && !this.onPoster)
       notePlan(
         start,
-        previous ? this.#shots.filter((shot, i) => shot === previous[i]).length : 0,
+        previousLayers ? this.#shots.filter((shot) => previousLayers.has(shot.layers)).length : 0,
         this.#shots.length,
       );
 
@@ -224,7 +225,7 @@ export class CompositionPreview {
     const frame = index - shot.from;
     const local = paused ? secondsAt(fps, frame) : Math.max(0, time - secondsAt(fps, shot.from));
 
-    if (shot === this.#prepared) {
+    if (shot.scene === this.#prepared?.scene) {
       [this.#video, this.#standbyVideo] = [this.#standbyVideo, this.#video];
       [this.#audio, this.#standbyAudio] = [this.#standbyAudio, this.#audio];
       [this.#sound, this.#standbySound] = [this.#standbySound, this.#sound];
@@ -312,7 +313,7 @@ export class CompositionPreview {
 
     const ahead = next === shot ? undefined : next;
 
-    if (this.#prepared !== ahead) {
+    if (ahead?.scene !== this.#prepared?.scene || ahead?.from !== this.#prepared?.from) {
       const position =
         ahead && this.#direction < 0
           ? secondsAt(fps, ahead.scene.frames - 1)

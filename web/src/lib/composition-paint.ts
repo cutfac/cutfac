@@ -153,7 +153,6 @@ function reusable(
   const { basis } = known;
 
   if (
-    known.from !== shot.from ||
     basis.dir !== doc.dir ||
     basis.width !== doc.film.width ||
     basis.scaleLimit !== scaleLimit ||
@@ -172,10 +171,15 @@ export function plan(
   budget: number,
   previous?: readonly PreparedShot[],
 ): PreparedShot[] {
-  return timeline(doc.film).map((shot, i) => {
-    const known = previous?.[i];
+  const knownById = new Map(previous?.map((shot) => [shot.scene.id, shot]));
 
-    if (known && reusable(doc, shot, known, scaleLimit, budget)) return known;
+  return timeline(doc.film).map((shot) => {
+    const known = knownById.get(shot.scene.id);
+
+    if (known && reusable(doc, shot, known, scaleLimit, budget))
+      return known.from === shot.from && known.until === shot.until
+        ? known
+        : { ...known, from: shot.from, until: shot.until };
 
     const layers = shot.scene.layers.map((layer): PaintLayer => ({
       asset: request(doc, layer),
