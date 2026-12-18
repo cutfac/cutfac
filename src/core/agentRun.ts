@@ -135,10 +135,12 @@ const settleFeedback = Effect.fnUntraced(function* (input: RunInput, reply: stri
       : f.context.after !== undefined);
 
   if (changed) {
-    const needed = yield* styleCheckNeeded(itemId, feedbackId);
+    const mayResolve = yield* styleCheckNeeded(itemId, feedbackId).pipe(
+      Effect.map((needed) => Option.isNone(needed)),
+      Effect.orElseSucceed(() => false),
+    );
 
-    if (Option.isNone(needed))
-      yield* resolveEdit(itemId, feedbackId, firstLine(reply) || "Edited by agent");
+    if (mayResolve) yield* resolveEdit(itemId, feedbackId, firstLine(reply) || "Edited by agent");
   }
 
   return Option.none<string>();

@@ -9,6 +9,7 @@ import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { EditMaterial } from "../src/core/editMaterial.ts";
 import { requestEdit } from "../src/core/edits.ts";
 import { createItem, findFeedback, getItem } from "../src/core/items.ts";
+import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
 
@@ -110,7 +111,7 @@ const produce = (plan: typeof framedPlan | typeof plainPlan) =>
     return { item, feedback };
   });
 
-const runSavingFilm = (itemId: string, feedbackId: string) =>
+const runWithWork = <E, R>(itemId: string, feedbackId: string, work: Effect.Effect<void, E, R>) =>
   Effect.gen(function* () {
     const gate = yield* Deferred.make<void>();
     const entered = yield* Deferred.make<void>();
@@ -122,14 +123,22 @@ const runSavingFilm = (itemId: string, feedbackId: string) =>
     );
 
     yield* Deferred.await(entered);
-
-    const item = yield* getItem(itemId);
-    const live = Option.getOrThrow(yield* liveComposition(item));
-
-    yield* saveFilm(item, cut(140), live.revision);
+    yield* work;
     yield* Deferred.succeed(gate, undefined);
     yield* Fiber.join(run);
   });
+
+const runSavingFilm = (itemId: string, feedbackId: string) =>
+  runWithWork(
+    itemId,
+    feedbackId,
+    Effect.gen(function* () {
+      const item = yield* getItem(itemId);
+      const live = Option.getOrThrow(yield* liveComposition(item));
+
+      yield* saveFilm(item, cut(140), live.revision);
+    }),
+  );
 
 describe("settling a request the agent forgot to resolve", () => {
   it.live("keeps a style-framed production open until it has a style frame check", () =>
@@ -139,6 +148,35 @@ describe("settling a request the agent forgot to resolve", () => {
       const { item, feedback } = yield* produce(framedPlan);
 
       yield* runSavingFilm(item.id, feedback.id);
+
+      const saved = yield* findFeedback(yield* getItem(item.id), feedback.id);
+
+      expect(saved.status).toBe("open");
+      expect(saved.run).toMatchObject({ status: "done", reply: "Done." });
+    }),
+  );
+
+  it.live("finishes done and leaves the request open when the gate cannot read the film", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      yield* fakes.bin("claude", DONE);
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Bread" });
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Produce the bread",
+        creative: { kind: "produce", plan: framedPlan },
+      });
+
+      yield* runWithWork(
+        item.id,
+        feedback.id,
+        Effect.gen(function* () {
+          yield* Effect.sleep("5 millis");
+          yield* ws.writeText(`${item.dir}/video.mp4`, "rendered");
+          yield* ws.writeText(`${item.dir}/composition.json`, "{ broken");
+        }),
+      );
 
       const saved = yield* findFeedback(yield* getItem(item.id), feedback.id);
 
