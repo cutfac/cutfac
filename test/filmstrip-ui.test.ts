@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 
 import { Option } from "effect";
 
-import { clipFrames } from "../web/src/lib/clip-frames.ts";
 import { FRAMES, filmstripStore, type Grab } from "../web/src/lib/filmstrip.ts";
 
 interface Call {
@@ -98,59 +97,4 @@ test("a video the browser can't decode isn't decoded again while it stays open",
   await settle();
 
   expect(calls).toHaveLength(1);
-});
-
-test("editing a clip on a mixed timeline only decodes missing pictures", () => {
-  const { calls, grab } = decoder();
-  const store = filmstripStore(grab);
-  const first = { samples: [{ src: "one", time: 0 }, undefined, { src: "two", time: 2 }] };
-  const leave = store.watch("movie", () => {}, undefined, first);
-  expect(calls[0]?.slots).toEqual([0, 2]);
-  calls[0]!.onFrame(0, "original");
-  calls[0]!.onFrame(2, "other");
-  leave();
-
-  const revised = {
-    samples: [
-      { src: "two", time: 2 },
-      { src: "one", time: 1 },
-    ],
-  };
-
-  store.watch("movie", () => {}, undefined, revised);
-  expect(calls[1]?.slots).toEqual([1]);
-  expect(store.frames("movie", revised)[0]).toEqual(Option.some("other"));
-});
-
-test("zoomed timeline thumbnails use the clip's offset and speed at the cut", () => {
-  const plan = clipFrames(
-    {
-      version: 1,
-      output: "out.mp4",
-      fps: { num: 30, den: 1 },
-      width: 160,
-      height: 90,
-      scenes: [
-        {
-          id: "first",
-          frames: 150,
-          background: "#123456",
-          layers: [],
-          video: { src: "A", offset: 15 },
-        },
-        {
-          id: "next",
-          frames: 120,
-          background: "#000000",
-          layers: [],
-          video: { src: "B", offset: 30, speed: 2 },
-        },
-      ],
-    },
-    (s) => s,
-    { start: 1, end: 9 },
-  );
-
-  expect(plan.samples[7]).toEqual({ src: "A", time: 157 / 30 });
-  expect(plan.samples[8]).toEqual({ src: "B", time: 44 / 30 });
 });

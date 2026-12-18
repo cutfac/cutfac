@@ -1,6 +1,7 @@
 import { Option } from "effect";
 import {
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -9,11 +10,15 @@ import {
 } from "react";
 
 import { timeline, totalFrames, type LiveComposition } from "../../../../src/core/composition.ts";
-import { playbackUrl } from "../../api/client.ts";
-import { clipFrames } from "../../lib/clip-frames.ts";
-import { sourceUrl, type LiveFilm } from "../../lib/composition-clip.ts";
-import { filmstrips, type Frames } from "../../lib/filmstrip.ts";
-import type { Player } from "../../lib/player.ts";
+import {
+  compositeStrips,
+  stripSize,
+  stripSlots,
+  type StripTarget,
+} from "../../lib/composite-strip.ts";
+import type { LiveFilm } from "../../lib/composition-clip.ts";
+import { FRAMES, filmstrips, type Frames } from "../../lib/filmstrip.ts";
+import { usePlayer, type Player } from "../../lib/player.ts";
 import { percent } from "../../lib/target.ts";
 import { reviewRanges, type TimelineWindow } from "../../lib/timeline-window.ts";
 import type { Preview } from "../../lib/video-preview.ts";
@@ -62,27 +67,79 @@ function useFilmstrip(
   return cached ? cached.frames.map((frame) => Option.some(frame)) : overlay(frames, under.frames);
 }
 
-function useClipFrames(doc: LiveFilm | undefined, zoom: TimelineWindow | undefined) {
-  const plan = useMemo(
-    () => (doc ? clipFrames(doc.film, (src) => playbackUrl(sourceUrl(doc, src)), zoom) : undefined),
-    [doc, zoom],
-  );
+function useCompositeStrip(
+  doc: LiveFilm | undefined,
+  zoom: TimelineWindow | undefined,
+  player: Player,
+): Frames {
+  const target = useMemo((): StripTarget | undefined => {
+    if (!doc) return undefined;
+    const size = stripSize(doc.film);
+
+    return {
+      doc,
+      size,
+      slots: stripSlots(doc, zoom, size),
+      time: () => player.getState().time,
+      paused: () => player.getState().paused,
+    };
+  }, [doc, zoom, player]);
 
   const watch = useCallback(
-    (notify: () => void) =>
-      plan ? filmstrips.watch("", notify, undefined, plan) : () => undefined,
-    [plan],
+    (notify: () => void) => (target ? compositeStrips.watch(target, notify) : () => undefined),
+    [target],
   );
 
-  return useSyncExternalStore(watch, () => filmstrips.frames("", plan));
+  const frames = useSyncExternalStore(watch, () => compositeStrips.frames(target));
+  const paused = usePlayer(player, (state) => state.paused);
+  const item = doc ? `${doc.id}\0${doc.dir}` : undefined;
+
+  useEffect(() => {
+    if (paused) compositeStrips.resume();
+  }, [paused]);
+
+  const [shown, setShown] = useState<{
+    item: string | undefined;
+    pictures: ReadonlyArray<string | undefined>;
+    frames: Frames;
+  }>(() => ({
+    item: undefined,
+    pictures: Array.from({ length: FRAMES }, () => undefined),
+    frames: Array.from({ length: FRAMES }, () => Option.none()),
+  }));
+
+  const current = frames.map(Option.getOrUndefined);
+
+  const carried = current.map(
+    (picture, index) => picture ?? (shown.item === item ? shown.pictures[index] : undefined),
+  );
+
+  const changed =
+    shown.item !== item ||
+    shown.pictures.length !== carried.length ||
+    carried.some((picture, index) => picture !== shown.pictures[index]);
+
+  if (changed) {
+    const next = carried.map((picture) =>
+      picture === undefined ? Option.none() : Option.some(picture),
+    );
+
+    setShown({ item, pictures: carried, frames: next });
+
+    return next;
+  }
+
+  return shown.frames;
 }
 
 function CompositionStrip({
+  composite,
   doc,
   frames,
   preview,
   zoom,
 }: {
+  composite: boolean;
   doc: LiveComposition;
   frames: Frames;
   preview: Player | undefined;
@@ -107,8 +164,9 @@ function CompositionStrip({
             <div
               key={scene.id}
               style={{
-                "--fill":
-                  thumbnails && (scene.video || doc.published) ? "transparent" : scene.background,
+                "--fill": (composite ? thumbnails : thumbnails && (scene.video || doc.published))
+                  ? "transparent"
+                  : scene.background,
                 "--frames": visible(from, until),
               }}
               className="@container relative flex min-w-0 flex-(--frames) items-center justify-center overflow-hidden border-r border-background/50 bg-(--fill) last:border-0"
@@ -189,12 +247,18 @@ export function TimelineStrip({
   );
 
   const edited = live && !live.published && !playback.footage ? live : undefined;
-  const samples = useClipFrames(edited, zoom);
+  const samples = useCompositeStrip(edited, zoom, player);
 
   const preview = !zoom && playback.cached && (!live || playback.footage) ? player : undefined;
 
   return live ? (
-    <CompositionStrip preview={preview} doc={live} zoom={zoom} frames={edited ? samples : frames} />
+    <CompositionStrip
+      composite={edited !== undefined}
+      preview={preview}
+      doc={live}
+      zoom={zoom}
+      frames={edited ? samples : frames}
+    />
   ) : (
     <FrameStrip frames={frames} preview={preview} />
   );
