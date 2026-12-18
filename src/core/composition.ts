@@ -216,6 +216,7 @@ function unmoved(shots: readonly Shot[], previous: ReadonlyMap<string, Shot>) {
   const stable = new Set<string>();
 
   for (let shot = tails.at(-1); shot !== undefined; shot = prior.get(shot.scene.id)) {
+    if (stable.has(shot.scene.id)) break;
     stable.add(shot.scene.id);
   }
 

@@ -119,30 +119,35 @@ export function alignedClips(before: readonly Scene[], after: readonly Scene[]) 
     boundaries.set(clip.id, points);
   }
 
-  return (scenes: readonly Scene[]) =>
-    boundaries.size === 0
-      ? scenes
-      : scenes.flatMap((scene) => {
-          const clip = clipSpan(scene);
-          const points = boundaries.get(clip.id);
+  return (scenes: readonly Scene[]) => {
+    if (boundaries.size === 0) return scenes;
+    const seen = new Map<string, number>();
 
-          if (points === undefined) return [scene];
-          const edges = new Set([0, scene.frames]);
+    return scenes.flatMap((scene) => {
+      const clip = clipSpan(scene);
+      const points = boundaries.get(clip.id);
 
-          for (const point of points) {
-            const frame = ((point - clip.from) * scene.frames) / (clip.until - clip.from);
+      if (points === undefined) return [scene];
+      const edges = new Set([0, scene.frames]);
 
-            if (frame > 0 && frame < scene.frames && Math.abs(frame - Math.round(frame)) < 1e-7)
-              edges.add(Math.round(frame));
-          }
+      for (const point of points) {
+        const frame = ((point - clip.from) * scene.frames) / (clip.until - clip.from);
 
-          const cuts = [...edges].toSorted((a, b) => a - b);
+        if (frame > 0 && frame < scene.frames && Math.abs(frame - Math.round(frame)) < 1e-7)
+          edges.add(Math.round(frame));
+      }
 
-          return cuts.slice(1).map((until, i) => {
-            const from = cuts[i]!;
-            const at = clipSpan(scene, from, until).from;
+      const cuts = [...edges].toSorted((a, b) => a - b);
 
-            return sliceClip(scene, from, until, clip.id + ":" + at.toFixed(7));
-          });
-        });
+      return cuts.slice(1).map((until, i) => {
+        const from = cuts[i]!;
+        const at = clipSpan(scene, from, until).from;
+        const key = clip.id + ":" + at.toFixed(7);
+        const occurrence = (seen.get(key) ?? 0) + 1;
+        seen.set(key, occurrence);
+
+        return sliceClip(scene, from, until, occurrence === 1 ? key : `${key}#${occurrence}`);
+      });
+    });
+  };
 }
