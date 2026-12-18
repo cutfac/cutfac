@@ -186,6 +186,13 @@ export const Variants = Schema.Struct({
       ),
     ),
   ),
+  part: Schema.optional(
+    Schema.Struct({ start: Schema.Finite, end: Schema.Finite }).annotate(
+      describe(
+        "seconds of the film the picked version's part was taken from, while combined is the result",
+      ),
+    ),
+  ),
 });
 
 export type Variants = typeof Variants.Type;

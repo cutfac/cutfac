@@ -40,6 +40,11 @@ export const MediaVersion = Schema.Struct({
   variant: Schema.optional(Schema.String).annotate(
     describe("label of the request's version that was picked"),
   ),
+  part: Schema.optional(
+    Schema.Struct({ start: Schema.Finite, end: Schema.Finite }).annotate(
+      describe("seconds of the picked version taken, when only part of it was"),
+    ),
+  ),
   source: Schema.optional(Schema.String).annotate(
     describe("the earlier version this one put back, which has the same content"),
   ),

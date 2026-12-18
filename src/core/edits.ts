@@ -411,7 +411,7 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
   return yield* mutateItem(id, (doc) =>
     updateFeedback(doc, id, feedbackId, (entry) => {
       if (entry.variants === undefined) return withDecision(entry, "restored", now);
-      const { combined: _, ...variants } = entry.variants;
+      const { combined: _, part: _part, ...variants } = entry.variants;
 
       return withDecision({ ...entry, variants }, "restored", now);
     }),

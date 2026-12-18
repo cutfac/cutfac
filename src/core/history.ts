@@ -122,6 +122,7 @@ const decide = Effect.fnUntraced(function* (
   file = "",
   variant?: string,
   revision?: string,
+  part?: { readonly start: number; readonly end: number },
 ) {
   const now = yield* nowIso;
 
@@ -133,7 +134,7 @@ const decide = Effect.fnUntraced(function* (
     Effect.succeed({
       ...current,
       feedback: current.feedback.map((f) =>
-        decided(f) ? verdictOn(f, decision, file, now, variant, revision) : f,
+        decided(f) ? verdictOn(f, decision, file, now, variant, revision, part) : f,
       ),
     }),
   );
@@ -173,6 +174,7 @@ const applyEntry = Effect.fnUntraced(function* (
       landed?.file,
       landed?.feedbackId === entry.feedbackId ? landed.variant : undefined,
       landed?.revision,
+      landed?.feedbackId === entry.feedbackId ? landed.part : undefined,
     );
   }
 
@@ -280,6 +282,8 @@ export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, v
 
       if (versionOf(doc, head?.version)?.file === picked.file) return;
 
+      const made = madeBy(doc.versions, picked);
+
       const version: MediaVersion = {
         id: yield* shortId,
         media: picked.media,
@@ -289,6 +293,7 @@ export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, v
         at: yield* nowIso,
         size: picked.size,
         cause: "version",
+        part: made.part,
         source: picked.id,
       };
 
@@ -312,7 +317,6 @@ export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, v
             }),
       );
 
-      const made = madeBy(doc.versions, picked);
       const decision = made.cause === undefined ? undefined : VERDICTS.redo[made.cause];
 
       if (made.feedbackId !== undefined && decision !== undefined) {
@@ -324,6 +328,7 @@ export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, v
           picked.file,
           made.variant,
           version.revision,
+          made.part,
         );
       }
     }),

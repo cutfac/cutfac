@@ -31,9 +31,11 @@ export interface Attribution {
   readonly feedbackId?: string | undefined;
   /** The label of the request's version that was picked. */
   readonly variant?: string | undefined;
+  /** Seconds of the picked version taken, when only part of it was. */
+  readonly part?: { readonly start: number; readonly end: number } | undefined;
 }
 
-type Origin = Pick<MediaVersion, "cause" | "feedbackId" | "variant" | "source">;
+type Origin = Pick<MediaVersion, "cause" | "feedbackId" | "variant" | "part" | "source">;
 
 /** A new version of `media` holding `file`, or a fresh copy of the file as it is now. */
 const newVersion = Effect.fnUntraced(function* (
@@ -125,7 +127,12 @@ export const capture = Effect.fnUntraced(function* (
     const origin: Origin =
       head === undefined && by.cause !== "edit"
         ? { cause: "original" }
-        : { cause: by.cause, feedbackId: by.feedbackId, variant: by.variant };
+        : {
+            cause: by.cause,
+            feedbackId: by.feedbackId,
+            variant: by.variant,
+            part: by.part,
+          };
 
     const made = yield* newVersion(item, media, file, origin);
     const version = made.cause === "restore" ? { ...made, source: startOf(doc, made) } : made;

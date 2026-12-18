@@ -21,6 +21,7 @@ export interface RevisionEdit {
   readonly cause: "edit" | "restore" | "outside";
   readonly feedbackId?: string | undefined;
   readonly variant?: string | undefined;
+  readonly part?: { readonly start: number; readonly end: number } | undefined;
   readonly master?: string | undefined;
 }
 
@@ -49,6 +50,7 @@ const withRevision = Effect.fnUntraced(function* (
     cause: from === undefined ? "original" : edit.cause,
     feedbackId: edit.feedbackId,
     variant: edit.variant,
+    part: edit.part,
   };
 
   const next: HistoryDoc = {

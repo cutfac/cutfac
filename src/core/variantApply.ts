@@ -5,6 +5,7 @@ import {
   type Composition,
   type FrameRange,
   type LiveComposition,
+  secondsAt,
   timeline,
   totalFrames,
 } from "./composition.ts";
@@ -285,13 +286,27 @@ export const applyVariantMerge = Effect.fn("variantApply.applyVariantMerge")(fun
   if (chosen === undefined)
     return yield* new InvalidRequest({ message: `No version ${variantId} on ${feedbackId}` });
 
+  const part = {
+    start: secondsAt(preview.film.film.fps, preview.range.from),
+    end: secondsAt(preview.film.film.fps, preview.range.until),
+  };
+
   const saved = yield* saveFilm(item, preview.film.film, options.revision, {
     cause: "edit",
     feedbackId,
     variant: chosen.label,
+    part,
   });
 
-  const kept = yield* markKept(item, feedbackId, chosen.label, revisionFile(saved), saved, saved);
+  const kept = yield* markKept(
+    item,
+    feedbackId,
+    chosen.label,
+    revisionFile(saved),
+    saved,
+    saved,
+    part,
+  );
 
   return { item: kept, revision: saved, taken: preview.taken };
 });

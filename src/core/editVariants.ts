@@ -170,13 +170,16 @@ export const markKept = Effect.fnUntraced(function* (
   after: string,
   afterRevision?: string,
   combined?: string,
+  part?: { readonly start: number; readonly end: number },
 ) {
   const now = yield* nowIso;
 
   return yield* mutateItem(item.id, (doc) =>
     updateFeedback(doc, item.id, feedbackId, (entry) => {
-      const { combined: _, ...rest } = { saved: [], ...entry.variants };
-      const variants: Variants = combined === undefined ? rest : { ...rest, combined };
+      const { combined: _, part: _part, ...rest } = { saved: [], ...entry.variants };
+
+      const variants: Variants =
+        combined === undefined ? rest : { ...rest, combined, ...(part !== undefined && { part }) };
 
       return withDecision(
         {
@@ -192,7 +195,7 @@ export const markKept = Effect.fnUntraced(function* (
 });
 
 const noCombined = (variants: Variants): Variants => {
-  const { combined: _, ...rest } = variants;
+  const { combined: _, part: _part, ...rest } = variants;
 
   return rest;
 };
@@ -208,6 +211,7 @@ export const verdictOn = (
   now: string,
   label?: string,
   revision?: string,
+  part?: { readonly start: number; readonly end: number },
 ) => {
   const version = f.variants?.saved.find((v) =>
     label !== undefined ? v.label === label : isKeptFile(file, f.id, v.id),
@@ -223,12 +227,13 @@ export const verdictOn = (
   }
 
   const afterRevision = revision ?? version.revision;
-  const combined = revision !== undefined && revision !== version.revision ? revision : undefined;
+  const combined = part === undefined ? undefined : afterRevision;
 
   const variants: Variants = {
     ...noCombined(f.variants),
     picked: version.label,
     ...(combined !== undefined && { combined }),
+    ...(combined !== undefined && part !== undefined && { part }),
   };
 
   return withDecision(
