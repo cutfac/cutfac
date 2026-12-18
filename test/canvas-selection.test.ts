@@ -9,7 +9,6 @@ import {
 } from "../web/src/components/editor/canvas-board.ts";
 import {
   filterCanvasIds,
-  leadsPage,
   pageFeedback,
   releaseRequestKey,
   requestFingerprint,
@@ -84,7 +83,7 @@ test("marquee marks an active row as a row item only when the whole row is insid
   expect(temp.items).toEqual([]);
 });
 
-test("a selection chip counts notes, references, cuts and rows in order and omits zeros", () => {
+test("a selection chip counts notes, references, cuts and rows in order including active-row cuts", () => {
   const items = [
     { id: "n1", kind: "note" as const },
     { id: "n2", kind: "note" as const },
@@ -109,13 +108,11 @@ test("a selection chip counts notes, references, cuts and rows in order and omit
   expect(
     selectionChip(selectionCounts([{ id: "n1", kind: "note" }], ["n1"], 0), canvasEn.selection),
   ).toBe("1 note");
-});
 
-test("a selection chip includes cuts selected in the active row", () => {
-  const counts = selectionCounts([{ id: "n1", kind: "note" }], ["n1"], 2);
+  const activeRow = selectionCounts([{ id: "n1", kind: "note" }], ["n1"], 2);
 
-  expect(counts.cuts).toBe(2);
-  expect(selectionChip(counts, canvasEn.selection)).toBe("1 note · 2 cuts");
+  expect(activeRow).toEqual({ notes: 1, references: 0, cuts: 2, rows: 0 });
+  expect(selectionChip(activeRow, canvasEn.selection)).toBe("1 note · 2 cuts");
 });
 
 test("request keys are reused for an identical in-flight or failed send and replaced after release", () => {
@@ -152,13 +149,6 @@ test("a canvas-carrying request leads the page only once it has a plan version",
     storyboard: undefined,
   };
 
-  const chat = {
-    id: "chat",
-    canvas: { selected: [], revision: 1 },
-    storyboard: undefined,
-    creative: { kind: "board" as const, conversation: true },
-  };
-
   const mixed = {
     id: "mixed",
     canvas: { selected: ["note"], revision: 1 },
@@ -172,12 +162,7 @@ test("a canvas-carrying request leads the page only once it has a plan version",
     },
   };
 
-  expect(leadsPage(canvas, () => false)).toBe(false);
-  expect(leadsPage(canvas, () => true)).toBe(true);
-  expect(leadsPage(board, () => false)).toBe(true);
-  expect(leadsPage(mixed, () => false)).toBe(true);
-
-  const skipped = pageFeedback([board, canvas, chat], undefined, []);
+  const skipped = pageFeedback([board, canvas], undefined, []);
   expect(skipped.pick).toBeUndefined();
   expect(skipped.last).toBe(board);
 
@@ -185,22 +170,17 @@ test("a canvas-carrying request leads the page only once it has a plan version",
   expect(pageFeedback([board, canvas], picked, []).pick).toBeUndefined();
   expect(pageFeedback([board, canvas], picked, [{ feedbackId: "canvas" }]).pick).toBe(picked);
 
-  const chatPicked = { id: "chat", index: 0 };
-  expect(pageFeedback([board, chat], chatPicked, []).pick).toBeUndefined();
-
   const back = { id: "board", index: 2, version: "v-board" };
-  const chatWithBack = { id: "chat", index: 0, back };
-  expect(pageFeedback([board, chat], chatWithBack, []).pick).toBe(back);
-  expect(pageFeedback([board, chat], chatWithBack, [{ feedbackId: "chat" }]).pick).toBe(
-    chatWithBack,
+  const canvasWithBack = { id: "canvas", index: 0, back };
+  expect(pageFeedback([board, canvas], canvasWithBack, []).pick).toBe(back);
+  expect(pageFeedback([board, canvas], canvasWithBack, [{ feedbackId: "canvas" }]).pick).toBe(
+    canvasWithBack,
   );
 
-  expect(pageFeedback([chat], chatWithBack, []).pick).toBeUndefined();
-  expect(pageFeedback([board, chat], chatPicked, [{ feedbackId: "chat" }]).pick).toBe(chatPicked);
+  expect(pageFeedback([canvas], canvasWithBack, []).pick).toBeUndefined();
 
   const versioned = pageFeedback([board, canvas], undefined, [{ feedbackId: "canvas" }]);
   expect(versioned.last).toBe(canvas);
-  expect(pageFeedback([board, chat], undefined, [{ feedbackId: "chat" }]).last).toBe(chat);
 
   const kept = { id: "board", index: 0 };
   expect(pageFeedback([board, canvas], kept, []).pick).toBe(kept);

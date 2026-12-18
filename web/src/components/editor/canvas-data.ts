@@ -119,7 +119,7 @@ export function selectionItems(
 
 type PageFeedbackEntry = Pick<Feedback, "id" | "canvas" | "storyboard">;
 
-export function leadsPage(
+function leadsPage(
   entry: Pick<Feedback, "id" | "canvas" | "storyboard">,
   versioned: (feedbackId: string) => boolean,
 ): boolean {

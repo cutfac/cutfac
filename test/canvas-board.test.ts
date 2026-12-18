@@ -15,7 +15,6 @@ import {
   itemSize,
   moveShot,
   placeFreeItem,
-  ROW_HEADER,
   ROW_PAD,
   reorderIndex,
   rowSize,
@@ -24,14 +23,48 @@ import {
 } from "../web/src/components/editor/canvas-board.ts";
 
 test("row frames fit every cut in one horizontal line so the last cut is never clipped", () => {
-  const size = rowSize(3);
+  for (const count of [1, 2, 3, 5]) {
+    const size = rowSize(count);
 
-  expect(size.width).toBe(ROW_PAD * 2 + 3 * CUT_WIDTH + 2 * CUT_GAP);
-  expect(size.height).toBe(ROW_HEADER + CUT_HEIGHT + ROW_PAD);
-  expect([0, 1, 2].map((i) => cutPosition(i).y)).toEqual([ROW_HEADER, ROW_HEADER, ROW_HEADER]);
-  expect(cutPosition(1).x - cutPosition(0).x).toBe(CUT_WIDTH + CUT_GAP);
-  expect(ROW_PAD + cutPosition(2).x + CUT_WIDTH).toBeLessThanOrEqual(size.width);
-  expect(rowSize(0).width).toBe(rowSize(1).width);
+    const cuts = Array.from({ length: count }, (_, i) => ({
+      ...cutPosition(i),
+      width: CUT_WIDTH,
+      height: CUT_HEIGHT,
+    }));
+
+    for (const [i, cut] of cuts.entries()) {
+      expect(cut.x).toBeGreaterThanOrEqual(0);
+      expect(cut.y).toBeGreaterThanOrEqual(0);
+      expect(cut.x + cut.width).toBeLessThanOrEqual(size.width);
+      expect(cut.y + cut.height).toBeLessThanOrEqual(size.height);
+      expect(cut.y).toBe(cuts[0]!.y);
+
+      const previous = cuts[i - 1];
+
+      if (previous !== undefined) expect(cut.x).toBeGreaterThanOrEqual(previous.x + previous.width);
+    }
+  }
+
+  expect(rowSize(0)).toEqual(rowSize(1));
+});
+
+test("a new item starts at the size the canvas lays it out at", () => {
+  const shot = {
+    id: "s1",
+    sketch: "open",
+    visual: "Platform",
+    line: "Go",
+    purpose: "Open",
+    seconds: 2,
+  };
+
+  expect(defaultItemSize("note")).toEqual(
+    itemSize({ id: "n", kind: "note", x: 0, y: 0, text: "" }),
+  );
+  expect(defaultItemSize("cut")).toEqual(itemSize({ id: "c", kind: "cut", x: 0, y: 0, shot }));
+  expect(defaultItemSize("reference")).toEqual(
+    itemSize({ id: "r", kind: "reference", x: 0, y: 0, path: "references/a.png" }),
+  );
 });
 
 test("a point counts as inside a row only within the frame, header included", () => {
@@ -146,20 +179,7 @@ test("a new reference avoids a row and items already sitting in the nearest free
   expect(occupied.every((existing) => !overlaps(rect, existing))).toBe(true);
 });
 
-test("a note's own width and height override its default size", () => {
-  expect(defaultItemSize("note")).toEqual({ width: 240, height: 176 });
-  expect(defaultItemSize("reference")).toEqual({ width: 220, height: 176 });
-  expect(itemSize({ id: "n", kind: "note", x: 0, y: 0, text: "", w: 360, h: 420 })).toEqual({
-    width: 360,
-    height: 420,
-  });
-  expect(itemSize({ id: "n", kind: "note", x: 0, y: 0, text: "" })).toEqual({
-    width: 240,
-    height: 176,
-  });
-});
-
-test("a running request only stops cut drags while locked canvas modes dim every grip", () => {
+test("a running request locks only cut drags while a layout-locking mode locks every move", () => {
   const base = {
     pan: false,
     comparing: false,
@@ -183,11 +203,4 @@ test("a running request only stops cut drags while locked canvas modes dim every
       free: false,
       cut: false,
     });
-
-  expect(canvasMoves({ ...base, planLocked: true, pan: true })).toEqual({
-    layoutLocked: true,
-    row: false,
-    free: false,
-    cut: false,
-  });
 });

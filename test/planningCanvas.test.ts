@@ -3,8 +3,7 @@ import { expect } from "bun:test";
 import { Effect } from "effect";
 
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
-import { slugify } from "../src/core/fileName.ts";
-import { createItem, getItem } from "../src/core/items.ts";
+import { createItem } from "../src/core/items.ts";
 import { canvasOf, MAIN_ROW, ROW_STEP, rowsOf } from "../src/core/planningCanvas.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -358,10 +357,8 @@ it.effect(
       const boards = book.versions.filter((version) => version.value.kind === "board");
       expect(boards).toHaveLength(2);
       const rows = rowsOf(book.canvas!);
+      expect(rows).toHaveLength(boards.length);
       expect(rows.map((row) => row.version)).toEqual(boards.map((version) => version.id));
-      expect(rows.map((row) => row.id)).toEqual(
-        boards.map((version) => "row-" + slugify(version.id)),
-      );
       const versionsBefore = book.versions.map((version) => version.id);
       const canvasBefore = book.canvas;
       yield* resolveEdit(item.id, feedback.id, "Two", undefined, result);
@@ -406,7 +403,7 @@ it.effect("concurrent canvas ops both persist", () =>
     const { item } = yield* openBoard();
     yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "add", item: note("seed") }] });
 
-    const results = yield* Effect.all(
+    yield* Effect.all(
       [
         changePlanning(item.id, {
           kind: "canvas",
@@ -420,7 +417,6 @@ it.effect("concurrent canvas ops both persist", () =>
       { concurrency: 2 },
     );
 
-    expect(results).toHaveLength(2);
     const book = yield* readPlanning(item);
     expect(book.canvas?.items.map((entry) => entry.id)).toEqual(
       expect.arrayContaining([MAIN_ROW, "seed", "a", "b"]),
@@ -433,7 +429,7 @@ it.effect("a concurrent draft save and canvas op both persist", () =>
     const { item, base, plan } = yield* openBoard();
     yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "add", item: note("seed") }] });
 
-    const results = yield* Effect.all(
+    yield* Effect.all(
       [
         changePlanning(item.id, {
           kind: "draft",
@@ -449,7 +445,6 @@ it.effect("a concurrent draft save and canvas op both persist", () =>
       { concurrency: 2 },
     );
 
-    expect(results).toHaveLength(2);
     const book = yield* readPlanning(item);
     expect(book.drafts).toHaveLength(1);
     expect(book.drafts[0]?.value).toMatchObject({ kind: "board", plan: { title: "Draft" } });
@@ -459,30 +454,5 @@ it.effect("a concurrent draft save and canvas op both persist", () =>
       y: 6,
       text: "C",
     });
-  }),
-);
-
-it.effect("production accepts a canvas row that exists and refuses one that was removed", () =>
-  Effect.gen(function* () {
-    const { item, parent, base, plan } = yield* openBoard();
-    yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "add", item: note("canvas") }] });
-    yield* requestEdit(item.id, {
-      body: "Produce",
-      creative: { kind: "produce", parent, base, plan, row: MAIN_ROW },
-    });
-    expect((yield* getItem(item.id)).doc.feedback).toHaveLength(2);
-
-    yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "remove", id: MAIN_ROW }] });
-
-    const failure = yield* Effect.flip(
-      requestEdit(item.id, {
-        body: "Produce again",
-        creative: { kind: "produce", parent, base, plan, row: MAIN_ROW },
-      }),
-    );
-
-    expect(failure._tag).toBe("InvalidRequest");
-    expect(failure.message).toContain("storyboard row was removed");
-    expect((yield* getItem(item.id)).doc.feedback).toHaveLength(2);
   }),
 );

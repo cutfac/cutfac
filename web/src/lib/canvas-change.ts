@@ -42,7 +42,7 @@ export function canvasChangeIds(record: CanvasChangeRecord) {
   );
 }
 
-export function canvasUndoIds(record: CanvasChangeRecord) {
+function canvasUndoIds(record: CanvasChangeRecord) {
   const skipped = new Set(record.undone?.skipped.map((skip) => skip.id));
 
   return record.entries.flatMap((entry) =>
@@ -54,9 +54,7 @@ export function canvasChangeSkipped(record: CanvasChangeRecord) {
   return record.skipped.length + (record.undone?.skipped.length ?? 0);
 }
 
-export function canvasChangeSeen(
-  changes: readonly CanvasChangeRecord[] | undefined,
-): CanvasChangeSeen {
+function canvasChangeSeen(changes: readonly CanvasChangeRecord[] | undefined): CanvasChangeSeen {
   return new Map((changes ?? []).map((record) => [record.feedback, markOf(record)]));
 }
 
@@ -74,7 +72,7 @@ export interface CanvasChangeBatch {
   readonly events: readonly CanvasChangeEvent[];
 }
 
-export function canvasChangeEvents(
+function canvasChangeEvents(
   seen: CanvasChangeSeen,
   changes: readonly CanvasChangeRecord[] | undefined,
 ): CanvasChangeBatch {

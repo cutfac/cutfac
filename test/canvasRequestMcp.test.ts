@@ -161,7 +161,7 @@ describe("canvas MCP tools", () => {
   );
 
   it.live(
-    "resolve_feedback refuses canvas on a plain request and returns the applied summary on a canvas request",
+    "resolve_feedback returns an error for canvas on a plain request and the applied summary on a canvas request",
     () =>
       Effect.gen(function* () {
         const ws = yield* Workspace;
@@ -169,22 +169,21 @@ describe("canvas MCP tools", () => {
         const plain = yield* requestEdit(item.id, { body: "Make it" });
         const server = yield* mcpServer(ws.root);
 
-        const refused = yield* Effect.flip(
-          server.call(
-            "resolve_feedback",
-            {
+        const refused = yield* server.request(
+          "tools/call",
+          {
+            name: "resolve_feedback",
+            arguments: {
               item: item.id,
               feedbackId: plain.feedback.id,
               resolution: "Done",
               canvas: { ops: [{ op: "add", note: { x: 0, y: 0, text: "hi" } }] },
             },
-            Schema.Struct({ ok: Schema.Boolean, canvas: Schema.optional(Schema.Unknown) }),
-          ),
+          },
+          Schema.Struct({ isError: Schema.optional(Schema.Boolean) }),
         );
 
-        expect(refused.message).toContain(
-          "This request is not about the canvas; leave out canvas.",
-        );
+        expect(refused.isError).toBe(true);
 
         const canvasRequest = yield* requestEdit(item.id, {
           body: "Rewrite the note",

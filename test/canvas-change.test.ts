@@ -3,11 +3,8 @@ import { expect, test } from "bun:test";
 import type { CanvasChangeRecord } from "../src/core/canvasChange.ts";
 import {
   canvasChangeCounts,
-  canvasChangeEvents,
-  canvasChangeSeen,
   canvasChangeSeenFor,
   canvasChangeSkipped,
-  canvasUndoIds,
   type CanvasChangeSeenStore,
 } from "../web/src/lib/canvas-change.ts";
 
@@ -25,26 +22,31 @@ const record = (overrides: Partial<CanvasChangeRecord> = {}): CanvasChangeRecord
   ...overrides,
 });
 
+const seenFor = (key: string, initial: readonly CanvasChangeRecord[] = []) => {
+  const store: CanvasChangeSeenStore = new Map();
+
+  canvasChangeSeenFor(store, key, initial);
+
+  return (changes: readonly CanvasChangeRecord[]) => canvasChangeSeenFor(store, key, changes);
+};
+
 test("records present at mount are old and produce no event", () => {
   const old = record();
-  const seen = canvasChangeSeen([old]);
 
-  expect(canvasChangeEvents(seen, [old]).events).toEqual([]);
+  expect(seenFor("mount", [old])([old]).events).toEqual([]);
 
   const undoneAtMount: CanvasChangeRecord = {
     ...old,
     undone: { revision: 3, at: "2026-01-01T00:00:05.000Z", skipped: [] },
   };
 
-  expect(canvasChangeEvents(canvasChangeSeen([undoneAtMount]), [undoneAtMount]).events).toEqual([]);
+  expect(seenFor("undone-at-mount", [undoneAtMount])([undoneAtMount]).events).toEqual([]);
 });
 
 test("a new record highlights added and changed ids, not removed ones", () => {
   const old = record({ feedback: "f0", revision: 1 });
   const added = record({ feedback: "f1", revision: 2 });
-  const seen = canvasChangeSeen([old]);
-
-  const { events } = canvasChangeEvents(seen, [old, added]);
+  const { events } = seenFor("new", [old])([old, added]);
 
   expect(events).toHaveLength(1);
   expect(events[0]?.kind).toBe("apply");
@@ -54,9 +56,9 @@ test("a new record highlights added and changed ids, not removed ones", () => {
 
 test("a record whose undone appears later counts as an undo event with restored ids", () => {
   const applied = record();
-  const seen = canvasChangeSeen([applied]);
+  const emit = seenFor("undo-later", [applied]);
 
-  expect(canvasChangeEvents(seen, [applied]).events).toEqual([]);
+  expect(emit([applied]).events).toEqual([]);
 
   const undone: CanvasChangeRecord = {
     ...applied,
@@ -67,13 +69,12 @@ test("a record whose undone appears later counts as an undo event with restored 
     },
   };
 
-  const { seen: after, events } = canvasChangeEvents(seen, [undone]);
+  const { events } = emit([undone]);
 
   expect(events).toHaveLength(1);
   expect(events[0]?.kind).toBe("undo");
   expect(events[0]?.ids).toEqual(["removed"]);
-  expect(canvasUndoIds(undone)).toEqual(["removed"]);
-  expect(canvasChangeEvents(after, [undone]).events).toEqual([]);
+  expect(emit([undone]).events).toEqual([]);
 });
 
 test("skipped counts cover the change and its undo", () => {
@@ -92,8 +93,7 @@ test("skipped counts cover the change and its undo", () => {
   });
   expect(canvasChangeSkipped(applied)).toBe(2);
 
-  const seen = canvasChangeSeen([]);
-  const { events: applyEvents } = canvasChangeEvents(seen, [applied]);
+  const { events: applyEvents } = seenFor("skipped-apply", [])([applied]);
 
   expect(applyEvents[0]?.counts.skipped).toBe(2);
 
@@ -106,8 +106,7 @@ test("skipped counts cover the change and its undo", () => {
     },
   };
 
-  const beforeUndo = canvasChangeSeen([applied]);
-  const { events: undoEvents } = canvasChangeEvents(beforeUndo, [undone]);
+  const { events: undoEvents } = seenFor("skipped-undo", [applied])([undone]);
 
   expect(undoEvents[0]?.kind).toBe("undo");
   expect(undoEvents[0]?.counts.skipped).toBe(1);
@@ -122,7 +121,7 @@ test("an undo with no skips restores both changed and removed entries", () => {
     undone: { revision: 3, at: "2026-01-01T00:00:05.000Z", skipped: [] },
   };
 
-  const { events } = canvasChangeEvents(canvasChangeSeen([applied]), [undone]);
+  const { events } = seenFor("undo-all", [applied])([undone]);
 
   expect(events).toHaveLength(1);
   expect(events[0]?.kind).toBe("undo");
@@ -140,7 +139,7 @@ test("a record first seen already undone counts as an undo event", () => {
     },
   };
 
-  const { events } = canvasChangeEvents(canvasChangeSeen([]), [undone]);
+  const { events } = seenFor("undone-first", [])([undone]);
 
   expect(events).toHaveLength(1);
   expect(events[0]?.kind).toBe("undo");

@@ -3,7 +3,6 @@ import { expect } from "bun:test";
 import { Effect } from "effect";
 
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
-import { slugify } from "../src/core/fileName.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { MAIN_ROW, ROW_STEP, rowsOf } from "../src/core/planningCanvas.ts";
 import { changePlanning, planningDetail, readPlanning } from "../src/core/planningStore.ts";
@@ -78,31 +77,41 @@ it.effect(
         base,
         ...added.map((version) => version.id),
       ]);
-      expect(rows.map((entry) => entry.id)).toEqual([
-        MAIN_ROW,
-        ...added.map((version) => "row-" + slugify(version.id)),
-      ]);
     }),
 );
 
-it.effect("a production request with a row and no base still refuses a removed row", () =>
+it.effect("production accepts a canvas row that exists and refuses one that was removed", () =>
   Effect.gen(function* () {
-    const { item, parent, plan } = yield* openBoard();
+    const { item, parent, base, plan } = yield* openBoard();
     yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "add", item: note("canvas") }] });
+    yield* requestEdit(item.id, {
+      body: "Produce",
+      creative: { kind: "produce", parent, base, plan, row: MAIN_ROW },
+    });
+    expect((yield* getItem(item.id)).doc.feedback).toHaveLength(2);
+
     yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "remove", id: MAIN_ROW }] });
 
-    const before = yield* getItem(item.id);
+    for (const baseCase of [base, undefined]) {
+      const before = yield* getItem(item.id);
 
-    const failure = yield* Effect.flip(
-      requestEdit(item.id, {
-        body: "Produce",
-        creative: { kind: "produce", parent, plan, row: MAIN_ROW },
-      }),
-    );
+      const failure = yield* Effect.flip(
+        requestEdit(item.id, {
+          body: "Produce again",
+          creative: {
+            kind: "produce",
+            parent,
+            plan,
+            row: MAIN_ROW,
+            ...(baseCase !== undefined && { base: baseCase }),
+          },
+        }),
+      );
 
-    expect(failure._tag).toBe("InvalidRequest");
-    expect(failure.message).toContain("storyboard row was removed");
-    expect((yield* getItem(item.id)).doc.feedback).toHaveLength(before.doc.feedback.length);
+      expect(failure._tag).toBe("InvalidRequest");
+      expect(failure.message).toContain("storyboard row was removed");
+      expect((yield* getItem(item.id)).doc.feedback).toHaveLength(before.doc.feedback.length);
+    }
   }),
 );
 

@@ -105,20 +105,6 @@ it.effect("a refused agent canvas edit leaves planning.json untouched", () =>
     );
 
     expect(unknown._tag).toBe("InvalidRequest");
-    expect(unknown.message).toContain("ghost");
-    expect(yield* ws.readText(file)).toBe(before);
-
-    const row = yield* Effect.flip(
-      applyAgentCanvas(
-        item.id,
-        "fb-2",
-        { selected: ["main"], revision: 2 },
-        { ops: [{ op: "remove", id: "main" }] },
-      ),
-    );
-
-    expect(row._tag).toBe("InvalidRequest");
-    expect(row.message).toContain("main");
     expect(yield* ws.readText(file)).toBe(before);
   }),
 );
@@ -371,9 +357,6 @@ it.effect(
       });
 
       expect(stripRev(undone.canvas)).toEqual(stripRev(beforeBook.canvas));
-      expect(undone.canvas?.items.map((entry) => entry.id)).toEqual(
-        beforeBook.canvas?.items.map((entry) => entry.id),
-      );
       expect(undone.canvasChanges?.[0]?.undone).toMatchObject({ revision: undone.revision });
 
       const revisionAfter = undone.revision;

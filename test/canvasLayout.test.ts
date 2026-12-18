@@ -1,16 +1,8 @@
 import { expect, test } from "bun:test";
 
 import type { CanvasRequest } from "../src/core/canvasChange.ts";
-import {
-  canvasLayout,
-  canvasSelection,
-  rowSize,
-  type LayoutItem,
-} from "../src/core/canvasLayout.ts";
+import { canvasLayout, canvasSelection, type LayoutItem } from "../src/core/canvasLayout.ts";
 import type { Planning } from "../src/core/planning.ts";
-
-const units =
-  "Canvas units. x grows right, y grows down; x and y are an item's top-left corner. Keep items at least 24 units apart.";
 
 const shot1 = {
   id: "s1",
@@ -59,8 +51,7 @@ test("canvasLayout gives rows their real width and absolute cut boxes and notes 
 
   const layout = canvasLayout(book);
 
-  expect(layout.units).toBe(units);
-  expect(rowSize(2)).toEqual({ width: 600, height: 392 });
+  expect(layout.units).toContain("24 units");
 
   const row = layout.items.find(
     (item): item is Extract<LayoutItem, { kind: "row" }> => item.kind === "row",
@@ -170,7 +161,11 @@ test("a row uses its pending board draft and a book without a saved canvas still
     drafts: [],
   };
 
-  expect(canvasLayout(empty)).toEqual({ units, bounds: null, items: [] });
+  const emptyLayout = canvasLayout(empty);
+
+  expect(emptyLayout.units).toContain("24 units");
+  expect(emptyLayout.bounds).toBeNull();
+  expect(emptyLayout.items).toEqual([]);
 });
 
 test("canvasSelection keeps request order, reports missing and changed items, and marks whole selections", () => {

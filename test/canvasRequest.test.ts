@@ -203,7 +203,7 @@ describe("canvas requests", () => {
 
   it.effect("a creative conversation chat with canvas resolves without planning", () =>
     Effect.gen(function* () {
-      const { item } = yield* canvasItem();
+      const { item, book } = yield* canvasItem();
 
       const { feedback } = yield* requestEdit(item.id, {
         body: "Tidy the label please",
@@ -218,6 +218,13 @@ describe("canvas requests", () => {
       expect(resolved.doc.feedback.find((entry) => entry.id === feedback.id)?.status).toBe(
         "resolved",
       );
+
+      const after = yield* readPlanning(resolved);
+
+      expect(after.canvas?.items.find((entry) => entry.id === "n1")).toMatchObject({
+        text: "New label",
+      });
+      expect(after.versions).toEqual(book.versions);
     }),
   );
 

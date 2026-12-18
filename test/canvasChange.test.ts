@@ -8,7 +8,6 @@ import {
   type CanvasEdit,
   type CanvasRequest,
 } from "../src/core/canvasChange.ts";
-import { slugify } from "../src/core/fileName.ts";
 import { CanvasId, type CanvasItem, type PlanningCanvas } from "../src/core/planningCanvas.ts";
 
 const request = (selected: string[], revision = 0): CanvasRequest => ({ selected, revision });
@@ -226,7 +225,6 @@ test("applies ops in order, generates unique note ids, merges cut fields and sta
     skipped: [],
     replay: false,
   });
-  expect(slugify(feedback)).toBe("clean-up");
   expect(result.canvas.items.find((item) => item.id === "a")).toMatchObject({
     x: 5,
     y: 6,
