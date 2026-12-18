@@ -208,13 +208,9 @@ export class CompositionPreview {
     const { paused, time, muted } = this.player.getState();
     const index = Math.min(frameAt(fps, time), (this.#shots.at(-1)?.until ?? 1) - 1);
 
-    if (this.#poster >= 0) {
-      if (this.#poster === index && paused && !this.player.scrubbing) {
-        this.#frame = index;
+    const holding = this.#poster >= 0 && this.#poster === index && paused && !this.player.scrubbing;
 
-        return;
-      }
-
+    if (this.#poster >= 0 && !holding) {
       this.#poster = -1;
       clearTimeout(this.#prepare);
       this.#frame = -1;
@@ -301,7 +297,7 @@ export class CompositionPreview {
       this.#music.sync(doc, music, time, paused, muted, "clock");
     }
 
-    if (index === this.#frame) return;
+    if (!holding && index === this.#frame) return;
     const loop = this.player.loop;
 
     const next = this.onPoster
@@ -401,6 +397,12 @@ export class CompositionPreview {
     const ctx = canvas.getContext("2d", { alpha: false });
 
     if (!ctx) return;
+
+    if (holding) {
+      if (temporary || !(picture || exact || cached)) return;
+      this.#poster = -1;
+      clearTimeout(this.#prepare);
+    }
 
     if (!picture && !exact && !cached && !quick) return;
 
