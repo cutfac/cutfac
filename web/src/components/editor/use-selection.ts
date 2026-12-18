@@ -16,7 +16,8 @@ export function useSelection(
 ) {
   const t = useMessages().render;
   const [target, setTarget] = useSessionField("target");
-  const [ghost, setGhost] = useState<Target | undefined>(undefined);
+  const [past, setGhost] = useState<FollowUp>();
+  const ghost = past && targetOf(past, film);
   const [loop, setLoop] = useSessionField("loop");
 
   const [, setMediaName] = useSessionField("media");
@@ -65,7 +66,7 @@ export function useSelection(
     }
 
     goTo(feedback.media, anchorOf(shown));
-    setGhost(shown);
+    setGhost(feedback);
   }
 
   function pick(name: string) {

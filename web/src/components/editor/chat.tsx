@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/message-scroller";
 import { TabsList, TabsTrigger } from "@/components/ui/tabs";
 
+import type { Composition } from "../../../../src/core/composition.ts";
 import {
   api,
   type AgentChoice,
@@ -45,6 +46,7 @@ import { SectionGrip } from "./dock-grip.tsx";
 import { Request, type RequestActions } from "./request.tsx";
 
 interface ChatProps {
+  film: Composition | undefined;
   item: ItemDetail;
   media: Media | undefined;
   run: LiveRun;
@@ -69,6 +71,7 @@ interface ChatProps {
 
 /** The conversation with the agent about this item: each request, its run, and its result. */
 export function Chat({
+  film,
   item,
   media,
   run,
@@ -100,6 +103,7 @@ export function Chat({
   };
 
   const actions: RequestActions = {
+    film,
     show: onShow,
     reuse,
     retarget: (feedback) => {

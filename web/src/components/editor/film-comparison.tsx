@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { CheckIcon, LayersIcon, Undo2Icon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -24,7 +24,7 @@ import { Player } from "../../lib/player.ts";
 import { ORIGINAL, versionInUse } from "../../lib/requests.ts";
 import { playWindows } from "../../lib/side-by-side.ts";
 import { targetOf, describeTarget, anchorOf } from "../../lib/target.ts";
-import { formatTime } from "../../lib/time.ts";
+import { formatTime, formatEdge } from "../../lib/time.ts";
 import { CompositionCanvas } from "./composition.tsx";
 import { HearButton, PlayTogether } from "./side-by-side.tsx";
 import type { ChooseVersion } from "./version-switcher.tsx";
@@ -69,7 +69,7 @@ export function FilmComparison(props: Props) {
     choices.push({ key: "after", label: t.compare.after, revision: after, take: ORIGINAL });
 
   if (!choices.length || (!versions && !after)) return null;
-  const where = describeTarget(targetOf(feedback), t.target.boxAt);
+  const where = feedback.context?.anchor ? "" : describeTarget(targetOf(feedback), t.target.boxAt);
 
   return (
     <Dialog
@@ -116,11 +116,26 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
   const [docs, setDocs] = useState<LiveComposition[]>();
   const [error, setError] = useState(false);
   const [players] = useState(() => choices.map(() => new Player()));
-  const target = targetOf(feedback);
-  const { start, end } = target;
-  const from = anchorOf(target) ?? 0;
+
+  const [{ target, anchor }] = useState(() => ({
+    target: targetOf(feedback),
+    anchor: feedback.context?.anchor,
+  }));
+
   const [revisions] = useState(() => choices.map((choice) => choice.revision));
   const original = choices[0]?.key === ORIGINAL ? 0 : undefined;
+
+  const ranges = useMemo(() => {
+    if (!docs) return [];
+    const films = docs.map((d) => d.film);
+
+    return playWindows(
+      target,
+      films.map((f) => secondsAt(f.fps, totalFrames(f))),
+      original,
+      anchor ? { anchor, films } : undefined,
+    );
+  }, [docs, original, target, anchor]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -147,12 +162,6 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
   useEffect(() => {
     if (!docs) return;
 
-    const ranges = playWindows(
-      { start: start ?? from, ...(end !== undefined && { end }) },
-      docs.map(({ film }) => secondsAt(film.fps, totalFrames(film))),
-      original,
-    );
-
     for (const [i, player] of players.entries()) {
       const range = ranges[i];
 
@@ -164,7 +173,7 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
     return () => {
       for (const player of players) player.pause();
     };
-  }, [players, docs, from, start, end, original]);
+  }, [players, docs, ranges]);
 
   useEffect(() => {
     if (!docs) return;
@@ -190,6 +199,10 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
     );
   const held = versionInUse(feedback);
 
+  const start = ranges[0]?.start;
+  const end = target.end !== undefined ? ranges[0]?.end : undefined;
+  const from = start ?? anchorOf(target) ?? 0;
+
   const playbackLabel =
     start !== undefined && end !== undefined
       ? t.compare.loopTogether(`${formatTime(start)}–${formatTime(end)}`)
@@ -201,6 +214,7 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
         {choices.map(({ take, label, key }, i) => {
           const doc = docs[i];
           const player = players[i];
+          const range = ranges[i];
 
           if (!doc || !player) return null;
           const selected = Option.contains(held, key);
@@ -208,7 +222,15 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
           return (
             <figure key={key} className="flex min-w-0 flex-col gap-2">
               <figcaption className="flex items-center justify-between gap-2 text-xs font-medium">
-                <span className="truncate">{label}</span>
+                <span className="truncate">
+                  {label}
+                  {anchor && range && (
+                    <span className="ml-2 text-muted-foreground tabular-nums">
+                      {formatEdge(range.start)}
+                      {target.end !== undefined && "–" + formatEdge(range.end)}
+                    </span>
+                  )}
+                </span>
                 <HearButton heard={audible === i} onHear={() => setAudible(i)} />
               </figcaption>
               <div

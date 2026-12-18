@@ -9,6 +9,7 @@ import { Message, MessageContent, MessageFooter, MessageHeader } from "@/compone
 import { Textarea } from "@/components/ui/textarea";
 import { sendOnEnter } from "@/lib/utils";
 
+import type { Composition } from "../../../../src/core/composition.ts";
 import type {
   AgentName,
   AgentStatus,
@@ -35,6 +36,7 @@ import { Storyboard } from "./storyboard.tsx";
 
 /** What the chat can do with a request; one object so each message takes one prop for it. */
 export interface RequestActions {
+  film: Composition | undefined;
   reuse: ReuseMessage;
   show: (feedback: FollowUp) => void;
   retarget: (feedback: Feedback) => void;
@@ -187,7 +189,7 @@ function UserMessage({
   waiting?: { edit: () => void; cancel: () => void } | undefined;
   children?: ReactNode;
 }) {
-  const target = targetOf(feedback);
+  const target = targetOf(feedback, actions.film);
   const show = () => actions.show(feedback);
   const t = useMessages();
   const locale = useLocale();

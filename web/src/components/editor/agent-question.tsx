@@ -101,9 +101,12 @@ export function Reply({ text }: { text: string }) {
   return (
     <div className="typeset typeset-chat">
       {times === undefined ? (
-        <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>
+        <Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }]]}>{text}</Markdown>
       ) : (
-        <Markdown remarkPlugins={[remarkGfm, remarkTimes]} components={TIME_LINKS}>
+        <Markdown
+          remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkTimes]}
+          components={TIME_LINKS}
+        >
           {text}
         </Markdown>
       )}

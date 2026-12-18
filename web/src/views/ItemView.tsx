@@ -429,6 +429,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                         inputRef={inputRef}
                         onItem={setData}
                         onRun={setRun}
+                        film={film}
                         onShow={show}
                         onRetarget={(feedback: Feedback) =>
                           retarget(targetOf(feedback, film), feedback.media)
