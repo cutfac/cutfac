@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Effect, Fiber, FileSystem, Layer, Queue, Schema, Stream } from "effect";
 
 import type { RunEvent } from "../src/core/agentParse.ts";
+import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { Feedback } from "../src/core/schema.ts";
 import { testEffect } from "./effect.ts";
 import { type BoardServer, boardServer, decodedOf, jsonOf } from "./routeSupport.ts";
@@ -299,5 +300,84 @@ describe("an item's waiting line", () => {
         undefined,
       ]);
     }),
+  );
+
+  it.live(
+    "a cut-scoped request sent to steer waits as its own request with its validated shot",
+    () =>
+      Effect.gen(function* () {
+        const { release } = yield* fakeClaude;
+        const server = yield* boardServer();
+        const item = yield* createItem({ title: "Clip" });
+
+        const production = yield* addFeedback(item.id, {
+          body: "Produce",
+          creative: {
+            kind: "produce",
+            base: "v1",
+            row: "main",
+            plan: {
+              title: "Harbor",
+              why: "Quiet",
+              shots: [
+                { id: "open", seconds: 2, sketch: "", visual: "Pier", line: "", purpose: "Open" },
+                {
+                  id: "leave",
+                  seconds: 2,
+                  sketch: "",
+                  visual: "Boat",
+                  line: "Go",
+                  purpose: "Leave",
+                },
+              ],
+            },
+          },
+        });
+
+        const first = yield* ask(server, "First");
+        const cut = { production: production.feedback.id, shot: "leave", number: 6 };
+
+        const steered = yield* server.sendJson("POST", "/api/item/edit?id=clip", {
+          agent: "claude",
+          body: "Warm the boat",
+          delivery: "steer",
+          shot: cut,
+        });
+
+        expect(steered.status).toBe(200);
+
+        const queued = yield* decodedOf(
+          Schema.Struct({
+            feedbackId: Schema.String,
+            steered: Schema.optional(Schema.Boolean),
+            item: Schema.Unknown,
+          }),
+          steered,
+        );
+
+        expect(queued.steered).toBeUndefined();
+        expect(queued.feedbackId).not.toBe(first.feedbackId);
+
+        const stored = yield* getItem(item.id);
+        const queuedFeedback = stored.doc.feedback.at(-1);
+
+        expect(queuedFeedback?.shot).toEqual({ ...cut, number: 2 });
+        expect(queuedFeedback?.waiting).toBe("claude");
+
+        const rejected = yield* server.sendJson("POST", "/api/item/edit?id=clip", {
+          agent: "claude",
+          body: "Warm the gone cut",
+          delivery: "steer",
+          shot: { production: production.feedback.id, shot: "gone", number: 1 },
+        });
+
+        expect(rejected.status).toBe(400);
+        expect((yield* getItem(item.id)).doc.feedback).toHaveLength(3);
+
+        const after = yield* endings(server, item.id, 2);
+
+        yield* release;
+        expect(yield* Queue.takeN(after, 2)).toEqual(["done", "done"]);
+      }),
   );
 });

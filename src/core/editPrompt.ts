@@ -23,6 +23,7 @@ import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import { SCENE_HINT } from "./sceneRender.ts";
 import { sceneAddress } from "./sceneSchema.ts";
 import type { AgentName, Feedback, FollowUp } from "./schema.ts";
+import { shotLines } from "./shotContext.ts";
 import { planningRequest, planningInstructions } from "./storyboard.ts";
 import { styleFrameInstructions } from "./styleFramePrompt.ts";
 import { isVideoLink } from "./videoLinks.ts";
@@ -406,6 +407,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
       : [];
 
   const target = planning ? yield* wholeItemLines(item) : yield* targetLines(item, f, format);
+  const cut = planning ? [] : yield* shotLines(item, f);
 
   const followUps = yield* Effect.forEach(f.followUps ?? [], (message) =>
     followUpPrompt(item, message),
@@ -426,6 +428,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...(planning ? [] : missingLines(notes)),
     "Current context:",
     ...target,
+    ...cut,
     ...followUps.map((text) => `User follow-up: ${text}`),
     ...Option.toArray(
       Option.map(

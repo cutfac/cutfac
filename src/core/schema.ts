@@ -3,6 +3,7 @@ import { Schema, SchemaTransformation } from "effect";
 import { SelectionAnchor } from "./compositionTime.ts";
 import { CreativeRequest, planningOnly } from "./creative.ts";
 import { Count, Url, describe, withDefault, FrameBox, insideFrame } from "./schemaFields.ts";
+import { ShotRef } from "./shotRef.ts";
 import { StoryboardEdit } from "./storyboard.ts";
 
 /**
@@ -259,6 +260,7 @@ export type FollowUp = typeof FollowUp.Type;
 
 export const Feedback = Schema.Struct({
   ...messageFields,
+  shot: Schema.optional(ShotRef),
   creative: Schema.optional(CreativeRequest),
   storyboard: Schema.optional(StoryboardEdit),
   author: Schema.String.pipe(withDefault("you")),
@@ -300,6 +302,7 @@ export const FeedbackInput = Schema.Struct({
   body: Schema.String,
   revision: Schema.optional(Schema.String),
   author: Schema.optional(Schema.String),
+  shot: Schema.optional(ShotRef),
   ...targetFields,
   attachments,
   locale,
@@ -322,6 +325,12 @@ export const FeedbackInput = Schema.Struct({
         input.timecode === undefined &&
         (input.variants ?? 1) === 1) ||
       "A storyboard selection cannot include a media target or render variants",
+  ),
+  Schema.makeFilter(
+    (input) =>
+      input.shot === undefined ||
+      (input.creative === undefined && input.storyboard === undefined) ||
+      "A storyboard cut can only point at a video edit",
   ),
 );
 

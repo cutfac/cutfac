@@ -16,6 +16,7 @@ import {
   type ItemStatus,
   StoredItemStatus,
 } from "./schema.ts";
+import { storedShot } from "./shotContext.ts";
 import { cleanSources } from "./sources.ts";
 import { nowIso } from "./time.ts";
 import { Workspace, type WorkspaceService, slugify } from "./workspace.ts";
@@ -325,11 +326,15 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   waiting?: AgentPick,
   context?: EditContext,
 ) {
+  const shot =
+    input.shot === undefined ? undefined : yield* storedShot(yield* getItem(id), input.shot);
+
   const entry: Feedback = {
     ...(yield* feedbackMessage(id, input, yield* shortId)),
     author: input.author ?? "you",
     storyboard: input.storyboard,
     creative: input.creative,
+    shot,
     locale: input.locale,
     variants:
       input.variants === undefined || input.variants < 2
