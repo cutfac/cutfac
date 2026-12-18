@@ -1,0 +1,199 @@
+import { useViewportStore, type Node, type NodeProps } from "@xyflow/react";
+import { ArrowRightIcon, CheckIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
+
+import { useMessages } from "../../i18n/index.ts";
+import type { Box } from "../../lib/box.ts";
+import type { Shot } from "../../lib/storyboard.ts";
+import { Sketch, validDrawing } from "./sketch.tsx";
+import { AreaMark } from "./stage-marks.tsx";
+
+const symbols = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export const WIDTH = 266;
+
+export const HEIGHT = 294;
+
+export type ShotNode = Node<
+  {
+    number: number;
+    shot: Shot;
+    start: number;
+    end: number;
+    next: boolean;
+    active: boolean;
+    changed: boolean;
+    editing: boolean;
+    locked: boolean;
+    only: boolean;
+    region: Box | undefined;
+    choose: () => void;
+    edit: () => void;
+    update: (patch: Partial<Shot>) => void;
+    insert: () => void;
+    remove: () => void;
+  },
+  "shot"
+>;
+
+function ShotCard({ data }: NodeProps<ShotNode>) {
+  const t = useMessages().story;
+  const compact = useViewportStore((s) => s.transform[2] < 0.65);
+  const { number, shot, start, end, active, editing, locked } = data;
+
+  return (
+    <article
+      data-story-shot={number}
+      aria-label={t.selection(String(number))}
+      className={cn(
+        "pointer-events-auto relative flex size-full flex-col rounded-3xl border bg-card p-3 text-card-foreground shadow-sm transition-colors",
+        active || editing ? "border-brand ring-2 ring-brand/40" : "hover:border-foreground/40",
+      )}
+    >
+      <header className="mb-2 flex items-center gap-2 text-xs tabular-nums">
+        <span
+          className={cn(
+            "rounded-lg px-2 py-1 font-semibold",
+            compact && "text-2xl",
+            active || editing ? "bg-brand text-brand-foreground" : "bg-muted",
+          )}
+        >
+          {String(number).padStart(2, "0")}
+        </span>
+        <span className={cn("mr-auto text-muted-foreground", compact && "text-xl")}>
+          {start}–{end}
+          {t.seconds}
+        </span>
+        {data.changed && (
+          <CheckIcon className="size-4 text-selection" aria-label={t.updated(String(number))} />
+        )}
+        {editing ? (
+          <Button variant="secondary" size="xs" onClick={data.edit}>
+            {t.done}
+          </Button>
+        ) : (
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t.edit}
+            title={t.edit}
+            onClick={data.edit}
+            disabled={locked}
+          >
+            <PencilIcon />
+          </Button>
+        )}
+      </header>
+      {editing ? (
+        <div data-direct className="grid min-h-0 gap-2 overflow-y-auto text-xs">
+          <div className="flex items-end gap-1">
+            <label className="flex-1">
+              {t.sketch}
+              <Input
+                value={shot.sketch}
+                onChange={(e) => data.update({ sketch: e.target.value, drawing: "" })}
+              />
+            </label>
+            <label className="w-20">
+              {t.seconds}
+              <Input
+                type="number"
+                min={0.01}
+                max={3600}
+                step="any"
+                value={shot.seconds || ""}
+                onChange={(e) => data.update({ seconds: Number(e.target.value) })}
+              />
+            </label>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title={t.insert}
+              aria-label={t.add}
+              onClick={data.insert}
+            >
+              <PlusIcon />
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title={t.remove}
+              aria-label={t.remove}
+              disabled={data.only}
+              onClick={data.remove}
+            >
+              <Trash2Icon />
+            </Button>
+          </div>
+          {(["line", "visual", "purpose"] as const).map((field) => (
+            <label key={field}>
+              {t[field]}
+              <Textarea
+                className="min-h-9"
+                rows={1}
+                value={shot[field]}
+                onChange={(e) => data.update({ [field]: e.target.value })}
+              />
+            </label>
+          ))}
+        </div>
+      ) : (
+        <>
+          <button
+            type="button"
+            data-story-frame
+            aria-label={t.pick(number)}
+            aria-pressed={active}
+            onClick={(event) => {
+              if (event.detail === 0) data.choose();
+            }}
+            title={shot.purpose}
+            className={cn(
+              "relative mb-3 flex h-32 shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
+              compact ? "text-6xl" : "text-5xl",
+            )}
+          >
+            {validDrawing(shot.drawing) ? (
+              <Sketch path={shot.drawing} title={shot.visual} className="size-full" />
+            ) : (
+              Array.from(symbols.segment(shot.sketch))
+                .filter((x) => x.segment.trim())
+                .slice(0, 3)
+                .map(({ index, segment }) => (
+                  <span data-subject key={index} aria-hidden>
+                    {segment}
+                  </span>
+                ))
+            )}
+            {data.region && <AreaMark box={data.region} look="set" />}
+          </button>
+          <div className="grid min-h-0 content-start gap-1.5 wrap-anywhere break-keep">
+            <p
+              className={cn("line-clamp-2 font-semibold", compact ? "text-2xl" : "text-base")}
+              title={shot.line}
+            >
+              {shot.line || (compact ? shot.visual : "…")}
+            </p>
+            {!compact && (
+              <p className="line-clamp-3 text-sm text-muted-foreground" title={shot.visual}>
+                {shot.visual}
+              </p>
+            )}
+          </div>
+        </>
+      )}
+      {data.next && (
+        <ArrowRightIcon
+          aria-hidden
+          className="pointer-events-none absolute top-1/2 -right-7 size-5 -translate-y-1/2 text-muted-foreground/65"
+        />
+      )}
+    </article>
+  );
+}
+
+export const shotTypes = { shot: ShotCard };

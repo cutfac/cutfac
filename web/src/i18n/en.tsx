@@ -2,6 +2,7 @@ import { approvalEn } from "./approval-en.tsx";
 import { boardEn } from "./board-en.tsx";
 import { chatEn } from "./chat-en.tsx";
 import { composerEn } from "./composer-en.tsx";
+import { creativeEn } from "./creative-en.ts";
 import { editorEn } from "./editor-en.tsx";
 import { galleryEn } from "./gallery-en.tsx";
 import { libraryEn } from "./library-en.tsx";
@@ -27,6 +28,7 @@ export const en = {
   ...settingsEn,
   ...editorEn,
   ...chatEn,
+  creative: creativeEn,
   ...composerEn,
   onboarding: onboardingEn,
   start: startEn,

@@ -10,6 +10,7 @@ import {
 import type { LiveComposition } from "../../../src/core/composition.ts";
 import type { ItemDetail } from "../api.ts";
 import { captionTarget, retimeCaption, type CaptionEdit } from "./caption-edit.ts";
+import type { Outline } from "./creative.ts";
 import { EditorContext } from "./editor-context.ts";
 import { EditorPreviews } from "./editor-previews.ts";
 import {
@@ -21,10 +22,14 @@ import {
   type EditorSnapshot,
 } from "./editor-snapshot.ts";
 import { Player } from "./player.ts";
+import type { Concept, StoryPick } from "./storyboard.ts";
 import { NO_TARGET, type Target } from "./target.ts";
 import type { TimelineWindow } from "./timeline-window.ts";
 
 interface SessionFields {
+  storyPick: StoryPick | null | undefined;
+  storyDrafts: ReadonlyMap<string, Concept>;
+  outlineDrafts: ReadonlyMap<string, Outline>;
   caption: CaptionEdit | undefined;
   target: Target;
   loop: boolean;
@@ -47,6 +52,9 @@ interface SessionFields {
 }
 
 const initialFields = (): SessionFields => ({
+  storyPick: undefined,
+  storyDrafts: new Map(),
+  outlineDrafts: new Map(),
   caption: undefined,
   target: NO_TARGET,
   loop: true,
@@ -130,6 +138,11 @@ export class EditorSession {
 
     return {
       ...this.#owner,
+      ...(this.#fields.storyPick !== undefined && { storyPick: this.#fields.storyPick }),
+      ...(this.#fields.storyDrafts.size > 0 && { storyDrafts: [...this.#fields.storyDrafts] }),
+      ...(this.#fields.outlineDrafts.size > 0 && {
+        outlineDrafts: [...this.#fields.outlineDrafts],
+      }),
       time: this.player.position,
       muted: this.player.getState().muted,
       target,
@@ -187,6 +200,9 @@ export class EditorSession {
       } = saved;
 
       Object.assign(this.#fields, {
+        storyPick: saved.storyPick,
+        storyDrafts: new Map(saved.storyDrafts),
+        outlineDrafts: new Map(saved.outlineDrafts),
         target,
         loop,
         zoom,

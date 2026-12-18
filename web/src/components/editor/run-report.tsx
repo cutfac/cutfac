@@ -48,8 +48,10 @@ export function RunReport({
   onStop,
   onAnswer,
   onReply,
+  renderReply,
 }: {
   run: RunView;
+  renderReply?: ((text: string) => ReactNode) | undefined;
   followUps?: ReadonlyArray<{ id: string; after: number; content: ReactNode }> | undefined;
   /** What the agents list, to name the model the run used. */
   statuses?: ReadonlyArray<AgentStatus> | undefined;
@@ -80,7 +82,9 @@ export function RunReport({
         );
       })}
       {remaining.length > 0 ? <Steps steps={remaining} running={run.running} /> : null}
-      {Option.isSome(reply) ? <ClosingReply text={reply.value} onAnswer={onReply} /> : null}
+      {Option.isSome(reply)
+        ? (renderReply?.(reply.value) ?? <ClosingReply text={reply.value} onAnswer={onReply} />)
+        : null}
       {onAnswer === undefined
         ? null
         : run.approvals.map((approval) => {

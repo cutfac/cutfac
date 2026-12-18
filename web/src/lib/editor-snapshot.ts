@@ -1,7 +1,9 @@
 import { Option, Schema } from "effect";
 
 import { Caption, FrameRange, LiveComposition } from "../../../src/core/composition.ts";
+import { Outline } from "../../../src/core/creative.ts";
 import { MAX_VARIANTS, Region } from "../../../src/core/schema.ts";
+import { Concept, Shot } from "../../../src/core/storyboard.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import type { Target } from "./target.ts";
 
@@ -49,7 +51,38 @@ export function saveCaption(edit: CaptionEdit, previous: Target): CaptionDraft {
   };
 }
 
+const draftShot = Schema.Struct({ ...Shot.fields, seconds: Schema.Finite, visual: Schema.String });
+
+const draftPlan = Schema.Struct({
+  ...Concept.fields,
+  title: Schema.String,
+  shots: Schema.Array(draftShot).check(Schema.isMinLength(1)),
+});
+
+const draftOutline = Schema.Struct({
+  ...Outline.fields,
+  title: Schema.String,
+  hook: Schema.String,
+  story: Schema.String,
+  cast: Schema.String,
+  look: Schema.String,
+  script: Schema.String,
+});
+
+const index = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
 const snapshot = Schema.Struct({
+  storyPick: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        id: Schema.String,
+        index,
+        selected: Schema.optionalKey(Schema.Array(index)),
+      }),
+    ),
+  ),
+  storyDrafts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, draftPlan]))),
+  outlineDrafts: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, draftOutline]))),
   id: Schema.NonEmptyString,
   created: Schema.optional(Schema.String),
   time: seconds,

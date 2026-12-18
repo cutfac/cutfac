@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 
 import { api, onWorkspaceChange } from "./api.ts";
 import { briefApi } from "./briefApi.ts";
+import { CanvasSidebar } from "./components/editor/canvas-window.tsx";
 import { EditorSessionScope, useEditorSessions } from "./components/editor/session.tsx";
 import { desktop, insetTitleBar } from "./desktop.ts";
 import {
@@ -79,6 +80,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   const sessions = useEditorSessions(ws?.root);
   useEffect(() => onWorkspaceChange(sessions.invalidate), [sessions]);
   const editing = view === "item" && id ? id : undefined;
+  const [canvasSidebar, setCanvasSidebar] = useState<boolean>();
   const [sidebarOpen, setSidebarOpen] = useSidebarOpen();
   const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
 
@@ -109,8 +111,8 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
 
   return (
     <SidebarProvider
-      open={sidebarOpen}
-      onOpenChange={setSidebarOpen}
+      open={canvasSidebar ?? sidebarOpen}
+      onOpenChange={canvasSidebar === undefined ? setSidebarOpen : setCanvasSidebar}
       // SAFETY: CSSProperties has no index signature for custom properties; the value is a plain length.
       style={{ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties}
       // On macOS the title bar runs across the window above the sidebar and the content.
@@ -138,7 +140,9 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
           {editing !== undefined ? (
             ws && (
               <EditorSessionScope key={`${ws.root}/${editing}`} id={editing} sessions={sessions}>
-                <ItemView id={editing} workspace={ws} />
+                <CanvasSidebar value={setCanvasSidebar}>
+                  <ItemView id={editing} workspace={ws} />
+                </CanvasSidebar>
               </EditorSessionScope>
             )
           ) : view === "new" ? (

@@ -17,6 +17,7 @@ export function useSelection(
   const [loop, setLoop] = useSessionField("loop");
 
   const [, setMediaName] = useSessionField("media");
+  const [, setStoryPick] = useSessionField("storyPick");
   useEffect(() => {
     const { start, end } = target;
 
@@ -33,6 +34,7 @@ export function useSelection(
 
   /** Show `name` and put the playhead at `at`, waiting for the file to load if it is another. */
   function goTo(name: string | undefined, at: number | undefined) {
+    setStoryPick(null);
     const next = files.find((entry) => entry.name === name);
     const switching = next !== undefined && next.name !== media?.name;
 

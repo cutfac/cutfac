@@ -20,6 +20,7 @@ import {
 import { agentInstalled } from "../../hooks.ts";
 import { currentLocale, useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
+import { chatAction, validOutline, type CreativeRequest } from "../../lib/creative.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
@@ -29,9 +30,11 @@ import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
+import { validPlan } from "../../lib/storyboard.ts";
 import { isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
+import { useSelectedShots } from "./story-interaction.tsx";
 
 /** The agent to send to: the workspace default if it is installed, else one that is. */
 export function preferredAgent(
@@ -93,7 +96,7 @@ export type SentTo = "item" | "team" | "kept";
 export async function sendRequest(
   item: ItemDetail,
   input: EditInput,
-  onItem: (item: ItemDetail) => void,
+  onItem: (item: ItemDetail, feedbackId: string) => void,
   onRun: OnRun,
 ): Promise<SentTo> {
   const feedback = feedbackCommand(input.body);
@@ -107,7 +110,7 @@ export async function sendRequest(
 
   try {
     const receipt = await postRequest(item, input);
-    onItem(receipt.item);
+    onItem(receipt.item, receipt.feedbackId);
     onRun((run) => sentRun(run, receipt, input));
 
     return "item";
@@ -144,6 +147,7 @@ function nameUntitled(item: ItemDetail, request: string, onItem: (item: ItemDeta
 
 export interface ComposerProps {
   blocked?: boolean;
+  creative?: CreativeRequest | undefined;
   item: ItemDetail;
   media: Media | undefined;
   revision?: string | undefined;
@@ -177,6 +181,7 @@ export interface ComposerProps {
  */
 export function Composer({
   blocked,
+  creative,
   item,
   media,
   revision,
@@ -198,7 +203,10 @@ export function Composer({
   onStop,
   onSent,
 }: ComposerProps) {
-  const [body, setBody] = useMessageDraft(reuse, inputRef);
+  const [draft, setBody] = useMessageDraft(reuse, inputRef);
+  const marked = useSelectedShots();
+  const shots = !answering && creative?.plan ? marked : undefined;
+  const body = shots?.text ?? draft;
   const [picked, setPicked] = useState<PickedIdea>();
   const [sending, setSending] = useSessionField("sending");
   const [versions, setVersions] = useSessionField("versions");
@@ -210,8 +218,30 @@ export function Composer({
   const scene =
     scope === "whole" && item.sequence !== undefined && item.id !== item.sequence.parent;
 
-  // A file still uploading would be left out of the request.
-  const ready = !blocked && text !== "" && !sending && files.uploading === 0;
+  function creativeHint(request: CreativeRequest) {
+    if (shots) return t.story.ask;
+
+    if (request.plan) return t.creative.boardPlaceholder;
+
+    if (request.outline) return t.creative.outlinePlaceholder;
+
+    return request.kind === "ideas" ? t.creative.ideasPlaceholder : t.creative.pickPlaceholder;
+  }
+
+  const planning = answering ? undefined : creative;
+
+  const usable =
+    (!planning?.outline || validOutline(planning.outline)) &&
+    (!planning?.plan || validPlan(planning.plan));
+
+  const ready =
+    usable &&
+    !blocked &&
+    text !== "" &&
+    !sending &&
+    files.uploading === 0 &&
+    (!shots || (!shots.pending && !running && Option.isNone(feedbackCommand(text))));
+
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
   const settings = picks[agent];
 
@@ -225,18 +255,35 @@ export function Composer({
 
       const sentTo = await sendRequest(
         item,
-        editInput(text, agent, settings, media, target, versions, attached, delivery, revision),
+        planning
+          ? {
+              body: text,
+              agent,
+              ...settings,
+              ...(shots && planning.plan
+                ? {
+                    storyboard: {
+                      plan: planning.plan,
+                      ...(planning.parent && { parent: planning.parent }),
+                      ...shots.selection,
+                    },
+                  }
+                : { creative: chatAction(planning, text) }),
+              delivery: "queue",
+              attachments: attached,
+            }
+          : editInput(text, agent, settings, media, target, versions, attached, delivery, revision),
         onItem,
         onRun,
       );
 
       if (sentTo === "kept") return;
 
-      if (sentTo === "item" && item.doc.title === t.newItem.untitled) {
+      if (!planning && sentTo === "item" && item.doc.title === t.newItem.untitled) {
         nameUntitled(item, picked?.prompt === text ? picked.title : text, onItem);
       }
 
-      setBody((current) => (current === body ? "" : current));
+      if (!shots) setBody((current) => (current === body ? "" : current));
       setPicked(undefined);
       onSent?.();
 
@@ -256,15 +303,22 @@ export function Composer({
   return (
     <ComposerBox
       scope={scope}
+      planning={!!planning}
       // Starting points help a first request, and one for a marked part; once the chat has
       // requests, they only crowd it.
       ideas={!answering && !(isEmptyTarget(target) && item.doc.feedback.length > 0)}
       target={target}
-      onClearTarget={onClearTarget}
+      selectionLabel={
+        shots
+          ? t.story.selection(shots.selection.selected.join(", ")) +
+            (shots.selection.region ? " · " + t.story.region : "")
+          : undefined
+      }
+      onClearTarget={shots ? () => shots.dispatch({ type: "cancel" }) : onClearTarget}
       body={body}
-      onBody={setBody}
+      onBody={shots ? (value) => shots.dispatch({ type: "write", text: value }) : setBody}
       suggestion={
-        !isEmptyTarget(target) || attaching || (steering && mode === "queue")
+        planning || !isEmptyTarget(target) || attaching || (steering && mode === "queue")
           ? undefined
           : Option.getOrUndefined(suggestion)
       }
@@ -277,15 +331,17 @@ export function Composer({
           ? steering && mode === "queue"
             ? t.composer.answerNow(`${MOD_KEY}Enter`)
             : t.composer.placeholder.answer
-          : scene
-            ? t.scenes.prompt
-            : t.composer.placeholder[scope]
+          : planning
+            ? creativeHint(planning)
+            : scene
+              ? t.scenes.prompt
+              : t.composer.placeholder[scope]
       }
       chips={attaching ? <AttachmentChips item={item} files={files} /> : null}
       onFiles={files.add}
       ready={ready}
       sending={sending}
-      followUp={steering ? mode : undefined}
+      followUp={steering && !planning ? mode : undefined}
       onSend={(delivery) => void send(delivery)}
       onStop={running ? Option.some(onStop) : Option.none()}
       versions={versions}

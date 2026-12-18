@@ -2,6 +2,7 @@ import { approvalKo } from "./approval-ko.tsx";
 import { boardKo } from "./board-ko.tsx";
 import { chatKo } from "./chat-ko.tsx";
 import { composerKo } from "./composer-ko.tsx";
+import { creativeKo } from "./creative-ko.ts";
 import { editorKo } from "./editor-ko.tsx";
 import type { Messages } from "./en.tsx";
 import { galleryKo } from "./gallery-ko.tsx";
@@ -25,6 +26,7 @@ export const ko: Messages = {
   ...settingsKo,
   ...editorKo,
   ...chatKo,
+  creative: creativeKo,
   ...composerKo,
   onboarding: onboardingKo,
   start: startKo,

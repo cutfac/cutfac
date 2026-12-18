@@ -20,6 +20,7 @@ import type {
 } from "../../api.ts";
 import { agentInstalled, href } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
+import { creativeWork, isPlanning } from "../../lib/creative.ts";
 import { AGENTS, agentTitle, answerer } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { asksUser, hasResult, runOffer } from "../../lib/requests.ts";
@@ -30,6 +31,7 @@ import type { OnAnswer } from "./approval-card.tsx";
 import { SentAttachments } from "./attachments.tsx";
 import { namedFile, Outcome, Result } from "./request-outcome.tsx";
 import { RunReport } from "./run-report.tsx";
+import { Storyboard } from "./storyboard.tsx";
 
 /** What the chat can do with a request; one object so each message takes one prop for it. */
 export interface RequestActions {
@@ -108,6 +110,22 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
             <>
               <RunReport
                 run={state}
+                renderReply={
+                  (isPlanning(feedback) ||
+                    (feedback.creative?.kind === "auto" &&
+                      Option.isSome(state.reply) &&
+                      Option.isSome(creativeWork(feedback, state.reply.value)))) &&
+                  Option.contains(state.status, "done")
+                    ? (text) => (
+                        <Storyboard
+                          latest={feedback.id === item.doc.feedback.at(-1)?.id}
+                          feedback={feedback}
+                          text={text}
+                          retry={() => actions.reuse.current?.(feedback.body)}
+                        />
+                      )
+                    : undefined
+                }
                 followUps={feedback.followUps?.map((message) => ({
                   id: message.id,
                   after: positions?.get(message.id) ?? 0,
@@ -163,7 +181,7 @@ function UserMessage({
   children,
 }: {
   item: ItemDetail;
-  feedback: FollowUp;
+  feedback: FollowUp & Pick<Feedback, "creative" | "storyboard">;
   number?: number;
   actions: RequestActions;
   waiting?: { edit: () => void; cancel: () => void } | undefined;
@@ -177,9 +195,13 @@ function UserMessage({
   const about =
     feedback.media !== undefined
       ? namedFile(item, feedback.media)
-      : number === undefined
-        ? Option.none<string>()
-        : Option.some(t.chat.newMedia);
+      : feedback.creative && feedback.creative.kind !== "auto"
+        ? Option.some(t.creative[feedback.creative.kind])
+        : isPlanning(feedback)
+          ? Option.some(t.story.board)
+          : number === undefined
+            ? Option.none<string>()
+            : Option.some(t.chat.newMedia);
 
   return (
     <Message align="end">

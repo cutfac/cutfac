@@ -15,7 +15,7 @@ import type { Target } from "../../lib/target.ts";
 import { formatTime } from "../../lib/time.ts";
 import { useNearView } from "./history-preview.tsx";
 
-function SceneThumbnail({ src }: { src: string }) {
+export function SceneThumbnail({ src }: { src: string }) {
   const ref = useRef<HTMLVideoElement>(null);
   const near = useNearView(ref);
 

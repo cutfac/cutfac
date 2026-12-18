@@ -18,18 +18,20 @@ import {
 import { Chat, ChatComposer, ChatTabs } from "../components/editor/chat.tsx";
 import { editInput, preferredAgent, sendRequest } from "../components/editor/composer.tsx";
 import { CompositionBar } from "../components/editor/composition.tsx";
+import { useStoryPage } from "../components/editor/creative-page.ts";
 import { Details } from "../components/editor/details.tsx";
 import { SectionGrip } from "../components/editor/dock-grip.tsx";
-import { EditorDock } from "../components/editor/dock.tsx";
 import { PreviewBar } from "../components/editor/history-preview.tsx";
 import { useItemHistory, VersionHistory } from "../components/editor/history.tsx";
 import { MediaStrip, NoMedia } from "../components/editor/item-media.tsx";
 import { Toolbar } from "../components/editor/item-toolbar.tsx";
+import { ItemDock } from "../components/editor/planning-dock.tsx";
 import { RenderFrame, RenderProvider } from "../components/editor/render-card.tsx";
 import { SampleGuideCard, useSampleGuide } from "../components/editor/sample-guide.tsx";
 import { SceneStrip } from "../components/editor/scene-strip.tsx";
 import { ShortcutsDialog } from "../components/editor/shortcuts.tsx";
 import { Stage } from "../components/editor/stage.tsx";
+import { StoryStage } from "../components/editor/storyboard.tsx";
 import { Timeline } from "../components/editor/timeline.tsx";
 import { Transport } from "../components/editor/transport.tsx";
 import { useEditorPlayback } from "../components/editor/use-editor-playback.ts";
@@ -47,17 +49,7 @@ import { pinsOn } from "../lib/requests.ts";
 import { askingOf, NO_RUN, reduceRun, type LiveRun } from "../lib/run.ts";
 import { NO_TARGET, targetOf, withoutRange, withRange, withRegion } from "../lib/target.ts";
 
-interface ItemViewProps {
-  id: string;
-  workspace: WorkspaceInfo | undefined;
-}
-
-/**
- * One piece of content, open for editing. Select a part of the video on the timeline or a box
- * on the frame, say what should change, and an agent makes the edit; the chat keeps each
- * request with its result to keep or undo.
- */
-export function ItemView({ id, workspace }: ItemViewProps) {
+export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
   const session = useEditorSession();
 
   const {
@@ -78,7 +70,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
   const [shortcuts, setShortcuts] = useState(false);
   const [tab, setTab] = useSessionField("tab");
   const statuses = useAgentStatuses();
-  const { chosen, picks: defaults, pick: pickModel } = useModelPicks(statuses, workspace?.root, id);
+  const { chosen, picks: defaults, pick: pickModel } = useModelPicks(statuses, workspace.root, id);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const reuse = useRef<(body: string) => void>(null);
 
@@ -109,6 +101,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
   const selectRange = (from: number, to?: number) =>
     point((current) => withRange(current, from, to, playback.fps));
 
+  const page = useStoryPage(item, run, editing || versionView.open || !!preview);
   const running = item !== undefined && (item.running || run.status === "running");
   const history = useItemHistory(setData);
   const chatFiles = useAttachments(id, setData);
@@ -129,18 +122,19 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     focusComposer();
   }
 
-  const replyTimes: ReplyTimes | undefined = video
-    ? {
-        duration: playback.duration,
-        onPick: (from, to) => {
-          retarget(withRange(NO_TARGET, from, to, playback.fps));
-          focusComposer();
-        },
-      }
-    : undefined;
+  const replyTimes: ReplyTimes | undefined =
+    video && !page
+      ? {
+          duration: playback.duration,
+          onPick: (from, to) => {
+            retarget(withRange(NO_TARGET, from, to, playback.fps));
+            focusComposer();
+          },
+        }
+      : undefined;
 
   function edit(command: EditCommand) {
-    if (item === undefined || running || editing || preview) return;
+    if (item === undefined || running || editing || preview || page) return;
 
     const entry = command === "undo" ? undoable(item.history) : redoable(item.history);
 
@@ -151,7 +145,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
 
   usePlaybackKeys({
     player,
-    video,
+    video: video && !page,
     fps: playback.fps,
     target,
     point,
@@ -181,9 +175,10 @@ export function ItemView({ id, workspace }: ItemViewProps) {
   }
 
   const pins = preview === undefined ? pinsOn(item, media?.name, run) : [];
-  const fallback = preferredAgent(workspace?.config.agent.default, statuses);
+  const fallback = preferredAgent(workspace.config.agent.default, statuses);
   const latest = run.agent === undefined ? item.active : run;
   const { agent, picks } = chatSelection(chosen, fallback, defaults, latest, item.doc.feedback);
+  const inEditor = editing || !!page;
 
   const steering =
     running &&
@@ -197,8 +192,9 @@ export function ItemView({ id, workspace }: ItemViewProps) {
         <Toolbar
           live={filmError ? undefined : live}
           item={item}
-          editing={editing || preview !== undefined}
-          media={editing || download === undefined ? undefined : `${item.dir}/${download.name}`}
+          editing={inEditor || preview !== undefined}
+          planning={!!page}
+          media={inEditor || !download ? undefined : `${item.dir}/${download.name}`}
           running={running}
           agent={run.agent}
           asking={askingOf(run)}
@@ -209,167 +205,183 @@ export function ItemView({ id, workspace }: ItemViewProps) {
           onShortcuts={() => setShortcuts(true)}
         />
       </InTitleBar>
-      <EditorDock
+      <ItemDock
+        page={page}
+        attention={!!askingOf(run)}
         stage={
-          <>
-            <CompositionBar
-              doc={preview ? undefined : live}
-              file={addOverlay}
-              error={filmError}
-              onFilm={(saved) => {
-                if (session.editing()) setMediaName(saved.film.output);
-                onFilm(saved);
-                reload();
-              }}
-              player={player}
-              busy={running || renderView.render?.status === "running"}
-              onSelect={(from, to) => {
-                point(() => withRange(NO_TARGET, from, to, playback.fps));
-                setLoop(true);
-                player.setLoop({ start: from, end: to });
-                player.playFrom(from);
-              }}
+          page ? (
+            <StoryStage
+              page={page}
+              item={item}
+              onItem={setData}
+              onRun={setRun}
+              agent={agent}
+              settings={picks[agent]}
+              busy={running}
+              clear={clear}
+              reuse={reuse}
             />
-            {media === undefined ? (
-              <NoMedia
-                item={item}
-                run={run}
-                view={renderView}
-                onItem={setData}
-                onUploaded={setMediaName}
-              />
-            ) : (
-              <>
-                {preview === undefined ? (
-                  <SampleGuideCard guide={guide} />
-                ) : (
-                  <PreviewBar
-                    item={item}
-                    version={preview}
-                    running={running}
-                    onRestore={() =>
-                      versionView.restore((version) => history.restore(item.id, version))
-                    }
-                    onClose={() => versionView.show(undefined)}
-                  />
-                )}
-                <RenderFrame
-                  view={renderView}
-                  ratio={ratio ?? 9 / 16}
-                  previous={
-                    !live &&
-                    renderView.render?.status === "running" &&
-                    Option.contains(renderedName(renderView.render, item.dir), media.name)
-                  }
-                >
-                  <Stage
-                    media={media}
-                    live={live}
-                    player={player}
-                    src={videoSrc ?? versionView.src(item, media)}
-                    poster={playback.cached?.poster}
-                    kind={media.kind}
-                    ratio={ratio}
-                    region={preview === undefined ? target.region : undefined}
-                    ghost={preview === undefined ? ghost?.region : undefined}
-                    onRegion={(region) => point((current) => withRegion(current, region))}
-                    ask={{
-                      item,
-                      agent,
-                      steering,
-                      files: boxFiles,
-                      suggestion: guide.suggestion,
-                      onSend: (body, versions, attachments, delivery) =>
-                        sendRequest(
-                          item,
-                          editInput(
-                            body,
-                            agent,
-                            picks[agent],
-                            media,
-                            target,
-                            versions,
-                            attachments,
-                            delivery,
-                            live?.revision,
-                          ),
-                          setData,
-                          setRun,
-                        ).then((sentTo) => {
-                          setTab("chat");
-                          versionView.close();
-
-                          // `/feedback` leaves the box drawn, so the request about it can still follow.
-                          if (sentTo === "item") {
-                            clearSubmitted();
-                            guide.sent(versions);
-                          }
-
-                          return sentTo;
-                        }),
-                    }}
-                    onAttach={attachToChat}
-                    pins={pins}
-                    onPin={(feedback) => {
-                      show(feedback);
-                      setTab("chat");
-                    }}
-                    drawable={preview === undefined}
-                  />
-                </RenderFrame>
-                {video ? (
-                  <>
-                    <Timeline
-                      live={live}
-                      player={player}
-                      src={versionView.src(item, media)}
-                      playback={playback}
-                      target={target}
-                      ghost={ghost}
-                      onRange={selectRange}
-                      onMarked={() => {
-                        if (!editing) focusComposer();
-                      }}
-                      onUnmarked={() => point(withoutRange)}
-                      pins={pins}
-                    />
-                    <Transport
-                      fps={playback.fps}
-                      onRange={selectRange}
-                      duration={playback.duration}
-                      player={player}
-                      target={target}
-                      loop={loop}
-                      onLoop={setLoop}
-                    />
-                  </>
-                ) : (
-                  <p className="text-center text-xs text-muted-foreground">{t.item.imageHint}</p>
-                )}
-              </>
-            )}
-            {item.sequence !== undefined && preview === undefined ? (
-              <SceneStrip
-                key={item.sequence.batch}
-                item={item}
-                track={item.sequence}
-                media={rendered}
-                target={target}
-                onRefresh={(name) => {
-                  player.pause();
-                  clear();
-                  setMediaName(name);
-                  player.seek(0);
+          ) : (
+            <>
+              <CompositionBar
+                doc={preview ? undefined : live}
+                file={addOverlay}
+                error={filmError}
+                onFilm={(saved) => {
+                  if (session.editing()) setMediaName(saved.film.output);
+                  onFilm(saved);
                   reload();
                 }}
+                player={player}
+                busy={running || renderView.render?.status === "running"}
+                onSelect={(from, to) => {
+                  point(() => withRange(NO_TARGET, from, to, playback.fps));
+                  setLoop(true);
+                  player.setLoop({ start: from, end: to });
+                  player.playFrom(from);
+                }}
               />
-            ) : null}
-          </>
+              {media === undefined ? (
+                <NoMedia
+                  item={item}
+                  run={run}
+                  view={renderView}
+                  onItem={setData}
+                  onUploaded={setMediaName}
+                />
+              ) : (
+                <>
+                  {preview === undefined ? (
+                    <SampleGuideCard guide={guide} />
+                  ) : (
+                    <PreviewBar
+                      item={item}
+                      version={preview}
+                      running={running}
+                      onRestore={() =>
+                        versionView.restore((version) => history.restore(item.id, version))
+                      }
+                      onClose={() => versionView.show(undefined)}
+                    />
+                  )}
+                  <RenderFrame
+                    view={renderView}
+                    ratio={ratio ?? 9 / 16}
+                    previous={
+                      !live &&
+                      renderView.render?.status === "running" &&
+                      Option.contains(renderedName(renderView.render, item.dir), media.name)
+                    }
+                  >
+                    <Stage
+                      media={media}
+                      live={live}
+                      player={player}
+                      src={videoSrc ?? versionView.src(item, media)}
+                      poster={playback.cached?.poster}
+                      kind={media.kind}
+                      ratio={ratio}
+                      region={preview === undefined ? target.region : undefined}
+                      ghost={preview === undefined ? ghost?.region : undefined}
+                      onRegion={(region) => point((current) => withRegion(current, region))}
+                      ask={{
+                        item,
+                        agent,
+                        steering,
+                        files: boxFiles,
+                        suggestion: guide.suggestion,
+                        onSend: (body, versions, attachments, delivery) =>
+                          sendRequest(
+                            item,
+                            editInput(
+                              body,
+                              agent,
+                              picks[agent],
+                              media,
+                              target,
+                              versions,
+                              attachments,
+                              delivery,
+                              live?.revision,
+                            ),
+                            setData,
+                            setRun,
+                          ).then((sentTo) => {
+                            setTab("chat");
+                            versionView.close();
+
+                            // `/feedback` leaves the box drawn, so the request about it can still follow.
+                            if (sentTo === "item") {
+                              clearSubmitted();
+                              guide.sent(versions);
+                            }
+
+                            return sentTo;
+                          }),
+                      }}
+                      onAttach={attachToChat}
+                      pins={pins}
+                      onPin={(feedback) => {
+                        show(feedback);
+                        setTab("chat");
+                      }}
+                      drawable={preview === undefined}
+                    />
+                  </RenderFrame>
+                  {video ? (
+                    <>
+                      <Timeline
+                        live={live}
+                        player={player}
+                        src={versionView.src(item, media)}
+                        playback={playback}
+                        target={target}
+                        ghost={ghost}
+                        onRange={selectRange}
+                        onMarked={() => {
+                          if (!editing) focusComposer();
+                        }}
+                        onUnmarked={() => point(withoutRange)}
+                        pins={pins}
+                      />
+                      <Transport
+                        fps={playback.fps}
+                        onRange={selectRange}
+                        duration={playback.duration}
+                        player={player}
+                        target={target}
+                        loop={loop}
+                        onLoop={setLoop}
+                      />
+                    </>
+                  ) : (
+                    <p className="text-center text-xs text-muted-foreground">{t.item.imageHint}</p>
+                  )}
+                </>
+              )}
+              {item.sequence !== undefined && preview === undefined ? (
+                <SceneStrip
+                  key={item.sequence.batch}
+                  item={item}
+                  track={item.sequence}
+                  media={rendered}
+                  target={target}
+                  onRefresh={(name) => {
+                    player.pause();
+                    clear();
+                    setMediaName(name);
+                    player.seek(0);
+                    reload();
+                  }}
+                />
+              ) : null}
+            </>
+          )
         }
         // A strip shows once it holds something to choose from: a second file, or a file kept for agents.
         strips={{
           media:
-            media === undefined || files.length < 2 ? undefined : (
+            page || media === undefined || files.length < 2 ? undefined : (
               <MediaStrip
                 item={item}
                 files={files}
@@ -440,13 +452,14 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 </output>
               )}
               <ChatComposer
+                creative={page?.creative}
                 blocked={editing || preview !== undefined}
                 reuse={reuse}
                 item={item}
                 media={preview ? rendered : media}
                 revision={preview ? undefined : live?.revision}
                 hasContent={media !== undefined}
-                target={target}
+                target={page ? NO_TARGET : target}
                 statuses={statuses}
                 agent={agent}
                 steering={steering}
@@ -457,8 +470,11 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 files={chatFiles}
                 onItem={setData}
                 onRun={setRun}
-                onClearTarget={clearSubmitted}
-                onSent={() => setTab("chat")}
+                onClearTarget={page ? clear : clearSubmitted}
+                onSent={() => {
+                  setTab("chat");
+                  session.set("storyPick", undefined);
+                }}
               />
             </div>
             {versionView.open ? (

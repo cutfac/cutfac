@@ -84,6 +84,8 @@ export function VersionsPicker({
 
 export interface ComposerBoxProps {
   scope: Scope;
+  planning?: boolean;
+  selectionLabel?: string | undefined;
   /** Starting points to fill the box from, for a first request or one about a marked part. */
   ideas: boolean;
   target: Target;
@@ -118,6 +120,8 @@ export interface ComposerBoxProps {
  */
 export function ComposerBox({
   scope,
+  planning = false,
+  selectionLabel,
   ideas,
   target,
   onClearTarget,
@@ -228,9 +232,9 @@ export function ComposerBox({
             ))}
           </div>
         )}
-        {isEmptyTarget(target) ? null : (
+        {isEmptyTarget(target) && !selectionLabel ? null : (
           <span className="flex w-fit items-center gap-1 rounded-full bg-selection py-0.5 pr-0.5 pl-2.5 text-xs font-medium text-selection-foreground tabular-nums">
-            {describeTarget(target, t.target.boxAt)}
+            {selectionLabel ?? describeTarget(target, t.target.boxAt)}
             <Button
               variant="ghost"
               pill
@@ -329,7 +333,7 @@ export function ComposerBox({
         {/* The settings for the request sit under it, quiet until pointed at. In a narrow chat the
             model's name gives way first. */}
         <div className="-mt-1 flex min-w-0 items-center gap-1">
-          <VersionsPicker value={versions} onChange={onVersions} />
+          {!planning && <VersionsPicker value={versions} onChange={onVersions} />}
           <div className="ml-auto flex min-w-0 items-center gap-1">
             <ModelPicker statuses={statuses} agent={agent} picks={picks} onPick={onPick} />
           </div>

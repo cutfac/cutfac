@@ -7,13 +7,16 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 
-import type { ItemDetail } from "../../api.ts";
+import { SCENE_FILE } from "../../../../src/core/sceneSchema.ts";
+import { fileUrl, type ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { draftStatus, draftStill, runStart, shotsOf } from "../../lib/first-cut.ts";
 import { renderShare, spanTime } from "../../lib/render.ts";
 import { askingOf, type LiveRun } from "../../lib/run.ts";
 import { useNow, type RenderView } from "./render-card.tsx";
 import { RenderImage } from "./render-image.tsx";
+import { SceneThumbnail } from "./scene-strip.tsx";
+import { Sketch, validDrawing } from "./sketch.tsx";
 
 interface FirstCutProps {
   item: ItemDetail;
@@ -46,7 +49,7 @@ export function FirstCut({ item, run, view }: FirstCutProps) {
         key={render?.status === "failed" || render?.status === "stopped" ? "ended" : "active"}
         preview={render?.status === "done" ? undefined : still}
       >
-        <ScenePlan item={item} />
+        <ScenePlan item={item} subject={run.subject} batch={scene?.batch} />
       </RenderImage>
       <div
         className={cn("flex max-w-full shrink-0 flex-col gap-2 px-2 text-sm", rendering && "w-lg")}
@@ -93,11 +96,73 @@ export function FirstCut({ item, run, view }: FirstCutProps) {
   );
 }
 
-function ScenePlan({ item }: { item: ItemDetail }) {
+function ScenePlan({
+  item,
+  subject,
+  batch,
+}: {
+  item: ItemDetail;
+  subject: string | undefined;
+  batch: string | undefined;
+}) {
   const t = useMessages();
   const shots = shotsOf(item.docs["shotlist.md"] ?? "");
   const script = item.docs["script.md"]?.trim();
   const excerpt = script || item.doc.hook?.trim();
+
+  const request = subject
+    ? item.doc.feedback.find((entry) => entry.id === subject)
+    : item.doc.feedback.at(-1);
+
+  const plan = request?.creative?.kind === "produce" ? request.creative.plan : undefined;
+
+  if (plan && request) {
+    const track = item.sequence;
+    const root = item.dir.slice(0, -item.id.length);
+
+    const current =
+      track?.active &&
+      track.parent === item.id &&
+      track.scenes.length === plan.shots.length &&
+      (track.batch === batch ||
+        track.scenes.some((s) => s.version && s.version >= Date.parse(request.at)));
+
+    return (
+      <div className="grid max-h-full w-lg max-w-full gap-3 overflow-y-auto p-3">
+        <h3 className="text-sm font-semibold">{plan.title}</h3>
+        <ol className="grid grid-cols-3 gap-2">
+          {plan.shots.map((shot, i) => {
+            const scene = current ? track.scenes[i] : undefined;
+
+            return (
+              <li key={i} className="grid min-w-0 content-start gap-1">
+                <div
+                  className={cn(
+                    "relative grid aspect-video place-items-center overflow-hidden rounded-xl bg-muted text-2xl",
+                    scene?.busy && "ring-2 ring-brand",
+                  )}
+                >
+                  {scene?.version !== undefined ? (
+                    <SceneThumbnail
+                      src={fileUrl(root + scene.id + "/" + SCENE_FILE, scene.version)}
+                    />
+                  ) : validDrawing(shot.drawing) ? (
+                    <Sketch path={shot.drawing} title={shot.visual} className="size-full" />
+                  ) : (
+                    shot.sketch
+                  )}
+                  <span className="absolute top-1 left-1 rounded-md bg-background/90 px-1.5 text-xs tabular-nums">
+                    {i + 1}
+                  </span>
+                </div>
+                <p className="line-clamp-2 text-xs">{shot.line || shot.visual}</p>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+    );
+  }
 
   if (shots.length === 0 && !excerpt) return <StackMark working />;
 

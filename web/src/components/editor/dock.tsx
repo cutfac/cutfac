@@ -89,7 +89,7 @@ const shownSlots = ({ bottom, left, right }: EditorLayout["slots"], strips: Stri
   return { bottom: bottom.filter(shown), left: left.filter(shown), right: right.filter(shown) };
 };
 
-interface EditorDockProps {
+export interface EditorDockProps {
   /** The preview with what goes under it, or what shows in its place. */
   stage: ReactNode;
   /** The strips to place around the preview; one left out takes no room. */

@@ -33,6 +33,7 @@ import { agentTitle } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { LiveRun } from "../../lib/run.ts";
 import { Hint, keepFocus } from "./hint.tsx";
+import { CreativeHistory } from "./storyboard.tsx";
 
 /**
  * The item's title bar: back to the board, what the agent is doing, undo, redo and the version
@@ -44,6 +45,7 @@ export function Toolbar({
   live,
   running,
   editing,
+  planning,
   agent,
   asking,
   versions,
@@ -58,6 +60,7 @@ export function Toolbar({
   live: LiveFilm | undefined;
   running: boolean;
   editing: boolean;
+  planning: boolean;
   agent: LiveRun["agent"];
   /** What the agent waits on the user for: a tool it asks to use, or its questions. */
   asking: "approval" | "question" | undefined;
@@ -102,6 +105,7 @@ export function Toolbar({
         {inScene ? t.scenes.full : t.nav.board}
       </a>
       <h1 className="min-w-0 truncate text-sm font-medium">{item.doc.title}</h1>
+      <CreativeHistory item={item} />
       {running && asking !== undefined ? (
         <Badge variant="outline">
           <span className="size-1.5 rounded-full bg-selection" />
@@ -113,97 +117,102 @@ export function Toolbar({
           {t.item.working(agentTitle(Option.fromUndefinedOr(agent), t))}
         </Badge>
       ) : null}
-      <div className="ml-auto flex shrink-0 items-center gap-1">
-        <Hint label={t.history.undo} keys={EDIT_KEYS.undo}>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t.history.undo}
-            disabled={editing || running || Option.isNone(undoable(item.history))}
-            onMouseDown={keepFocus}
-            onClick={() => onEdit("undo")}
-          >
-            <Undo2Icon />
-          </Button>
-        </Hint>
-        <Hint label={t.history.redo} keys={EDIT_KEYS.redo}>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t.history.redo}
-            disabled={editing || running || Option.isNone(redoable(item.history))}
-            onMouseDown={keepFocus}
-            onClick={() => onEdit("redo")}
-          >
-            <Redo2Icon />
-          </Button>
-        </Hint>
-        <Hint label={t.history.title}>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t.history.title}
-            disabled={editing && !versions}
-            aria-expanded={versions}
-            onMouseDown={keepFocus}
-            onClick={onVersions}
-          >
-            <HistoryIcon />
-          </Button>
-        </Hint>
-        <Hint label={t.shortcuts.open} keys="?">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t.shortcuts.open}
-            onMouseDown={keepFocus}
-            onClick={onShortcuts}
-          >
-            <KeyboardIcon />
-          </Button>
-        </Hint>
-      </div>
-      {editing || !source ? null : (
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={download.busy || (!!live && running)}
-          onClick={() => {
-            download.start({
-              title: item.doc.title,
-              media: item.media,
-              source: "doc" in source ? { doc: source.doc, time: player.getState().time } : source,
-              onSaved: afterSave,
-            });
-          }}
-        >
-          {download.busy ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <DownloadIcon data-icon="inline-start" />
+      {!planning && (
+        <>
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            <Hint label={t.history.undo} keys={EDIT_KEYS.undo}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t.history.undo}
+                disabled={editing || running || Option.isNone(undoable(item.history))}
+                onMouseDown={keepFocus}
+                onClick={() => onEdit("undo")}
+              >
+                <Undo2Icon />
+              </Button>
+            </Hint>
+            <Hint label={t.history.redo} keys={EDIT_KEYS.redo}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t.history.redo}
+                disabled={editing || running || Option.isNone(redoable(item.history))}
+                onMouseDown={keepFocus}
+                onClick={() => onEdit("redo")}
+              >
+                <Redo2Icon />
+              </Button>
+            </Hint>
+            <Hint label={t.history.title}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t.history.title}
+                disabled={editing && !versions}
+                aria-expanded={versions}
+                onMouseDown={keepFocus}
+                onClick={onVersions}
+              >
+                <HistoryIcon />
+              </Button>
+            </Hint>
+            <Hint label={t.shortcuts.open} keys="?">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t.shortcuts.open}
+                onMouseDown={keepFocus}
+                onClick={onShortcuts}
+              >
+                <KeyboardIcon />
+              </Button>
+            </Hint>
+          </div>
+          {editing || !source ? null : (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={download.busy || (!!live && running)}
+              onClick={() => {
+                download.start({
+                  title: item.doc.title,
+                  media: item.media,
+                  source:
+                    "doc" in source ? { doc: source.doc, time: player.getState().time } : source,
+                  onSaved: afterSave,
+                });
+              }}
+            >
+              {download.busy ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <DownloadIcon data-icon="inline-start" />
+              )}
+              {download.busy ? t.render.exporting : t.item.download}
+            </Button>
           )}
-          {download.busy ? t.render.exporting : t.item.download}
-        </Button>
+          <Select
+            items={statuses}
+            value={item.doc.status}
+            onValueChange={(status: Status | null) => {
+              if (status !== null) api.updateItem(item.id, { status }).then(onItem, sendFailed);
+            }}
+          >
+            <SelectTrigger size="sm" variant="ghost" aria-label={t.item.status}>
+              <StatusDot status={item.doc.status} />
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent alignItemWithTrigger={false}>
+              {statuses.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </>
       )}
-      <Select
-        items={statuses}
-        value={item.doc.status}
-        onValueChange={(status: Status | null) => {
-          if (status !== null) api.updateItem(item.id, { status }).then(onItem, sendFailed);
-        }}
-      >
-        <SelectTrigger size="sm" variant="ghost" aria-label={t.item.status}>
-          <StatusDot status={item.doc.status} />
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent alignItemWithTrigger={false}>
-          {statuses.map((option) => (
-            <SelectItem key={option.value} value={option.value}>
-              {option.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
     </div>
   );
 }
