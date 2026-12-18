@@ -5,6 +5,8 @@ import { awaitsDecision } from "../core/editVariants.ts";
 import { updateDetails } from "../core/history.ts";
 import { getItem, listItems } from "../core/items.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
+import { Planning } from "../core/planning.ts";
+import { planningDetail } from "../core/planningStore.ts";
 import { itemReferences, listReferences } from "../core/references.ts";
 import { Aspect, ItemDoc, ItemPatch, ItemStatus } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
@@ -56,6 +58,8 @@ const ItemSummary = Schema.Struct({
 });
 
 const ItemDetail = Schema.Struct({
+  planning: Schema.optional(Planning),
+  planningError: Schema.optional(Schema.String),
   id: Schema.String,
   dir: Schema.String,
   absDir: AbsDir,
@@ -217,6 +221,7 @@ export const itemsHandlers = ItemsToolkit.toLayer(
 
             return {
               ...item,
+              ...(yield* planningDetail(item)),
               absDir: yield* ws.abs(item.dir),
               references: yield* listReferences(itemReferences(item)),
               docs: Object.fromEntries(docs),

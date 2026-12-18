@@ -4,6 +4,7 @@ import { Toolkit } from "effect/ai";
 import { resolveEdit } from "../core/edits.ts";
 import { saveVariant } from "../core/editVariants.ts";
 import { openFeedback } from "../core/items.ts";
+import { PlanningResult } from "../core/planningResult.ts";
 import { Feedback, Variant } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { workOn } from "../plan.ts";
@@ -22,6 +23,7 @@ const ListOpenFeedback = tool("list_open_feedback", {
     "(timecode → end, seconds) and a region (x, y, w, h as fractions of the frame at `at` seconds). " +
     "context holds item-relative files prepared for you: clip (the range), frame (red box = region), before (saved copy). " +
     "variants.wanted asks for that many versions to compare (see save_variant); variants.saved lists the ones saved so far. " +
+    "For a planning request, return the structured result in resolve_feedback.planning. " +
     "Requests with `waiting` set, or a `run` still running, are the board's agent's; leave them unless the user asks.",
   success: Schema.Struct({ feedback: Schema.Array(OpenFeedbackEntry) }),
   readonly: true,
@@ -37,6 +39,13 @@ const ResolveFeedback = tool("resolve_feedback", {
     item: Id,
     feedbackId: Schema.String,
     resolution: Schema.String,
+    planning: Schema.optional(
+      PlanningResult.annotate(
+        describe(
+          "Planning result for the canvas. Supply ideas, outline, concepts or only the selected shot changes.",
+        ),
+      ),
+    ),
     suggestion: Schema.optional(
       Schema.String.annotate(
         describe(
@@ -95,9 +104,11 @@ export const editsHandlers = EditsToolkit.toLayer(
           }),
         ),
 
-      resolve_feedback: ({ item, feedbackId, resolution, suggestion }) =>
+      resolve_feedback: ({ item, feedbackId, resolution, suggestion, planning }) =>
         run(
-          Effect.as(resolveEdit(item, feedbackId, resolution, suggestion), { ok: true } as const),
+          Effect.as(resolveEdit(item, feedbackId, resolution, suggestion, planning), {
+            ok: true,
+          } as const),
         ),
 
       save_variant: ({ item, feedbackId, label, media }) =>

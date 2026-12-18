@@ -19,8 +19,9 @@ into folders.
    product, audience, and voice. A section marked `> Not read yet` was only
    scraped; read its source and rewrite it before you rely on it (see Learn). Never invent product
    features or UI; only show screens and footage the user provided or pointed you at.
-3. If there is open feedback, ask whether to handle it first (`list_open_feedback`).
-4. If nothing was learned about the product yet, ask for a website, App Store, or Google Play link,
+3. For a specific board request, work on that request. Otherwise, if there is open
+   feedback, ask whether to handle it first (`list_open_feedback`).
+4. When a task requires product facts the workspace lacks, ask for a website, App Store, or Google Play link,
    or the folder they work in, and `learn` it. Then agree on the audience and voice with the user
    and write them into `about.md`. Store screenshots are marketing images, not screens to show as
    the app.
@@ -265,6 +266,29 @@ person the workspace brief describes:
 
 When the user says something that changes the brief ("I'm doing Reels now too"), call
 `update_brief` and say what changed in one line.
+
+## Plan a video
+
+A user can start with no topic, a link, a script or a request to make the video directly. For
+brainstorming with an empty workspace, suggest self-contained subjects immediately. Use relevant
+learned material and attachments when available. Separate evidence from creative assumptions.
+
+Check the feedback in `list_open_feedback` or `get_item`. Use its saved snapshot even when a newer
+draft exists. For a planning request, leave media and workspace files untouched. Call
+`resolve_feedback` with a short resolution and exactly one result object in `planning`.
+
+- `creative.kind` of `ideas` asks for `ideas` with concrete openings, payoffs and reasons.
+- `outline` asks for one `outline` with the complete script.
+- `board` asks for `concepts` with the storyboard in shot order. Use seconds for lengths.
+- For `storyboard.selected` send `changes` with one complete shot per selected number.
+  Keep each shot ID and leave every other shot out. A region uses fractions of that sketch.
+- For `auto` or `conversation` choose the result that fits the request. Only produce media for
+  an explicit production request.
+
+For `creative.kind` of `produce`, the selected shots take precedence over the earlier script.
+For a full editable film pass the production `feedbackId` alongside `film` to `compose`. Where
+one shot becomes one scene, use its shot ID as the scene ID. The user can then select that
+scene from the approved plan after editing the timeline.
 
 ## References in an item's chat
 

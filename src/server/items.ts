@@ -8,6 +8,8 @@ import { awaitsDecision } from "../core/editVariants.ts";
 import { readHistory } from "../core/historyStore.ts";
 import { type Item, getItem, importMedia, listItems } from "../core/items.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
+import { PlanningChange } from "../core/planning.ts";
+import { changePlanning, planningDetail } from "../core/planningStore.ts";
 import {
   addReferences,
   itemReferences,
@@ -19,7 +21,7 @@ import { DRAFT_FRAME, MAX_PREVIEW_BYTES } from "../core/renderProgress.ts";
 import { videoId } from "../core/sceneSchema.ts";
 import { frameRate, verifyItem } from "../core/verify.ts";
 import { Workspace } from "../core/workspace.ts";
-import { createCountedItem } from "../plan.ts";
+import { createCountedItem, workOn } from "../plan.ts";
 import { trackUsage } from "../usageStats.ts";
 import { json, withId } from "./respond.ts";
 import { applyScenes, sceneTrack, trim } from "./scenes.ts";
@@ -64,6 +66,7 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
 
   return {
     ...item,
+    ...(yield* planningDetail(item)),
     sequence: Option.getOrUndefined(
       yield* sceneTrack(item).pipe(Effect.orElseSucceed(Option.none)),
     ),
@@ -138,6 +141,18 @@ const addReferencesRoute = Effect.fn("server.addReferences")(function* (id: stri
 });
 
 export const itemRoutes = HttpRouter.addAll([
+  json(
+    "POST",
+    "/api/item/planning",
+    withId((id) =>
+      Effect.gen(function* () {
+        const command = yield* HttpServerRequest.schemaBodyJson(PlanningChange);
+        yield* workOn(id);
+
+        return yield* changePlanning(id, command);
+      }),
+    ),
+  ),
   json("POST", "/api/item/scene/trim", trim),
   json("POST", "/api/item/scenes/apply", applyScenes),
   json(

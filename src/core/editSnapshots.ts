@@ -12,6 +12,7 @@ import { InvalidRequest } from "./errors.ts";
 import { type MediaCapture, putBack, recordMedia } from "./historyMedia.ts";
 import { readHistory } from "./historyStore.ts";
 import { type Item, findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
+import { isPlanning } from "./planningResult.ts";
 import type { Feedback } from "./schema.ts";
 import { isoMillis } from "./time.ts";
 import { Workspace } from "./workspace.ts";
@@ -26,6 +27,7 @@ export const saveBefore = Effect.fnUntraced(function* (
   f: Feedback,
   shown?: LiveComposition,
 ) {
+  if (isPlanning(f)) return undefined;
   const ws = yield* Workspace;
   const mediaName = f.media;
   const live = shown ?? Option.getOrUndefined(yield* liveComposition(item));
@@ -69,7 +71,7 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
   const item = yield* getItem(id);
   const f = yield* findFeedback(item, feedbackId);
 
-  if (f.decision !== undefined) return item;
+  if (isPlanning(f) || f.decision !== undefined) return item;
 
   const baseline = f.context?.beforeRevision;
 

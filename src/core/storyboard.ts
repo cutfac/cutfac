@@ -10,6 +10,7 @@ export const planningRequest = (body: string) =>
 const required = Schema.String.check(Schema.isPattern(/\S/));
 
 export const Shot = Schema.Struct({
+  id: Schema.optionalKey(Schema.NonEmptyString),
   seconds: Schema.Finite.check(Schema.isBetween({ minimum: 0.01, maximum: 3600 })),
   sketch: Schema.String,
   drawing: Schema.optionalKey(Schema.String),
@@ -28,18 +29,27 @@ export const Concept = Schema.Struct({
 
 export type Concept = typeof Concept.Type;
 
-export const StoryboardEdit = Schema.Struct({
-  parent: Schema.optionalKey(Schema.String),
-  plan: Concept,
+export const StorySelection = Schema.Struct({
+  shotIds: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
   selected: Schema.NonEmptyArray(Schema.Int.check(Schema.isGreaterThan(0))),
   region: Schema.optionalKey(FrameBox.check(insideFrame)),
   subjects: Schema.optionalKey(Schema.String),
+});
+
+export const StoryboardEdit = Schema.Struct({
+  ...StorySelection.fields,
+  base: Schema.optionalKey(Schema.NonEmptyString),
+  parent: Schema.optionalKey(Schema.String),
+  plan: Concept,
 }).check(
   Schema.makeFilter(
-    ({ plan, selected, region, subjects }) =>
+    ({ plan, selected, region, subjects, shotIds }) =>
       (selected.every(
         (number, i) => number <= plan.shots.length && number > (selected[i - 1] ?? 0),
       ) &&
+        (shotIds === undefined ||
+          (shotIds.length === selected.length &&
+            selected.every((n, i) => plan.shots[n - 1]?.id === shotIds[i]))) &&
         (region === undefined || selected.length === 1) &&
         (subjects === undefined || region !== undefined)) ||
       "Select distinct shots in order, or a region on one shot",
@@ -62,13 +72,13 @@ const revise = (edit: StoryboardEdit) => [
       ]
     : []),
   "When a shot has a drawing, return the revised simple 240 by 128 SVG path d string in drawing. Preserve the drawing for text-only edits.",
-  "Return a changes array with exactly one complete shot per selected number, using number for the original shot number. Keep fields the user did not ask to change. Do not include other shots or propose new concepts.",
+  "Return a changes array with exactly one complete shot per selected number, using number for the original shot number. Preserve shot IDs. Keep fields the user did not ask to change. Do not include other shots or propose new concepts.",
 ];
 
 export const planningInstructions = (language: string, edit?: StoryboardEdit, single = false) => [
   "Planning only. Do not produce, render or change media or files. Do not publish.",
   ...(edit !== undefined ? revise(edit) : single ? [] : initial),
-  `Call resolve_feedback for this request with a short summary in ${language}, without a suggestion. Then return ONLY a fenced storyboard block containing valid JSON. Write values in ${language}. Each sketch is 1–3 emoji representing subjects from left to right, for preview only. Seconds are positive durations, not timestamps. Use an empty line string for silence. Include sound cues in visual.`,
+  `Call resolve_feedback with the result object in planning and a short resolution in ${language}, without a suggestion. If the tool is unavailable, return ONLY a fenced storyboard block containing that JSON. Write values in ${language}. Each sketch is 1–3 emoji representing subjects from left to right, for preview only. Seconds are positive durations, not timestamps. Use an empty line string for silence. Include sound cues in visual.`,
   "```storyboard",
   edit !== undefined
     ? `{"changes":[{"number":${edit.selected[0]},"seconds":1.5,"sketch":"🌱","visual":"Framing, action and sound","line":"Dialogue or caption","purpose":"What this beat reveals"}]}`

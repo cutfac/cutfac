@@ -37,6 +37,7 @@ export type Outline = typeof Outline.Type;
 export const CreativeRequest = Schema.Struct({
   kind: Schema.Literals(["auto", "ideas", "outline", "board", "produce"]),
   parent: Schema.optionalKey(Schema.String),
+  base: Schema.optionalKey(Schema.NonEmptyString),
   placeholder: Schema.optionalKey(filled),
   conversation: Schema.optionalKey(Schema.Boolean),
   options: Schema.optionalKey(Schema.Array(Pitch)),
@@ -91,16 +92,16 @@ export function creativeInstructions(request: CreativeRequest, language: string)
   if (kind === "produce")
     return [
       ...material,
-      "Produce the approved video now. Follow the chosen direction, treatment, shot order, timing and dialogue. The latest shots override the earlier script. Sketches are framing guides. Keep each shot individually editable where possible. Do not publish.",
+      "Produce the approved video now. Follow the chosen direction, treatment, shot order, timing and dialogue. The latest shots override the earlier script. Sketches are framing guides. For an editable film, pass the production feedbackId alongside film to compose. When one scene represents one shot, use the shot id as the scene id and keep its layers individually editable. Do not publish.",
     ];
 
-  const finish = `Call resolve_feedback with a short summary in ${language} and no suggestion. Then return a single fenced creative block with valid JSON, values in ${language}, and nothing else.`;
+  const finish = `Call resolve_feedback with the result object in planning and a short resolution in ${language}, without a suggestion. When this tool is unavailable, return just a fenced creative block containing that JSON. Write the values in ${language}.`;
 
   if (kind === "auto" || conversation === true)
     return [
       ...(kind === "auto"
         ? [
-            "For a direct request to create, edit or export media, skip these planning formats entirely and do the requested work. For brainstorming, script, storyboard or reference requests, work in planning mode only. Do not render or write files in planning mode.",
+            "Only for an explicit request to produce or edit media, make the requested video using the cutfac skill. Skip all planning formats and report what you delivered. For brainstorming, script, storyboard or reference requests, work in planning mode only. Do not render or write files in planning mode.",
           ]
         : [readOnly, ...material]),
       "Only in planning mode, pick the ONE output that best fits the user's latest request. When revising, preserve details not mentioned. The options list is for comparison. Only ideas explicitly picked or named by the user are selected.",

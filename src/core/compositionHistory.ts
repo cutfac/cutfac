@@ -11,6 +11,7 @@ import { Conflict } from "./errors.ts";
 import type { HistoryDoc, MediaVersion } from "./historySchema.ts";
 import { mutateHistory, pushEntry, readHistory } from "./historyStore.ts";
 import { type Item, shortId, mutateItem, updateFeedback } from "./items.ts";
+import { isPlanning } from "./planningResult.ts";
 import type { Feedback } from "./schema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
@@ -146,6 +147,7 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
     (f) =>
       (saved?.feedbackId === undefined || f.id === saved.feedbackId) &&
       f.status === "open" &&
+      !isPlanning(f) &&
       f.waiting === undefined &&
       ((f.context?.beforeRevision !== undefined && f.media === media) ||
         (f.media === undefined && (f.variants?.media ?? media) === media)),

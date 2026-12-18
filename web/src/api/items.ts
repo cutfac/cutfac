@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 import { HistoryDoc } from "../../../src/core/historySchema.ts";
+import { Planning, type PlanningChange } from "../../../src/core/planning.ts";
 import { SceneTrack } from "../../../src/core/sceneSchema.ts";
 import {
   AgentChoice,
@@ -86,6 +87,8 @@ export const ItemSummary = Schema.Struct({
 export type ItemSummary = typeof ItemSummary.Type;
 
 export const ItemDetail = Schema.Struct({
+  planning: Schema.optionalKey(Planning),
+  planningError: Schema.optionalKey(Schema.String),
   id: Schema.String,
   sequence: Schema.optionalKey(SceneTrack),
   dir: Schema.String,
@@ -179,6 +182,8 @@ export const itemApi = {
     send(Ok, "POST", `/api/item/scenes/apply${q(id)}`, { batch, master, versions }),
   items: () => request(Schema.Array(ItemSummary), "/api/items"),
   item: (id: string) => request(ItemDetail, `/api/item${q(id)}`),
+  changePlanning: (id: string, change: PlanningChange) =>
+    send(Planning, "POST", `/api/item/planning${q(id)}`, change),
   createItem: (input: NewItem) => send(ItemDetail, "POST", "/api/items", input),
   updateItem: (id: string, patch: ItemPatch) =>
     send(ItemDetail, "PATCH", `/api/item${q(id)}`, patch),

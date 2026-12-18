@@ -19,10 +19,12 @@ import { baselineMillis, snapshotAfter } from "./editSnapshots.ts";
 import { pendingVariants } from "./editVariants.ts";
 import { beginEdit, waitingLine, waitingPick } from "./editWaiting.ts";
 import type { CutfacError } from "./errors.ts";
-import { findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
+import { resolveFeedback, findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
 import { approvedClaudeServers, approvedCodexServers } from "./mcpApprovals.ts";
 import { codexServers } from "./mcpServers.ts";
 import { openCodeEnv } from "./openCode.ts";
+import { isPlanning } from "./planningResult.ts";
+import { finishPlanning } from "./planningStore.ts";
 import {
   type Emit,
   type RunSpec,
@@ -209,7 +211,20 @@ const performEdit = Effect.fnUntraced(function* (
     return yield* emit({ type: "error", error: failure, signedOut });
   }
 
-  const draft = yield* settleFeedback(input, result.reply);
+  const planned =
+    (isPlanning(f) || f.creative?.kind === "auto") &&
+    (yield* finishPlanning(itemId, feedbackId, result.reply));
+
+  if (planned) {
+    const entry = yield* findFeedback(yield* getItem(itemId), feedbackId);
+
+    if (entry.status === "open")
+      yield* resolveFeedback(itemId, feedbackId, "Planning result saved");
+  }
+
+  const draft =
+    planned || isPlanning(f) ? Option.none<string>() : yield* settleFeedback(input, result.reply);
+
   const completed = Option.isSome(draft) ? { ...result, suggestion: draft.value } : result;
   yield* record({ status: "done", ...completed, effortKeepsCache });
   yield* emit({ type: "done", ...completed });

@@ -1,4 +1,4 @@
-import { Clock, Effect, Option, Result, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 
 import { applyClipCommand, type ClipCommand } from "./clipCommands.ts";
 import {
@@ -28,11 +28,10 @@ import { checkReplacement, editableSource } from "./compositionSource.ts";
 export { describeFilm, encodeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
 
 import { Conflict, InvalidRequest } from "./errors.ts";
-import { byteLength, fileKey } from "./fileName.ts";
+import { byteLength } from "./fileName.ts";
+import { withItemLock } from "./itemLock.ts";
 import { getItem, type Item } from "./items.ts";
-import { processAlive } from "./process.ts";
 import { Workspace, type FileStat } from "./workspace.ts";
-import { STATE_DIR } from "./workspaceRoot.ts";
 
 const Stamp = Schema.Struct({ size: Schema.Int, mtime: Schema.Finite });
 
@@ -125,49 +124,8 @@ export const liveComposition = Effect.fn("composition.live")(function* (item: Fi
   return Option.some<LiveComposition>({ ...current, changes, sinceExport, published });
 });
 
-const acquire = Effect.fnUntraced(function* (item: Pick<Item, "id">) {
-  const ws = yield* Workspace;
-  const folder = `${STATE_DIR}/compositions`;
-  const lock = `${folder}/${fileKey(item.id)}.lock`;
-  yield* ws.safeDirectory(folder);
-  const claim = ws.claimFile(lock, String(process.pid));
-
-  if (yield* claim) return lock;
-
-  const conflict = new Conflict({
-    message: "This edit is being saved. Read the latest composition and try again.",
-  });
-
-  const data = yield* ws.peekText(yield* ws.regularFile(lock), 32);
-
-  const owner = Schema.decodeOption(
-    Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThan(0)),
-  )(data);
-
-  const age = (yield* Clock.currentTimeMillis) - (yield* ws.stat(lock)).mtime;
-
-  if (Option.isSome(owner) ? yield* processAlive(owner.value) : age < 30000) return yield* conflict;
-  yield* ws.remove(lock);
-
-  if (!(yield* claim)) return yield* conflict;
-
-  return lock;
-});
-
-// The board and an agent's MCP server can publish from different processes.
 export function withFilmLock<A, E, R>(item: Pick<Item, "id">, work: Effect.Effect<A, E, R>) {
-  return Effect.gen(function* () {
-    const ws = yield* Workspace;
-
-    return yield* ws.exclusive(
-      "composition:" + item.id,
-      Effect.acquireUseRelease(
-        acquire(item),
-        () => work,
-        (file) => Effect.ignore(ws.remove(file)),
-      ),
-    );
-  });
+  return withItemLock("composition", item, work);
 }
 
 const writeFilm = Effect.fn("composition.saveFilm")(function* (
@@ -175,6 +133,7 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   input: Composition | ScenePatch | ClipCommand,
   expected: string | undefined,
   edit?: RevisionEdit,
+  requestId?: string,
 ) {
   const ws = yield* Workspace;
   const current = yield* currentRevision(item);
@@ -237,7 +196,7 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   yield* ws.safeDirectory(item.dir);
   yield* commitRevision(item, initial, next, edit, {
     text,
-    feedbackId: "version" in input ? undefined : input.feedbackId,
+    feedbackId: "version" in input ? requestId : input.feedbackId,
   });
 
   return result;
@@ -280,6 +239,28 @@ export const saveFilm = (
   expected: string | undefined,
   edit?: RevisionEdit,
 ) => withFilmLock(item, Effect.asVoid(writeFilm(item, film, expected, edit)));
+
+export const saveProduction = Effect.fn("composition.saveProduction")(
+  function* (id: string, film: Composition, expected: string | undefined, feedbackId: string) {
+    const item = yield* getItem(id);
+    const request = item.doc.feedback.find((f) => f.id === feedbackId);
+
+    if (
+      request?.status !== "open" ||
+      request.waiting !== undefined ||
+      request.creative?.kind !== "produce" ||
+      (request.media !== undefined && request.media !== film.output) ||
+      (request.variants?.media !== undefined && request.variants.media !== film.output)
+    )
+      return yield* new Conflict({
+        message:
+          "This production request is no longer open for this film. Check get_item before saving.",
+      });
+
+    yield* writeFilm(item, film, expected, undefined, feedbackId);
+  },
+  (effect, id) => withFilmLock({ id }, effect),
+);
 
 export const savePatch = (id: string, patch: ScenePatch, expected: string) =>
   withFilmLock(

@@ -2,7 +2,6 @@ import { Effect, Option } from "effect";
 
 import { chooseRevision } from "./compositionEdits.ts";
 import { liveComposition, restoreComposition } from "./compositionStore.ts";
-import { planningOnly } from "./creative.ts";
 import { newUuid } from "./crypto.ts";
 import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { buildContext } from "./editContext.ts";
@@ -24,6 +23,8 @@ import {
   updateFeedback,
   withDecision,
 } from "./items.ts";
+import { isPlanning, type PlanningResult } from "./planningResult.ts";
+import { preparePlanning, freezeProduction, finishPlanning } from "./planningStore.ts";
 import type { Steer } from "./runRegistry.ts";
 import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
 import { nowIso } from "./time.ts";
@@ -37,7 +38,7 @@ export interface EditRequested {
 }
 
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
-  if (planningOnly(input.creative) || input.storyboard !== undefined) return undefined;
+  if (isPlanning(input)) return undefined;
   const current = yield* liveComposition(item);
 
   if (
@@ -133,7 +134,22 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   const current = yield* getItem(id);
   const media = yield* editMedia(current, input);
 
-  const fresh = yield* addFeedback(id, { ...input, media: media?.name }, waiting);
+  const prepared =
+    input.storyboard?.base !== undefined || input.creative?.base !== undefined
+      ? yield* preparePlanning(id, input)
+      : input;
+
+  const fresh = yield* addFeedback(id, { ...prepared, media: media?.name }, waiting);
+
+  const warnings = yield* freezeProduction(fresh.item, fresh.feedback).pipe(
+    Effect.match({
+      onSuccess: () => [],
+      onFailure: () => [
+        "The production request is saved, but its extra copy in history/planning could not be written.",
+      ],
+    }),
+  );
+
   const answered = yield* answerQuestions(fresh.item, fresh.feedback.id);
   const added = { item: answered, feedback: yield* findFeedback(answered, fresh.feedback.id) };
 
@@ -141,7 +157,7 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
     waiting === undefined ? yield* saveBefore(added.item, added.feedback, media?.live) : undefined;
 
   if (media === undefined) {
-    const result: EditRequested = { item: added.item, feedback: added.feedback, warnings: [] };
+    const result: EditRequested = { item: added.item, feedback: added.feedback, warnings };
 
     return result;
   }
@@ -164,7 +180,7 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   const result: EditRequested = {
     item,
     feedback: yield* findFeedback(item, added.feedback.id),
-    warnings: made.warnings,
+    warnings: [...warnings, ...made.warnings],
   };
 
   return result;
@@ -176,7 +192,23 @@ export const resolveEdit = Effect.fn("edits.resolveEdit")(function* (
   feedbackId: string,
   resolution: string,
   suggestion?: string,
+  planning?: PlanningResult,
 ) {
+  const item = yield* getItem(id);
+  const entry = yield* findFeedback(item, feedbackId);
+
+  if (isPlanning(entry) || entry.creative?.kind === "auto" || planning !== undefined) {
+    const saved = yield* finishPlanning(id, feedbackId, resolution, planning);
+
+    if (saved) return yield* resolveFeedback(id, feedbackId, resolution, suggestion);
+
+    if (isPlanning(entry))
+      return yield* new InvalidRequest({
+        message:
+          "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, or changes as requested.",
+      });
+  }
+
   yield* snapshotAfter(id, feedbackId);
 
   return yield* resolveFeedback(id, feedbackId, resolution, suggestion);

@@ -390,7 +390,10 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const about = yield* aboutLines();
 
   const planning =
-    planningOnly(f.creative) || f.storyboard !== undefined || planningRequest(f.body);
+    f.creative?.kind === "auto" ||
+    planningOnly(f.creative) ||
+    f.storyboard !== undefined ||
+    planningRequest(f.body);
 
   const learned =
     f.creative !== undefined && (yield* ws.exists(ws.config.paths.learned))

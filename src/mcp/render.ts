@@ -12,9 +12,16 @@ import {
 import { exportPlan } from "../core/compositionExport.ts";
 import { ScenePatch } from "../core/compositionPatch.ts";
 import { editSelections } from "../core/compositionSelection.ts";
-import { liveComposition, saveFilm, savePatch, saveCommand } from "../core/compositionStore.ts";
+import {
+  liveComposition,
+  saveFilm,
+  saveProduction,
+  savePatch,
+  saveCommand,
+} from "../core/compositionStore.ts";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { getItem } from "../core/items.ts";
+import { isPlanning } from "../core/planningResult.ts";
 import { RENDER_STATUSES, Renders, type RenderState } from "../core/render.ts";
 import { PREVIEW_HINT, RENDER_STAGES, RENDER_UNITS } from "../core/renderProgress.ts";
 import { SCENE_HINT } from "../core/sceneRender.ts";
@@ -38,6 +45,11 @@ const Compose = tool("compose", {
   parameters: Schema.Struct({
     id: Id,
     film: Schema.optional(Composition),
+    feedbackId: Schema.optional(Schema.NonEmptyString).annotate(
+      describe(
+        "With film, the open production request whose approved plan this creates. For patch and command, use their own feedbackId.",
+      ),
+    ),
     patch: Schema.optional(ScenePatch),
     command: Schema.optional(ClipCommand),
     revision: Schema.optional(Schema.String),
@@ -166,9 +178,13 @@ export const renderHandlers = RenderToolkit.toLayer(
     const run = yield* toolRunner;
 
     return RenderToolkit.of({
-      compose: ({ id, film, revision, patch, command }) =>
+      compose: ({ id, film, revision, patch, command, feedbackId }) =>
         run(
           Effect.gen(function* () {
+            if (feedbackId !== undefined && film === undefined)
+              return yield* new InvalidRequest({
+                message: "Supply feedbackId here only with film for a production request.",
+              });
             const change = command ?? patch;
 
             if (change !== undefined) {
@@ -198,7 +214,9 @@ export const renderHandlers = RenderToolkit.toLayer(
 
             if (film !== undefined) {
               yield* workOn(id);
-              yield* saveFilm(item, film, revision);
+
+              if (feedbackId !== undefined) yield* saveProduction(id, film, revision, feedbackId);
+              else yield* saveFilm(item, film, revision);
             }
 
             const current = yield* liveComposition(item);
@@ -238,7 +256,10 @@ export const renderHandlers = RenderToolkit.toLayer(
               const plan = yield* exportPlan(source, composition, range, focus);
 
               const inEdit = source.doc.feedback.some(
-                (f) => f.status === "open" && (f.media === undefined || f.media === plan.output),
+                (f) =>
+                  !isPlanning(f) &&
+                  f.status === "open" &&
+                  (f.media === undefined || f.media === plan.output),
               );
 
               if (Option.isNone(current)) {
