@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test";
 
-import { Deferred, Effect, Fiber, Layer, Option } from "effect";
+import { Deferred, Effect, Fiber, FileSystem, Layer, Option } from "effect";
 
 import { runEdit } from "../src/core/agentRun.ts";
 import { refuse } from "../src/core/approval.ts";
@@ -8,6 +8,7 @@ import { type Composition, defineVideo } from "../src/core/composition.ts";
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { EditMaterial } from "../src/core/editMaterial.ts";
 import { requestEdit } from "../src/core/edits.ts";
+import { baselineMillis } from "../src/core/editSnapshots.ts";
 import { createItem, findFeedback, getItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
@@ -160,6 +161,7 @@ describe("settling a request the agent forgot to resolve", () => {
     Effect.gen(function* () {
       const fakes = yield* FakeAgentDir;
       yield* fakes.bin("claude", DONE);
+      const fs = yield* FileSystem.FileSystem;
       const ws = yield* Workspace;
       const item = yield* createItem({ title: "Bread" });
 
@@ -168,12 +170,18 @@ describe("settling a request the agent forgot to resolve", () => {
         creative: { kind: "produce", plan: framedPlan },
       });
 
+      const since = baselineMillis(feedback);
+      const later = new Date(since + 60_000);
+
       yield* runWithWork(
         item.id,
         feedback.id,
         Effect.gen(function* () {
-          yield* Effect.sleep("5 millis");
           yield* ws.writeText(`${item.dir}/video.mp4`, "rendered");
+          yield* fs.utimes(yield* ws.abs(`${item.dir}/video.mp4`), later, later);
+
+          expect((yield* ws.stat(`${item.dir}/video.mp4`)).mtime).toBeGreaterThan(since);
+
           yield* ws.writeText(`${item.dir}/composition.json`, "{ broken");
         }),
       );
