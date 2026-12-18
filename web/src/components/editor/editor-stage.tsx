@@ -115,9 +115,8 @@ export function EditorStage({
 
     if (film === undefined) return undefined;
 
-    return Option.getOrUndefined(productionFor(item.doc.feedback, item.history.versions, film))
-      ?.feedback.id;
-  }, [live?.film, item.doc.feedback, item.history.versions]);
+    return Option.getOrUndefined(productionFor(item.doc.feedback, item.history, film))?.feedback.id;
+  }, [live?.film, item.doc.feedback, item.history]);
 
   useEffect(() => {
     if (

@@ -46,10 +46,8 @@ export function StoryStrip({ item, live, player, target, retarget, onCompare }: 
 
   const production = useMemo(
     () =>
-      film === undefined
-        ? Option.none()
-        : productionFor(item.doc.feedback, item.history.versions, film),
-    [film, item.doc.feedback, item.history.versions],
+      film === undefined ? Option.none() : productionFor(item.doc.feedback, item.history, film),
+    [film, item.doc.feedback, item.history],
   );
 
   const found = Option.getOrUndefined(production);

@@ -8,12 +8,21 @@ import {
   type TimelineFrame,
 } from "../../../src/core/composition.ts";
 import type { ClipSpan } from "../../../src/core/compositionTime.ts";
-import type { MediaVersion } from "../../../src/core/historySchema.ts";
+import { madeBy, type HistoryDoc, type MediaVersion } from "../../../src/core/historySchema.ts";
 import type { Feedback } from "../../../src/core/schema.ts";
 import type { Concept, Shot } from "../../../src/core/storyboard.ts";
 import { frameInFilm } from "../../../src/core/styleFrameCheck.ts";
 
 const CONTINUES = 1e-6;
+
+function headOf(history: HistoryDoc, media: string): MediaVersion | undefined {
+  const id = history.heads[media]?.version;
+
+  return (
+    (id === undefined ? undefined : history.versions.find((version) => version.id === id)) ??
+    history.versions.findLast((version) => version.media === media)
+  );
+}
 
 const continuesInSource = (before: ClipSpan, after: ClipSpan) =>
   before.id === after.id && Math.abs(after.from - before.until) <= CONTINUES;
@@ -23,32 +32,50 @@ export interface Production {
   readonly plan: Concept;
 }
 
-/** The production request whose storyboard made this film: the newest matching one, preferring the one that made the film. */
+/** The production request whose storyboard made this film: the one covering the most of its cuts, then the restored head, then the newest. */
 export function productionFor(
   feedback: readonly Feedback[],
-  historyVersions: readonly MediaVersion[],
+  history: HistoryDoc,
   film: Composition,
 ): Option.Option<Production> {
+  const versions = history.versions;
   const ids = new Set(timeline(film).map(({ scene }) => clipSpan(scene).id));
 
-  const candidates = feedback.flatMap((entry): Production[] => {
+  const candidates = feedback.flatMap((entry) => {
     const creative = entry.creative;
 
     if (creative?.kind !== "produce" || creative.plan === undefined) return [];
     const plan = creative.plan;
 
-    return plan.shots.some((shot) => shot.id !== undefined && ids.has(shot.id))
-      ? [{ feedback: entry, plan }]
-      : [];
+    const shotIds = new Set(plan.shots.flatMap((shot) => (shot.id === undefined ? [] : [shot.id])));
+
+    const covered = [...ids].filter((id) => shotIds.has(id)).length;
+
+    return [{ feedback: entry, plan, covered }];
   });
 
+  if (candidates.length === 0) return Option.none();
+
+  const head = headOf(history, film.output);
+  const headFeedbackId = head === undefined ? undefined : madeBy(versions, head).feedbackId;
+  const top = Math.max(...candidates.map(({ covered }) => covered));
+
+  if (top > 0) {
+    const best = candidates.filter(({ covered }) => covered === top);
+    const atHead = best.find(({ feedback: entry }) => entry.id === headFeedbackId);
+
+    return Option.some(atHead ?? best.at(-1)!);
+  }
+
+  const headProduction = candidates.find(({ feedback: entry }) => entry.id === headFeedbackId);
+
+  if (headProduction !== undefined) return Option.some(headProduction);
+
   const made = candidates.filter(({ feedback: entry }) =>
-    historyVersions.some(
-      (version) => version.feedbackId === entry.id && version.media === film.output,
-    ),
+    versions.some((version) => version.feedbackId === entry.id && version.media === film.output),
   );
 
-  return Option.fromUndefinedOr(made.at(-1) ?? candidates.at(-1));
+  return Option.fromUndefinedOr(made.at(-1));
 }
 
 /** The span where `id` plays as one cut: all its pieces are adjacent in the film and continue in the source. */

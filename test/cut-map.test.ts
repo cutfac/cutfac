@@ -4,6 +4,7 @@ import { Option } from "effect";
 
 import { sliceClip, retimeClip } from "../src/core/clipSlice.ts";
 import { defineVideo, type Composition, type Scene } from "../src/core/composition.ts";
+import type { HistoryDoc, MediaVersion } from "../src/core/historySchema.ts";
 import type { Concept, Shot } from "../src/core/storyboard.ts";
 import { frameInFilm } from "../src/core/styleFrameCheck.ts";
 import type { Feedback } from "../web/src/api.ts";
@@ -40,6 +41,44 @@ const scene = (id: string, frames = 30, clip?: Scene["clip"]): Scene => {
 
   return clip === undefined ? base : { ...base, clip };
 };
+
+const production = (id: string, ids: readonly string[]): Feedback => ({
+  id,
+  at: "2026-01-01T00:00:00.000Z",
+  author: "me",
+  body: "Make",
+  status: "open",
+  creative: { kind: "produce", plan: plan(...ids) },
+});
+
+const videoVersion = (id: string, feedbackId?: string): MediaVersion => {
+  const version: MediaVersion = {
+    id,
+    media: "Output.mp4",
+    file: `History/${id}.mp4`,
+    at: "2026-01-01T00:00:00.000Z",
+    size: 1,
+  };
+
+  return feedbackId === undefined ? version : { ...version, feedbackId };
+};
+
+const restoredVersion = (id: string, source: string): MediaVersion => ({
+  id,
+  media: "Output.mp4",
+  file: "History/shared.mp4",
+  at: "2026-01-01T00:00:00.000Z",
+  size: 1,
+  cause: "version",
+  source,
+});
+
+const historyDoc = (versions: readonly MediaVersion[], head: string): HistoryDoc => ({
+  cursor: 0,
+  entries: [],
+  versions,
+  heads: { "Output.mp4": { version: head, size: 1, mtime: 1 } },
+});
 
 const brief = (segments: readonly CutMapSegment[]) =>
   segments.map((segment) =>
@@ -188,22 +227,70 @@ describe("cut map", () => {
       at: "2026-01-02T00:00:00.000Z",
     };
 
-    const history = [
-      {
-        id: "v1",
-        media: "Output.mp4",
-        file: "History/output-1.mp4",
-        at: "2026-01-01T00:00:00.000Z",
-        size: 1,
-        feedbackId: "older",
-      },
-    ];
+    const history = historyDoc(
+      [
+        {
+          id: "v1",
+          media: "Output.mp4",
+          file: "History/output-1.mp4",
+          at: "2026-01-01T00:00:00.000Z",
+          size: 1,
+          feedbackId: "older",
+        },
+      ],
+      "v1",
+    );
 
     expect(Option.getOrThrow(productionFor([older], history, film)).feedback.id).toBe("older");
     expect(Option.getOrThrow(productionFor([older, newer], history, film)).feedback.id).toBe(
       "older",
     );
     expect(Option.isNone(productionFor([newer], history, film))).toBeFalse();
+  });
+
+  test("productionFor keeps a production whose planned cuts are all gone when it made the film", () => {
+    const film = video([scene("extra", 30)]);
+    const p1 = production("p1", ["a", "b"]);
+    const history = historyDoc([videoVersion("v1", "p1")], "v1");
+    const found = Option.getOrThrow(productionFor([p1], history, film));
+
+    expect(found.feedback.id).toBe("p1");
+    expect(cutMap(film, found.plan).missing.map((entry) => entry.number)).toEqual([1, 2]);
+  });
+
+  test("productionFor prefers the production covering more of the film over a newer overlapping one", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const p1 = production("p1", ["a", "b"]);
+    const p2 = production("p2", ["b", "c"]);
+
+    const history = historyDoc(
+      [videoVersion("v1", "p1"), videoVersion("v2", "p2"), restoredVersion("v3", "v1")],
+      "v3",
+    );
+
+    expect(Option.getOrThrow(productionFor([p1, p2], history, film)).feedback.id).toBe("p1");
+  });
+
+  test("productionFor picks a production composed for the film before its render lands", () => {
+    const film = video([scene("b", 30), scene("c", 30)]);
+    const p1 = production("p1", ["a", "b"]);
+    const p2 = production("p2", ["b", "c"]);
+    const history = historyDoc([videoVersion("v1", "p1")], "v1");
+
+    expect(Option.getOrThrow(productionFor([p1, p2], history, film)).feedback.id).toBe("p2");
+  });
+
+  test("productionFor breaks a coverage tie by the production behind the restored head", () => {
+    const film = video([scene("a", 30)]);
+    const p1 = production("p1", ["a", "b"]);
+    const p2 = production("p2", ["a", "c"]);
+
+    const history = historyDoc(
+      [videoVersion("v1", "p1"), videoVersion("v2", "p2"), restoredVersion("v3", "v1")],
+      "v3",
+    );
+
+    expect(Option.getOrThrow(productionFor([p1, p2], history, film)).feedback.id).toBe("p1");
   });
 });
 
