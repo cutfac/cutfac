@@ -7,6 +7,7 @@ import {
   afterFrames,
   type LiveComposition,
   secondsAt,
+  sourceAt,
   sources,
   totalFrames,
   timeline,
@@ -110,7 +111,7 @@ const inspect = Effect.fnUntraced(function* (
 
         if (
           videos.some(
-            (v) => info.width === 0 || secondsAt(film.fps, v.offset ?? 0) >= info.duration,
+            (v) => info.width === 0 || secondsAt(film.fps, sourceAt(v, 0)) >= info.duration,
           )
         ) {
           return yield* new InvalidRequest({

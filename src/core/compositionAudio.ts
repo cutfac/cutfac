@@ -2,6 +2,7 @@ import { Effect } from "effect";
 
 import {
   sampleAt,
+  sourceAt,
   type Composition,
   type FrameRange,
   type Track,
@@ -18,6 +19,7 @@ interface Cue {
   readonly path: string;
   readonly digest: string;
   readonly volume: number;
+  readonly speed: number;
   readonly start: Samples;
   readonly delay: Samples;
   readonly count: Samples;
@@ -47,20 +49,41 @@ export function soundtrack(
     const file = assets.get(track.src);
 
     if (file?.audio !== true) return;
+    const start = sample(sourceAt(track, offset));
+    const delay = sample(from) - first;
+    const count = sample(until) - sample(from);
+    const speed = track.speed ?? 1;
+    const volume = track.volume ?? 1;
+    const last = lane.at(-1);
+
+    if (
+      last !== undefined &&
+      last.digest === file.digest &&
+      last.speed === speed &&
+      last.volume === volume &&
+      last.delay + last.count === delay &&
+      Math.abs(last.start + last.count * speed - start) <= 1
+    ) {
+      lane[lane.length - 1] = { ...last, count: last.count + count };
+
+      return;
+    }
+
     lane.push({
       digest: file.digest,
       path: file.path,
-      volume: track.volume ?? 1,
-      start: sample((track.offset ?? 0) + offset),
-      delay: sample(from) - first,
-      count: sample(until) - sample(from),
+      volume,
+      start,
+      delay,
+      count,
+      speed,
     });
   };
 
   add(music, film.music, range.from, range.from, range.until);
 
   for (const { shot, from, until } of parts) {
-    add(clips, shot.scene.video, from, shot.from + from, shot.from + until);
+    add(clips, shot.scene.clipAudio ?? shot.scene.video, from, shot.from + from, shot.from + until);
     add(voices, shot.scene.audio, from, shot.from + from, shot.from + until);
   }
 
@@ -70,7 +93,8 @@ export function soundtrack(
     clock: "pts-48k-v2",
     total,
     tracks: tracks.map((lane) =>
-      lane.map(({ digest, volume, start, delay, count }) => ({
+      lane.map(({ digest, volume, start, delay, count, speed }) => ({
+        ...(speed !== 1 && { speed }),
         digest,
         volume,
         start,
@@ -99,7 +123,14 @@ export const encodeAudio = Effect.fn("composition.encodeAudio")(function* (
     const labels: string[] = [];
 
     for (const cue of track) {
-      const { start, delay, count, path, volume } = cue;
+      const { start, delay, count, path, volume, speed } = cue;
+
+      const tempo =
+        speed === 1
+          ? ""
+          : speed > 2 || speed < 0.5
+            ? `atempo=${Math.sqrt(speed)},atempo=${Math.sqrt(speed)},`
+            : `atempo=${speed},`;
 
       if (delay > cursor) {
         graph.push(`${silence},atrim=end_sample=${delay - cursor}[gap${i}]`);
@@ -111,13 +142,13 @@ export const encodeAudio = Effect.fn("composition.encodeAudio")(function* (
         "-ss",
         String(start / 48000),
         "-t",
-        String(count / 48000 + 0.05),
+        String((count * speed) / 48000 + 0.05),
         "-i",
         path,
       );
       const out = `[a${i}]`;
       graph.push(
-        `[${i}:a:0]aresample=48000:async=1:first_pts=0:min_hard_comp=0.005,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${volume},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N/SR/TB${out}`,
+        `[${i}:a:0]aresample=48000:async=1:first_pts=0:min_hard_comp=0.005,aformat=sample_fmts=fltp:channel_layouts=stereo,${tempo}volume=${volume},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N/SR/TB${out}`,
       );
       labels.push(out);
       cursor = delay + count;

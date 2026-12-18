@@ -12,6 +12,8 @@ import {
   type Shot,
   type Visual,
   placement,
+  sourceAt,
+  pictureAt,
   secondsAt,
 } from "./composition.ts";
 import { sha256 } from "./crypto.ts";
@@ -66,7 +68,7 @@ function layerFilters(
   const { from, until, steps, dx, dy, origin: motionStart } = placement(layer, scene.frames);
 
   // FFmpeg's overlay expressions count frames from one, enable counts from zero.
-  const t = `((n-1+${start}-${motionStart})/${steps})`;
+  const t = `((n-1+${start}-(${motionStart}))/${steps})`;
 
   const phase = {
     linear: t,
@@ -136,7 +138,9 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
     const source = assets.get(video.src);
 
     if (source === undefined) return yield* new CommandFailed({ message: `Missing ${video.src}` });
-    const at = (video.offset ?? 0) + part.from;
+    const at = pictureAt(video, part.from);
+    const fraction = Math.max(0, sourceAt(video, part.from) - at);
+    const speed = video.speed ?? 1;
     const seek = Math.max(0, Math.min(at - 1, Math.floor(((source.duration - 1) * num) / den)));
     const start = secondsAt(film.fps, seek);
     // Preserve the source time base through fps. Rebasing at a cut changes half-frame ties.
@@ -153,8 +157,16 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
     inputs++;
     const head = seek === 0 || start <= source.start ? ":start_time=0" : "";
     const count = part.until - part.from;
+    const needed = speed === 1 ? count : Math.ceil(fraction + count * speed) + 2;
+
+    // Map source frame n to the first output tick that can show it, including fractional in-points.
+    const clock =
+      speed === 1
+        ? "setpts=PTS-STARTPTS"
+        : `setpts=ceil((PTS-STARTPTS-${fraction})/${speed}-0.0000001),fps=${rate}:start_time=0:round=near,trim=end_frame=${count}`;
+
     graph.push(
-      `[0:v:0]fps=${rate}${head}:round=near,tpad=stop_mode=clone:stop=${at - seek + count},trim=start_pts=${at}:end_pts=${at + count},setpts=PTS-STARTPTS,scale=${film.width}:${film.height}:force_original_aspect_ratio=increase:flags=bicubic:${outputColors},crop=${film.width}:${film.height},setsar=1${label(0)}`,
+      `[0:v:0]fps=${rate}${head}:round=near,tpad=stop_mode=clone:stop=${at - seek + needed},trim=start_pts=${at}:end_pts=${at + needed},${clock},scale=${film.width}:${film.height}:force_original_aspect_ratio=increase:flags=bicubic:${outputColors},crop=${film.width}:${film.height},setsar=1${label(0)}`,
     );
   }
 
@@ -184,14 +196,20 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
   const start = scene.fadeIn ?? 0;
   const end = scene.fadeOut ?? 0;
 
+  const left = scene.fadeInOffset ?? 0;
+  const right = scene.fadeOutOffset ?? 0;
+  const zero = Math.max(left, end - scene.frames + 1 - right, 0);
+
   const fades = [
-    start > part.from ? `fade=in:st=0:d=${secondsAt(film.fps, start)},` : "",
-    end > 0 && part.until > scene.frames - end
-      ? `fade=out:st=${secondsAt(film.fps, scene.frames - end - 1)}:d=${secondsAt(film.fps, end)},`
+    start > left + part.from
+      ? `fade=in:st=${secondsAt(film.fps, zero - left)}:d=${secondsAt(film.fps, start)},`
+      : "",
+    end > 0 && part.until > scene.frames + right - end
+      ? `fade=out:st=${secondsAt(film.fps, zero + scene.frames + right - end - 1)}:d=${secondsAt(film.fps, end)},`
       : "",
   ].join("");
 
-  const phase = fades !== "" ? `setpts=PTS+${part.from},${fades}setpts=PTS-STARTPTS,` : "";
+  const phase = fades !== "" ? `setpts=PTS+${zero + part.from},${fades}setpts=PTS-STARTPTS,` : "";
   graph.push(`${label(scene.layers.length)}${phase}format=yuv420p,${tags}[out]`);
   yield* ffmpeg([
     ...args,

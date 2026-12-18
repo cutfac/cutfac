@@ -1,6 +1,8 @@
 import {
   fadeAt,
   frameAt,
+  pictureAt,
+  sourceAt,
   secondsAt,
   totalFrames,
   type Shot,
@@ -68,10 +70,12 @@ export class CompositionPreview {
   #seeker: FrameSeeker | undefined;
   #video = new Clip(this.#bitmapReady);
   #audio = new Clip(this.#invalidate);
+  #sound = new Clip(this.#invalidate);
   #music = new Clip(this.#invalidate);
   #prepared: Shot | undefined;
   #standbyVideo = new Clip(this.#bitmapReady);
   #standbyAudio = new Clip(this.#invalidate);
+  #standbySound = new Clip(this.#invalidate);
   #warning = false;
 
   constructor(
@@ -180,7 +184,7 @@ export class CompositionPreview {
     const video = shot?.scene.video;
 
     if (shot && video && this.#video.url === playbackUrl(sourceUrl(doc, video.src)))
-      this.#seeker.prefetch(secondsAt(fps, index - shot.from + (video.offset ?? 0)));
+      this.#seeker.prefetch(secondsAt(fps, pictureAt(video, index - shot.from)));
   }
 
   #paint = () => {
@@ -214,6 +218,8 @@ export class CompositionPreview {
     if (shot === this.#prepared) {
       [this.#video, this.#standbyVideo] = [this.#standbyVideo, this.#video];
       [this.#audio, this.#standbyAudio] = [this.#standbyAudio, this.#audio];
+      [this.#sound, this.#standbySound] = [this.#standbySound, this.#sound];
+      this.#standbySound.release();
       this.#prepared = undefined;
       this.#standbyAudio.release();
       this.#standbyVideo.release();
@@ -228,11 +234,11 @@ export class CompositionPreview {
     const scale = Math.min(1, (Math.max(1, this.#width) * devicePixelRatio) / width);
     const w = Math.round(width * scale);
     const h = Math.max(1, Math.round(height * scale));
-    const offset = scene.video?.offset ?? 0;
-    const sourceTime = secondsAt(fps, offset + frame);
-    const end = secondsAt(fps, offset + scene.frames);
+    const sourceFrame = pictureAt(scene.video, frame);
+    const sourceTime = secondsAt(fps, sourceFrame);
+    const end = secondsAt(fps, sourceAt(scene.video, scene.frames));
     const url = paused && scene.video ? playbackUrl(sourceUrl(doc, scene.video.src)) : undefined;
-    const videoKey = url ? `${url}:${fps.num}/${fps.den}:${offset + frame}:${w}x${h}` : undefined;
+    const videoKey = url ? `${url}:${fps.num}/${fps.den}:${sourceFrame}:${w}x${h}` : undefined;
     const cached = videoKey ? this.#still.get(videoKey) : undefined;
 
     if (url) this.#seeker?.warm(url);
@@ -265,12 +271,20 @@ export class CompositionPreview {
     const mode =
       still === "pending" ? "pending" : exact || (cached && !dragging) ? "still" : motion;
 
-    const picture = this.#video.sync(doc, scene.video, local, paused, muted, mode);
+    const picture = this.#video.sync(
+      doc,
+      scene.video,
+      local,
+      paused,
+      muted || !!scene.clipAudio,
+      mode,
+    );
 
     const temporary = picture ? undefined : quick;
 
     if (!dragging && !this.onPoster) {
       this.#audio.sync(doc, scene.audio, local, paused, muted);
+      this.#sound.sync(doc, scene.clipAudio, local, paused, muted);
       this.#music.sync(doc, music, time, paused, muted, "clock");
     }
 
@@ -300,6 +314,7 @@ export class CompositionPreview {
       this.#prepared = ahead;
       this.#standbyVideo.sync(doc, ahead?.scene.video, position, true, true);
       this.#standbyAudio.sync(doc, ahead?.scene.audio, position, true, true);
+      this.#standbySound.sync(doc, ahead?.scene.clipAudio, position, true, true);
     }
 
     const window = this.#window;
@@ -359,6 +374,7 @@ export class CompositionPreview {
     const failed =
       this.#video.failed ||
       this.#audio.failed ||
+      this.#sound.failed ||
       this.#music.failed ||
       view.keys.some((k) => this.#images.failed(k));
 
@@ -419,7 +435,7 @@ export class CompositionPreview {
   retry() {
     this.#images.retry();
 
-    for (const clip of [this.#video, this.#audio, this.#music]) {
+    for (const clip of [this.#video, this.#audio, this.#sound, this.#music]) {
       if (clip.failed) clip.release();
     }
 
@@ -444,6 +460,8 @@ export class CompositionPreview {
     this.#seeker?.dispose();
     this.#video.release();
     this.#audio.release();
+    this.#sound.release();
+    this.#standbySound.release();
     this.#music.release();
     this.#standbyVideo.release();
     this.#standbyAudio.release();

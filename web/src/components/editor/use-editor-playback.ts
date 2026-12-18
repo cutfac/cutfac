@@ -103,7 +103,10 @@ export function useEditorPlayback(
   const scene = live?.film.scenes.length === 1 ? live.film.scenes[0] : undefined;
 
   const under =
-    scene?.video && (scene.video.offset ?? 0) === 0
+    scene?.video &&
+    (scene.video.offset ?? 0) === 0 &&
+    !scene.video.phase &&
+    (scene.video.speed ?? 1) === 1
       ? item?.media.find((m) => m.name === scene.video?.src)
       : undefined;
 

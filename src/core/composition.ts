@@ -1,17 +1,35 @@
 import { Option, Schema } from "effect";
 
 import {
+  audio,
+  dimension,
+  footage,
+  localFile,
+  Scene,
+  textHeight,
+  voice,
+  type Caption,
+  Visual,
+} from "./compositionScene.ts";
+import {
   afterFrames,
-  ClipSpan,
   FrameRange,
   FrameRate,
-  measure,
   secondsAt,
   type FrameCount,
   type TimelineFrame,
   type SceneFrame,
-  type SourceFrame,
 } from "./compositionTime.ts";
+
+export {
+  Caption,
+  Visual,
+  Scene,
+  textHeight,
+  sourceAt,
+  pictureAt,
+  type Track,
+} from "./compositionScene.ts";
 
 export {
   afterFrames,
@@ -31,135 +49,11 @@ export {
   type TimeSeconds,
 } from "./compositionTime.ts";
 
-const frame = measure<SceneFrame>();
-
-const count = measure<FrameCount>();
-
 export const COMPOSITION_FILE = "composition.json";
 
 export const COMPOSITION_COMMAND = "Cutfac composition";
 
 export const MAX_COMPOSITION_BYTES = 512 * 1024;
-
-const integer = (minimum: number, maximum: number) =>
-  Schema.Int.check(Schema.isBetween({ minimum, maximum }));
-
-const unit = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
-
-const name = Schema.NonEmptyString.check(
-  Schema.isMaxLength(96),
-  Schema.isPattern(/^[\p{L}\p{N}_-]+$/u),
-);
-
-const color = Schema.String.check(Schema.isPattern(/^#[\da-fA-F]{6}$/u));
-
-const dimension = integer(16, 4096).check(Schema.isMultipleOf(2));
-
-const point = integer(-16384, 16384);
-
-const localFile = Schema.NonEmptyString.check(
-  Schema.isMaxLength(512),
-  Schema.isPattern(/^(?:[^\s./\\:\p{Cc}][^/\\:\p{Cc}]*\/)*[^\s./\\:\p{Cc}][^/\\:\p{Cc}]*$/u),
-);
-
-const positionFields = {
-  id: name,
-  x: point,
-  y: point,
-  toX: Schema.optionalKey(point),
-  toY: Schema.optionalKey(point),
-  opacity: Schema.optionalKey(unit),
-  easing: Schema.optionalKey(Schema.Literals(["linear", "easeIn", "easeOut", "easeInOut"])),
-  from: Schema.optionalKey(frame),
-  until: Schema.optionalKey(frame),
-};
-
-export const Caption = Schema.Struct({
-  ...positionFields,
-  kind: Schema.Literal("text"),
-  motion: Schema.optionalKey(Schema.Struct({ from: frame, until: frame })),
-  linked: Schema.optionalKey(Schema.Boolean),
-  text: Schema.NonEmptyString.check(
-    Schema.isMaxLength(600),
-    Schema.isPattern(/^[^\p{Cc}]+(?:\n[^\p{Cc}]+){0,4}$/u),
-  ),
-  size: integer(4, 512),
-  color,
-});
-
-export type Caption = typeof Caption.Type;
-
-const panel = { ...positionFields, width: integer(1, 4096), height: integer(1, 4096) };
-
-export const Visual = Schema.Union([
-  Caption,
-  Schema.Struct({ ...panel, kind: Schema.Literal("box"), color }),
-  Schema.Struct({
-    ...panel,
-    kind: Schema.Literal("image"),
-    src: localFile.check(Schema.isPattern(/\.(png|webp|jpe?g)$/iu)),
-  }),
-]);
-
-export type Visual = typeof Visual.Type;
-
-const sound = {
-  offset: Schema.optionalKey(measure<SourceFrame>()),
-  volume: Schema.optionalKey(unit),
-};
-
-const audio = Schema.Struct({
-  ...sound,
-  src: localFile.check(Schema.isPattern(/\.(mp3|m4a|wav|mp4|webm|mov)$/iu)),
-});
-
-const footage = Schema.Struct({
-  ...sound,
-  src: localFile.check(Schema.isPattern(/\.(mp4|m4v|webm|mov)$/iu)),
-});
-
-export type Track = typeof audio.Type;
-
-export const Scene = Schema.Struct({
-  id: name,
-  clip: Schema.optionalKey(ClipSpan),
-  frames: measure<FrameCount>(1, 432000),
-  background: color,
-  video: Schema.optionalKey(footage),
-  audio: Schema.optionalKey(audio),
-  fadeIn: Schema.optionalKey(count),
-  fadeOut: Schema.optionalKey(count),
-  layers: Schema.Array(Visual).check(Schema.isMaxLength(48)),
-}).check(
-  Schema.makeFilter((scene) => {
-    const ids = new Set<string>();
-
-    if ((scene.fadeIn ?? 0) + (scene.fadeOut ?? 0) >= scene.frames)
-      return "Leave at least one frame between fades";
-
-    for (const layer of scene.layers) {
-      if (ids.has(layer.id)) return `Duplicate layer ${layer.id}`;
-      ids.add(layer.id);
-      const end = layer.until ?? scene.frames;
-
-      if (
-        layer.kind === "text" &&
-        layer.motion !== undefined &&
-        (layer.motion.from > (layer.from ?? 0) ||
-          layer.motion.until < end ||
-          layer.motion.until > scene.frames)
-      )
-        return `Motion must include ${layer.id} and stay inside its scene`;
-
-      if ((layer.from ?? 0) >= end || end > scene.frames)
-        return `Layer ${layer.id} must have a non-empty range inside the scene`;
-    }
-
-    return true;
-  }),
-);
-
-export type Scene = typeof Scene.Type;
 
 export const Composition = Schema.Struct({
   version: Schema.Literal(1),
@@ -204,9 +98,6 @@ export const defineScene = (scene: Scene) => Scene.make(scene);
 export const totalFrames = (film: Composition): FrameCount =>
   film.scenes.reduce((n, scene) => n + scene.frames, 0);
 
-export const textHeight = (caption: Caption) =>
-  Math.ceil(((caption.text.split("\n").length * 1.25 + 0.5) * caption.size) / 2) * 2;
-
 export const captionKey = (caption: Caption, width: number) =>
   [width, caption.size, caption.color, caption.text].join(":");
 
@@ -219,6 +110,8 @@ export function sources(film: Composition) {
     if (scene.video !== undefined) paths.add(scene.video.src);
 
     if (scene.audio !== undefined) paths.add(scene.audio.src);
+
+    if (scene.clipAudio !== undefined) paths.add(scene.clipAudio.src);
 
     for (const layer of scene.layers) if (layer.kind === "image") paths.add(layer.src);
   }
@@ -248,7 +141,7 @@ export function sceneAt(shots: readonly Shot[], frameIndex: TimelineFrame) {
 export function placement(layer: Visual, frames: FrameCount) {
   const from: SceneFrame = layer.from ?? 0;
   const until: SceneFrame = Math.min(layer.until ?? frames, frames);
-  const motion = layer.kind === "text" ? layer.motion : undefined;
+  const motion = layer.motion;
   const origin = motion?.from ?? from;
 
   return {
@@ -295,7 +188,10 @@ export function fadeAt(scene: Scene, index: SceneFrame) {
   const start = scene.fadeIn ?? 0;
   const end = scene.fadeOut ?? 0;
 
-  return Math.min(start > 0 ? index / start : 1, end > 0 ? (scene.frames - index - 1) / end : 1);
+  return Math.min(
+    start > 0 ? (index + (scene.fadeInOffset ?? 0)) / start : 1,
+    end > 0 ? (scene.frames - index - 1 + (scene.fadeOutOffset ?? 0)) / end : 1,
+  );
 }
 
 // Keep the longest run in relative order. Insertions and cuts shift absolute times.
@@ -324,7 +220,7 @@ function unmoved(shots: readonly Shot[], previous: ReadonlyMap<string, Shot>) {
   return stable;
 }
 
-const sameMusic = Schema.toEquivalence(Schema.UndefinedOr(audio));
+const sameMusic = Schema.toEquivalence(Schema.UndefinedOr(voice));
 
 const sameScene = Schema.toEquivalence(Scene);
 
@@ -349,10 +245,9 @@ export function relativeLayer(
   return {
     ...layer,
     id: "_",
-    from: moves && layer.kind !== "text" ? span.from : Math.max(from, span.from),
-    until: moves && layer.kind !== "text" ? span.until : Math.min(until, span.until),
-    ...(layer.kind === "text" &&
-      moves && { motion: layer.motion ?? { from: span.from, until: span.until } }),
+    from: Math.max(from, span.from),
+    until: Math.min(until, span.until),
+    ...(moves && { motion: layer.motion ?? { from: span.from, until: span.until } }),
   };
 }
 
@@ -437,7 +332,11 @@ export function changedRanges(
       !stable.has(scene.id) ||
       prior.frames !== scene.frames ||
       prior.background !== scene.background ||
+      prior.fadeInOffset !== scene.fadeInOffset ||
+      prior.fadeOutOffset !== scene.fadeOutOffset ||
       !sameTrack(prior.video, scene.video) ||
+      !sameTrack(prior.clipAudio, scene.clipAudio) ||
+      (scene.clipAudio !== undefined && replaced.has(scene.clipAudio.src)) ||
       !sameMusic(prior.audio, scene.audio) ||
       (scene.video !== undefined && replaced.has(scene.video.src)) ||
       (scene.audio !== undefined && replaced.has(scene.audio.src))

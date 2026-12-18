@@ -1,4 +1,10 @@
-import { secondsAt, type LiveComposition, type Track } from "../../../src/core/composition.ts";
+import {
+  secondsAt,
+  pictureAt,
+  sourceAt,
+  type LiveComposition,
+  type Track,
+} from "../../../src/core/composition.ts";
 import { fileUrl, playbackUrl } from "../api/client.ts";
 import { PRIME_PLAYBACK_MS, SEEK_FALLBACK_MS } from "./frame-seeker.ts";
 import { seekVideo } from "./player.ts";
@@ -78,7 +84,12 @@ export class Clip {
     }
 
     const url = playbackUrl(sourceUrl(doc, track.src));
-    const at = time + secondsAt(doc.film.fps, track.offset ?? 0);
+    const speed = track.speed ?? 1;
+    const { fps } = doc.film;
+
+    const at = paused
+      ? secondsAt(fps, pictureAt(track, (time * fps.num) / fps.den))
+      : time * speed + secondsAt(fps, sourceAt(track, 0));
 
     if (url !== this.url) {
       this.failed = false;
@@ -90,6 +101,11 @@ export class Clip {
       this.#lastCorrection = performance.now();
 
       if (mode !== "still" && mode !== "pending") seekVideo(el, at);
+    }
+
+    if (el.defaultPlaybackRate !== speed || (el.paused && el.playbackRate !== speed)) {
+      el.defaultPlaybackRate = speed;
+      el.playbackRate = speed;
     }
 
     const quiet = muted || track.volume === 0;
@@ -176,7 +192,9 @@ export class Clip {
           ? Math.sign(drift) * (Math.abs(drift) > 0.04 ? 0.12 : 0.045)
           : 0;
 
-      if (el.playbackRate !== 1 + correction) el.playbackRate = 1 + correction;
+      const rate = Math.min(4, Math.max(0.25, speed * (1 + correction)));
+
+      if (el.playbackRate !== rate) el.playbackRate = rate;
     }
 
     this.#position = next;

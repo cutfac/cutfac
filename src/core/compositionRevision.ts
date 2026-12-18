@@ -219,6 +219,7 @@ export const openRevision = Effect.fn("composition.openRevision")(function* (
       ...scene,
       ...(scene.video && { video: relink(scene.video) }),
       ...(scene.audio && { audio: relink(scene.audio) }),
+      ...(scene.clipAudio && { clipAudio: relink(scene.clipAudio) }),
       layers: scene.layers.map((layer) => (layer.kind === "image" ? relink(layer) : layer)),
     })),
   };

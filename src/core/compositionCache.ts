@@ -4,6 +4,7 @@ import { fontDigest } from "./caption.ts";
 import {
   activeLayers,
   relativeLayer,
+  sourceAt,
   type Composition,
   type FrameRange,
   type TimelineFrame,
@@ -141,13 +142,12 @@ const identify = Effect.fnUntraced(function* (
 
     const layer = {
       ...clipped,
-      ...(clipped.kind === "text" &&
-        clipped.motion !== undefined && {
-          motion: {
-            from: clipped.motion.from - part.from,
-            until: clipped.motion.until - part.from,
-          },
-        }),
+      ...(clipped.motion !== undefined && {
+        motion: {
+          from: clipped.motion.from - part.from,
+          until: clipped.motion.until - part.from,
+        },
+      }),
       from: (clipped.from ?? 0) - part.from,
       until: (clipped.until ?? scene.frames) - part.from,
     };
@@ -162,10 +162,13 @@ const identify = Effect.fnUntraced(function* (
     height: film.height,
     fps: film.fps,
     frames: part.until - part.from,
-    fadeIn: (scene.fadeIn ?? 0) > part.from ? [scene.fadeIn ?? 0, part.from] : null,
+    fadeIn:
+      (scene.fadeIn ?? 0) > part.from + (scene.fadeInOffset ?? 0)
+        ? [scene.fadeIn ?? 0, part.from + (scene.fadeInOffset ?? 0)]
+        : null,
     fadeOut:
-      scene.frames - part.until < (scene.fadeOut ?? 0)
-        ? [scene.fadeOut ?? 0, scene.frames - part.until]
+      scene.frames - part.until + (scene.fadeOutOffset ?? 0) < (scene.fadeOut ?? 0)
+        ? [scene.fadeOut ?? 0, scene.frames - part.until + (scene.fadeOutOffset ?? 0)]
         : null,
     background: scene.background,
     layers,
@@ -174,7 +177,8 @@ const identify = Effect.fnUntraced(function* (
         ? null
         : {
             digest: assets.get(video.src)?.digest ?? "",
-            offset: (video.offset ?? 0) + part.from,
+            offset: sourceAt(video, part.from),
+            ...(video.speed !== undefined && { speed: video.speed }),
             filterThreads,
           },
   };
