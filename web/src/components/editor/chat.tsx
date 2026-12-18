@@ -38,6 +38,7 @@ import { copyPrompt } from "../../lib/clipboard.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { trackLocalSave } from "../../lib/paint-timing.ts";
 import { chatPrompt, inOrder, linePaused, savedVersions, waitingLine } from "../../lib/requests.ts";
 import { liveFor, type LiveRun, type OnRun } from "../../lib/run.ts";
 import { targetOf, type Target } from "../../lib/target.ts";
@@ -153,33 +154,39 @@ export function Chat({
       api.approveEdit(item.id, feedback.id).then(onItem, sendFailed);
     },
     restore: (feedback) =>
-      api
-        .restoreEdit(item.id, feedback.id)
-        .then((next) => {
-          onItem(next);
-          onApplied(feedback);
+      trackLocalSave(
+        api
+          .restoreEdit(item.id, feedback.id)
+          .then((next) => {
+            onItem(next);
+            onApplied(feedback);
 
-          // A request's versions stay, and the row they sit in shows the original is in.
-          if (savedVersions(feedback).length === 0)
-            toast.success(t.chat.rolledBack(feedback.media));
-        })
-        .catch(sendFailed),
+            // A request's versions stay, and the row they sit in shows the original is in.
+            if (savedVersions(feedback).length === 0)
+              toast.success(t.chat.rolledBack(feedback.media));
+          })
+          .catch(sendFailed),
+      ),
     pick: (feedback, variant) =>
-      api
-        .pickVariant(item.id, feedback.id, variant.id)
-        .then((next) => {
-          onItem(next);
-          onApplied(feedback);
-        })
-        .catch(sendFailed),
+      trackLocalSave(
+        api
+          .pickVariant(item.id, feedback.id, variant.id)
+          .then((next) => {
+            onItem(next);
+            onApplied(feedback);
+          })
+          .catch(sendFailed),
+      ),
     backTo: (feedback, version) =>
-      api
-        .restoreVersion(item.id, version.id)
-        .then((next) => {
-          onItem(next);
-          onApplied(feedback);
-        })
-        .catch(sendFailed),
+      trackLocalSave(
+        api
+          .restoreVersion(item.id, version.id)
+          .then((next) => {
+            onItem(next);
+            onApplied(feedback);
+          })
+          .catch(sendFailed),
+      ),
     reword: (feedback, body) => api.rewordWaiting(item.id, feedback.id, body).then(onItem),
     cancel: (feedback) => {
       api.cancelWaiting(item.id, feedback.id).then(onItem, sendFailed);

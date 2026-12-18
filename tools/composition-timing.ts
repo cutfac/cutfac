@@ -1,9 +1,11 @@
 // Collects Cutfac's browser paint measures through the Chrome DevTools Protocol.
 // @effect-diagnostics strictEffectProvide:off
 import { BunServices } from "@effect/platform-bun";
-import { Console, Duration, Effect, FileSystem, Ref, Schema } from "effect";
-import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
+import { Console, Duration, Effect, FileSystem, Schema } from "effect";
+import { FetchHttpClient } from "effect/http";
 import { Socket } from "effect/socket";
+
+import { connect } from "./composition-cdp.ts";
 
 const USAGE =
     "Usage: bun tools/composition-timing.ts <enable|disable|clear|read|seek n|switch idA idB n> [--port 9222] [--out file.csv] [--wait ms]",
@@ -121,76 +123,10 @@ const parseArgv = Effect.fnUntraced(function* (
 });
 
 const run = Effect.fn("compositionTiming.run")(function* (args: ParsedArgs) {
-  const client = yield* HttpClient.HttpClient,
-    listUrl = `http://127.0.0.1:${args.port}/json/list`,
-    pages = yield* client.get(listUrl).pipe(
-      Effect.flatMap(
-        HttpClientResponse.schemaBodyJson(
-          Schema.Array(
-            Schema.Struct({
-              type: Schema.String,
-              url: Schema.String,
-              webSocketDebuggerUrl: Schema.optional(Schema.String),
-            }),
-          ),
-        ),
-      ),
-      Effect.mapError(labeled(`Cannot reach DevTools at ${listUrl}`)),
-      Effect.timeoutOrElse({
-        duration: "5 seconds",
-        orElse: () => Effect.fail(failure(`DevTools did not respond at ${listUrl}`)),
-      }),
-    ),
-    page = pages.find(
-      (candidate) => candidate.type === "page" && !candidate.url.startsWith("devtools://"),
-    ),
-    webSocketDebuggerUrl = yield* required(
-      page?.webSocketDebuggerUrl,
-      page === undefined
-        ? `No board page found at http://127.0.0.1:${args.port}`
-        : `DevTools page ${page.url} has no webSocketDebuggerUrl`,
-    );
-
   return yield* Effect.scoped(
     Effect.gen(function* () {
-      const socket = yield* Socket.makeWebSocket(webSocketDebuggerUrl),
-        pull = yield* Socket.readerString(socket).pipe(
-          Effect.mapError(labeled("Cannot open DevTools WebSocket")),
-        ),
-        writer = yield* socket.writer,
-        nextId = yield* Ref.make(0),
+      const { send, evaluate } = yield* connect(args.port),
         codec = {
-          message: Schema.decodeUnknownEffect(
-            Schema.fromJsonString(
-              Schema.Struct({
-                id: Schema.optional(Schema.Finite),
-                result: Schema.optional(Schema.Json),
-                error: Schema.optional(Schema.Struct({ message: Schema.String })),
-              }),
-            ),
-          ),
-          encode: Schema.encodeEffect(
-            Schema.fromJsonString(
-              Schema.Struct({
-                id: Schema.Finite,
-                method: Schema.String,
-                params: Schema.JsonObject,
-              }),
-            ),
-          ),
-          evaluate: Schema.decodeUnknownEffect(
-            Schema.Struct({
-              result: Schema.Struct({ type: Schema.String, value: Schema.optional(Schema.String) }),
-              exceptionDetails: Schema.optional(
-                Schema.Struct({
-                  text: Schema.String,
-                  exception: Schema.optional(
-                    Schema.Struct({ description: Schema.optional(Schema.String) }),
-                  ),
-                }),
-              ),
-            }),
-          ),
           measures: Schema.decodeUnknownEffect(
             Schema.fromJsonString(
               Schema.Array(
@@ -217,64 +153,6 @@ const run = Effect.fn("compositionTiming.run")(function* (args: ParsedArgs) {
             ),
           ),
         };
-
-      const waitForReply = Effect.fnUntraced(function* (id: number) {
-        while (true) {
-          const frames = yield* pull.pipe(Effect.mapError(labeled("Cannot read from DevTools")));
-
-          for (const frame of frames) {
-            const message = yield* codec
-              .message(frame)
-              .pipe(Effect.mapError(labeled("Cannot decode DevTools message")));
-
-            if (message.id !== id) continue;
-
-            if (message.error !== undefined)
-              return yield* failure(`DevTools error: ${message.error.message}`);
-
-            return message.result;
-          }
-        }
-      });
-
-      const send = Effect.fnUntraced(function* (method: string, params: Schema.JsonObject) {
-        const id = yield* Ref.updateAndGet(nextId, (value) => value + 1);
-
-        const text = yield* codec
-          .encode({ id, method, params })
-          .pipe(Effect.mapError(labeled("Cannot encode DevTools request")));
-
-        const written = writer
-          .write(text)
-          .pipe(Effect.mapError(labeled("Cannot write to DevTools")));
-
-        return yield* written.pipe(
-          Effect.andThen(waitForReply(id)),
-          Effect.timeoutOrElse({
-            duration: "10 seconds",
-            orElse: () => Effect.fail(failure(`DevTools did not respond to ${method}`)),
-          }),
-        );
-      });
-
-      const evaluate = Effect.fnUntraced(function* (expression: string) {
-        const result = yield* send("Runtime.evaluate", {
-          expression,
-          returnByValue: true,
-          awaitPromise: true,
-        });
-
-        const reply = yield* codec
-          .evaluate(result)
-          .pipe(Effect.mapError(labeled("Unexpected Runtime.evaluate reply")));
-
-        if (reply.exceptionDetails !== undefined)
-          return yield* failure(
-            `Page error: ${reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text}`,
-          );
-
-        return reply.result.value;
-      });
 
       switch (args.command.kind) {
         case "enable":
@@ -429,7 +307,9 @@ const code = await Effect.runPromise(
 
     return 0;
   }).pipe(
-    Effect.catchTag("TimingError", (error) => Effect.as(Console.error(error.message), 1)),
+    Effect.catchTag(["TimingError", "CdpError"], (error) =>
+      Effect.as(Console.error(error.message), 1),
+    ),
     Effect.provide([
       BunServices.layer,
       FetchHttpClient.layer,

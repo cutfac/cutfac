@@ -22,6 +22,38 @@ export function markCause(cause: PaintCause): void {
   pending.set(cause, { start: now, first: false });
 }
 
+const ECHO = 3_000;
+
+const localRevisions = new Map<string, number>();
+
+let localSaves = 0;
+
+export function trackLocalSave<T>(work: Promise<T>): Promise<T> {
+  if (!timingEnabled) return work;
+  localSaves += 1;
+
+  return work.finally(() => {
+    localSaves -= 1;
+  });
+}
+
+export function noteLocalRevision(revision: string): void {
+  if (!timingEnabled) return;
+  const now = performance.now();
+
+  for (const [known, at] of localRevisions) if (now - at > ECHO) localRevisions.delete(known);
+  localRevisions.set(revision, now);
+}
+
+export function markAgent(revision: string): void {
+  if (!timingEnabled || localSaves > 0) return;
+  const noted = localRevisions.get(revision);
+  localRevisions.delete(revision);
+
+  if (noted !== undefined && performance.now() - noted <= ECHO) return;
+  markCause("agent");
+}
+
 export function cancelCause(cause: PaintCause): void {
   if (!timingEnabled) return;
   pending.delete(cause);

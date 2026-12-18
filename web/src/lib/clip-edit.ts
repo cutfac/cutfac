@@ -15,6 +15,7 @@ import {
 } from "../../../src/core/composition.ts";
 import { q, request, send } from "../api/client.ts";
 import type { LiveFilm } from "./composition-preview.ts";
+import { noteLocalRevision, trackLocalSave } from "./paint-timing.ts";
 import type { Target } from "./target.ts";
 
 export interface Footage {
@@ -61,18 +62,32 @@ export function previewCommand(doc: LiveFilm, command: ClipCommand) {
 
 export type PrepareFootage = () => Promise<{ media: string; revision: string }>;
 
+function trackedSave(work: Promise<LiveComposition>): Promise<LiveComposition> {
+  return trackLocalSave(
+    work.then((saved) => {
+      noteLocalRevision(saved.revision);
+
+      return saved;
+    }),
+  );
+}
+
 export function startFilm(base: LiveFilm, source: string) {
-  return send(LiveComposition, "POST", "/api/item/composition" + q(base.id), {
-    revision: base.revision,
-    source,
-    film: base.film,
-  });
+  return trackedSave(
+    send(LiveComposition, "POST", "/api/item/composition" + q(base.id), {
+      revision: base.revision,
+      source,
+      film: base.film,
+    }),
+  );
 }
 
 export function saveCommand(doc: LiveFilm, command: ClipCommand, source?: string) {
-  return send(LiveComposition, "POST", "/api/item/composition/command" + q(doc.id), {
-    revision: doc.revision,
-    source,
-    command,
-  });
+  return trackedSave(
+    send(LiveComposition, "POST", "/api/item/composition/command" + q(doc.id), {
+      revision: doc.revision,
+      source,
+      command,
+    }),
+  );
 }

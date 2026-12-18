@@ -14,7 +14,7 @@ import { CompositionPreview, type LiveFilm } from "../../lib/composition-preview
 import { EditorContext } from "../../lib/editor-context.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { LiveState } from "../../lib/live.ts";
-import { markCause } from "../../lib/paint-timing.ts";
+import { markAgent } from "../../lib/paint-timing.ts";
 import type { Player } from "../../lib/player.ts";
 import { formatEdge } from "../../lib/time.ts";
 import { reviewRanges } from "../../lib/timeline-window.ts";
@@ -64,7 +64,8 @@ export function useComposition(id: string, revision?: string) {
     if (Option.isNone(film)) return reload();
     pending.current?.abort();
 
-    if (film.value !== null && film.value.revision !== data?.revision) markCause("agent");
+    if (film.value !== null && film.value.revision !== data?.revision)
+      markAgent(film.value.revision);
     setData(film.value);
   });
 
