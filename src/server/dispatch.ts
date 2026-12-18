@@ -3,8 +3,8 @@ import { Effect, Option } from "effect";
 import { RunRegistry } from "../core/agentRun.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
 import { acceptEdit, steerEdit } from "../core/edits.ts";
-import { leftLine, waitingLine } from "../core/editWaiting.ts";
-import { findFeedback, getItem, type Item } from "../core/items.ts";
+import { leftLine, waitingLine, waitingPick } from "../core/editWaiting.ts";
+import { findFeedback, getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";
 import { feedbackForKey } from "../core/requestKey.ts";
 import type {
@@ -45,6 +45,48 @@ const cannotStart = Effect.fnUntraced(function* (agent: AgentName) {
 });
 
 /**
+ * Answer a request the board sent before as its first send did, after doing what that send left
+ * undone: making its material, and starting it when it waits first in line with nothing running.
+ */
+const resent = Effect.fnUntraced(function* (id: string, seen: Feedback, steered: boolean = false) {
+  const runs = yield* RunRegistry;
+  const material = yield* EditMaterial;
+  const open = !steered && seen.status === "open";
+
+  if (open && seen.context?.preparing === true) yield* material.prepare(id, seen.id);
+
+  if (open && Option.isNone(yield* runs.active(id))) {
+    const first = waitingLine((yield* getItem(id)).doc)[0];
+
+    if (first?.id === seen.id && Option.isNone(yield* cannotStart(first.waiting)))
+      yield* runs
+        .start({ itemId: id, feedbackId: first.id, ...waitingPick(first) })
+        .pipe(Effect.catchTag("Conflict", () => Effect.void));
+  }
+
+  const live = yield* runs.active(id);
+
+  const running =
+    Option.isSome(live) && live.value.input.feedbackId === seen.id
+      ? live.value.input.agent
+      : undefined;
+
+  const stored = yield* getItem(id);
+  const item = running === undefined ? stored : leftLine(stored, seen.id);
+  const feedback = yield* findFeedback(item, seen.id);
+
+  return receipt(
+    { item, feedback, warnings: [] },
+    {
+      sent: running ?? feedback.run?.agent ?? feedback.waiting ?? "queue",
+      ...(steered && { steered: true as const }),
+      duplicate: true,
+      warnings: [],
+    },
+  );
+});
+
+/**
  * Only the active agent can take a message mid-run. Separate requests keep their place in line.
  */
 export const sendEdit = Effect.fnUntraced(function* (
@@ -67,26 +109,10 @@ export const sendEdit = Effect.fnUntraced(function* (
         )
       : undefined;
 
-  const liveAgent = (seen: Feedback) =>
-    Option.isSome(active) && active.value.input.feedbackId === seen.id
-      ? active.value.input.agent
-      : undefined;
-
-  const duplicateReceipt = (current: Item, seen: Feedback, steered = false) => {
-    const dispatched: Dispatch = {
-      sent: seen.run?.agent ?? seen.waiting ?? liveAgent(seen) ?? "queue",
-      ...(steered && { steered: true as const }),
-      duplicate: true,
-      warnings: [],
-    };
-
-    return receipt({ item: current, feedback: seen, warnings: [] }, dispatched);
-  };
-
   if (Option.isSome(existing) || followUp !== undefined) {
     const seen = Option.isSome(existing) ? existing.value : followUp;
 
-    if (seen !== undefined) return duplicateReceipt(item, seen, followUp !== undefined);
+    if (seen !== undefined) return yield* resent(id, seen, followUp !== undefined);
   }
 
   const accept = Effect.fnUntraced(function* (pick?: AgentPick) {
@@ -101,7 +127,7 @@ export const sendEdit = Effect.fnUntraced(function* (
   if (via === "queue") {
     const accepted = yield* accept();
 
-    if (accepted.duplicate === true) return duplicateReceipt(accepted.item, accepted.feedback);
+    if (accepted.duplicate === true) return yield* resent(id, accepted.feedback);
 
     return receipt(accepted, { sent: "queue", warnings: [] });
   }
@@ -139,7 +165,7 @@ export const sendEdit = Effect.fnUntraced(function* (
   if (Option.isSome(problem)) {
     const accepted = yield* accept();
 
-    if (accepted.duplicate === true) return duplicateReceipt(accepted.item, accepted.feedback);
+    if (accepted.duplicate === true) return yield* resent(id, accepted.feedback);
 
     const dispatched = queuedInstead(problem.value);
 
@@ -151,7 +177,7 @@ export const sendEdit = Effect.fnUntraced(function* (
 
   const accepted = yield* accept(pick);
 
-  if (accepted.duplicate === true) return duplicateReceipt(accepted.item, accepted.feedback);
+  if (accepted.duplicate === true) return yield* resent(id, accepted.feedback);
 
   if (busy) {
     return receipt(accepted, { sent: via, warnings: missed });

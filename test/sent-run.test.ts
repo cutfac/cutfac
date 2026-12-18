@@ -45,6 +45,18 @@ describe("sent request", () => {
     );
     expect(sentRun(NO_RUN, receipt(request("f1", 1), "queue"), picked)).toBe(NO_RUN);
   });
+
+  test("starts nothing for a request sent again after its run ended or it was resolved", () => {
+    const resolved = request("f1", 1, { status: "resolved" });
+
+    for (const status of ["done", "failed", "stopped"] as const) {
+      expect(sentRun(NO_RUN, receipt(request("f1", 1, { run: saved(status) })), picked)).toBe(
+        NO_RUN,
+      );
+    }
+
+    expect(sentRun(NO_RUN, receipt(resolved), picked)).toBe(NO_RUN);
+  });
 });
 
 describe("request on its way", () => {

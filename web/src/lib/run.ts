@@ -169,12 +169,14 @@ export function sentRun(run: LiveRun, receipt: EditReceipt, settings: ModelSetti
   const { sent, feedbackId } = receipt;
   const request = receipt.item.doc.feedback.find((feedback) => feedback.id === feedbackId);
 
-  // Sent to no agent, or lined up behind another run: nothing started yet.
+  // Sent to no agent, lined up behind another run, or sent again after its run: nothing starts.
   if (
     receipt.steered ||
     sent === "queue" ||
     request === undefined ||
-    request.waiting !== undefined
+    request.waiting !== undefined ||
+    request.status !== "open" ||
+    (request.run !== undefined && request.run.status !== "running")
   ) {
     return settledRun(run);
   }

@@ -1,16 +1,19 @@
 import { describe, expect } from "bun:test";
 
-import { Effect, Fiber, Layer, Queue, Schema, Stream } from "effect";
+import { Effect, Fiber, Layer, Option, Queue, Schema, Stream } from "effect";
 
-import { getItem } from "../src/core/items.ts";
-import { testEffect } from "./effect.ts";
+import { addFeedback, getItem, resolveFeedback } from "../src/core/items.ts";
+import { eventually, testEffect } from "./effect.ts";
 import { ask, asked, endings, ended, fakeClaude } from "./fakeAgent.ts";
 import { type BoardServer, boardServer, decodedOf } from "./routeSupport.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("Request keys"), fakeAgents));
 
+const Shown = Schema.Struct({ id: Schema.String, waiting: Schema.optionalKey(Schema.String) });
+
 const Receipt = Schema.Struct({
+  item: Schema.Struct({ doc: Schema.Struct({ feedback: Schema.Array(Shown) }) }),
   feedbackId: Schema.String,
   sent: Schema.String,
   steered: Schema.optional(Schema.Boolean),
@@ -71,6 +74,50 @@ describe("request keys", () => {
         expect((yield* getItem("clip")).doc.feedback).toMatchObject([
           { id: one.feedbackId, body: "First", requestKey: "send-once" },
         ]);
+
+        const after = yield* endings(server, "clip", 1);
+
+        yield* release;
+        expect(yield* Queue.take(after)).toBe("done");
+        expect(yield* asked).toEqual(["First"]);
+      }),
+  );
+
+  it.live(
+    "a repeated POST for a request whose send failed after recording it makes its material and starts it when first in line",
+    () =>
+      Effect.gen(function* () {
+        const { release } = yield* fakeClaude;
+        const server = yield* boardServer();
+        yield* server.sendJson("POST", "/api/items", { title: "Clip" });
+        const claude = { agent: "claude" as const };
+        const ahead = yield* addFeedback("clip", { body: "Ahead" }, claude);
+        const body = { agent: "claude", body: "First", requestKey: "half-sent" };
+        const recorded = yield* addFeedback("clip", body, claude, { preparing: true });
+
+        const resend = Effect.flatMap(
+          server.sendJson("POST", "/api/item/edit?id=clip", body),
+          (response) => decodedOf(Receipt, response),
+        );
+
+        const behind = yield* resend;
+
+        expect(behind.feedbackId).toBe(recorded.feedback.id);
+        expect(Option.isNone(yield* server.runs.active("clip"))).toBe(true);
+
+        yield* eventually(
+          Effect.map(
+            getItem("clip"),
+            (item) => item.doc.feedback.at(-1)?.context?.preparing === undefined,
+          ),
+        ).pipe(Effect.timeout("2 seconds"));
+        yield* resolveFeedback("clip", ahead.feedback.id, "Done elsewhere");
+
+        const first = yield* resend;
+        const shown = first.item.doc.feedback.find((entry) => entry.id === first.feedbackId);
+
+        expect(first.sent).toBe("claude");
+        expect(shown?.waiting).toBeUndefined();
 
         const after = yield* endings(server, "clip", 1);
 
