@@ -19,6 +19,7 @@ import type { EditCommand } from "../../lib/edit-commands.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { isHeld, quote, stillOf, versionDays } from "../../lib/history.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { cancelCause, markCause } from "../../lib/paint-timing.ts";
 import type { Player } from "../../lib/player.ts";
 import { inOrder } from "../../lib/requests.ts";
 import { dayLabel } from "../../lib/time.ts";
@@ -54,8 +55,12 @@ export function useItemHistory(onItem: (item: ItemDetail) => void) {
   }
 
   return {
-    step: (command: EditCommand, id: string) =>
-      void send(() => (command === "undo" ? api.undo(id) : api.redo(id))),
+    step: (command: EditCommand, id: string) => {
+      markCause("history");
+      void send(() => (command === "undo" ? api.undo(id) : api.redo(id))).then((ok) => {
+        if (!ok) cancelCause("history");
+      });
+    },
     restore: (id: string, version: MediaVersion) => send(() => api.restoreVersion(id, version.id)),
   };
 }

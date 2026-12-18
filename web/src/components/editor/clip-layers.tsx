@@ -24,6 +24,7 @@ import { framesOf, previewCommand } from "../../lib/clip-edit.ts";
 import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { cancelCause, markCause } from "../../lib/paint-timing.ts";
 import { usePlayer, type Player } from "../../lib/player.ts";
 import { percent } from "../../lib/target.ts";
 import type { ClipEditing } from "./use-clip-editing.ts";
@@ -186,6 +187,7 @@ export function LayerHandles({
   }
 
   function finish() {
+    cancelCause("drag");
     drag.current = undefined;
     setOffset(undefined);
     onPreview(undefined);
@@ -210,9 +212,11 @@ export function LayerHandles({
       return;
     }
 
+    markCause("drag");
     const result = previewCommand(base, change);
 
     if (Result.isFailure(result)) {
+      cancelCause("drag");
       finish();
       sendFailed(new Error(result.failure));
 

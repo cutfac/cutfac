@@ -24,6 +24,7 @@ import {
 import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { cancelCause, markCause } from "../../lib/paint-timing.ts";
 import { NO_TARGET, projectTarget, type Target } from "../../lib/target.ts";
 
 export type ClipEditing = ReturnType<typeof useClipEditing>;
@@ -115,6 +116,7 @@ export function useClipEditing(
 
   async function run(make: (film: Composition) => ClipCommand) {
     if (!canEdit || lock.current || (!doc && !file)) return;
+    markCause("edit");
     const target = session.get("target");
     player.pause();
     const time = player.position;
@@ -125,7 +127,12 @@ export function useClipEditing(
     try {
       const base = doc ?? (await open(file!));
 
-      if (session.get("media") !== media || session.get("target") !== target) return;
+      if (session.get("media") !== media || session.get("target") !== target) {
+        cancelCause("edit");
+
+        return;
+      }
+
       const command = make(base.film);
       const result = previewCommand(base, command);
 
@@ -181,6 +188,8 @@ export function useClipEditing(
       if (picked && command.kind !== "removeLayer") pick({ ...picked, revision: saved.revision });
       commit(saved);
     } catch (error) {
+      cancelCause("edit");
+
       if (file && session.get("media") === media) {
         ready.current = undefined;
         player.seekOnLoad(time);

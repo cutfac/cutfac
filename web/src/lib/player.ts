@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 
 import { positionAfter } from "../../../src/core/clipSelection.ts";
 import type { Composition } from "../../../src/core/composition.ts";
+import { cancelCause, markCause } from "./paint-timing.ts";
 
 export interface ScrubDisplay {
   show(time: number): boolean;
@@ -233,6 +234,8 @@ export class Player {
   }
 
   play() {
+    cancelCause("seek");
+
     if (this.#composition) {
       const { time, duration } = this.#state;
       const loop = this.#loop;
@@ -326,6 +329,8 @@ export class Player {
   seek(time: number) {
     if (this.#composition) {
       const at = clamp(time, this.#state.duration);
+
+      if (this.#state.paused && !this.#scrubbing && at !== this.#state.time) markCause("seek");
       this.#origin = performance.now() - at * 1000;
       this.#set({ ...this.#state, time: at });
 

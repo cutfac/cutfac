@@ -7,6 +7,7 @@ import { failedAfter, LiveState, shownOf } from "./lib/live.ts";
 import { modelPreferences } from "./lib/model-preferences.ts";
 import type { ModelPicks, PickModel } from "./lib/models.ts";
 import { errorText } from "./lib/notify.ts";
+import { cancelCause, markCause } from "./lib/paint-timing.ts";
 import { routeOf, type Route } from "./lib/route.ts";
 import { readStored, writeStored } from "./lib/storage.ts";
 
@@ -184,7 +185,13 @@ export function useHashRoute(): Route {
   const [route, setRoute] = useState(readRoute);
 
   useEffect(() => {
-    const onHash = () => setRoute(readRoute());
+    const onHash = () => {
+      const next = readRoute();
+
+      if (next[0] === "item") markCause("switch");
+      else cancelCause("switch");
+      setRoute(next);
+    };
 
     addEventListener("hashchange", onHash);
 

@@ -18,6 +18,7 @@ import {
 import { cover, drawLayer, plan, type PaintLayer, type PreparedShot } from "./composition-paint.ts";
 import type { EditorPreviews } from "./editor-previews.ts";
 import { FrameSeeker } from "./frame-seeker.ts";
+import { notePainted, notePlan, timingEnabled } from "./paint-timing.ts";
 import type { Player } from "./player.ts";
 import { PreviewFrames } from "./preview-frames.ts";
 import { ScrubFrames, drawScrubFrame } from "./scrub-preview.ts";
@@ -125,8 +126,19 @@ export class CompositionPreview {
       this.#doc?.assets === doc.assets &&
       this.#doc.film.width === doc.film.width;
 
+    const previous = same ? this.#shots : undefined;
+    const start = timingEnabled ? performance.now() : 0;
+
     this.#rasterScale = scale;
-    this.#shots = plan(doc, scale, Math.ceil(this.budget * 0.75), same ? this.#shots : undefined);
+    this.#shots = plan(doc, scale, Math.ceil(this.budget * 0.75), previous);
+
+    if (timingEnabled && this.budget === PREVIEW_BYTES && !this.onPoster)
+      notePlan(
+        start,
+        previous ? this.#shots.filter((shot, i) => shot === previous[i]).length : 0,
+        this.#shots.length,
+      );
+
     this.#window = undefined;
   }
 
@@ -151,6 +163,8 @@ export class CompositionPreview {
         this.canvas.width = still.width;
         this.canvas.height = still.height;
         this.canvas.getContext("2d", { alpha: false })?.drawImage(still, 0, 0);
+
+        if (this.budget === PREVIEW_BYTES && !this.onPoster) notePainted("poster");
         this.#poster = frame;
         this.#prepare = setTimeout(() => {
           this.#poster = -1;
@@ -426,6 +440,9 @@ export class CompositionPreview {
       ctx.fillRect(0, 0, width, height);
       ctx.globalAlpha = 1;
     }
+
+    if (this.budget === PREVIEW_BYTES && !this.onPoster)
+      notePainted(cached ? "cached" : temporary || (dragging && !exact) ? "thumbnail" : "exact");
 
     this.#frame = temporary ? -1 : index;
     this.onPoster?.();
