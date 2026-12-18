@@ -48,6 +48,7 @@ import {
 } from "./runRegistry.ts";
 import type { AgentName, AgentPick, AgentRun, EditContext, ItemDoc } from "./schema.ts";
 import { sourceHosts } from "./sources.ts";
+import { styleCheckNeeded } from "./styleCheckStore.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 import { askingTrusted, requireTrust } from "./workspaceTrust.ts";
@@ -117,7 +118,7 @@ const saveSession = (itemId: string, agent: AgentName, sessionId: string | undef
 
 /**
  * The request is handled once its media changed or versions of it were saved, even if the agent
- * forgot resolve_feedback.
+ * forgot resolve_feedback, unless resolving still needs a style frame check.
  */
 const settleFeedback = Effect.fnUntraced(function* (input: RunInput, reply: string) {
   const { itemId, feedbackId } = input;
@@ -133,7 +134,12 @@ const settleFeedback = Effect.fnUntraced(function* (input: RunInput, reply: stri
       ? item.media.some((m) => m.mtime > since)
       : f.context.after !== undefined);
 
-  if (changed) yield* resolveEdit(itemId, feedbackId, firstLine(reply) || "Edited by agent");
+  if (changed) {
+    const needed = yield* styleCheckNeeded(itemId, feedbackId);
+
+    if (Option.isNone(needed))
+      yield* resolveEdit(itemId, feedbackId, firstLine(reply) || "Edited by agent");
+  }
 
   return Option.none<string>();
 });

@@ -1,0 +1,165 @@
+import { describe, expect } from "bun:test";
+
+import { Deferred, Effect, Fiber, Layer, Option } from "effect";
+
+import { runEdit } from "../src/core/agentRun.ts";
+import { refuse } from "../src/core/approval.ts";
+import { type Composition, defineVideo } from "../src/core/composition.ts";
+import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
+import { requestEdit } from "../src/core/edits.ts";
+import { createItem, findFeedback, getItem } from "../src/core/items.ts";
+import { testEffect } from "./effect.ts";
+import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
+
+const it = testEffect(Layer.merge(tempWorkspace("Settle feedback"), fakeAgents));
+
+const DONE = `head -n 1 >/dev/null
+echo '{"type":"result","subtype":"success","session_id":"s1","result":"Done."}'
+`;
+
+const waitingMaterial = (gate: Deferred.Deferred<void>, entered: Deferred.Deferred<void>) =>
+  EditMaterial.of({
+    prepare: () => Effect.void,
+    ready: () =>
+      Effect.gen(function* () {
+        yield* Deferred.succeed(entered, undefined);
+        yield* Deferred.await(gate);
+
+        return [];
+      }),
+    resume: Effect.void,
+  });
+
+const styleFrame = {
+  width: 180,
+  height: 320,
+  background: "#101943",
+  layers: [
+    {
+      kind: "image" as const,
+      id: "orb",
+      x: 90,
+      y: 160,
+      width: 90,
+      height: 90,
+      src: `history/compositions/assets/${"a".repeat(64)}.png`,
+    },
+  ],
+};
+
+const shot = {
+  id: "shot-5",
+  seconds: 3,
+  sketch: "",
+  visual: "Round bread",
+  line: "",
+  purpose: "Rise",
+};
+
+const framedPlan = {
+  title: "Bread",
+  why: "It rises",
+  shots: [{ ...shot, frame: styleFrame }],
+};
+
+const plainPlan = {
+  title: "Bread",
+  why: "It rises",
+  shots: [shot],
+};
+
+const cut = (orbSize: number): Composition =>
+  defineVideo({
+    version: 1,
+    output: "cut.mp4",
+    width: 180,
+    height: 320,
+    fps: { num: 30, den: 1 },
+    scenes: [
+      {
+        id: "shot-5",
+        frames: 90,
+        background: "#101943",
+        layers: [
+          {
+            kind: "box",
+            id: "orb",
+            x: 90,
+            y: 160,
+            width: orbSize,
+            height: 90,
+            color: "#ffcc00",
+          },
+        ],
+      },
+    ],
+  });
+
+const produce = (plan: typeof framedPlan | typeof plainPlan) =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Bread" });
+
+    yield* saveFilm(item, cut(90), undefined);
+
+    const { feedback } = yield* requestEdit(item.id, {
+      body: "Produce the bread",
+      creative: { kind: "produce", plan },
+    });
+
+    return { item, feedback };
+  });
+
+const runSavingFilm = (itemId: string, feedbackId: string) =>
+  Effect.gen(function* () {
+    const gate = yield* Deferred.make<void>();
+    const entered = yield* Deferred.make<void>();
+
+    const run = yield* Effect.forkChild(
+      runEdit(undefined)({ itemId, feedbackId, agent: "claude" }, () => Effect.void, refuse).pipe(
+        Effect.provideService(EditMaterial, waitingMaterial(gate, entered)),
+      ),
+    );
+
+    yield* Deferred.await(entered);
+
+    const item = yield* getItem(itemId);
+    const live = Option.getOrThrow(yield* liveComposition(item));
+
+    yield* saveFilm(item, cut(140), live.revision);
+    yield* Deferred.succeed(gate, undefined);
+    yield* Fiber.join(run);
+  });
+
+describe("settling a request the agent forgot to resolve", () => {
+  it.live("keeps a style-framed production open until it has a style frame check", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      yield* fakes.bin("claude", DONE);
+      const { item, feedback } = yield* produce(framedPlan);
+
+      yield* runSavingFilm(item.id, feedback.id);
+
+      const saved = yield* findFeedback(yield* getItem(item.id), feedback.id);
+
+      expect(saved.status).toBe("open");
+      expect(saved.run).toMatchObject({ status: "done", reply: "Done." });
+    }),
+  );
+
+  it.live("still resolves an ordinary production request that changed its film", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      yield* fakes.bin("claude", DONE);
+      const { item, feedback } = yield* produce(plainPlan);
+
+      yield* runSavingFilm(item.id, feedback.id);
+
+      const saved = yield* findFeedback(yield* getItem(item.id), feedback.id);
+
+      expect(saved.status).toBe("resolved");
+      expect(saved.resolution).toBe("Done.");
+      expect(saved.run).toMatchObject({ status: "done", reply: "Done." });
+    }),
+  );
+});
