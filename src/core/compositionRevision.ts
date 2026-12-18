@@ -124,16 +124,15 @@ const sourcePin = Effect.fnUntraced(function* (
   return { file, pin, digest, conflict };
 });
 
-/** Check a source and return where its pinned copy belongs and its digest, without copying it. */
+/** Run pinSource's checks on a source and return its digest, without copying it. */
 export const checkSource = Effect.fn("composition.checkSource")(function* (
   item: FilmFolder,
   src: string,
   stamp: string | undefined,
 ) {
-  const ws = yield* Workspace;
-  const { pin, digest } = yield* sourcePin(item, src, stamp);
+  const { digest } = yield* sourcePin(item, src, stamp);
 
-  return { path: yield* ws.abs(pin), digest };
+  return { digest };
 });
 
 export const pinSource = Effect.fn("composition.pinSource")(function* (
