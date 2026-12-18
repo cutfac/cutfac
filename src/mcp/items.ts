@@ -1,6 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
+import { CanvasLayout, canvasLayout } from "../core/canvasLayout.ts";
 import { awaitsDecision } from "../core/editVariants.ts";
 import { updateDetails } from "../core/history.ts";
 import { getItem, listItems } from "../core/items.ts";
@@ -60,6 +61,7 @@ const ItemSummary = Schema.Struct({
 
 const ItemDetail = Schema.Struct({
   planning: Schema.optional(Planning),
+  canvas: Schema.optional(CanvasLayout),
   planningError: Schema.optional(Schema.String),
   id: Schema.String,
   dir: Schema.String,
@@ -104,6 +106,7 @@ const GetItem = tool("get_item", {
   description:
     "One item in full: item.yaml fields with its feedback, media files, the user's reference files, absolute " +
     "folder path, and any markdown docs. Call it before working on an item; list_items finds the id. " +
+    "When the item has planning, canvas lays out every item in canvas units (x right, y down; top-left x/y; sizes w/h). " +
     `A markdown doc is cut at ${DOC_PREVIEW_CHARS} characters, so read the file in the folder for the rest.`,
   parameters: Schema.Struct({ id: Id }),
   success: ItemDetail,
@@ -170,6 +173,16 @@ export const ItemsToolkit = Toolkit.make(
   AddVideoReference,
 );
 
+/** planning without the board's canvas fields, which get_item shows separately as a layout. */
+const withoutCanvas = (planning: Planning) => ({
+  version: planning.version,
+  ...(planning.revision !== undefined && { revision: planning.revision }),
+  created: planning.created,
+  ...(planning.current !== undefined && { current: planning.current }),
+  versions: planning.versions,
+  drafts: planning.drafts,
+});
+
 export const itemsHandlers = ItemsToolkit.toLayer(
   Effect.gen(function* () {
     const ws = yield* Workspace;
@@ -223,9 +236,17 @@ export const itemsHandlers = ItemsToolkit.toLayer(
               ]),
             );
 
+            const detail = yield* planningDetail(item);
+            const planning = "planning" in detail ? detail.planning : undefined;
+
+            const plan =
+              planning === undefined
+                ? detail
+                : { planning: withoutCanvas(planning), canvas: canvasLayout(planning) };
+
             return {
               ...item,
-              ...(yield* planningDetail(item)),
+              ...plan,
               absDir: yield* ws.abs(item.dir),
               references: yield* listReferences(itemReferences(item)),
               docs: Object.fromEntries(docs),

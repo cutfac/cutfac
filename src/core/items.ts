@@ -1,5 +1,7 @@
 import { Effect, Option, Path, Schema } from "effect";
 
+import type { CanvasRequest } from "./canvasChange.ts";
+import { prepareCanvasRequest } from "./canvasEdit.ts";
 import { newUuid } from "./crypto.ts";
 import { suggestedPrompt } from "./editReply.ts";
 import { InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
@@ -325,9 +327,14 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   input: FeedbackInput,
   waiting?: AgentPick,
   context?: EditContext,
+  preparedCanvas?: CanvasRequest,
 ) {
   const shot =
     input.shot === undefined ? undefined : yield* storedShot(yield* getItem(id), input.shot);
+
+  const canvas =
+    preparedCanvas ??
+    (input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas));
 
   const entry: Feedback = {
     ...(yield* feedbackMessage(id, input, yield* shortId)),
@@ -335,6 +342,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
     storyboard: input.storyboard,
     creative: input.creative,
     shot,
+    canvas,
     locale: input.locale,
     variants:
       input.variants === undefined || input.variants < 2

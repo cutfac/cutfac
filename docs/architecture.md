@@ -68,7 +68,31 @@ user edits the canvas. Canvas edits are granular ops on `POST /api/item/planning
 so two writers merge. A row advances when its version gets a checkpoint or an agent revision. New
 multi-concept storyboards are placed as rows below the canvas. A production request names its
 `row`, and its video stays attached to that row. Agents see the canvas, derived when never edited,
-and rows in `get_item` → `planning`.
+as a layout in `get_item` → `canvas`: every item's box in canvas units (x right, y down, x/y the
+top-left corner, w/h), rows with their cuts' absolute boxes, and the bounds.
+
+The user can also change the canvas through the agent. A board selection of notes, references,
+loose cuts and rows (`src/core/canvasLayout.ts` owns the sizes the board and agents share) goes
+on the request as `canvas: { selected }`. The server stores it with the planning revision the user
+saw, and an empty selection means the whole canvas, as chat on the canvas page sends. Selected
+cuts of the active row still go as a `storyboard` revision of those cuts, so a mixed selection
+keeps both parts. Canvas requests never steer a running agent.
+
+Every planning write stamps `rev` on the canvas items it adds, moves, resizes or rewrites, and on a
+row the user switches to another version. A row advancing on its own to a newer version of its plan
+keeps its `rev`. The agent answers with
+`resolve_feedback.canvas: { ops }`: `add` (a note), `move`, `resize` and `write` (notes), `cut`
+(a loose cut's text) and `remove` (notes, references and loose cuts, never rows).
+`src/core/canvasChange.ts` checks the whole edit first: ids exist, ops other than `add` stay inside
+a non-empty selection, kinds fit, and the canvas keeps at most 400 items. Ops on items whose `rev`
+is newer than the request are skipped and reported, so a user who moves a selected item while the
+agent works keeps their move. `src/core/canvasEdit.ts` applies the rest in one write under the
+planning lock, before any planning result, and returns `changed`, `added`, `removed` and
+`skipped`. The change goes into `planning.json` `canvasChanges` (the last 10) with each touched
+item's prior state. Repeating the same ops for the request writes nothing and answers
+`replay: true`; different ops are refused. `canvas-undo` on `POST /api/item/planning` restores
+removed items at their original index, reverts changed ones and removes added notes, skipping
+anything changed after the agent's change. A second undo changes nothing.
 
 The board saves partial edits with `POST /api/item/planning`. Each draft names its base
 version and the token the writer saw. Another writer changing that token causes a conflict.
@@ -80,7 +104,9 @@ The prompt stays next to the frame. Closing it leaves playback paused at that po
 The open request survives reloads. Within a session, returning to the same shot IDs and
 region also restores a dismissed draft.
 
-An agent reads the request via `list_open_feedback` and its context via `get_item`. Return one
+An agent reads the request via `list_open_feedback` and its context via `get_item`. For a
+canvas request, `list_open_feedback` adds the selected items as they are now, the ones gone, and
+the ones changed since the request. Return one
 result in `resolve_feedback.planning` using `ideas`, `outline`, `concepts` or `changes`. The same
 decoder accepts older fenced replies. Each idea can describe a production approach. A
 recommendation points to a 1-based choice and explains the tradeoff. It never selects

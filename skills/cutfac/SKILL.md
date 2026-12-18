@@ -295,6 +295,20 @@ draft exists. Leave files untouched when planning, except for requested color ar
 - For `auto` or `conversation` choose the result that fits the request. Only produce media for
   an explicit production request.
 
+When a request has `canvas`, it is about the planning canvas: `list_open_feedback` shows its
+`canvas` selection view (including `missing` and `changedSinceRequest` ids) and `get_item.canvas`
+lays out every item in canvas units (x right, y down, x/y top-left, sizes w/h). Change only the
+selected items unless adding notes (an empty selection means the whole canvas). Keep items at
+least 24 units apart. Send ops in one `resolve_feedback` call with `canvas: {ops: [...]}`:
+`{op:"add", note:{x, y, text, w?, h?}}` adds a note, `{op:"move", id, x, y}`,
+`{op:"resize", id, w, h}` a note, `{op:"write", id, text}` a note's text (at most 4000
+characters), `{op:"cut", id, visual?, line?, purpose?, seconds?}` a loose cut, and
+`{op:"remove", id}` a note, reference or loose cut (never a row). The user can undo in one
+step, and items changed after the request are skipped, so mention skipped items in the
+resolution. If nothing on the canvas should change (for example the user asked a question),
+leave out `canvas` and just resolve with your answer. A request may combine a storyboard revision
+with canvas ops; if it is only about arranging, leave out `planning`.
+
 For `creative.kind` of `produce`, the selected shots take precedence over the earlier script.
 For a full editable film pass the production `feedbackId` alongside `film` to `compose`. Where
 one shot becomes one scene, use its shot ID as the scene ID. The user can then select that

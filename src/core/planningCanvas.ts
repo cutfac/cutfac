@@ -2,17 +2,41 @@ import { Option, Result, Schema } from "effect";
 
 import { Shot } from "./storyboard.ts";
 
-const id = Schema.NonEmptyString.check(Schema.isMaxLength(96));
+export const CanvasId = Schema.NonEmptyString.check(Schema.isMaxLength(96));
 
-const coordinate = Schema.Finite.check(
+const id = CanvasId;
+
+export const CanvasCoordinate = Schema.Finite.check(
   Schema.isBetween({ minimum: -1_000_000, maximum: 1_000_000 }),
 );
 
-const noteText = Schema.String.check(Schema.isMaxLength(4000));
+export const NoteText = Schema.String.check(Schema.isMaxLength(4000));
 
-const MAX_CANVAS_ITEMS = 400;
+const coordinate = CanvasCoordinate;
+
+const noteText = NoteText;
+
+export const MAX_CANVAS_ITEMS = 400;
 
 const place = { id, x: coordinate, y: coordinate };
+
+/** Planning revision that last moved, resized, wrote, added or switched the item; absent before it was stamped. */
+const placed = {
+  ...place,
+  rev: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+};
+
+export const NOTE_MIN = { w: 120, h: 80 } as const;
+
+export const NOTE_MAX = { w: 1600, h: 1600 } as const;
+
+export const NoteWidth = Schema.Finite.check(
+  Schema.isBetween({ minimum: NOTE_MIN.w, maximum: NOTE_MAX.w }),
+);
+
+export const NoteHeight = Schema.Finite.check(
+  Schema.isBetween({ minimum: NOTE_MIN.h, maximum: NOTE_MAX.h }),
+);
 
 const isReferencePath = (path: string) => {
   if (!path.startsWith("references/")) return false;
@@ -25,12 +49,18 @@ const isReferencePath = (path: string) => {
     .every((segment) => segment !== "" && segment !== "." && segment !== "..");
 };
 
-export const CanvasNote = Schema.Struct({ ...place, kind: Schema.Literal("note"), text: noteText });
+export const CanvasNote = Schema.Struct({
+  ...placed,
+  kind: Schema.Literal("note"),
+  text: noteText,
+  w: Schema.optionalKey(NoteWidth),
+  h: Schema.optionalKey(NoteHeight),
+});
 
-export const CanvasCut = Schema.Struct({ ...place, kind: Schema.Literal("cut"), shot: Shot });
+export const CanvasCut = Schema.Struct({ ...placed, kind: Schema.Literal("cut"), shot: Shot });
 
 export const CanvasReference = Schema.Struct({
-  ...place,
+  ...placed,
   kind: Schema.Literal("reference"),
   path: Schema.NonEmptyString.check(
     Schema.isMaxLength(512),
@@ -42,7 +72,7 @@ export const CanvasReference = Schema.Struct({
 });
 
 export const CanvasRow = Schema.Struct({
-  ...place,
+  ...placed,
   kind: Schema.Literal("row"),
   version: Schema.NonEmptyString,
 });
@@ -125,9 +155,13 @@ function applyOne(
   items: ReadonlyArray<CanvasItem>,
   op: CanvasOp,
   versions: ReadonlyArray<VersionLike>,
+  stamp: number | undefined,
 ): Result.Result<ReadonlyArray<CanvasItem>, CanvasRefusal> {
   const index = op.op === "add" ? -1 : items.findIndex((item) => item.id === op.id);
   const target = items[index];
+
+  const stamped = <T extends CanvasItem>(item: T): T =>
+    stamp === undefined ? item : { ...item, rev: stamp };
 
   switch (op.op) {
     case "add": {
@@ -139,20 +173,20 @@ function applyOne(
           message: "That storyboard version is not available.",
         });
 
-      return Result.succeed([...items, op.item]);
+      return Result.succeed([...items, stamped(op.item)]);
     }
 
     case "move":
       return Result.succeed(
         target === undefined || (target.x === op.x && target.y === op.y)
           ? items
-          : items.with(index, { ...target, x: op.x, y: op.y }),
+          : items.with(index, stamped({ ...target, x: op.x, y: op.y })),
       );
     case "write":
       return Result.succeed(
         target?.kind !== "note" || target.text === op.text
           ? items
-          : items.with(index, { ...target, text: op.text }),
+          : items.with(index, stamped({ ...target, text: op.text })),
       );
     case "show": {
       if (target?.kind !== "row")
@@ -169,7 +203,7 @@ function applyOne(
           message: "That storyboard version is not available.",
         });
 
-      return Result.succeed(items.with(index, { ...target, version: op.version }));
+      return Result.succeed(items.with(index, stamped({ ...target, version: op.version })));
     }
 
     case "remove":
@@ -181,11 +215,12 @@ export function applyCanvasOps(
   canvas: PlanningCanvas,
   ops: ReadonlyArray<CanvasOp>,
   versions: ReadonlyArray<VersionLike>,
+  stamp?: number,
 ): Result.Result<PlanningCanvas, CanvasRefusal> {
   let items: ReadonlyArray<CanvasItem> = canvas.items;
 
   for (const op of ops) {
-    const next = applyOne(items, op, versions);
+    const next = applyOne(items, op, versions, stamp);
 
     if (Result.isFailure(next)) return Result.fail(next.failure);
     items = next.success;
@@ -194,13 +229,14 @@ export function applyCanvasOps(
   if (items.length > MAX_CANVAS_ITEMS)
     return Result.fail({ conflict: false, message: "A canvas holds at most 400 items." });
 
-  return Result.succeed(items === canvas.items ? canvas : { items });
+  return Result.succeed(items === canvas.items ? canvas : { ...canvas, items });
 }
 
 export function advanceRows(canvas: PlanningCanvas, from: string, to: string): PlanningCanvas {
   if (!canvas.items.some((item) => item.kind === "row" && item.version === from)) return canvas;
 
   return {
+    ...canvas,
     items: canvas.items.map((item) =>
       item.kind === "row" && item.version === from ? { ...item, version: to } : item,
     ),
@@ -210,6 +246,7 @@ export function advanceRows(canvas: PlanningCanvas, from: string, to: string): P
 export function placeRows(
   canvas: PlanningCanvas,
   rows: ReadonlyArray<{ readonly id: string; readonly version: string }>,
+  stamp?: number,
 ): PlanningCanvas {
   const shown = new Set(rowsOf(canvas).map((row) => row.version));
   const taken = new Set(canvas.items.map((item) => item.id));
@@ -221,6 +258,7 @@ export function placeRows(
   const lowest = canvas.items.reduce((y, item) => Math.max(y, item.y + ROW_STEP), 0);
 
   return {
+    ...canvas,
     items: [
       ...canvas.items,
       ...fresh.map((row, i) => ({
@@ -229,6 +267,7 @@ export function placeRows(
         x: 0,
         y: lowest + i * ROW_STEP,
         version: row.version,
+        ...(stamp !== undefined && { rev: stamp }),
       })),
     ],
   };

@@ -1,5 +1,6 @@
 import { Schema, SchemaTransformation } from "effect";
 
+import { CanvasRequest, CanvasTarget } from "./canvasChange.ts";
 import { SelectionAnchor } from "./compositionTime.ts";
 import { CreativeRequest, planningOnly } from "./creative.ts";
 import { Count, Url, describe, withDefault, FrameBox, insideFrame } from "./schemaFields.ts";
@@ -260,6 +261,13 @@ export type FollowUp = typeof FollowUp.Type;
 
 export const Feedback = Schema.Struct({
   ...messageFields,
+  canvas: Schema.optional(
+    CanvasRequest.annotate(
+      describe(
+        "canvas items the user selected (empty: the whole canvas) and the revision they saw",
+      ),
+    ),
+  ),
   shot: Schema.optional(ShotRef),
   creative: Schema.optional(CreativeRequest),
   storyboard: Schema.optional(StoryboardEdit),
@@ -303,6 +311,7 @@ export const FeedbackInput = Schema.Struct({
   revision: Schema.optional(Schema.String),
   author: Schema.optional(Schema.String),
   shot: Schema.optional(ShotRef),
+  canvas: Schema.optional(CanvasTarget),
   ...targetFields,
   attachments,
   locale,
@@ -331,6 +340,17 @@ export const FeedbackInput = Schema.Struct({
       input.shot === undefined ||
       (input.creative === undefined && input.storyboard === undefined) ||
       "A storyboard cut can only point at a video edit",
+  ),
+  Schema.makeFilter(
+    (input) =>
+      input.canvas === undefined ||
+      (input.shot === undefined &&
+        input.media === undefined &&
+        input.revision === undefined &&
+        input.region === undefined &&
+        input.timecode === undefined &&
+        (input.variants ?? 1) === 1) ||
+      "A canvas selection cannot include a media target, a cut or render variants",
   ),
 );
 

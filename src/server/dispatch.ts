@@ -65,6 +65,7 @@ export const sendEdit = Effect.fnUntraced(function* (
     input.creative === undefined &&
     input.storyboard === undefined &&
     input.shot === undefined &&
+    input.canvas === undefined &&
     delivery === "steer" &&
     via !== "opencode" &&
     Option.isSome(active) &&

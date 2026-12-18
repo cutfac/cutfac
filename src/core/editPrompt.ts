@@ -2,6 +2,8 @@ import { Effect, Option, Path } from "effect";
 
 import { ABOUT_FILE } from "./about.ts";
 import { BRIEF_FILE, briefLines, readBrief } from "./brief.ts";
+import { canvasSelection } from "./canvasLayout.ts";
+import { canvasInstructions, creativeCanvasParagraph } from "./canvasPrompt.ts";
 import { sourceFile } from "./compositionStore.ts";
 import { creativeInstructions, planningOnly } from "./creative.ts";
 import { suggestionLines } from "./editReply.ts";
@@ -18,6 +20,7 @@ import { languageName } from "./language.ts";
 import type { Format } from "./library.ts";
 import { mediaKind } from "./media.ts";
 import { planContext } from "./planning.ts";
+import { readPlanning } from "./planningStore.ts";
 import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import { SCENE_HINT } from "./sceneRender.ts";
@@ -275,8 +278,11 @@ const versionLines = (wanted: number, language: string) =>
       ]
     : [];
 
-const closingLines = (language: string, onBoard: boolean) => [
+const mediaClosingLines = [
   "For requested media deliverables, use the render tool with a composition revision, ffmpeg or the format's render command. Call it again with just the id while it is running. Afterwards run verify_item. For a video, call review_media with `times` in and around the changed part and go through its checklist. For an image, open it at phone size.",
+];
+
+const generalClosingLines = (language: string, onBoard: boolean) => [
   `When the request is complete, call resolve_feedback with this feedback id and one line on what changed, in ${language}. Do this before your final reply even when the result is just text, such as a caption that ends in a question mark. Leave it open if you still need the user's answer or could not finish.`,
   ...(onBoard ? suggestionLines(language) : []),
   `Write your reply and any question in ${language}. Respect the requested format, including copy alone. For edits, give a short, plain summary for someone who does not use video editors.`,
@@ -287,6 +293,11 @@ const closingLines = (language: string, onBoard: boolean) => [
   "- Below",
   "```",
   "Offer two or three likely answers, the most useful first. Put nothing after the block.",
+];
+
+const closingLines = (language: string, onBoard: boolean) => [
+  ...mediaClosingLines,
+  ...generalClosingLines(language, onBoard),
 ];
 
 export const followUpPrompt = Effect.fn("edits.followUpPrompt")(function* (
@@ -406,8 +417,28 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
         ]
       : [];
 
-  const target = planning ? yield* wholeItemLines(item) : yield* targetLines(item, f, format);
-  const cut = planning ? [] : yield* shotLines(item, f);
+  const canvasChat =
+    f.canvas !== undefined && f.creative !== undefined && f.canvas.selected.length === 0;
+
+  const canvasOnly = f.canvas !== undefined && !planning && f.creative === undefined;
+
+  const canvasView =
+    f.canvas === undefined ? undefined : canvasSelection(yield* readPlanning(item), f.canvas);
+
+  const canvasLines =
+    canvasView === undefined
+      ? []
+      : canvasChat
+        ? creativeCanvasParagraph(canvasView)
+        : canvasInstructions(canvasView, writtenIn, f.storyboard !== undefined);
+
+  const target = planning
+    ? yield* wholeItemLines(item)
+    : canvasOnly
+      ? []
+      : yield* targetLines(item, f, format);
+
+  const cut = planning || canvasOnly ? [] : yield* shotLines(item, f);
 
   const followUps = yield* Effect.forEach(f.followUps ?? [], (message) =>
     followUpPrompt(item, message),
@@ -425,7 +456,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...purpose,
     ...about,
     ...learned,
-    ...(planning ? [] : missingLines(notes)),
+    ...(planning || canvasOnly ? [] : missingLines(notes)),
     "Current context:",
     ...target,
     ...cut,
@@ -449,11 +480,14 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
       : planning && f.creative === undefined
         ? planningInstructions(writtenIn, f.storyboard)
         : []),
+    ...canvasLines,
     ...(planning
       ? []
-      : [
-          ...versionLines(versionsWanted(f), writtenIn),
-          ...closingLines(writtenIn, agent !== undefined),
-        ]),
+      : canvasOnly
+        ? generalClosingLines(writtenIn, agent !== undefined)
+        : [
+            ...versionLines(versionsWanted(f), writtenIn),
+            ...closingLines(writtenIn, agent !== undefined),
+          ]),
   ].join("\n");
 });

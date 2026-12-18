@@ -1,11 +1,14 @@
 import { Effect, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { resolveEdit } from "../core/edits.ts";
+import { CanvasApplied, CanvasEdit } from "../core/canvasChange.ts";
+import { canvasSelection, CanvasSelectionView } from "../core/canvasLayout.ts";
+import { resolveEditWithCanvas } from "../core/edits.ts";
 import { saveVariant } from "../core/editVariants.ts";
 import { InvalidRequest } from "../core/errors.ts";
-import { openFeedback } from "../core/items.ts";
+import { getItem, openFeedback } from "../core/items.ts";
 import { PlanningResult } from "../core/planningResult.ts";
+import { readPlanning } from "../core/planningStore.ts";
 import { Feedback, Variant } from "../core/schema.ts";
 import { styleCheckNeeded } from "../core/styleCheckStore.ts";
 import { Workspace } from "../core/workspace.ts";
@@ -17,7 +20,19 @@ const OpenFeedbackEntry = Schema.Struct({
   item: Schema.String,
   title: Schema.String,
   absDir: AbsDir,
+  canvas: Schema.optional(
+    CanvasSelectionView.annotate(
+      describe(
+        "for a canvas request: the selected items now, plus missing and changed ids; get_item.canvas has the whole layout",
+      ),
+    ),
+  ),
   feedback: Feedback,
+});
+
+const ResolveResult = Schema.Struct({
+  ...Ok.fields,
+  canvas: Schema.optional(CanvasApplied),
 });
 
 const ListOpenFeedback = tool("list_open_feedback", {
@@ -27,6 +42,7 @@ const ListOpenFeedback = tool("list_open_feedback", {
     "context holds item-relative files prepared for you: clip (the range), frame (red box = region), before (saved copy). " +
     "variants.wanted asks for that many versions to compare (see save_variant); variants.saved lists the ones saved so far. " +
     "For a planning request, return the structured result in resolve_feedback.planning. " +
+    "A request with canvas includes a canvas view of its selection (whole when the whole canvas is targeted, missing for ids gone, changedSinceRequest for items changed since it was sent); get_item.canvas has the full layout. " +
     "Cutfac refuses writes to a request that is `waiting`, or whose `run` belongs to another live board run (`owned`), even if the user asks; cancel or stop it on the board first. A run's own request is not affected.",
   success: Schema.Struct({ feedback: Schema.Array(OpenFeedbackEntry) }),
   readonly: true,
@@ -56,8 +72,15 @@ const ResolveFeedback = tool("resolve_feedback", {
         ),
       ),
     ),
+    canvas: Schema.optional(
+      CanvasEdit.annotate(
+        describe(
+          "Canvas ops for a request with canvas: applied in one step and before planning. Change only the selected items unless adding notes. Repeating the same ops is safe.",
+        ),
+      ),
+    ),
   }),
-  success: Ok,
+  success: ResolveResult,
 });
 
 const SaveVariant = tool("save_variant", {
@@ -100,14 +123,23 @@ export const editsHandlers = EditsToolkit.toLayer(
             const open = yield* openFeedback();
 
             const feedback = yield* Effect.forEach(open, (entry) =>
-              Effect.map(itemAbs(entry.item), (absDir) => ({ ...entry, absDir })),
+              Effect.gen(function* () {
+                const absDir = yield* itemAbs(entry.item);
+
+                if (entry.feedback.canvas === undefined) return { ...entry, absDir };
+
+                const item = yield* getItem(entry.item);
+                const view = canvasSelection(yield* readPlanning(item), entry.feedback.canvas);
+
+                return { ...entry, absDir, canvas: view };
+              }),
             );
 
             return { feedback };
           }),
         ),
 
-      resolve_feedback: ({ item, feedbackId, resolution, suggestion, planning }) =>
+      resolve_feedback: ({ item, feedbackId, resolution, suggestion, planning, canvas }) =>
         run(
           Effect.gen(function* () {
             yield* guardWrite(item, feedbackId);
@@ -116,9 +148,19 @@ export const editsHandlers = EditsToolkit.toLayer(
 
             if (Option.isSome(needed)) return yield* new InvalidRequest({ message: needed.value });
 
-            yield* resolveEdit(item, feedbackId, resolution, suggestion, planning);
+            const resolved = yield* resolveEditWithCanvas(
+              item,
+              feedbackId,
+              resolution,
+              suggestion,
+              planning,
+              canvas,
+            );
 
-            return { ok: true } as const;
+            return {
+              ok: true as const,
+              ...(resolved.canvas !== undefined && { canvas: resolved.canvas }),
+            };
           }),
         ),
 

@@ -1,5 +1,7 @@
 import { Effect, Option } from "effect";
 
+import type { CanvasApplied, CanvasEdit } from "./canvasChange.ts";
+import { applyAgentCanvas, prepareCanvasRequest } from "./canvasEdit.ts";
 import { anchorSelection } from "./clipSelection.ts";
 import type { LiveComposition } from "./composition.ts";
 import { chooseRevision } from "./compositionEdits.ts";
@@ -31,6 +33,7 @@ import { isPlanning, type PlanningResult } from "./planningResult.ts";
 import { preparePlanning, freezeProduction, finishPlanning } from "./planningStore.ts";
 import type { Steer } from "./runRegistry.ts";
 import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
+import { planningRequest } from "./storyboard.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -50,7 +53,7 @@ export interface EditAccepted {
 }
 
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
-  if (isPlanning(input)) return undefined;
+  if (isPlanning(input) || input.canvas !== undefined) return undefined;
   const current = yield* liveComposition(item);
 
   if (
@@ -182,7 +185,16 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
 
   if (makesFiles) fixed = { ...fixed, preparing: true };
 
-  const fresh = yield* addFeedback(id, { ...prepared, media: media?.name }, waiting, fixed);
+  const canvas =
+    input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas);
+
+  const fresh = yield* addFeedback(
+    id,
+    { ...prepared, media: media?.name },
+    waiting,
+    fixed,
+    canvas,
+  );
 
   const warnings = yield* freezeProduction(fresh.item, fresh.feedback).pipe(
     Effect.match({
@@ -206,7 +218,9 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
   }
 
   const baseline = yield* nowIso;
-  const before = yield* saveBefore(added.item, added.feedback, film);
+
+  const before =
+    input.canvas === undefined ? yield* saveBefore(added.item, added.feedback, film) : undefined;
 
   const item = yield* mutateItem(id, (doc) =>
     updateFeedback(doc, id, added.feedback.id, (entry) => ({
@@ -241,6 +255,62 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   } satisfies EditRequested;
 });
 
+export interface ResolvedEdit {
+  readonly item: Item;
+  readonly canvas?: CanvasApplied;
+}
+
+/** Resolve a request, apply any canvas change first, and return the saved item with its summary. */
+export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(function* (
+  id: string,
+  feedbackId: string,
+  resolution: string,
+  suggestion?: string,
+  planning?: PlanningResult,
+  canvas?: CanvasEdit,
+) {
+  const item = yield* getItem(id);
+  const entry = yield* findFeedback(item, feedbackId);
+
+  if (canvas !== undefined && entry.canvas === undefined)
+    return yield* new InvalidRequest({
+      message: "This request is not about the canvas; leave out canvas.",
+    });
+
+  const applied =
+    canvas === undefined || entry.canvas === undefined
+      ? undefined
+      : yield* applyAgentCanvas(id, feedbackId, entry.canvas, canvas);
+
+  if (isPlanning(entry) || entry.creative?.kind === "auto" || planning !== undefined) {
+    const saved = yield* finishPlanning(id, feedbackId, resolution, planning);
+
+    if (saved) {
+      const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
+
+      return { item: resolved, ...(applied !== undefined && { canvas: applied }) };
+    }
+
+    const canvasOnly =
+      entry.canvas !== undefined &&
+      (entry.storyboard !== undefined ||
+        (!planningRequest(entry.body) &&
+          (entry.creative === undefined || entry.creative.conversation === true)));
+
+    if (isPlanning(entry) && !canvasOnly)
+      return yield* new InvalidRequest({
+        message:
+          "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, changes, or frames as requested.",
+      });
+  }
+
+  if (entry.canvas === undefined) yield* snapshotAfter(id, feedbackId);
+
+  const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
+
+  return { item: resolved, ...(applied !== undefined && { canvas: applied }) };
+});
+
 /** Resolve a request and keep the result for comparison. Used by agents (MCP) and the runner. */
 export const resolveEdit = Effect.fn("edits.resolveEdit")(function* (
   id: string,
@@ -248,25 +318,18 @@ export const resolveEdit = Effect.fn("edits.resolveEdit")(function* (
   resolution: string,
   suggestion?: string,
   planning?: PlanningResult,
+  canvas?: CanvasEdit,
 ) {
-  const item = yield* getItem(id);
-  const entry = yield* findFeedback(item, feedbackId);
+  const resolved = yield* resolveEditWithCanvas(
+    id,
+    feedbackId,
+    resolution,
+    suggestion,
+    planning,
+    canvas,
+  );
 
-  if (isPlanning(entry) || entry.creative?.kind === "auto" || planning !== undefined) {
-    const saved = yield* finishPlanning(id, feedbackId, resolution, planning);
-
-    if (saved) return yield* resolveFeedback(id, feedbackId, resolution, suggestion);
-
-    if (isPlanning(entry))
-      return yield* new InvalidRequest({
-        message:
-          "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, changes, or frames as requested.",
-      });
-  }
-
-  yield* snapshotAfter(id, feedbackId);
-
-  return yield* resolveFeedback(id, feedbackId, resolution, suggestion);
+  return resolved.item;
 });
 
 /** The user keeps the result. */

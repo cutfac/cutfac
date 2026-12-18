@@ -1,8 +1,9 @@
 import { Effect, Option, Result, Schema } from "effect";
 
+import { undoCanvasEdit } from "./canvasChange.ts";
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { newUuid } from "./crypto.ts";
-import { Conflict, InvalidRequest, WorkspaceError } from "./errors.ts";
+import { Conflict, InvalidRequest } from "./errors.ts";
 import { fileKey, slugify } from "./fileName.ts";
 import { withItemLock } from "./itemLock.ts";
 import { findFeedback, getItem, type Item } from "./items.ts";
@@ -11,11 +12,11 @@ import {
   creativeFor,
   latestVersion,
   Planning,
-  priorPlanning,
   type PlanVersion,
   type PlanningChange,
 } from "./planning.ts";
 import { advanceRows, applyCanvasOps, canvasOf, placeRows, rowOf } from "./planningCanvas.ts";
+import { planningDetail, readPlanning, writePlanning } from "./planningFile.ts";
 import {
   identifyShots,
   isPlanning,
@@ -30,13 +31,7 @@ import { checkArtwork, colorBoard } from "./styleFrameStore.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
-const planFile = (item: Item) => `${item.dir}/planning.json`;
-
-const json = Schema.fromJsonString(Planning);
-
-const decode = Schema.decodeEffect(json);
-
-const encode = Schema.encodeEffect(json);
+export { planningDetail, readPlanning, writePlanning };
 
 const invalid = (message: string) => new InvalidRequest({ message });
 
@@ -45,52 +40,7 @@ const conflict = () =>
     message: "The plan changed elsewhere. Open the latest version or save your edits separately.",
   });
 
-const unreadable = () =>
-  new WorkspaceError({ message: "Cannot read planning.json. Your plan has not been overwritten." });
-
-export const readPlanning = Effect.fn("planning.read")(function* (item: Item) {
-  const ws = yield* Workspace;
-  const file = planFile(item);
-
-  if (!(yield* ws.exists(file))) return priorPlanning(item.doc.created ?? "", item.doc.feedback);
-  const book = yield* decode(yield* ws.readText(file)).pipe(Effect.mapError(unreadable));
-
-  if (book.created !== (item.doc.created ?? "")) return yield* conflict();
-  const ids = new Set(book.versions.map((v) => v.id));
-
-  if (
-    ids.size !== book.versions.length ||
-    (book.current !== undefined && !ids.has(book.current)) ||
-    new Set(book.drafts.map((d) => d.base)).size !== book.drafts.length ||
-    book.drafts.some((d) => book.versions.find((v) => v.id === d.base)?.value.kind !== d.value.kind)
-  )
-    return yield* unreadable();
-
-  return book;
-});
-
-export const planningDetail = Effect.fn("planning.detail")(function* (item: Item) {
-  return yield* readPlanning(item).pipe(
-    Effect.match({
-      onSuccess: (planning) => ({ planning: { ...planning, canvas: canvasOf(planning) } }),
-      onFailure: (error) => ({ planningError: error.message }),
-    }),
-  );
-});
-
-const write = Effect.fn("planning.write")(function* (item: Item, book: Planning) {
-  const ws = yield* Workspace;
-
-  const saved = { ...book, revision: (book.revision ?? 0) + 1 };
-
-  const content = yield* encode(saved).pipe(
-    Effect.mapError(() => invalid("This plan could not be saved.")),
-  );
-
-  yield* ws.writeText(planFile(item), content);
-
-  return saved;
-});
+const write = writePlanning;
 
 const versionOf = Effect.fnUntraced(function* (book: Planning, id: string) {
   const version = book.versions.find((v) => v.id === id);
@@ -141,7 +91,7 @@ export const changePlanning = Effect.fn("planning.change")(
 
     if (change.kind === "canvas") {
       const canvas = canvasOf(book);
-      const next = applyCanvasOps(canvas, change.ops, book.versions);
+      const next = applyCanvasOps(canvas, change.ops, book.versions, (book.revision ?? 0) + 1);
 
       if (Result.isFailure(next))
         return yield* next.failure.conflict
@@ -151,6 +101,29 @@ export const changePlanning = Effect.fn("planning.change")(
       if (next.success === canvas) return book;
 
       return yield* write(item, { ...book, canvas: next.success });
+    }
+
+    if (change.kind === "canvas-undo") {
+      const records = book.canvasChanges ?? [];
+      const record = records.findLast((entry) => entry.feedback === change.feedback);
+
+      if (record === undefined) return yield* invalid("Nothing to undo for that request.");
+
+      const canvas = canvasOf(book);
+      const undone = undoCanvasEdit(canvas, record, (book.revision ?? 0) + 1, yield* nowIso);
+
+      if (Result.isFailure(undone))
+        return yield* undone.failure.conflict
+          ? new Conflict({ message: undone.failure.message })
+          : invalid(undone.failure.message);
+
+      if (undone.success.canvas === canvas && undone.success.record === record) return book;
+
+      return yield* write(item, {
+        ...book,
+        canvas: undone.success.canvas,
+        canvasChanges: records.map((entry) => (entry === record ? undone.success.record : entry)),
+      });
     }
 
     const forkRow = change.kind === "fork" ? change.row : undefined;
@@ -208,6 +181,7 @@ export const changePlanning = Effect.fn("planning.change")(
           canvasOf(book),
           [{ op: "add", item: { kind: "row", ...forkRow, version: copy.id } }],
           [...book.versions, copy],
+          (book.revision ?? 0) + 1,
         );
 
         if (Result.isFailure(placed))
@@ -332,6 +306,7 @@ const recordPlanning = Effect.fn("planning.record")(
         ? placeRows(
             advanced ?? canvasOf(book),
             versions.map((v) => ({ id: "row-" + slugify(v.id), version: v.id })),
+            (book.revision ?? 0) + 1,
           )
         : advanced;
 

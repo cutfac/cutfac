@@ -108,7 +108,7 @@ it.effect("canvas note edits persist, materialize the main row, and ignore a rep
 
     expect(first.canvas?.items).toEqual([
       { id: MAIN_ROW, kind: "row", x: 0, y: 0, version: base },
-      note("n1", "first", 10, 20),
+      { ...note("n1", "first", 10, 20), rev: 2 },
     ]);
 
     const moved = yield* changePlanning(item.id, {
@@ -388,7 +388,7 @@ it.effect("forking with a row creates a copy and a row once", () =>
     expect(copy.id).not.toBe(base);
     expect(first.canvas?.items).toEqual([
       { id: MAIN_ROW, kind: "row", x: 0, y: 0, version: base },
-      { id: "row-copy", kind: "row", x: 20, y: ROW_STEP, version: copy.id },
+      { id: "row-copy", kind: "row", x: 20, y: ROW_STEP, version: copy.id, rev: 2 },
     ]);
 
     const versionsBefore = first.versions.map((version) => version.id);

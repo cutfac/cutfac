@@ -135,6 +135,49 @@ test("a canvas reference path only accepts clean segments under references/", ()
     expect(Option.isNone(reference(path))).toBe(true);
 });
 
+test("canvas ops stamp added, moved, written and shown items and keep untouched items", () => {
+  const untouched = note("keep", "text", 0, 0);
+  const main = canvasRow("main", "v1");
+  const noteItem = note("n1", "text", 1, 2);
+  const canvas: PlanningCanvas = { items: [untouched, main, noteItem] };
+
+  const next = Result.getOrThrow(
+    applyCanvasOps(
+      canvas,
+      [
+        { op: "add", item: note("n2", "new", 3, 4) },
+        { op: "move", id: "n1", x: 5, y: 6 },
+        { op: "write", id: "n1", text: "later" },
+        { op: "show", id: "main", version: "v2", expected: "v1" },
+      ],
+      versions,
+      7,
+    ),
+  );
+
+  expect(next.items.find((item) => item.id === "keep")).toBe(untouched);
+  expect(next.items.find((item) => item.id === "n1")).toMatchObject({
+    x: 5,
+    y: 6,
+    text: "later",
+    rev: 7,
+  });
+  expect(next.items.find((item) => item.id === "n2")).toMatchObject({ rev: 7 });
+  expect(next.items.find((item) => item.id === "main")).toMatchObject({
+    version: "v2",
+    rev: 7,
+  });
+});
+
+test("placeRows stamps new rows with the planning revision", () => {
+  const canvas: PlanningCanvas = { items: [canvasRow("main", "v1")] };
+
+  const placed = placeRows(canvas, [{ id: "row-v2", version: "v2" }], 9);
+
+  expect(placed.items.find((item) => item.id === "row-v2")).toMatchObject({ rev: 9 });
+  expect(placed.items.find((item) => item.id === "main")).toBe(canvas.items[0]);
+});
+
 test("only production requests may name a canvas row", () => {
   const plan = {
     title: "Return",
