@@ -25,6 +25,7 @@ export interface BundledSkill {
 export const BUNDLED_SKILL: BundledSkill = {
   markdown: SKILL_MARKDOWN,
   shipped: new Set([
+    "097c90cebf2587f9b39ac40946171da182b54f6b6873798843ed8ec1225edc6e",
     "9d406af347e451718f22b716ff913d8d016d038a906cb345d21b2f54bcef3deb",
     "e8ada9606be8bc7e9a74513b7a952082c0c1c59e7394adbd2e53710685495836",
     "132020b1f05733ef195db9dcd4fe7c525b437a020f6ad00b29eba14bb711cbf4",

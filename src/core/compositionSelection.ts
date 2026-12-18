@@ -1,5 +1,6 @@
 import { Option } from "effect";
 
+import type { ClipCommand } from "./clipCommands.ts";
 import { anchorSelection, resolveAnchor } from "./clipSelection.ts";
 import {
   secondsAt,
@@ -95,9 +96,17 @@ export function editSelections(item: Item, doc: Revision) {
   return { selections, unavailableSelections };
 }
 
-export function matchesSelection(item: Item, doc: Revision, feedbackId: string, range: FrameRange) {
-  return editSelections(item, doc).selections.some(
-    (s) =>
-      s.feedbackId === feedbackId && s.range.from === range.from && s.range.until === range.until,
-  );
+export function matchesSelection(
+  item: Item,
+  doc: Revision,
+  feedbackId: string,
+  command: ClipCommand | { readonly range: FrameRange },
+) {
+  return editSelections(item, doc).selections.some(({ feedbackId: id, range }) => {
+    if (id !== feedbackId) return false;
+
+    if ("at" in command) return command.at >= range.from && command.at < range.until;
+
+    return range.from === command.range.from && range.until === command.range.until;
+  });
 }

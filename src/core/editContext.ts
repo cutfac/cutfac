@@ -10,11 +10,10 @@ import {
   totalFrames,
   timeline,
 } from "./composition.ts";
-import { mediaOptions } from "./compositionEncode.ts";
 import { renderRange, verifyCompositionMedia } from "./compositionExport.ts";
 import { editDir, itemRel } from "./editFiles.ts";
 import type { Item } from "./items.ts";
-import { ffmpeg, type MediaKind } from "./media.ts";
+import { ffmpeg, mediaOptions, type MediaKind } from "./media.ts";
 import type { EditContext, FollowUp, Region } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
 

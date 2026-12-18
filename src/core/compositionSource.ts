@@ -1,14 +1,82 @@
-import { Context, Effect, Layer, Option, Schema, Scope, Semaphore } from "effect";
+import { Context, Effect, Layer, Option, Ref, Schema, Scope, Semaphore } from "effect";
 
-import { Composition, FrameRate, type LiveComposition } from "./composition.ts";
-import { mediaOptions } from "./compositionEncode.ts";
+import type { ClipCommand } from "./clipCommands.ts";
+import { Composition, FrameRate, secondsAt, type LiveComposition } from "./composition.ts";
 import { describeFilm, sourceFile } from "./compositionRevision.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { slugify } from "./fileName.ts";
 import type { Item } from "./items.ts";
-import { parseProbe, probeStreams } from "./media.ts";
+import { parseProbe, probeStreams, mediaOptions, type FfprobeOutput } from "./media.ts";
 import { Workspace } from "./workspace.ts";
 import { canMemoize } from "./workspaceFiles.ts";
+
+function sourceInfo(streams: FfprobeOutput) {
+  const info = parseProbe(streams);
+  const video = streams.streams?.find((s) => s.codec_type === "video");
+  const origin = Number(streams.format?.start_time);
+  const start = Math.max(0, (info.videoStart ?? 0) - (Number.isFinite(origin) ? origin : 0));
+  const duration = Number(video?.duration);
+  const end = Number.isFinite(duration) && duration > 0 ? start + duration : info.duration;
+
+  return { ...info, start, end, video };
+}
+
+const probes = Ref.makeUnsafe(new Map<string, ReturnType<typeof sourceInfo>>());
+
+export const probeSource = Effect.fn("composition.probeSource")(function* (
+  path: string,
+  stamp: string,
+) {
+  const known = (yield* Ref.get(probes)).get(stamp);
+
+  if (known !== undefined) return known;
+  const result = sourceInfo(yield* probeStreams(path, mediaOptions));
+  yield* Ref.update(probes, (entries) => {
+    if (entries.size >= 512) entries.clear();
+    entries.set(stamp, result);
+
+    return entries;
+  });
+
+  return result;
+});
+
+export const replacementInfo = Effect.fn("composition.replacementInfo")(function* (
+  item: Pick<Item, "dir">,
+  src: string,
+) {
+  const ws = yield* Workspace;
+  const full = item.dir + "/" + src;
+  const stamp = yield* ws.identity(full);
+  const info = yield* probeSource(yield* ws.regularFile(full), stamp);
+
+  if (info.width <= 0 || info.height <= 0 || info.end <= 0)
+    return yield* new InvalidRequest({ message: "Choose a readable video." });
+
+  return { stamp, duration: info.end };
+});
+
+export const checkReplacement = Effect.fn("composition.checkReplacement")(function* (
+  item: Item,
+  doc: Pick<LiveComposition, "film" | "assets">,
+  command: Extract<ClipCommand, { kind: "replace" }>,
+) {
+  const { src, range, offset = 0 } = command;
+  const stamp = doc.assets[src];
+
+  if (stamp === undefined || stamp === "missing")
+    return yield* new InvalidRequest({ message: "Select an available video." });
+  const info = yield* replacementInfo(item, src);
+  const last = secondsAt(doc.film.fps, offset + range.until - range.from - 1);
+
+  if (info.duration <= last)
+    return yield* new InvalidRequest({
+      message: "Choose a longer replacement video or an earlier start time.",
+    });
+
+  if (info.stamp !== stamp || (command.stamp !== undefined && command.stamp !== stamp))
+    return yield* new Conflict({ message: "The replacement changed. Select it again." });
+});
 
 const even = (n: number) => Math.ceil(n / 2) * 2;
 
@@ -37,9 +105,8 @@ export const editableSource = Effect.fn("composition.editableSource")(function* 
     return yield* new InvalidRequest({ message: "Select a video in this item." });
   const full = `${item.dir}/${src}`;
   const stamp = yield* ws.identity(full);
-  const data = yield* probeStreams(yield* ws.regularFile(full), mediaOptions);
-  const video = data.streams?.find((s) => s.codec_type === "video");
-  const probe = parseProbe(data);
+  const probe = yield* probeSource(yield* ws.regularFile(full), stamp);
+  const { video } = probe;
 
   if (video === undefined || probe.duration <= 0)
     return yield* new InvalidRequest({ message: "Cannot read the source video." });

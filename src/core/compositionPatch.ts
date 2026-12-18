@@ -35,6 +35,15 @@ export const patchScenes = Effect.fn("composition.patchScenes")(function* (
         message: `Use each existing scene ID once. Check ${scene.id}.`,
       });
 
+    if (
+      scene.clip?.id !== shot.scene.clip?.id ||
+      scene.clip?.from !== shot.scene.clip?.from ||
+      scene.clip?.until !== shot.scene.clip?.until
+    )
+      return yield* new InvalidRequest({
+        message: "Keep the selected clip identity. Use a command to cut or retime clips.",
+      });
+
     if (scene.frames !== shot.scene.frames)
       return yield* new InvalidRequest({
         message: `Keep the duration of ${scene.id}. Send a whole film to retime scenes.`,

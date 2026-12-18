@@ -1,6 +1,7 @@
 import { Clock, Effect, Layer, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
+import { ClipCommand } from "../core/clipCommands.ts";
 import {
   Composition,
   COMPOSITION_COMMAND,
@@ -11,7 +12,7 @@ import {
 import { exportPlan } from "../core/compositionExport.ts";
 import { ScenePatch } from "../core/compositionPatch.ts";
 import { editSelections } from "../core/compositionSelection.ts";
-import { liveComposition, saveFilm, savePatch } from "../core/compositionStore.ts";
+import { liveComposition, saveFilm, savePatch, saveCommand } from "../core/compositionStore.ts";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { getItem } from "../core/items.ts";
 import { RENDER_STATUSES, Renders, type RenderState } from "../core/render.ts";
@@ -33,11 +34,12 @@ const SHOWN_LINES = 5;
 
 const Compose = tool("compose", {
   description:
-    "Read this item's editable composition.json and the selections in open edit requests with id alone. Save film or patch with the latest revision for instant preview. For a selected interval, patch takes its global range, optional feedbackId and just the changed scenes in full. Keep scene IDs, durations and content outside the interval. Use updated.revision for the next edit. No encoding here. Scenes play in order. Times, offsets, from (inclusive), until (exclusive) and fades count frames. Layers draw in array order at center x,y in pixels. Video fills the scene. Use item-relative files and #RRGGBB. Call render with composition set to the returned revision for incremental MP4 output.",
+    "Read this item's editable composition.json and the selections in open edit requests with id alone. Save exactly one of command, patch, film with the latest revision for instant preview. Prefer command for a cut, speed, volume, replacement or layer edit. Pass the feedbackId and current selection range on the command. Do not edit unavailable selections. For a selected interval, patch takes its global range, optional feedbackId and just the changed scenes in full. Keep scene IDs, durations and content outside the interval. Use updated.revision for the next edit. No encoding here. Scenes play in order. Times, offsets, from (inclusive), until (exclusive) and fades count frames. Layers draw in array order at center x,y in pixels. Video fills the scene. Use item-relative files and #RRGGBB. Call render with composition set to the returned revision for incremental MP4 output.",
   parameters: Schema.Struct({
     id: Id,
     film: Schema.optional(Composition),
     patch: Schema.optional(ScenePatch),
+    command: Schema.optional(ClipCommand),
     revision: Schema.optional(Schema.String),
   }),
   success: Schema.Struct({
@@ -164,16 +166,26 @@ export const renderHandlers = RenderToolkit.toLayer(
     const run = yield* toolRunner;
 
     return RenderToolkit.of({
-      compose: ({ id, film, revision, patch }) =>
+      compose: ({ id, film, revision, patch, command }) =>
         run(
           Effect.gen(function* () {
-            if (patch !== undefined) {
-              if (film !== undefined || revision === undefined)
+            const change = command ?? patch;
+
+            if (change !== undefined) {
+              if (
+                film !== undefined ||
+                revision === undefined ||
+                (patch !== undefined && command !== undefined)
+              )
                 return yield* new InvalidRequest({
-                  message: "Send the latest revision and patch alone, without film.",
+                  message: "Send the latest revision with one command or patch, without film.",
                 });
               yield* workOn(id);
-              const updated = yield* savePatch(id, patch, revision);
+
+              const updated =
+                "kind" in change
+                  ? yield* saveCommand(id, change, revision, "agent")
+                  : yield* savePatch(id, change, revision);
 
               return {
                 updated,
@@ -202,7 +214,7 @@ export const renderHandlers = RenderToolkit.toLayer(
                 targets.unavailableSelections.length > 0
                   ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times."
                   : Option.isSome(current)
-                    ? "Use this revision for edits. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
+                    ? "Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
                     : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.",
             };
           }),

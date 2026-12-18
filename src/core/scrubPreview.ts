@@ -1,10 +1,11 @@
 import { Cache, Context, Effect, Exit, Layer, Option, Semaphore, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { filterThreads, inputOptions } from "./compositionEncode.ts";
+import { filterThreads } from "./compositionEncode.ts";
 import { loadFilm } from "./compositionRevision.ts";
 import { CommandFailed, Conflict, NotFound } from "./errors.ts";
 import type { Item } from "./items.ts";
+import { inputOptions } from "./media.ts";
 import { commandOptions, spawnFailure } from "./process.ts";
 import { mediaStamp, SCRUB_GRID, SCRUB_OVERVIEW, type ScrubRequest } from "./videoPreviewSchema.ts";
 import { Workspace } from "./workspace.ts";

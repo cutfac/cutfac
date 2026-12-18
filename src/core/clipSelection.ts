@@ -1,5 +1,6 @@
 import { Option } from "effect";
 
+import { clipSpan } from "./clipSlice.ts";
 import {
   frameAt,
   frameUntil,
@@ -7,19 +8,11 @@ import {
   totalFrames,
   type Composition,
   type FrameRange,
-  type Scene,
   type Shot,
 } from "./composition.ts";
 import type { ClipSpan, SelectionAnchor } from "./compositionTime.ts";
 
 const EPSILON = 1e-7;
-
-export function clipSpan(scene: Scene, from = 0, until = scene.frames): ClipSpan {
-  const source = scene.clip ?? { id: scene.id, from: 0, until: scene.frames };
-  const at = (frame: number) => source.from + (frame * (source.until - source.from)) / scene.frames;
-
-  return { id: source.id, from: at(from), until: at(until) };
-}
 
 export interface TimedSelection {
   readonly start?: number | undefined;

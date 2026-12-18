@@ -18,7 +18,7 @@ import {
 } from "./composition.ts";
 import { sha256 } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
-import { ffmpeg } from "./media.ts";
+import { ffmpeg, mediaOptions } from "./media.ts";
 import { Workspace } from "./workspace.ts";
 
 export interface Source {
@@ -36,17 +36,6 @@ export interface Part {
   readonly until: SceneFrame;
   readonly shot: Shot;
 }
-
-export const inputOptions = (threads: number) => [
-  "-protocol_whitelist",
-  "file",
-  "-format_whitelist",
-  "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe",
-  "-threads",
-  String(threads),
-];
-
-export const mediaOptions = inputOptions(2);
 
 export const filterThreads = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 3)));
 

@@ -11,8 +11,8 @@ import {
   type TimelineFrame,
   type Frames,
 } from "./composition.ts";
-import { type Assets, type Part, mediaOptions } from "./compositionEncode.ts";
-import { ffmpeg } from "./media.ts";
+import type { Assets, Part } from "./compositionEncode.ts";
+import { ffmpeg, mediaOptions } from "./media.ts";
 import { Workspace } from "./workspace.ts";
 
 interface Cue {

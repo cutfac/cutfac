@@ -1,4 +1,4 @@
-import { Effect, Option, Predicate, Ref, Schema } from "effect";
+import { Effect, Option, Predicate, Schema } from "effect";
 
 import {
   type Composition,
@@ -13,10 +13,11 @@ import {
   timeline,
 } from "./composition.ts";
 import { encodeParts, engineVersion, splitRange, type Report } from "./compositionCache.ts";
-import { assembleParts, mediaOptions, type Assets } from "./compositionEncode.ts";
+import { assembleParts, type Assets } from "./compositionEncode.ts";
 import { recordPublished, retainMaster } from "./compositionHistory.ts";
 import { currentRevision, pinSource } from "./compositionRevision.ts";
 import type { Priority } from "./compositionScheduler.ts";
+import { probeSource } from "./compositionSource.ts";
 import {
   assertOutput,
   encodeFilm,
@@ -27,7 +28,7 @@ import {
 import { newUuid, sha256 } from "./crypto.ts";
 import { CommandFailed, Conflict, InvalidRequest } from "./errors.ts";
 import { type Item } from "./items.ts";
-import { parseProbe, probeStreams, type MediaProbe } from "./media.ts";
+import { parseProbe, probeStreams } from "./media.ts";
 import { stopPath } from "./renderState.ts";
 import { Workspace } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
@@ -67,30 +68,6 @@ export const exportPlan = Effect.fn("composition.plan")(function* (
       : `review/ranges/${revision}-${range.from}-${range.until}.mp4`;
 
   return { revision, range, focus, output };
-});
-
-const probes = Ref.makeUnsafe(new Map<string, MediaProbe & { end: number; start: number }>());
-
-const probeSource = Effect.fn("composition.probeSource")(function* (path: string, digest: string) {
-  const known = (yield* Ref.get(probes)).get(digest);
-
-  if (known !== undefined) return known;
-  const streams = yield* probeStreams(path, mediaOptions);
-  const info = parseProbe(streams);
-  const picture = streams.streams?.find((s) => s.codec_type === "video");
-  const origin = Number(streams.format?.start_time);
-  const start = Math.max(0, (info.videoStart ?? 0) - (Number.isFinite(origin) ? origin : 0));
-  const duration = Number(picture?.duration);
-  const end = Number.isFinite(duration) && duration > 0 ? start + duration : info.duration;
-  const result = { ...info, start, end };
-  yield* Ref.update(probes, (entries) => {
-    if (entries.size >= 512) entries.clear();
-    entries.set(digest, result);
-
-    return entries;
-  });
-
-  return result;
 });
 
 const inspect = Effect.fnUntraced(function* (

@@ -136,6 +136,17 @@ export function parseProbe(json: FfprobeOutput): MediaProbe {
   };
 }
 
+export const inputOptions = (threads: number) => [
+  "-protocol_whitelist",
+  "file",
+  "-format_whitelist",
+  "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe",
+  "-threads",
+  String(threads),
+];
+
+export const mediaOptions = inputOptions(2);
+
 /** Read duration, size, frame rate, and streams of a media file with ffprobe. */
 export const probeStreams = Effect.fn("media.probeStreams")(function* (
   absPath: string,

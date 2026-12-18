@@ -1,5 +1,6 @@
-import { Clock, Effect, Option, Schema } from "effect";
+import { Clock, Effect, Option, Result, Schema } from "effect";
 
+import { applyClipCommand, type ClipCommand } from "./clipCommands.ts";
 import {
   Composition,
   FrameRange,
@@ -22,6 +23,7 @@ import {
   openRevision,
 } from "./compositionRevision.ts";
 import { matchesSelection } from "./compositionSelection.ts";
+import { checkReplacement, editableSource } from "./compositionSource.ts";
 
 export { describeFilm, encodeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
 
@@ -170,7 +172,7 @@ export function withFilmLock<A, E, R>(item: Pick<Item, "id">, work: Effect.Effec
 
 const writeFilm = Effect.fn("composition.saveFilm")(function* (
   item: Item,
-  input: Composition | ScenePatch,
+  input: Composition | ScenePatch | ClipCommand,
   expected: string | undefined,
   edit?: RevisionEdit,
 ) {
@@ -182,24 +184,27 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
       message: "The composition changed. Read it again before saving.",
     });
 
-  const apply = Effect.fnUntraced(function* (patch: ScenePatch) {
-    if (Option.isNone(current))
-      return yield* new InvalidRequest({
-        message: "A patch needs an existing composition and its revision.",
-      });
+  const initial = Option.orElse(current, () => Option.fromUndefinedOr(edit?.base));
 
-    if (
-      patch.feedbackId !== undefined &&
-      !matchesSelection(item, current.value, patch.feedbackId, patch.range)
-    )
+  const apply = Effect.fnUntraced(function* (change: ScenePatch | ClipCommand) {
+    if (Option.isNone(initial))
+      return yield* new InvalidRequest({ message: "Save or open a film first." });
+    const doc = initial.value;
+
+    if (change.feedbackId !== undefined && !matchesSelection(item, doc, change.feedbackId, change))
       return yield* new Conflict({
         message: "The selection changed. Call compose with the item id and check its selections.",
       });
 
-    return yield* patchScenes(current.value.film, patch);
+    if (!("kind" in change)) return yield* patchScenes(doc.film, change);
+    const result = applyClipCommand(doc.film, change);
+
+    if (Result.isFailure(result)) return yield* new InvalidRequest({ message: result.failure });
+
+    return { film: result.success, changes: changedRanges(doc.film, result.success) };
   });
 
-  const { film, changes } = "range" in input ? yield* apply(input) : { film: input, changes: [] };
+  const { film, changes } = "version" in input ? { film: input, changes: [] } : yield* apply(input);
 
   if (Option.isSome(current) && current.value.film.output !== film.output)
     return yield* new InvalidRequest({ message: "Keep this composition's output name." });
@@ -213,12 +218,12 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   if (byteLength(text) > MAX_COMPOSITION_BYTES)
     return yield* new InvalidRequest({ message: "composition.json exceeds 512 KiB" });
 
+  if ("kind" in input && input.kind === "replace") yield* checkReplacement(item, next, input);
+
   const result = { revision: next.revision, changes };
 
   if (Option.exists(current, (d) => d.revision === next.revision) && edit === undefined)
     return result;
-
-  const initial = Option.orElse(current, () => Option.fromUndefinedOr(edit?.base));
 
   if (!(yield* ws.exists(latest(item))) && !(yield* ws.exists(firstDraft(item)))) {
     const before = Option.isSome(initial)
@@ -232,10 +237,41 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   yield* ws.safeDirectory(item.dir);
   yield* commitRevision(item, initial, next, edit, {
     text,
-    feedbackId: "range" in input ? input.feedbackId : undefined,
+    feedbackId: "version" in input ? undefined : input.feedbackId,
   });
 
   return result;
+});
+
+export const saveCommand = Effect.fn("composition.saveCommand")(function* (
+  id: string,
+  command: ClipCommand,
+  revision: string,
+  via: "board" | "agent",
+  source?: string,
+) {
+  return yield* withFilmLock(
+    { id },
+    Effect.gen(function* () {
+      const item = yield* getItem(id);
+
+      if (source !== undefined) {
+        const base = yield* editableSource(item, source);
+
+        if (base.revision !== revision)
+          return yield* new Conflict({ message: "The source video changed. Open it again." });
+
+        return yield* writeFilm(item, command, undefined, { cause: "edit", base });
+      }
+
+      return yield* writeFilm(
+        item,
+        command,
+        revision,
+        via === "board" ? { cause: "edit" } : undefined,
+      );
+    }),
+  );
 });
 
 export const saveFilm = (

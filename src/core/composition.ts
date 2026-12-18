@@ -1,5 +1,6 @@
 import { Option, Schema } from "effect";
 
+import { alignedClips } from "./clipSlice.ts";
 import {
   audio,
   dimension,
@@ -189,6 +190,7 @@ export function fadeAt(scene: Scene, index: SceneFrame) {
   const end = scene.fadeOut ?? 0;
 
   return Math.min(
+    1,
     start > 0 ? (index + (scene.fadeInOffset ?? 0)) / start : 1,
     end > 0 ? (scene.frames - index - 1 + (scene.fadeOutOffset ?? 0)) / end : 1,
   );
@@ -305,7 +307,8 @@ export function changedRanges(
   after: Composition,
   replaced: ReadonlySet<string> = new Set(),
 ) {
-  const was = timeline(before);
+  const align = alignedClips(before.scenes, after.scenes);
+  const was = timeline({ ...before, scenes: align(before.scenes) });
   const previous = new Map(was.map((s) => [s.scene.id, s]));
 
   const reset =
@@ -317,7 +320,7 @@ export function changedRanges(
     (after.music !== undefined && replaced.has(after.music.src));
 
   const ranges: FrameRange[] = [];
-  const next = timeline(after);
+  const next = timeline({ ...after, scenes: align(after.scenes) });
   const stable = unmoved(next, previous);
 
   for (const shot of next) {

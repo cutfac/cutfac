@@ -139,7 +139,24 @@ Use the live film for a request on its output, including when the MP4 is still b
 Prefer it for new cuts with editable captions, graphics or footage. Keep using a template's
 own renderer for effects the live film cannot draw.
 
-For a change inside one selection, call `compose` with `id`, the current `revision` and
+Use the current `selections` after an earlier cut moves a shot. For an id listed in
+`unavailableSelections`, ask the user to select it again. The marked frames may be gone.
+
+Prefer a single `command` with the latest `revision`. Include the selection's `feedbackId`
+and global `range` in the command. Clips split at the edit boundaries automatically.
+
+- `kind: "replace"` takes a video `src` and optional frame `offset`. Keep audio and layers
+  unless asked to change them. Set `keepAudio` or `keepLayers` to false to replace them.
+- `speed` takes `rate` from 0.5 to 2. `volume` takes `level` from 0 to 1 on the clip or
+  `track: "voice"`. The music bed continues independently.
+- `delete` removes the selection. `trim` keeps only the selection.
+- `split` and `insert` use `at` (a frame) instead of range. Insert takes a new `scene`.
+- For a layer use `sceneId` and `layerId` with `move` (dx, dy), `resize` (width, height),
+  `text` (text) or `removeLayer`. The box's `layers` are possible hits, front first.
+- Check `updated.changes` and use `updated.revision` next. Reread the film after cuts and
+  speed changes. Preserve clip identity, motion, fade offsets and source timing in later edits.
+
+For other changes inside one selection, call `compose` with `id`, the current `revision` and
 `patch`. Pass the selection's `feedbackId` and global `range` in the patch. Include only
 the changed `scenes`, in full, with the same IDs and lengths. Keep layer times relative
 to their scene. The server checks for changes outside the requested frames and returns

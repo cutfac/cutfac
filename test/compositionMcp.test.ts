@@ -6,6 +6,7 @@ import { LiveComposition, type Composition } from "../src/core/composition.ts";
 import { loadFilm } from "../src/core/compositionStore.ts";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
 import { requestEdit, pickVariant } from "../src/core/edits.ts";
+import { undo } from "../src/core/history.ts";
 import { readHistory } from "../src/core/historyStore.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -301,4 +302,46 @@ live(
       expect(conflict.message).toContain("selection");
     }),
   15000,
+);
+
+it.live(
+  "an agent edits only the marked frames and one undo restores the complete pre-command shot",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Agent cuts" });
+      const { id } = item;
+      yield* upToDateAgents;
+      const server = yield* mcpServer(ws.root);
+      const film = title(18);
+      const { composition } = yield* server.call("compose", { id, film }, Doc);
+
+      const { feedback } = yield* addFeedback(id, {
+        body: "Remove a second from the middle",
+        timecode: 13,
+        end: 14,
+      });
+
+      const revision = composition.revision;
+      const result = Schema.Struct({ updated: Schema.Struct({ revision: Schema.String }) });
+      const command = { kind: "delete", range: { from: 390, until: 420 }, feedbackId: feedback.id };
+
+      const rejected = yield* Effect.flip(
+        server.call(
+          "compose",
+          { id, revision, command: { ...command, range: { from: 360, until: 420 } } },
+          result,
+        ),
+      );
+
+      expect(rejected.message).toContain("selection");
+      const { updated } = yield* server.call("compose", { id, revision, command }, result);
+      const current = yield* server.call("compose", { id }, Doc);
+      expect(current.composition.revision).toBe(updated.revision);
+      expect(current.composition.film.scenes.map((s) => s.frames)).toEqual([360, 30, 30, 450]);
+      expect((yield* getItem(id)).media).toHaveLength(0);
+      expect((yield* readHistory(item)).versions.at(-1)?.feedbackId).toBe(feedback.id);
+      yield* undo(id);
+      expect(yield* loadFilm(item)).toEqual(film);
+    }),
 );

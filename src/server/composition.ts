@@ -3,6 +3,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { RunRegistry } from "../core/agentRun.ts";
 import { captionPixels } from "../core/caption.ts";
+import { ClipCommand } from "../core/clipCommands.ts";
 import {
   Caption,
   Composition,
@@ -13,8 +14,15 @@ import {
 import { downloadComposition } from "../core/compositionDownload.ts";
 import { exportPlan } from "../core/compositionExport.ts";
 import { openRevision } from "../core/compositionRevision.ts";
-import { editableSource, FootagePreview } from "../core/compositionSource.ts";
-import { describeFilm, liveComposition, loadFilm, saveFilm } from "../core/compositionStore.ts";
+import { footage } from "../core/compositionScene.ts";
+import { editableSource, FootagePreview, replacementInfo } from "../core/compositionSource.ts";
+import {
+  describeFilm,
+  liveComposition,
+  loadFilm,
+  saveFilm,
+  saveCommand,
+} from "../core/compositionStore.ts";
 import { Conflict, NotFound } from "../core/errors.ts";
 import { getItem, requireItemDir } from "../core/items.ts";
 import { Renders } from "../core/render.ts";
@@ -36,9 +44,17 @@ const Version = Schema.Struct({
 
 const Source = Schema.Struct({ media: Schema.NonEmptyString });
 
+const Replacement = Schema.Struct({ media: footage.fields.src });
+
 const Edit = Schema.Struct({
   revision: Schema.NonEmptyString,
   film: Composition,
+  source: Schema.optionalKey(Schema.NonEmptyString),
+});
+
+const Command = Schema.Struct({
+  revision: Schema.NonEmptyString,
+  command: ClipCommand,
   source: Schema.optionalKey(Schema.NonEmptyString),
 });
 
@@ -77,6 +93,17 @@ export const compositionRoutes = HttpRouter.addAll(
       ),
       json(
         "GET",
+        "/api/item/composition/replacement",
+        withId((id) =>
+          Effect.gen(function* () {
+            const { media } = yield* HttpServerRequest.schemaSearchParams(Replacement);
+
+            return yield* replacementInfo({ dir: yield* requireItemDir(id) }, media);
+          }),
+        ),
+      ),
+      json(
+        "GET",
         "/api/item/composition/source",
         withId((id) =>
           Effect.gen(function* () {
@@ -98,6 +125,25 @@ export const compositionRoutes = HttpRouter.addAll(
             const saved = yield* openRevision(item, revision);
 
             return { ...saved, changes: [], published: false };
+          }),
+        ),
+      ),
+      json(
+        "POST",
+        "/api/item/composition/command",
+        withId((id) =>
+          Effect.gen(function* () {
+            const { command, revision, source } = yield* HttpServerRequest.schemaBodyJson(Command);
+            yield* workOn(id);
+            const saved = yield* saveCommand(id, command, revision, "board", source);
+            const doc = yield* liveComposition({ dir: yield* requireItemDir(id) });
+
+            if (Option.isNone(doc) || doc.value.revision !== saved.revision)
+              return yield* new Conflict({
+                message: "Another edit was saved. Check the latest version.",
+              });
+
+            return doc.value;
           }),
         ),
       ),
