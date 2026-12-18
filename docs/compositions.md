@@ -12,14 +12,19 @@ a broken save the editor keeps the last good frame and shows the problem.
    Click the playback clock to enter exact times in seconds or minutes and seconds. Leave
    the end empty to mark a single point. Use the arrows to step one frame at a time.
    The timeline snaps to nearby cuts and caption edges. Hold Alt or Option to skip snapping.
-2. Draw a box on the frame and ask the agent for a change, or double-click a caption to edit
+2. Use **Split** at the playhead, or select a range to replace the footage, change speed or
+   volume, keep just the selection, or delete it. Choose a replacement video and its start time.
+   By default the existing sound and layers stay in place. Double-click an image or shape,
+   or choose it in **Layers**. Drag it to move it and use the corner handle to resize it.
+   The arrow keys move the focused handle by one pixel, or ten with Shift. Press Escape to exit.
+3. Draw a box on the frame and ask the agent for a change, or double-click a caption to edit
    it directly. The **Captions** menu also lists titles at the playhead. Set the text, size
    and color, drag on the picture to reposition the title, then choose **Apply**. To remove
    only part of a caption, select that interval, clear the text and choose **Delete caption**.
-3. The timeline highlights the latest direct edit or all changes in the current agent request.
+4. The timeline highlights the latest direct edit or all changes in the current agent request.
    Select a changed range above the preview
    to play it on a loop. Undo, redo and version history also work for drafts without an MP4.
-4. Open another video in the sidebar. The pencil marks drafts. The six most recent
+5. Open another video in the sidebar. The pencil marks drafts. The six most recent
    in-progress videos and any unfinished requests stay in reach beyond the usual eight rows.
    Returning restores the playhead, selection, loop, unfinished caption and unsent message,
    including its attachments and take count. A request typed beside a box reopens at the box.
@@ -28,12 +33,19 @@ a broken save the editor keeps the last good frame and shows the problem.
    available. It drops references to missing attachments and leaves all sends and saves
    to the user. If an agent saved a different revision, the board shows the latest picture
    and keeps the pending text. Copy the text before canceling to apply it to a different revision.
-5. Choose **Export** in the editor or on a board card. Saving, approving, selecting a take
+6. Choose **Export** in the editor or on a board card. Saving, approving, selecting a take
    and navigating history update the preview without starting a full encode. Export reuses a
    verified MP4 when available. Otherwise, it builds the revision you requested and asks
    where to save it. You can keep editing or open another video. If you make a newer edit,
    the requested copy stays available and the newer draft stays active. Stopping an export
-   leaves the last completed file intact.
+   leaves the last completed file intact. Export keeps alternate takes available for comparison.
+   Marking an item **Done** can remove unused takes.
+
+On an ordinary uploaded video, the first direct edit or request about a range or box saves
+an editable film with a separate output name. The original video remains available. A preview
+can show an edit while it is being saved. If the revision has changed, the board drops that
+preview and reports the conflict. Scene templates and format-specific workflows keep their
+own request paths.
 
 To overlay text on an existing video, select it and choose **Add caption**. The editor opens
 a temporary film. Cancel to leave the source alone. Apply to save the edit with a new output
@@ -109,9 +121,9 @@ folder and call `compose` to validate the saved document. Use the tool for concu
 - `text` uses `text`, `size` in pixels and `color`. Use explicit newlines for up to five lines.
   The centered text surface is one canvas wide. Long lines can clip. The bundled Pretendard Bold
   face works for Korean and Latin text. Verify other scripts or supply a transparent PNG.
-  For a partial edit, a title's `motion: {from, until}` keeps the original easing interval while
-  `from` and `until` limit visibility. The motion must contain the visible interval, within the
-  same scene. Adjacent captions with `linked: true`, the same ID and the same text form one cue
+  For a partial edit, `motion: {from, until}` keeps the original easing interval while
+  `from` and `until` limit visibility. A cut can leave the beginning or end of that motion
+  outside the clip. Adjacent captions with `linked: true`, the same ID and the same text form one cue
   across a cut.
 - `box` uses `width`, `height` and `color`. `image` uses `width`, `height` and `src`.
   Images stretch to their rectangle. A scene's `video` fills the canvas with a center crop.
@@ -119,7 +131,10 @@ folder and call `compose` to validate the saved document. Use the tool for concu
   from and to black. Leave a frame at full brightness.
 - A film can have `music` and each scene can have `audio` as well as the video's sound.
   Tracks use item-relative `src`, optional source `offset` in frames and `volume` from 0 to 1.
-  Set video volume to 0 to silence it. Sources mix additively. Leave headroom to prevent clipping.
+  A replacement can retain the previous video's sound as `clipAudio`. When present, that track
+  supplies the clip sound. Set its volume to 0 to silence it. Sources mix additively. Leave
+  headroom to prevent clipping. Keep the generated `clip`, `originId`, `speed`, `phase` and
+  fade offsets when editing an existing shot. These keep selections and source clocks stable.
   For portable playback prefer H.264/AAC MP4, WAV, PNG and JPEG. Preview depends on local codecs.
 - Keep assets immutable under `references/` and use a new path when replacing one. History saves
   the composition and a content-addressed copy of referenced assets. If a source changes or
@@ -130,14 +145,19 @@ folder and call `compose` to validate the saved document. Use the tool for concu
 
 1. Read `compose({ id })`. It returns the film, revision, published status and review ranges in `changes`.
    When there is a previous export, `sinceExport` covers all changes since that export.
-   `selections` maps open requests to scene IDs, global frame ranges and any normalized box.
-2. For a local change send `compose({ id, revision, patch })`. The patch carries a global
+   `selections` maps open requests to current scene IDs, global frame ranges and any normalized box.
+   Each layer hit gives a `sceneId` and `layerId`. If the user marked one layer, the box follows
+   it as it moves. A removed or ambiguous selection can appear in `unavailableSelections`.
+   Ask the user to mark that part again before editing it.
+2. For a clip edit send `compose({ id, revision, command })` with the current selection.
+   The board uses the same [typed commands](../src/core/clipCommands.ts). For other local
+   changes send `compose({ id, revision, patch })`. The patch carries a global
    frame range and the changed scenes in full. Keep their IDs and durations. Include
    `feedbackId` to bind the edit to an open request and its latest selection. The tool
    checks for changes outside the interval and returns `updated.revision` and `updated.changes`.
-   For a new film, cuts that change timing or arrangement, or global settings, send the
-   complete `film` instead of `patch`. Use `composition.revision` from that response.
-   Neither operation invokes the encoder. After a conflict, read again before modifying the film.
+   For a new film, a global rearrangement or new project settings, send the complete `film`.
+   Use `composition.revision` from that response. Saves leave the last MP4 alone.
+   After a conflict, read again before modifying the film.
 3. To check one frame, call `render({ id, composition: revision, range: { from: 360, until: 361 } })`
    using the **new** revision. For a clip, extend `until`. Pass the returned `output` to
    `review_media` as `file`, with clip-relative times. Use `times: [0], transitions: []` for a still.
@@ -153,7 +173,39 @@ folder and call `compose` to validate the saved document. Use the tool for concu
 For a live request the attached still and up to six seconds of video come from the selected
 revision. The box can refer to a frame outside that clip. Use the complete range in `selections`
 to scope the edit. A selection captured before another edit may have an older revision. Locate
-the same content in the latest film before applying the request.
+the same content in the latest film before applying the request. A range follows the original
+clip through a cut or speed change. Comparing takes plays the corresponding range in each.
+
+### Clip commands
+
+For a request to replace the picture, take `feedbackId` and `range` from the same entry in
+`selections`. At 30 fps an offset of 540 starts at second 18 in the replacement.
+
+```ts
+import type { ClipCommand } from "./src/core/clipCommands.ts";
+
+const command = {
+  kind: "replace",
+  feedbackId: selection.feedbackId,
+  range: selection.range,
+  src: "references/cutaway.mp4",
+  offset: 540,
+  keepAudio: true,
+  keepLayers: true,
+} satisfies ClipCommand;
+```
+
+| Command                                 | Fields and behavior                                                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `split` or `insert`                     | Use a timeline frame `at`. Inserting needs a new `scene` with an unused ID.                                                                 |
+| `trim` or `delete`                      | Keep only `range` or remove it. The result must contain at least one frame.                                                                 |
+| `replace`                               | Use `range` and a video `src`. The source must cover the selected duration from `offset`.                                                   |
+| `speed`                                 | Use `range` and a `rate` of 0.5–2. The clip's picture, audio and layer timing move together.                                                |
+| `volume`                                | Use `range`, a `level` of 0–1 and optionally `track` set to `clip` or `voice`.                                                              |
+| `move`, `resize`, `text`, `removeLayer` | Use `range`, `sceneId` and `layerId`. Supply pixel deltas `dx` and `dy`, dimensions `width` and `height`, or the new `text` as appropriate. |
+| `caption`                               | Use `range` and a `caption` object. Include the existing `sceneId` to edit a title.                                                         |
+
+### Scene patches
 
 For example, the following patch places an image over just the first second of the middle
 scene from the example above. The revision comes from the latest read. Keep the source image
@@ -297,8 +349,9 @@ bun tools/composition-demo.ts /tmp/cutfac-drafts --drafts
 bun tools/composition-demo.ts /tmp/cutfac-study --versions
 bun tools/composition-demo.ts /tmp/cutfac-matrix --matrix
 bun tools/composition-demo.ts /tmp/cutfac-repeat --repeat
+bun tools/composition-demo.ts /tmp/cutfac-clips --clips
 bun tools/composition-demo.ts /tmp/cutfac-paired --paired
-bun test test/composition*.test.ts
+bun test test/composition*.test.ts test/clip*.test.ts
 ```
 
 Open the first workspace in Cutfac. Compare the three 12–15 second titles in **여름 일기**.
@@ -310,6 +363,9 @@ The `--versions` run also renders each take and selects one. Omit the flag for a
 at 1080 × 1920 at 30 and 60 fps, 2160 × 3840 at 30 fps, and a 60-second footage edit.
 The repeated study runs twenty new captions and identical reruns. CSV output separates
 saving and exporting, video frames encoded and reused, cache bytes and audio work. Cases
-in one workspace can share audio. The paired study feeds the same titles and timing to the
+in one workspace can share audio. The clip study starts from a 14-second source. It measures
+direct commands, a request bound to the selected frames, and explicit exports. Command times
+include persistence and reading the live revision. UI drawing and model inference are excluded.
+The paired study feeds the same titles and timing to the
 sample browser renderer and this engine. They use different rasterizers and encoder presets.
 The sample's clip-only row omits final assembly. Timings exclude agent response time.

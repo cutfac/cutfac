@@ -18,6 +18,7 @@ import { createItem, getItem } from "../src/core/items.ts";
 import { ffmpeg } from "../src/core/media.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { initWorkspace } from "../src/core/workspaceRoot.ts";
+import { clipStudy } from "./composition-clips.ts";
 import { compare } from "./composition-compare.ts";
 
 interface Background {
@@ -387,6 +388,9 @@ const execute = Effect.gen(function* () {
     }))
   )
     return yield* Effect.fail("Choose a fresh demo folder.");
+
+  if (Bun.argv[3] === "--clips")
+    return yield* clipStudy.pipe(Effect.provide(Workspace.layer(root)));
 
   if (Bun.argv[3] === "--paired") return yield* compare.pipe(Effect.provide(Workspace.layer(root)));
   yield* Console.log(
