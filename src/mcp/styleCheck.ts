@@ -1,0 +1,92 @@
+import { Effect, Schema } from "effect";
+import { Toolkit } from "effect/ai";
+
+import { ShotCheck } from "../core/styleCheckSchema.ts";
+import { checkStyleFrames } from "../core/styleCheckStore.ts";
+import { AbsDir, Id, describe, tool, toolRunner } from "./tool.ts";
+
+const ShotFrame = Schema.Struct({
+  shot: Schema.NonEmptyString.annotate(describe("shot id, which is also the scene id for its cut")),
+  frame: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate(
+    describe("representative frame, counted from the start of the shot as planned"),
+  ),
+});
+
+const ShotNote = Schema.Struct({
+  shot: Schema.NonEmptyString.annotate(describe("shot id, which is also the scene id for its cut")),
+  note: Schema.String.check(Schema.isMaxLength(500)).annotate(
+    describe("why a remaining difference from the style frame is intended, such as motion"),
+  ),
+});
+
+const CheckStyleFrames = tool("check_style_frames", {
+  description:
+    "Compare each style-framed cut of a production request with the live film at a representative frame. " +
+    "Writes check.json and one pair image per shot in the item's review/style-frames folder: the style frame " +
+    "on the left and the rendered video frame on the right. Open each pair image, fix unintended differences " +
+    "with compose and render, then call this again before review or resolve. Frames you pass set the checked " +
+    "frame per shot; a frame the user chose on the board wins. Pass a note for a shot whose difference is intended.",
+  parameters: Schema.Struct({
+    id: Id,
+    feedbackId: Schema.NonEmptyString.annotate(
+      describe("the production request whose approved plan holds the style frames"),
+    ),
+    frames: Schema.optional(
+      Schema.Array(ShotFrame).annotate(
+        describe(
+          "representative frames to check for specific shots; omitted shots keep their previous choice",
+        ),
+      ),
+    ),
+    notes: Schema.optional(
+      Schema.Array(ShotNote).annotate(
+        describe("why a remaining difference is intended; replaces the note for that shot"),
+      ),
+    ),
+  }),
+  success: Schema.Struct({
+    dir: AbsDir,
+    shots: Schema.Array(ShotCheck),
+    notes: Schema.Array(Schema.String).annotate(
+      describe("what could not be compared or needs attention"),
+    ),
+    next: Schema.String,
+  }),
+  overwrites: true,
+  idempotent: true,
+});
+
+export const StyleCheckToolkit = Toolkit.make(CheckStyleFrames);
+
+export const styleCheckHandlers = StyleCheckToolkit.toLayer(
+  Effect.gen(function* () {
+    const run = yield* toolRunner;
+
+    return StyleCheckToolkit.of({
+      check_style_frames: ({ id, feedbackId, frames, notes }) =>
+        run(
+          Effect.gen(function* () {
+            const { dir, doc, compared } = yield* checkStyleFrames(id, feedbackId, {
+              frames,
+              notes,
+            });
+
+            const differs = doc.shots.some((shot) => shot.state !== "matches");
+
+            const result = differs
+              ? "Open each pair image (style frame left, video right). Fix unintended differences — layers that share a box in the style frame must share it at this frame — with compose, render, then call check_style_frames again. For intended motion pass a note for that shot. Resolve the production only after this."
+              : "Every checked cut matches its style frame at its representative frame. Open the pair images once to confirm the look, then resolve.";
+
+            return {
+              dir,
+              shots: doc.shots,
+              notes: doc.notes,
+              next: compared
+                ? result
+                : "Render the film first to compare frames visually. " + result,
+            };
+          }),
+        ),
+    });
+  }),
+);

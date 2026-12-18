@@ -300,7 +300,11 @@ For a full editable film pass the production `feedbackId` alongside `film` to `c
 one shot becomes one scene, use its shot ID as the scene ID. The user can then select that
 scene from the approved plan after editing the timeline. For shots with a color `frame` use
 its canvas size and image layers. Keep the IDs, paths and order when adding animation. With
-the production `feedbackId`, `compose` inserts the stack automatically if omitted.
+the production `feedbackId`, `compose` inserts the stack automatically if omitted. After
+rendering, call `check_style_frames` with that production `feedbackId`, open each pair image
+(style frame left, video frame right), fix obvious mismatches such as resized, moved, apart or
+hidden approved layers at the representative frame yourself, and check again before resolving.
+Pass a `note` for intended motion; the user's representative frame choice on the board wins.
 
 ## References in an item's chat
 

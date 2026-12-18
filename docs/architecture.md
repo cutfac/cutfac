@@ -215,6 +215,17 @@ motion shows. The agent names the three largest defects, fixes only those, rende
 again, so each round is a small, local change. The core only renders frames; judging them is the
 agent's job.
 
+A production with style frames gets one more check before it is resolved. `check_style_frames`
+compares each framed shot with the live film at a representative frame: the user's choice on the
+board, else the agent's, else the frame where the layers come closest to the plan. Frames count
+from the start of the shot as planned, so a split, a speed change or a move keeps the same moment.
+The check reports approved layers that are missing, hidden, moved, resized, or apart from a layer
+they shared a box with, and marks a shot as changed when it no longer plays as one continuous part.
+It writes `review/style-frames/<request>/check.json` and, when the MP4 matches the live revision, a
+pair image per shot with the style frame on the left and the video frame on the right.
+`resolve_feedback` refuses the request until a check exists; fixing what it finds stays the agent's
+job. The editor reads the same file to show the representative frame beside the style frame.
+
 Each review also writes `review.yaml` (the video, when, which frames and strips, and what could not
 be made). The item's Checks tab reads it to show the user what the agent last judged each video by,
 and says so when the video changed after the review. The same tab shows whether the item's template

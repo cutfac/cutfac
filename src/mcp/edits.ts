@@ -1,11 +1,13 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
 import { resolveEdit } from "../core/edits.ts";
 import { saveVariant } from "../core/editVariants.ts";
+import { InvalidRequest } from "../core/errors.ts";
 import { openFeedback } from "../core/items.ts";
 import { PlanningResult } from "../core/planningResult.ts";
 import { Feedback, Variant } from "../core/schema.ts";
+import { styleCheckNeeded } from "../core/styleCheckStore.ts";
 import { Workspace } from "../core/workspace.ts";
 import { workOn } from "../plan.ts";
 import { guardWrite } from "./runGuard.ts";
@@ -110,12 +112,13 @@ export const editsHandlers = EditsToolkit.toLayer(
           Effect.gen(function* () {
             yield* guardWrite(item, feedbackId);
 
-            return yield* Effect.as(
-              resolveEdit(item, feedbackId, resolution, suggestion, planning),
-              {
-                ok: true,
-              } as const,
-            );
+            const needed = yield* styleCheckNeeded(item, feedbackId);
+
+            if (Option.isSome(needed)) return yield* new InvalidRequest({ message: needed.value });
+
+            yield* resolveEdit(item, feedbackId, resolution, suggestion, planning);
+
+            return { ok: true } as const;
           }),
         ),
 

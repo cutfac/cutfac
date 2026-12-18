@@ -84,6 +84,7 @@ export const MCP_WRITE_TOOLS = [
   "update_item",
   "add_video_reference",
   "review_media",
+  "check_style_frames",
   "compose",
   "render",
   "resolve_feedback",

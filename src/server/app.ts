@@ -31,6 +31,7 @@ import { previewRoutes } from "./previews.ts";
 import { renderRoutes } from "./render.ts";
 import { reportRoutes } from "./reports.ts";
 import { sampleRoutes } from "./samples.ts";
+import { styleCheckRoutes } from "./styleCheck.ts";
 import { workspaceRoutes } from "./workspace.ts";
 
 export interface ServerOptions {
@@ -80,6 +81,7 @@ export const routes = (options: ServerOptions) => {
     agentRoutes(options.cli),
     itemRoutes,
     sampleRoutes,
+    styleCheckRoutes,
     editRoutes,
     historyRoutes,
     compositionRoutes.pipe(

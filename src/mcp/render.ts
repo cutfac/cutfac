@@ -2,6 +2,7 @@ import { Clock, Effect, Layer, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
 import { ClipCommand } from "../core/clipCommands.ts";
+import { clipSpan } from "../core/clipSlice.ts";
 import {
   Composition,
   COMPOSITION_COMMAND,
@@ -20,13 +21,13 @@ import {
   saveCommand,
 } from "../core/compositionStore.ts";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
-import { getItem } from "../core/items.ts";
+import { type Item, getItem } from "../core/items.ts";
 import { isPlanning } from "../core/planningResult.ts";
 import { RENDER_STATUSES, Renders, type RenderState } from "../core/render.ts";
 import { PREVIEW_HINT, RENDER_STAGES, RENDER_UNITS } from "../core/renderProgress.ts";
 import { SCENE_HINT } from "../core/sceneRender.ts";
 import { SceneProgress, SceneSpecs } from "../core/sceneSchema.ts";
-import { Region } from "../core/schema.ts";
+import { type Feedback, Region } from "../core/schema.ts";
 import { workOn } from "../plan.ts";
 import { guardWrite } from "./runGuard.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
@@ -154,9 +155,61 @@ const NEXT: Record<RenderState["status"], string> = {
     "The render was stopped, by the user or because its agent quit. Ask before starting it again.",
 };
 
+const framedShotIds = (feedback: Feedback) =>
+  (feedback.creative?.plan?.shots ?? []).flatMap((shot) =>
+    shot.id !== undefined && shot.frame !== undefined ? [shot.id] : [],
+  );
+
+const productionInFilm = (feedback: Feedback, film: Composition) => {
+  if (feedback.creative?.kind !== "produce") return false;
+
+  const framed = framedShotIds(feedback);
+
+  if (framed.length === 0) return false;
+
+  const present = new Set(film.scenes.map((scene) => clipSpan(scene).id));
+
+  return framed.some((id) => present.has(id));
+};
+
+const styleFrameProduction = (source: Item, film: Composition) =>
+  Option.fromUndefinedOr(
+    source.doc.feedback.findLast(
+      (feedback) => feedback.status === "open" && productionInFilm(feedback, film),
+    ),
+  );
+
 /** The render as the agent reads it: where it is, how long it took, and what to do next. */
-const report = (state: RenderState, now: number) => {
+const report = Effect.fnUntraced(function* (state: RenderState, now: number) {
   const { progress } = state;
+
+  const base =
+    state.status === "done" && state.output?.startsWith("review/ranges/") === true
+      ? "Pass output as file to review_media with clip-relative times. The master did not change."
+      : state.status === "failed" && state.revision !== undefined
+        ? "Read the log, correct the film or assets, then call compose for the latest revision before rendering."
+        : NEXT[state.status];
+
+  let next = base;
+
+  if (
+    state.status === "done" &&
+    state.command === COMPOSITION_COMMAND &&
+    state.output?.startsWith("review/ranges/") !== true
+  ) {
+    const item = yield* getItem(state.item).pipe(Effect.option);
+
+    if (Option.isSome(item)) {
+      const live = yield* liveComposition(item.value).pipe(
+        Effect.orElseSucceed(() => Option.none<LiveComposition>()),
+      );
+
+      const production = Option.flatMap(live, (doc) => styleFrameProduction(item.value, doc.film));
+
+      if (Option.isSome(production))
+        next = `Rendered. Call check_style_frames with feedbackId ${production.value.id} before review and resolve, fix unintended differences, then call verify_item, then review_media on the new video.`;
+    }
+  }
 
   return {
     status: state.status,
@@ -171,14 +224,9 @@ const report = (state: RenderState, now: number) => {
     code: state.code,
     output: state.output,
     log: state.status === "failed" ? state.log : state.log.slice(-SHOWN_LINES),
-    next:
-      state.status === "done" && state.output?.startsWith("review/ranges/") === true
-        ? "Pass output as file to review_media with clip-relative times. The master did not change."
-        : state.status === "failed" && state.revision !== undefined
-          ? "Read the log, correct the film or assets, then call compose for the latest revision before rendering."
-          : NEXT[state.status],
+    next,
   };
-};
+});
 
 export const RenderToolkit = Toolkit.make(Render, Compose);
 
@@ -244,18 +292,34 @@ export const renderHandlers = RenderToolkit.toLayer(
               ? editSelections(item, current.value)
               : { selections: [], unavailableSelections: [] };
 
+            const baseNext =
+              resizedArtwork.length > 0
+                ? "Saved. Review resizedArtwork before rendering. Planned and actual sizes are [width, height]. Check that co-moving artwork stays aligned. Correct any unintended scale changes with this revision."
+                : targets.unavailableSelections.length > 0
+                  ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times."
+                  : Option.isSome(current)
+                    ? "Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
+                    : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.";
+
+            const named =
+              feedbackId === undefined
+                ? undefined
+                : item.doc.feedback.find((feedback) => feedback.id === feedbackId);
+
+            const hasStyleFrames =
+              film !== undefined &&
+              named !== undefined &&
+              Option.exists(current, (doc) => productionInFilm(named, doc.film));
+
             return {
               composition: Option.getOrUndefined(current),
               ...targets,
               ...(resizedArtwork.length > 0 && { resizedArtwork }),
               next:
-                resizedArtwork.length > 0
-                  ? "Saved. Review resizedArtwork before rendering. Planned and actual sizes are [width, height]. Check that co-moving artwork stays aligned. Correct any unintended scale changes with this revision."
-                  : targets.unavailableSelections.length > 0
-                    ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times."
-                    : Option.isSome(current)
-                      ? "Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
-                      : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.",
+                hasStyleFrames && feedbackId !== undefined
+                  ? baseNext +
+                    ` Render, then call check_style_frames with feedbackId ${feedbackId} before review or resolve.`
+                  : baseNext,
             };
           }),
         ),
@@ -330,7 +394,7 @@ export const renderHandlers = RenderToolkit.toLayer(
               });
             }
 
-            return report(state.value, yield* Clock.currentTimeMillis);
+            return yield* report(state.value, yield* Clock.currentTimeMillis);
           }),
         ),
     });
