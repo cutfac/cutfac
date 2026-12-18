@@ -219,11 +219,12 @@ export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")
 
   if (Result.isFailure(plain)) return unavailable(plain.failure.reason, plain.failure.message);
 
-  const cuts = splitCuts(current.film, plain.success.items, range);
+  const candidateCuts = splitCuts(current.film, plain.success.items, range);
+  let cuts = candidateCuts;
   let merge = plain.success;
 
-  if (options?.split === true && cuts.length > 0) {
-    const split = splitFilm(current.film, cuts);
+  if (candidateCuts.length > 0) {
+    const split = splitFilm(current.film, candidateCuts);
 
     if (Result.isFailure(split)) return unavailable("invalid", split.failure);
 
@@ -232,7 +233,27 @@ export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")
     if (Result.isFailure(remerged))
       return unavailable(remerged.failure.reason, remerged.failure.message);
 
-    merge = remerged.success;
+    cuts = candidateCuts.filter(
+      (cut) =>
+        !remerged.success.items.some(
+          (entry) => entry.mine !== undefined && entry.mine.from < cut && cut < entry.mine.until,
+        ),
+    );
+
+    if (cuts.length === candidateCuts.length) {
+      if (options?.split === true) merge = remerged.success;
+    } else if (cuts.length > 0) {
+      const keptSplit = splitFilm(current.film, cuts);
+
+      if (Result.isFailure(keptSplit)) return unavailable("invalid", keptSplit.failure);
+
+      const keptMerged = mergeVariant({ ...input, current: keptSplit.success });
+
+      if (Result.isFailure(keptMerged))
+        return unavailable(keptMerged.failure.reason, keptMerged.failure.message);
+
+      if (options?.split === true) merge = keptMerged.success;
+    }
   }
 
   const described = yield* describeFilm(item, merge.film);

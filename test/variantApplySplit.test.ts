@@ -70,6 +70,38 @@ const diaryFilm = (options: {
     }),
   });
 
+const retimedFilm = (video: string): Composition =>
+  defineVideo({
+    version: 1,
+    width: 180,
+    height: 320,
+    fps: { num: 30, den: 1 },
+    output: "Master.mp4",
+    scenes: [
+      ...Array.from({ length: 8 }, (_, index) =>
+        defineScene({
+          id: `scene-${String(index + 1).padStart(2, "0")}`,
+          frames: 30,
+          background: "#101f3b",
+          layers: [],
+        }),
+      ),
+      defineScene({
+        id: "scene-09",
+        frames: 180,
+        background: "#101f3b",
+        video: { src: video, offset: 0, volume: 0 },
+        layers: [],
+      }),
+      defineScene({
+        id: "scene-10",
+        frames: 30,
+        background: "#faf2e0",
+        layers: [],
+      }),
+    ],
+  });
+
 const saveLive = (id: string, film: Composition) =>
   Effect.gen(function* () {
     const item = yield* getItem(id);
@@ -316,6 +348,67 @@ it.live("splitting also resolves a caption changed only by the version across th
     expect(textOf(split.film.film, "scene-04", "caption")).toBe("new");
     expect(sceneOf(split.film.film, "scene-04-2").frames).toBe(45);
     expect(textOf(split.film.film, "scene-04-2", "caption")).toBe("old");
+  }),
+);
+
+it.live("a cut that cannot divide a retimed shot is not offered or saved", () =>
+  Effect.gen(function* () {
+    const base = retimedFilm("a.mp4");
+
+    const variantFilm = apply(base, {
+      kind: "speed",
+      range: { from: 240, until: 420 },
+      rate: 2,
+    });
+
+    const currentFilm = defineVideo({
+      ...base,
+      scenes: base.scenes.map((scene, index) =>
+        index !== 0 ? scene : { ...scene, background: "#223344" },
+      ),
+    });
+
+    const { id, feedbackId, variant } = yield* variantSetup({
+      title: "Retimed split",
+      base,
+      variant: variantFilm,
+      current: currentFilm,
+      timecode: 8.5,
+      end: 9.5,
+    });
+
+    const plain = yield* previewVariantMerge(id, feedbackId, variant.id);
+
+    expect(plain.status).toBe("ready");
+
+    if (plain.status !== "ready") return;
+
+    expect(plain.range).toEqual({ from: 255, until: 285 });
+    expect(plain.items).toHaveLength(1);
+    expect(plain.items[0]).toMatchObject({
+      kind: "edge",
+      part: "shot",
+      mine: { from: 240, until: 420 },
+    });
+    expect(plain.cuts).toEqual([]);
+    expect(plain.taken).toBe(0);
+    expect(yield* previewVariantMerge(id, feedbackId, variant.id, { split: true })).toEqual(plain);
+
+    const before = yield* liveOf(id);
+    const entries = yield* historyCount(id);
+
+    const applied = yield* applyVariantMerge(id, feedbackId, variant.id, {
+      revision: plain.revision,
+      split: true,
+    });
+
+    const after = yield* liveOf(id);
+
+    expect(applied.taken).toBe(0);
+    expect(applied.revision).toBeUndefined();
+    expect(after.revision).toBe(before.revision);
+    expect(after.film).toEqual(before.film);
+    expect(yield* historyCount(id)).toBe(entries);
   }),
 );
 
