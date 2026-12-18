@@ -21,8 +21,6 @@ const concept = {
   shots: [frame, { ...frame, visual: "Steps", line: "Stay" }],
 };
 
-const note = (id: string) => ({ id, kind: "note" as const, x: 0, y: 0, text: id });
-
 const openBoard = Effect.fnUntraced(function* () {
   const item = yield* createItem({ title: "Return" });
   const { feedback } = yield* requestEdit(item.id, { body: "Plan", creative: { kind: "board" } });
@@ -30,28 +28,31 @@ const openBoard = Effect.fnUntraced(function* () {
   return yield* resolveEdit(item.id, feedback.id, "Ready", undefined, { concepts: [concept] });
 });
 
-it.effect("writePlanning refuses a canvas its reader would reject and keeps the file intact", () =>
-  Effect.gen(function* () {
-    const item = yield* openBoard();
-    const ws = yield* Workspace;
-    const file = item.dir + "/planning.json";
-    const book = yield* readPlanning(item);
-    const before = yield* ws.readText(file);
+it.effect(
+  "writePlanning refuses documents the reader rejects on consistency or created mismatch",
+  () =>
+    Effect.gen(function* () {
+      const item = yield* openBoard();
+      const ws = yield* Workspace;
+      const file = item.dir + "/planning.json";
+      const book = yield* readPlanning(item);
+      const before = yield* ws.readText(file);
+      const version = book.versions[0]!;
+      const draft = { token: "token-1", value: { kind: "ideas" as const, selected: [] } };
 
-    const invalid: Planning[] = [
-      {
-        ...book,
-        canvas: { items: Array.from({ length: 401 }, (_, i) => note(`n${i}`)) },
-      },
-      { ...book, canvas: { items: [note("same"), note("same")] } },
-      { ...book, current: "missing" },
-    ];
+      const invalid: Planning[] = [
+        { ...book, versions: [version, version] },
+        { ...book, current: "missing" },
+        { ...book, drafts: [{ ...draft, base: "missing" }] },
+        { ...book, drafts: [{ ...draft, base: version.id }] },
+        { ...book, created: "another item" },
+      ];
 
-    for (const candidate of invalid) {
-      const failure = yield* Effect.flip(writePlanning(item, candidate));
+      for (const candidate of invalid) {
+        const failure = yield* Effect.flip(writePlanning(item, candidate));
 
-      expect(failure).toBeInstanceOf(InvalidRequest);
-      expect(yield* ws.readText(file)).toBe(before);
-    }
-  }),
+        expect(failure).toBeInstanceOf(InvalidRequest);
+        expect(yield* ws.readText(file)).toBe(before);
+      }
+    }),
 );

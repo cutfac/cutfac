@@ -35,6 +35,9 @@ const consistent = (book: Planning) => {
   );
 };
 
+const accepted = (item: Item, book: Planning) =>
+  book.created === (item.doc.created ?? "") && consistent(book);
+
 export const readPlanning = Effect.fn("planning.read")(function* (item: Item) {
   const ws = yield* Workspace;
   const file = planFile(item);
@@ -68,7 +71,7 @@ export const writePlanning = Effect.fn("planning.write")(function* (item: Item, 
   );
 
   const readable = yield* decode(content).pipe(
-    Effect.map(consistent),
+    Effect.map((decoded) => accepted(item, decoded)),
     Effect.orElseSucceed(() => false),
   );
 
