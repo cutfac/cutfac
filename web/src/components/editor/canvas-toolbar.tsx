@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
 
 import { rowsOf } from "../../../../src/core/planningCanvas.ts";
 import type { AgentChoice } from "../../api.ts";
@@ -81,7 +82,7 @@ export function CanvasToolbar({
   const c = useMessages().creative;
   const labels = useMessages().canvas;
   const { composer } = useMessages();
-  const { sendOps, references, canvas, page } = usePlanning()!;
+  const { sendOps, references, canvas, page, making } = usePlanning()!;
   const flow = useReactFlow();
   const width = useViewportStore((s) => s.width);
   const height = useViewportStore((s) => s.height);
@@ -244,8 +245,19 @@ export function CanvasToolbar({
       >
         <MessageSquarePlusIcon />
       </Button>
-      <Button size="sm" disabled={locked || !valid} title={c.handoff} onClick={make}>
-        {agent === "queue" ? composer.queue : painted ? t.colorMake : c.make}
+      <Button size="sm" disabled={locked || !valid || making} title={c.handoff} onClick={make}>
+        {making ? (
+          <>
+            <Spinner />
+            {labels.making}
+          </>
+        ) : agent === "queue" ? (
+          composer.queue
+        ) : painted ? (
+          t.colorMake
+        ) : (
+          c.make
+        )}
       </Button>
       <CanvasExit close={close} />
     </div>

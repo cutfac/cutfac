@@ -190,6 +190,8 @@ alternatives, and a row's videos stay attached to it.
   meantime, and offers 되돌리기 (Undo) and dismiss. Undo puts the canvas back as it was before the
   change and briefly says so. The request in chat shows the same summary with its own Undo. Under
   reduced motion the outlines appear and disappear without fading.
+- 시안으로 영상 만들기 and the production dialog's make button show a spinner and 만드는 중… and stay
+  disabled while the production request is being placed.
 - Notes are text fields: their text selects and edits normally, also while a request runs.
 - New notes and references land in free space near the view, clear of rows and other items. A
   duplicated row lands below its source, and the view moves to it and highlights it briefly.

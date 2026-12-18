@@ -344,7 +344,7 @@ function CompareVersions({
 export function ProductionDialog({ close }: { close: () => void }) {
   const t = useMessages();
   const view = useCanvasWindow();
-  const { page, make, agent, disabled } = usePlanning()!;
+  const { page, make, agent, disabled, making } = usePlanning()!;
   const [note, setNote] = useState("");
   const field = useRef<HTMLTextAreaElement>(null);
   const [error, setError] = useState<string>();
@@ -408,8 +408,17 @@ export function ProductionDialog({ close }: { close: () => void }) {
           <Button variant="quiet" onClick={close}>
             {t.creative.cancel}
           </Button>
-          <Button disabled={disabled} onClick={() => void submit()}>
-            {agent === "queue" ? t.composer.queue : t.creative.make}
+          <Button disabled={disabled || making} onClick={() => void submit()}>
+            {making ? (
+              <>
+                <Spinner />
+                {t.canvas.making}
+              </>
+            ) : agent === "queue" ? (
+              t.composer.queue
+            ) : (
+              t.creative.make
+            )}
           </Button>
         </div>
       </DialogContent>

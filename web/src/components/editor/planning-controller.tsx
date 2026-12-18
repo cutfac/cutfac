@@ -86,6 +86,7 @@ export function usePlanningController({
 
   const [forking, setForking] = useState(false);
   const forkingRef = useRef(false);
+  const [making, setMaking] = useState(false);
   const makingRef = useRef(false);
   const retryForks = useRef(new Map<string, string>());
   const [recentRowId, setRecentRowId] = useState<string | undefined>(undefined);
@@ -360,6 +361,7 @@ export function usePlanningController({
   const make = async (instruction?: string) => {
     if (makingRef.current || session.get("sending")) return false;
     makingRef.current = true;
+    setMaking(true);
 
     try {
       const placed = await placeActiveRow();
@@ -373,6 +375,7 @@ export function usePlanningController({
       );
     } finally {
       makingRef.current = false;
+      setMaking(false);
     }
   };
 
@@ -387,6 +390,7 @@ export function usePlanningController({
     ask,
     act,
     make,
+    making,
     close,
     retry,
     show,
