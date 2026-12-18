@@ -262,7 +262,7 @@ const recordPlanning = (save: boolean) =>
           ? [
               {
                 kind: "board",
-                plan: yield* colorBoard(item, feedbackId, entry.storyboard, result.frames),
+                plan: yield* colorBoard(item, feedbackId, entry.storyboard, result.frames, save),
               },
             ]
           : plansFrom(entry, result);

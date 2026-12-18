@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 
 import { Composition, type Visual } from "./composition.ts";
-import { assetFile, pinSource, type FilmFolder } from "./compositionRevision.ts";
+import { assetFile, checkSource, pinSource, type FilmFolder } from "./compositionRevision.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { extension, mediaOptions, probeStreams } from "./media.ts";
 import type { Concept, Shot, StoryboardEdit } from "./storyboard.ts";
@@ -42,7 +42,11 @@ export const checkArtwork = Effect.fn("styleFrame.checkArtwork")(function* (
   });
 });
 
-const keepImage = Effect.fn("styleFrame.keepImage")(function* (item: FilmFolder, src: string) {
+const keepImage = Effect.fn("styleFrame.keepImage")(function* (
+  item: FilmFolder,
+  src: string,
+  save: boolean,
+) {
   const ws = yield* Workspace;
   const file = item.dir + "/" + src;
 
@@ -69,7 +73,8 @@ const keepImage = Effect.fn("styleFrame.keepImage")(function* (item: FilmFolder,
     return yield* invalid(
       "Provide a still image whose format matches its extension, up to 16 megapixels: " + src,
     );
-  const pinned = yield* pinSource(item, src, stamp);
+
+  const pinned = save ? yield* pinSource(item, src, stamp) : yield* checkSource(item, src, stamp);
 
   return assetFile(pinned.digest, src);
 });
@@ -79,6 +84,7 @@ export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
   requestId: string,
   edit: StoryboardEdit,
   frames: readonly FrameProposal[],
+  save: boolean,
 ) {
   const { plan, selected } = edit;
   const numbers = new Set(frames.map((f) => f.number));
@@ -110,7 +116,7 @@ export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
       if (!src.startsWith(folder))
         return yield* invalid("Put new artwork in " + folder + " and use item-relative paths.");
 
-      return [src, yield* keepImage(item, src)] as const;
+      return [src, yield* keepImage(item, src, save)] as const;
     }),
     { concurrency: 3 },
   );

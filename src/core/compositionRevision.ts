@@ -103,7 +103,7 @@ export const currentRevision = Effect.fn("composition.currentRevision")(function
   return Option.some(yield* describeFilm(item, yield* loadFilm(item)));
 });
 
-export const pinSource = Effect.fn("composition.pinSource")(function* (
+const sourcePin = Effect.fnUntraced(function* (
   item: FilmFolder,
   src: string,
   stamp: string | undefined,
@@ -120,6 +120,29 @@ export const pinSource = Effect.fn("composition.pinSource")(function* (
   const conflict = new Conflict({ message: `${src} changed. Read the film and try again.` });
 
   if ((yield* ws.identity(file)) !== stamp) return yield* conflict;
+
+  return { file, pin, digest, conflict };
+});
+
+/** Check a source and return where its pinned copy belongs and its digest, without copying it. */
+export const checkSource = Effect.fn("composition.checkSource")(function* (
+  item: FilmFolder,
+  src: string,
+  stamp: string | undefined,
+) {
+  const ws = yield* Workspace;
+  const { pin, digest } = yield* sourcePin(item, src, stamp);
+
+  return { path: yield* ws.abs(pin), digest };
+});
+
+export const pinSource = Effect.fn("composition.pinSource")(function* (
+  item: FilmFolder,
+  src: string,
+  stamp: string | undefined,
+) {
+  const ws = yield* Workspace;
+  const { file, pin, digest, conflict } = yield* sourcePin(item, src, stamp);
 
   if (file !== pin) {
     yield* ws.exclusive(
