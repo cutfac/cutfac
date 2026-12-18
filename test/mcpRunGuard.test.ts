@@ -3,8 +3,12 @@ import { describe, expect, test } from "bun:test";
 import { Effect, Layer, Schema } from "effect";
 
 import { mcpLaunch } from "../src/core/agents.ts";
+import { defineVideo } from "../src/core/composition.ts";
+import { saveFilm } from "../src/core/compositionStore.ts";
+import { requestEdit } from "../src/core/edits.ts";
 import { addFeedback, createItem, mutateItem } from "../src/core/items.ts";
 import type { Feedback } from "../src/core/schema.ts";
+import { STYLE_CHECK_FILE, styleCheckFolder } from "../src/core/styleCheckSchema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer, upToDateAgents } from "./mcpClient.ts";
@@ -27,6 +31,37 @@ const film = {
   height: 256,
   fps: { num: 30, den: 1 },
   scenes: [{ id: "opening", frames: 30, background: "#221122", layers: [] }],
+};
+
+const framedPlan = {
+  title: "Guard",
+  why: "Opens",
+  shots: [
+    {
+      id: "opening",
+      seconds: 1,
+      sketch: "",
+      visual: "Title",
+      line: "",
+      purpose: "Open",
+      frame: {
+        width: 144,
+        height: 256,
+        background: "#221122",
+        layers: [
+          {
+            kind: "image" as const,
+            id: "title",
+            x: 72,
+            y: 128,
+            width: 60,
+            height: 60,
+            src: `history/compositions/assets/${"a".repeat(64)}.png`,
+          },
+        ],
+      },
+    },
+  ],
 };
 
 const boardRun = (runId: string, status: "running" | "stopped" = "running") => ({
@@ -263,6 +298,50 @@ describe("MCP run guard", () => {
           { item: id, feedbackId: manual.feedback.id, resolution: "Done" },
           OkResult,
         );
+      }),
+    30_000,
+  );
+
+  it.live(
+    "check_style_frames refuses a waiting request, another board run's, and an ended run's token",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        yield* upToDateAgents;
+        const item = yield* createItem({ title: "Style frames" });
+
+        const { feedback } = yield* requestEdit(item.id, {
+          body: "Produce it",
+          creative: { kind: "produce", plan: framedPlan },
+        });
+
+        yield* saveFilm(item, defineVideo({ ...film, version: 1 }), undefined);
+
+        const check = `${item.dir}/${styleCheckFolder(feedback.id)}/${STYLE_CHECK_FILE}`;
+        const args = { id: item.id, feedbackId: feedback.id };
+        const token = { item: item.id, request: feedback.id, run: "run-1" };
+        const tokenless = yield* mcpServer(ws.root);
+        const ended = yield* mcpServer(ws.root, { args: ["--run", JSON.stringify(token)] });
+
+        const cases = [
+          [{ waiting: "claude" as const }, tokenless, WAITING],
+          [{ run: boardRun("run-owned") }, tokenless, WORKING],
+          [{ run: boardRun("run-1", "stopped") }, ended, ENDED],
+        ] as const;
+
+        for (const [state, server, message] of cases) {
+          yield* changeFeedback(item.id, feedback.id, (entry) => ({
+            ...entry,
+            waiting: undefined,
+            run: undefined,
+            ...state,
+          }));
+
+          const error = yield* Effect.flip(server.call("check_style_frames", args, Schema.Json));
+
+          expect(error.message).toContain(message);
+          expect(yield* ws.exists(check)).toBe(false);
+        }
       }),
     30_000,
   );
