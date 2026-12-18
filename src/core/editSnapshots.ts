@@ -10,6 +10,7 @@ import { afterFile, beforeFile, itemRel } from "./editFiles.ts";
 import { pendingVariants } from "./editVariants.ts";
 import { InvalidRequest } from "./errors.ts";
 import { type MediaCapture, putBack, recordMedia } from "./historyMedia.ts";
+import { readHistory } from "./historyStore.ts";
 import { type Item, findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
 import type { Feedback } from "./schema.ts";
 import { isoMillis } from "./time.ts";
@@ -84,9 +85,34 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
 
   if (baseline !== undefined) {
     if (f.context?.afterRevision !== undefined) return item;
+    const history = yield* readHistory(item);
+
+    const result = history.versions.findLast(
+      (v) => v.feedbackId === f.id && v.media === f.media && v.cause === "edit",
+    );
+
+    if (result?.revision !== undefined) {
+      if (result.revision === baseline) return item;
+
+      return yield* mutateItem(id, (doc) =>
+        updateFeedback(doc, id, feedbackId, (entry) => ({
+          ...entry,
+          context: { ...entry.context, after: result.file, afterRevision: result.revision },
+        })),
+      );
+    }
+
     const live = yield* liveComposition(item);
 
     if (Option.isNone(live) || live.value.revision === baseline) return item;
+    const active = history.heads[live.value.film.output]?.version;
+
+    if (
+      history.versions.some(
+        (v) => v.id === active && v.cause === "edit" && v.revision === live.value.revision,
+      )
+    )
+      return item;
     const after = yield* rememberRevision(item, live.value);
     yield* trackDraft(item, live.value, { cause: "edit", feedbackId });
 

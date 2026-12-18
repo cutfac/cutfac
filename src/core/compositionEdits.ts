@@ -2,7 +2,13 @@ import { Effect, Option } from "effect";
 
 import { type LiveComposition } from "./composition.ts";
 import { commitRevision, trackDraft, type RevisionEdit } from "./compositionHistory.ts";
-import { openRevision, rememberRevision, revisionFile, sourceFile } from "./compositionRevision.ts";
+import {
+  matchesRevision,
+  openRevision,
+  rememberRevision,
+  revisionFile,
+  sourceFile,
+} from "./compositionRevision.ts";
 import {
   assertOutput,
   liveComposition,
@@ -84,6 +90,7 @@ export const chooseRevision = Effect.fn("composition.chooseRevision")(function* 
   item: Item,
   revision: string,
   edit: RevisionEdit,
+  expected?: string,
 ) {
   return yield* withFilmLock(
     item,
@@ -104,6 +111,16 @@ export const chooseRevision = Effect.fn("composition.chooseRevision")(function* 
         yield* assertOutput(item, next.film);
       else if (!Option.exists(current, (c) => c.film.output === next.film.output))
         return yield* new Conflict({ message: "This version belongs to another video." });
+
+      if (
+        expected !== undefined &&
+        Option.isSome(current) &&
+        current.value.revision !== next.revision &&
+        !(yield* matchesRevision(item, current.value, expected))
+      )
+        return yield* new Conflict({
+          message: "There are newer edits. Review the video history before restoring this request.",
+        });
 
       if (edit.master !== undefined) yield* placeRevision(item, revision, edit.master);
       yield* commitRevision(item, current, next, edit);

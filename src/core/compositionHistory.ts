@@ -9,8 +9,9 @@ import {
 } from "./compositionRevision.ts";
 import { Conflict } from "./errors.ts";
 import type { HistoryDoc, MediaVersion } from "./historySchema.ts";
-import { mutateHistory, pushEntry } from "./historyStore.ts";
-import { type Item, shortId } from "./items.ts";
+import { mutateHistory, pushEntry, readHistory } from "./historyStore.ts";
+import { type Item, shortId, mutateItem, updateFeedback } from "./items.ts";
+import type { Feedback } from "./schema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -102,6 +103,36 @@ export const trackDraft = Effect.fn("composition.trackDraft")(function* (
   );
 });
 
+const reviewBase = Effect.fn("composition.reviewBase")(function* (
+  item: Item,
+  request: Feedback,
+  previous: Revision,
+) {
+  const before = request.context?.beforeRevision;
+
+  if (before === undefined || before === previous.revision) return before;
+
+  const history = yield* readHistory(item);
+  const current = history.heads[previous.film.output]?.version;
+  const head = history.versions.find((v) => v.id === current);
+
+  if (head?.revision !== previous.revision || head.feedbackId === request.id) return before;
+
+  yield* mutateItem(item.id, (doc) =>
+    updateFeedback(doc, item.id, request.id, (entry) => ({
+      ...entry,
+      context: {
+        ...entry.context,
+        before: head.file,
+        beforeRevision: previous.revision,
+        master: head.master ?? entry.context?.master,
+      },
+    })),
+  );
+
+  return previous.revision;
+});
+
 export const commitRevision = Effect.fn("composition.commitRevision")(function* (
   item: Item,
   before: Option.Option<Revision>,
@@ -130,13 +161,14 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
         ? request
         : undefined;
 
-  const write = writeReviewedFilm(
-    item,
-    before,
-    next,
-    text,
-    edit?.cause === "restore" ? undefined : origin?.context?.beforeRevision,
-  );
+  const baseline =
+    edit === undefined && request !== undefined && Option.isSome(before)
+      ? yield* reviewBase(item, request, before.value)
+      : edit?.cause === "restore"
+        ? undefined
+        : origin?.context?.beforeRevision;
+
+  const write = writeReviewedFilm(item, before, next, text, baseline);
 
   if (pending) {
     yield* rememberRevision(item, next);

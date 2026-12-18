@@ -218,7 +218,12 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
 
   if (f.context?.beforeRevision !== undefined) {
     if (!asItWas)
-      yield* chooseRevision(item, f.context.beforeRevision, { cause: "restore", feedbackId });
+      yield* chooseRevision(
+        item,
+        f.context.beforeRevision,
+        { cause: "restore", feedbackId },
+        f.context.afterRevision ?? f.context.beforeRevision,
+      );
   } else if (!asItWas) {
     if (f.media === undefined || before === undefined) {
       return yield* new InvalidRequest({ message: "This request has no saved before version" });

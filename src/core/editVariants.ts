@@ -180,7 +180,13 @@ export const verdictOn = (
   if (version === undefined || f.variants === undefined) return withDecision(f, decision, now);
 
   return withDecision(
-    { ...f, variants: { ...f.variants, picked: version.label } },
+    {
+      ...f,
+      ...(version.revision !== undefined && {
+        context: { ...f.context, after: file, afterRevision: version.revision },
+      }),
+      variants: { ...f.variants, picked: version.label },
+    },
     "approved",
     now,
   );
