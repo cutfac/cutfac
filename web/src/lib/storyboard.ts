@@ -1,11 +1,6 @@
 import { Option, Schema } from "effect";
 
-import { clipSpan } from "../../../src/core/clipSlice.ts";
-import {
-  timeline as filmTimeline,
-  secondsAt,
-  type Composition,
-} from "../../../src/core/composition.ts";
+import { secondsAt, type Composition } from "../../../src/core/composition.ts";
 import {
   Concept,
   Shot,
@@ -13,6 +8,7 @@ import {
   type StoryboardEdit,
 } from "../../../src/core/storyboard.ts";
 import type { Messages } from "../i18n/index.ts";
+import { continuousSpan } from "./cut-map.ts";
 
 export type { Concept, Shot, StoryboardEdit };
 
@@ -54,16 +50,10 @@ export function sceneTarget(
   film: Composition,
   id: string,
 ): Option.Option<{ start: number; end: number }> {
-  const matches = filmTimeline(film).filter(({ scene }) => clipSpan(scene).id === id);
-  const first = matches[0];
-
-  if (!first || matches.some((shot, i) => i > 0 && matches[i - 1]?.until !== shot.from))
-    return Option.none();
-
-  return Option.some({
-    start: secondsAt(film.fps, first.from),
-    end: secondsAt(film.fps, matches.at(-1)!.until),
-  });
+  return Option.map(continuousSpan(film, id), ({ from, until }) => ({
+    start: secondsAt(film.fps, from),
+    end: secondsAt(film.fps, until),
+  }));
 }
 
 export function shotNumbers(selected: StoryTarget["selected"]) {

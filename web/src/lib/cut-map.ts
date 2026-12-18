@@ -7,12 +7,16 @@ import {
   type Composition,
   type TimelineFrame,
 } from "../../../src/core/composition.ts";
+import type { ClipSpan } from "../../../src/core/compositionTime.ts";
 import type { MediaVersion } from "../../../src/core/historySchema.ts";
 import type { Feedback } from "../../../src/core/schema.ts";
 import type { Concept, Shot } from "../../../src/core/storyboard.ts";
-import { frameInFilm, playsWhole } from "../../../src/core/styleFrameCheck.ts";
+import { frameInFilm } from "../../../src/core/styleFrameCheck.ts";
 
 const CONTINUES = 1e-6;
+
+const continuesInSource = (before: ClipSpan, after: ClipSpan) =>
+  before.id === after.id && Math.abs(after.from - before.until) <= CONTINUES;
 
 export interface Production {
   readonly feedback: Feedback;
@@ -45,6 +49,28 @@ export function productionFor(
   );
 
   return Option.fromUndefinedOr(made.at(-1) ?? candidates.at(-1));
+}
+
+/** The span where `id` plays as one cut: all its pieces are adjacent in the film and continue in the source. */
+export function continuousSpan(
+  film: Composition,
+  id: string,
+): Option.Option<{ readonly from: TimelineFrame; readonly until: TimelineFrame }> {
+  const matches = timeline(film).filter(({ scene }) => clipSpan(scene).id === id);
+  const first = matches[0];
+
+  if (first === undefined) return Option.none();
+
+  for (let index = 1; index < matches.length; index++) {
+    const previous = matches[index - 1]!;
+    const current = matches[index]!;
+
+    if (previous.until !== current.from) return Option.none();
+
+    if (!continuesInSource(clipSpan(previous.scene), clipSpan(current.scene))) return Option.none();
+  }
+
+  return Option.some({ from: first.from, until: matches.at(-1)!.until });
 }
 
 export interface CutSegment {
@@ -82,10 +108,9 @@ export interface CutMap {
 }
 
 interface Run {
-  readonly id: string;
   from: TimelineFrame;
   until: TimelineFrame;
-  clipUntil: number;
+  clip: ClipSpan;
 }
 
 /**
@@ -106,29 +131,31 @@ export function cutMap(film: Composition, plan: Concept): CutMap {
     const clip = clipSpan(scene);
     const last = runs.at(-1);
 
-    if (
-      last !== undefined &&
-      last.id === clip.id &&
-      Math.abs(clip.from - last.clipUntil) <= CONTINUES
-    ) {
+    if (last !== undefined && continuesInSource(last.clip, clip)) {
       last.until = until;
-      last.clipUntil = clip.until;
-    } else runs.push({ id: clip.id, from, until, clipUntil: clip.until });
+      last.clip = clip;
+    } else runs.push({ from, until, clip });
+  }
+
+  const occurrences = new Map<string, number>();
+
+  for (const run of runs) {
+    occurrences.set(run.clip.id, (occurrences.get(run.clip.id) ?? 0) + 1);
   }
 
   const segments = runs.map((run): CutMapSegment => {
     const from = secondsAt(film.fps, run.from);
     const until = secondsAt(film.fps, run.until);
-    const match = planned.get(run.id);
+    const match = planned.get(run.clip.id);
 
     if (match === undefined) return { kind: "extra", from, until };
 
-    return playsWhole(film, run.id)
+    return occurrences.get(run.clip.id) === 1
       ? { kind: "cut", from, until, number: match.number, shot: match.shot }
       : { kind: "changed", from, until, number: match.number, shot: match.shot };
   });
 
-  const present = new Set(runs.map((run) => run.id));
+  const present = new Set(runs.map((run) => run.clip.id));
 
   const missing = plan.shots.flatMap((shot, index): MissingCut[] =>
     shot.id !== undefined && present.has(shot.id) ? [] : [{ number: index + 1, shot }],

@@ -214,6 +214,26 @@ test("a storyboard jump uses the current video range, without including an unrel
   expect(Option.isNone(sceneTarget(film, "missing"))).toBe(true);
 });
 
+const filmOf = (...scenes: Composition["scenes"]): Composition => ({
+  version: 1,
+  width: 180,
+  height: 320,
+  fps: { num: 30, den: 1 },
+  scenes: [...scenes],
+  output: "sample.mp4",
+});
+
+const continuous = (...scenes: Composition["scenes"]) =>
+  Option.isSome(sceneTarget(filmOf(...scenes), "turn"));
+
+test("a storyboard jump rejects pieces that do not continue in the source", () => {
+  expect({
+    swapped: continuous(scene("late", 30, 30), scene("early", 30, 0)),
+    duplicated: continuous(scene("one", 30, 0), scene("two", 30, 0)),
+    deleted: continuous(scene("first", 30, 0), scene("second", 30, 45)),
+  }).toEqual({ swapped: false, duplicated: false, deleted: false });
+});
+
 test("pausing a preview holds the cut and seeking restarts its own duration", () => {
   const clock = new SimulatedClock();
   const actor = createActor(storyMachine, { clock }).start();
