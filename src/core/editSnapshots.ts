@@ -20,14 +20,15 @@ import { Workspace } from "./workspace.ts";
 /**
  * Save the media as it is now: the request's file as its "before" side, with the agent's code
  * beside it, and the item's files in its history, so what the agent changes can be undone.
- * Returns the item-relative copy, if any.
+ * Returns the item-relative copy, if any. Planning and canvas requests leave the video alone and
+ * keep no copy.
  */
 export const saveBefore = Effect.fnUntraced(function* (
   item: Item,
   f: Feedback,
   shown?: LiveComposition,
 ) {
-  if (isPlanning(f)) return undefined;
+  if (isPlanning(f) || f.canvas !== undefined) return undefined;
   const ws = yield* Workspace;
   const mediaName = f.media;
   const live = shown ?? Option.getOrUndefined(yield* liveComposition(item));

@@ -2,12 +2,16 @@ import { describe, expect } from "bun:test";
 
 import { Effect } from "effect";
 
+import { editDir } from "../src/core/editFiles.ts";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
-import { resolveEdit, resolveEditWithCanvas, requestEdit } from "../src/core/edits.ts";
+import { acceptEdit, resolveEdit, resolveEditWithCanvas, requestEdit } from "../src/core/edits.ts";
+import { beginEdit } from "../src/core/editWaiting.ts";
 import { InvalidRequest } from "../src/core/errors.ts";
+import { readHistory } from "../src/core/historyStore.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { MAIN_ROW } from "../src/core/planningCanvas.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
+import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { tempWorkspace } from "./support.ts";
 
@@ -19,6 +23,15 @@ const concept = {
   title: "Return",
   why: "Waiting",
   shots: [frame, { ...frame, visual: "Steps", line: "Stay" }],
+};
+
+const film = {
+  version: 1,
+  output: "[9x16] Return.mp4",
+  width: 144,
+  height: 256,
+  fps: { num: 30, den: 1 },
+  scenes: [{ id: "opening", frames: 30, background: "#221122", layers: [] }],
 };
 
 const note = (id: string, text: string, x = 0, y = 0) => ({
@@ -85,6 +98,41 @@ describe("canvas requests", () => {
       expect(failure).toBeInstanceOf(InvalidRequest);
       expect((yield* getItem(item.id)).doc.feedback).toHaveLength(before);
     }),
+  );
+
+  it.effect(
+    "a canvas request the board's agent starts copies no code or media as its before side",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const { item } = yield* canvasItem();
+        yield* ws.writeText(`${item.dir}/composition.json`, JSON.stringify(film));
+        yield* ws.writeText(`${item.dir}/[9x16] clip.mp4`, "footage");
+        const pick = { agent: "claude" as const };
+
+        const tidy = yield* acceptEdit(
+          item.id,
+          { body: "Tidy the notes", canvas: { selected: [] } },
+          pick,
+        );
+
+        yield* beginEdit(item.id, tidy.feedback.id);
+
+        expect(yield* ws.exists(editDir(item, tidy.feedback.id))).toBe(false);
+        expect((yield* readHistory(yield* getItem(item.id))).versions).toEqual([]);
+
+        yield* ws.writeText(`${item.dir}/composition.json`, "{ broken");
+
+        const again = yield* acceptEdit(
+          item.id,
+          { body: "Group them", canvas: { selected: [] } },
+          pick,
+        );
+
+        const begun = yield* beginEdit(item.id, again.feedback.id);
+
+        expect(begun.feedback.waiting).toBeUndefined();
+      }),
   );
 
   it.effect("refuses canvas ops on a request that is not about the canvas", () =>

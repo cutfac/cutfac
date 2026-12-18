@@ -236,9 +236,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
   }
 
   const baseline = yield* nowIso;
-
-  const before =
-    input.canvas === undefined ? yield* saveBefore(added.item, added.feedback, film) : undefined;
+  const before = yield* saveBefore(added.item, added.feedback, film);
 
   const item = yield* mutateItem(id, (doc) =>
     updateFeedback(doc, id, added.feedback.id, (entry) => ({
