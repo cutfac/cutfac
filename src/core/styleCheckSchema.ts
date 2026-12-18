@@ -15,7 +15,7 @@ const Box = Schema.Struct({
   height: Schema.Finite,
 }).annotate(describe("center x and y, width and height in canvas pixels"));
 
-export const LAYER_ISSUES = ["missing", "hidden", "moved", "resized", "apart"] as const;
+export const LAYER_ISSUES = ["missing", "hidden", "replaced", "moved", "resized", "apart"] as const;
 
 export const LayerCheck = Schema.Struct({
   layer: Schema.String.annotate(describe("the style frame layer ID")),
@@ -23,10 +23,18 @@ export const LayerCheck = Schema.Struct({
   actual: Schema.optionalKey(Box),
   issues: Schema.Array(Schema.Literals(LAYER_ISSUES)).annotate(
     describe(
-      "missing: no layer with this ID in the scene. hidden: not visible at the frame. moved or resized: off the approved box. apart: it shared a box with another layer in the style frame and no longer does",
+      "missing: no layer with this ID or artwork in the scene. hidden: not visible at the frame. replaced: matched by ID but not the approved image artwork. moved or resized: off the approved box. apart: it shared a box with another layer in the style frame and no longer does",
     ),
   ),
   apartFrom: Schema.optionalKey(Schema.Array(Schema.String)),
+  apartAt: Schema.optionalKey(
+    Schema.Struct({
+      frame: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate(
+        describe("planned frame of the shot where the layers first stopped sharing a box"),
+      ),
+      time: Schema.Finite.annotate(describe("seconds into the film where that frame plays")),
+    }),
+  ).annotate(describe("the first frame and time a partner box separated")),
 });
 
 export type LayerCheck = typeof LayerCheck.Type;

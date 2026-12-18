@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import { Effect, Option } from "effect";
 
-import { type Composition, defineVideo, type Scene, type Visual } from "../src/core/composition.ts";
+import type { Scene } from "../src/core/composition.ts";
 import { saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
@@ -13,92 +13,11 @@ import {
   styleCheckNeeded,
   styleCheckView,
 } from "../src/core/styleCheckStore.ts";
-import type { StyleFrame } from "../src/core/styleFrame.ts";
 import { bestFrame, checkShot, frameInFilm, playsWhole } from "../src/core/styleFrameCheck.ts";
+import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
+import { film, frame, image, picture, shot, styleSrc } from "./styleFrameFixtures.ts";
 import { tempWorkspace } from "./support.ts";
-
-const styleSrc = (letter: string) => `history/compositions/assets/${letter.repeat(64)}.png`;
-
-const image = (
-  id: string,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  letter = "a",
-): StyleFrame["layers"][number] => ({
-  kind: "image",
-  id,
-  x,
-  y,
-  width,
-  height,
-  src: styleSrc(letter),
-});
-
-const frame = (
-  layers: ReadonlyArray<StyleFrame["layers"][number]>,
-  width = 1080,
-  height = 1920,
-): StyleFrame => ({ width, height, background: "#101943", layers: [...layers] });
-
-interface Extra {
-  readonly toX?: number;
-  readonly toY?: number;
-  readonly easing?: "linear" | "easeIn" | "easeOut" | "easeInOut";
-  readonly from?: number;
-  readonly until?: number;
-  readonly opacity?: number;
-}
-
-const picture = (
-  id: string,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  extra: Extra = {},
-): Visual => ({
-  kind: "image",
-  id,
-  x,
-  y,
-  width,
-  height,
-  src: styleSrc("a"),
-  ...extra,
-});
-
-const block = (id: string, x: number, y: number, width: number, height: number): Visual => ({
-  kind: "box",
-  id,
-  x,
-  y,
-  width,
-  height,
-  color: "#ffcc00",
-});
-
-const film = (scenes: Scene[], width = 1080, height = 1920): Composition =>
-  defineVideo({
-    version: 1,
-    output: "cut.mp4",
-    width,
-    height,
-    fps: { num: 30, den: 1 },
-    scenes,
-  });
-
-const shot = (id: string, style: StyleFrame, seconds = 3) => ({
-  id,
-  seconds,
-  sketch: "",
-  visual: "Bread",
-  line: "",
-  purpose: "Beat",
-  frame: style,
-});
 
 const shot5Scene = (orbSize: number): Scene => ({
   id: "shot-5",
@@ -110,7 +29,7 @@ const shot5Scene = (orbSize: number): Scene => ({
     picture("shop", 540, 960, 1080, 1920),
     picture("steam", 728, 851, 220, 240),
     picture("orb", 693, 725, orbSize, orbSize),
-    picture("crust", 693, 725, 510, 510),
+    picture("crust", 693, 725, 510, 510, { src: styleSrc("b") }),
   ],
 });
 
@@ -319,6 +238,9 @@ const plan = {
 it.live("choosing a representative frame saves the user's pick and later checks keep it", () =>
   Effect.gen(function* () {
     const item = yield* createItem({ title: "Bread" });
+    const ws = yield* Workspace;
+
+    yield* ws.writeText(`${item.dir}/${storeStyle.layers[0]!.src}`, "art");
 
     const { feedback } = yield* requestEdit(item.id, {
       body: "Produce the bread",
@@ -331,7 +253,7 @@ it.live("choosing a representative frame saves the user's pick and later checks 
           id: "shot-5",
           frames: 90,
           background: "#101943",
-          layers: [block("orb", 90, 160, 90, 90)],
+          layers: [picture("orb", 90, 160, 90, 90, { src: storeStyle.layers[0]!.src })],
         },
       ],
       180,
@@ -388,6 +310,9 @@ it.live("choosing a representative frame saves the user's pick and later checks 
 it.live("frame choices validate against the shot's actual frames in the live film", () =>
   Effect.gen(function* () {
     const item = yield* createItem({ title: "Cut" });
+    const ws = yield* Workspace;
+
+    yield* ws.writeText(`${item.dir}/${storeStyle.layers[0]!.src}`, "art");
 
     const { feedback } = yield* requestEdit(item.id, {
       body: "Produce the bread",
@@ -401,7 +326,7 @@ it.live("frame choices validate against the shot's actual frames in the live fil
           frames: 45,
           clip: { id: "shot-5", from: 0, until: 45 },
           background: "#101943",
-          layers: [block("orb", 90, 160, 90, 90)],
+          layers: [picture("orb", 90, 160, 90, 90, { src: storeStyle.layers[0]!.src })],
         },
       ],
       180,
@@ -437,6 +362,9 @@ it.live("frame choices validate against the shot's actual frames in the live fil
 it.live("the resolve gate blocks style frames even when the film has no matching scene yet", () =>
   Effect.gen(function* () {
     const item = yield* createItem({ title: "Later" });
+    const ws = yield* Workspace;
+
+    yield* ws.writeText(`${item.dir}/${storeStyle.layers[0]!.src}`, "art");
 
     const { feedback } = yield* requestEdit(item.id, {
       body: "Produce the bread",
@@ -450,7 +378,7 @@ it.live("the resolve gate blocks style frames even when the film has no matching
           id: "other",
           frames: 30,
           background: "#101943",
-          layers: [block("orb", 90, 160, 90, 90)],
+          layers: [picture("orb", 90, 160, 90, 90, { src: storeStyle.layers[0]!.src })],
         },
       ]),
       undefined,

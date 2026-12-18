@@ -1,26 +1,22 @@
 import { Option } from "effect";
 
 import { clipSpan } from "./clipSlice.ts";
-import {
-  layerBounds,
-  placement,
-  secondsAt,
-  timeline,
-  type Composition,
-  type Scene,
-  type Visual,
-} from "./composition.ts";
+import { secondsAt, timeline, type Composition, type Scene } from "./composition.ts";
 import type { Shot } from "./storyboard.ts";
 import type { LayerCheck, ShotCheck } from "./styleCheckSchema.ts";
 import type { StyleFrame } from "./styleFrame.ts";
+import {
+  coincidePlanned,
+  layerVerdict,
+  pairApart,
+  resolveLayer,
+  scaledPlanned,
+  scanApart,
+} from "./styleFrameLayers.ts";
 
 export type FramedShot = { readonly id: string; readonly frame: StyleFrame } & Partial<Shot>;
 
-type Box = LayerCheck["planned"];
-
 type Issue = LayerCheck["issues"][number];
-
-type StyleLayer = StyleFrame["layers"][number];
 
 export interface FramePlacement {
   readonly scene: Scene;
@@ -116,92 +112,6 @@ export function frameInFilm(
   return Option.none();
 }
 
-const visibleAt = (layer: Visual, local: number, frames: number) =>
-  (layer.from ?? 0) <= local && local < (layer.until ?? frames) && (layer.opacity ?? 1) !== 0;
-
-function findLayer(scene: Scene, local: number, id: string): Visual | undefined {
-  const matches = scene.layers.filter((layer) => layer.id === id || layer.originId === id);
-
-  if (matches.length === 0) return undefined;
-
-  return (
-    matches.find((layer) => layer.id === id && visibleAt(layer, local, scene.frames)) ??
-    matches.find((layer) => visibleAt(layer, local, scene.frames)) ??
-    matches.find((layer) => layer.id === id) ??
-    matches[0]
-  );
-}
-
-function actualBox(film: Composition, scene: Scene, layer: Visual, local: number): Box {
-  const bounds = layerBounds(layer, placement(layer, scene.frames), local, film.width);
-
-  return {
-    x: bounds.x + bounds.width / 2,
-    y: bounds.y + bounds.height / 2,
-    width: bounds.width,
-    height: bounds.height,
-  };
-}
-
-const scaledPlanned = (
-  film: Pick<Composition, "width" | "height">,
-  frame: StyleFrame,
-  layer: StyleLayer,
-): Box => ({
-  x: layer.x * (film.width / frame.width),
-  y: layer.y * (film.height / frame.height),
-  width: layer.width * (film.width / frame.width),
-  height: layer.height * (film.height / frame.height),
-});
-
-interface ComparedLayer {
-  readonly planned: Box;
-  readonly actual?: Box;
-  readonly found: boolean;
-  readonly visible: boolean;
-}
-
-function compareLayers(
-  film: Composition,
-  frame: StyleFrame,
-  scene: Scene,
-  local: number,
-): ComparedLayer[] {
-  return frame.layers.map((layer) => {
-    const planned = scaledPlanned(film, frame, layer);
-    const match = findLayer(scene, local, layer.id);
-
-    if (match === undefined) return { planned, found: false, visible: false };
-
-    return {
-      planned,
-      actual: actualBox(film, scene, match, local),
-      found: true,
-      visible: visibleAt(match, local, scene.frames),
-    };
-  });
-}
-
-const movedFrom = (planned: Box, actual: Box, film: Composition) =>
-  Math.abs(actual.x - planned.x) > film.width * 0.02 ||
-  Math.abs(actual.y - planned.y) > film.height * 0.02;
-
-const resizedFrom = (planned: Box, actual: Box) =>
-  Math.abs(actual.width - planned.width) > planned.width * 0.03 ||
-  Math.abs(actual.height - planned.height) > planned.height * 0.03;
-
-const coincidePlanned = (a: Box, b: Box) =>
-  Math.abs(a.x - b.x) <= 1 &&
-  Math.abs(a.y - b.y) <= 1 &&
-  Math.abs(a.width - b.width) <= 1 &&
-  Math.abs(a.height - b.height) <= 1;
-
-const coincideActual = (a: Box, b: Box, film: Composition) =>
-  Math.abs(a.x - b.x) <= film.width * 0.02 &&
-  Math.abs(a.y - b.y) <= film.height * 0.02 &&
-  Math.abs(a.width - b.width) <= Math.max(a.width, b.width) * 0.03 &&
-  Math.abs(a.height - b.height) <= Math.max(a.height, b.height) * 0.03;
-
 function unfilmedChecks(
   frame: StyleFrame,
   film: Pick<Composition, "width" | "height">,
@@ -213,25 +123,32 @@ function unfilmedChecks(
   }));
 }
 
-export function checkShot(
+interface EvaluatedShot {
+  readonly check: ShotCheck;
+  readonly break?: ApartSite;
+}
+
+function evaluateShot(
   film: Composition,
   shot: FramedShot,
   number: number,
   frame: number,
   by: ShotCheck["by"],
-): ShotCheck {
+): EvaluatedShot {
   const present = nearestPresentFrame(film, shot.id, frame);
 
   if (Option.isNone(present)) {
     const checks = unfilmedChecks(shot.frame, film);
 
     return {
-      shot: shot.id,
-      number,
-      frame,
-      by,
-      state: "changed",
-      layers: checks,
+      check: {
+        shot: shot.id,
+        number,
+        frame,
+        by,
+        state: "changed",
+        layers: checks,
+      },
     };
   }
 
@@ -242,72 +159,76 @@ export function checkShot(
     const checks = unfilmedChecks(shot.frame, film);
 
     return {
-      shot: shot.id,
-      number,
-      frame: checkedFrame,
-      by,
-      state: "changed",
-      layers: checks,
+      check: {
+        shot: shot.id,
+        number,
+        frame: checkedFrame,
+        by,
+        state: "changed",
+        layers: checks,
+      },
     };
   }
 
   const { scene, local, seconds } = placed.value;
-  const compared = compareLayers(film, shot.frame, scene, local);
 
-  const issues: Issue[][] = compared.map((entry) => {
-    if (!entry.found) return ["missing"];
+  const resolved = shot.frame.layers.map((layer) =>
+    resolveLayer(film, shot.frame, scene, layer, local, true),
+  );
 
-    if (!entry.visible) return ["hidden"];
+  const verdicts = resolved.map((entry) => layerVerdict(film, entry));
+  const issues: Issue[][] = verdicts.map((verdict) => [...verdict.issues]);
+  const partners: Array<Set<number>> = shot.frame.layers.map(() => new Set<number>());
+  const sites: Array<ApartSite | undefined> = shot.frame.layers.map(() => undefined);
+  let firstBreak: ApartSite | undefined;
 
-    const list: Issue[] = [];
+  const markApart = (a: number, b: number, site: ApartSite) => {
+    for (const index of [a, b]) {
+      const list = issues[index];
 
-    if (entry.actual !== undefined && movedFrom(entry.planned, entry.actual, film))
-      list.push("moved");
+      if (list !== undefined && !list.includes("apart")) list.push("apart");
+      partners[index]?.add(index === a ? b : a);
 
-    if (entry.actual !== undefined && resizedFrom(entry.planned, entry.actual))
-      list.push("resized");
+      const current = sites[index];
 
-    return list;
-  });
+      if (current === undefined || site.timeline < current.timeline) sites[index] = site;
+    }
 
-  const apartFrom: number[][] = compared.map(() => []);
+    if (firstBreak === undefined || site.timeline < firstBreak.timeline) firstBreak = site;
+  };
 
-  for (let i = 0; i < compared.length; i++) {
-    const a = compared[i];
+  const pairs: Array<readonly [number, number]> = [];
+
+  for (let i = 0; i < resolved.length; i++) {
+    const a = resolved[i];
 
     if (a === undefined) continue;
 
-    for (let j = i + 1; j < compared.length; j++) {
-      const b = compared[j];
+    for (let j = i + 1; j < resolved.length; j++) {
+      const b = resolved[j];
 
-      if (b === undefined) continue;
+      if (b === undefined || !coincidePlanned(a.planned, b.planned)) continue;
+      pairs.push([i, j]);
 
-      if (
-        !coincidePlanned(a.planned, b.planned) ||
-        !a.visible ||
-        !b.visible ||
-        a.actual === undefined ||
-        b.actual === undefined ||
-        coincideActual(a.actual, b.actual, film)
-      )
-        continue;
-
-      const listA = issues[i];
-      const listB = issues[j];
-
-      if (listA !== undefined && !listA.includes("apart")) listA.push("apart");
-
-      if (listB !== undefined && !listB.includes("apart")) listB.push("apart");
-      apartFrom[i]?.push(j);
-      apartFrom[j]?.push(i);
+      if (pairApart(film, a, b))
+        markApart(i, j, {
+          timeline: placed.value.timeline,
+          frame: checkedFrame,
+          time: seconds,
+        });
     }
   }
 
-  const layers: LayerCheck[] = shot.frame.layers.map((layer, index) => {
-    const entry = compared[index];
-    const planned = entry?.planned ?? scaledPlanned(film, shot.frame, layer);
+  for (const finding of scanApart(film, shot.frame, shot.id, pairs))
+    markApart(finding.a, finding.b, finding);
 
-    const partners = (apartFrom[index] ?? [])
+  const layers: LayerCheck[] = shot.frame.layers.map((layer, index) => {
+    const entry = resolved[index];
+    const planned = entry?.planned ?? scaledPlanned(film, shot.frame, layer);
+    const actual = verdicts[index]?.actual;
+    const site = sites[index];
+
+    const partnerIds = [...(partners[index] ?? new Set<number>())]
       .toSorted((x, y) => x - y)
       .flatMap((partner) => {
         const id = shot.frame.layers[partner]?.id;
@@ -318,9 +239,10 @@ export function checkShot(
     return {
       layer: layer.id,
       planned,
-      ...(entry?.actual !== undefined && { actual: entry.actual }),
+      ...(actual !== undefined && { actual }),
       issues: issues[index] ?? ["missing"],
-      ...(partners.length > 0 && { apartFrom: partners }),
+      ...(partnerIds.length > 0 && { apartFrom: partnerIds }),
+      ...(site !== undefined && { apartAt: { frame: site.frame, time: site.time } }),
     };
   });
 
@@ -333,21 +255,56 @@ export function checkShot(
       : "matches";
 
   return {
-    shot: shot.id,
-    number,
-    frame: checkedFrame,
-    by,
-    time: seconds,
-    state,
-    layers,
+    check: {
+      shot: shot.id,
+      number,
+      frame: checkedFrame,
+      by,
+      time: seconds,
+      state,
+      layers,
+    },
+    ...(firstBreak !== undefined && { break: firstBreak }),
   };
+}
+
+export function checkShot(
+  film: Composition,
+  shot: FramedShot,
+  number: number,
+  frame: number,
+  by: ShotCheck["by"],
+): ShotCheck {
+  const first = evaluateShot(film, shot, number, frame, by);
+
+  if (by !== "auto" || first.break === undefined) return first.check;
+
+  if (first.break.frame === first.check.frame) return first.check;
+
+  return evaluateShot(film, shot, number, first.break.frame, by).check;
 }
 
 const MAX_SCAN = 900;
 
-const MISSING_PENALTY = 1000;
+interface ApartSite {
+  readonly timeline: number;
+  readonly frame: number;
+  readonly time: number;
+}
 
-const HIDDEN_PENALTY = 500;
+interface FrameScore {
+  readonly absent: number;
+  readonly hidden: number;
+  readonly geometry: number;
+}
+
+function compareScores(a: FrameScore, b: FrameScore) {
+  if (a.absent !== b.absent) return a.absent - b.absent;
+
+  if (a.hidden !== b.hidden) return a.hidden - b.hidden;
+
+  return a.geometry - b.geometry;
+}
 
 function plannedFrames(film: Composition, shotId: string): number[] {
   const spans = shotFrameRanges(film, shotId);
@@ -385,25 +342,39 @@ function plannedFrames(film: Composition, shotId: string): number[] {
   return [...new Set(sampled)].toSorted((a, b) => a - b);
 }
 
-function scoreAt(film: Composition, frame: StyleFrame, scene: Scene, local: number): number {
-  const compared = compareLayers(film, frame, scene, local);
+function scoreAt(film: Composition, frame: StyleFrame, scene: Scene, local: number): FrameScore {
+  let absent = 0;
+  let hidden = 0;
+  let geometry = 0;
 
-  return compared.reduce((score, entry) => {
-    if (!entry.found) return score + MISSING_PENALTY;
+  for (const layer of frame.layers) {
+    const resolved = resolveLayer(film, frame, scene, layer, local, true);
 
-    if (!entry.visible || entry.actual === undefined) return score + HIDDEN_PENALTY;
+    if (resolved.instances.length === 0) {
+      if (resolved.matched) hidden++;
+      else absent++;
+      continue;
+    }
 
-    const center = Math.hypot(
-      (entry.actual.x - entry.planned.x) / film.width,
-      (entry.actual.y - entry.planned.y) / film.height,
-    );
+    if (resolved.instances.some((instance) => !instance.approved)) absent++;
 
-    const size =
-      Math.abs(entry.actual.width - entry.planned.width) / Math.max(1, entry.planned.width) +
-      Math.abs(entry.actual.height - entry.planned.height) / Math.max(1, entry.planned.height);
+    for (const instance of resolved.instances) {
+      const actual = instance.actual;
 
-    return score + center + size;
-  }, 0);
+      const center = Math.hypot(
+        (actual.x - resolved.planned.x) / film.width,
+        (actual.y - resolved.planned.y) / film.height,
+      );
+
+      const size =
+        Math.abs(actual.width - resolved.planned.width) / Math.max(1, resolved.planned.width) +
+        Math.abs(actual.height - resolved.planned.height) / Math.max(1, resolved.planned.height);
+
+      geometry += center + size;
+    }
+  }
+
+  return { absent, hidden, geometry };
 }
 
 export function bestFrame(
@@ -411,7 +382,7 @@ export function bestFrame(
   shotId: string,
   styleFrame: StyleFrame,
 ): Option.Option<number> {
-  let best: { readonly frame: number; readonly score: number } | undefined;
+  let best: { readonly frame: number; readonly score: FrameScore } | undefined;
 
   for (const frame of plannedFrames(film, shotId)) {
     const placed = frameInFilm(film, shotId, frame);
@@ -419,7 +390,7 @@ export function bestFrame(
     if (Option.isNone(placed)) continue;
     const score = scoreAt(film, styleFrame, placed.value.scene, placed.value.local);
 
-    if (best === undefined || score <= best.score) best = { frame, score };
+    if (best === undefined || compareScores(score, best.score) <= 0) best = { frame, score };
   }
 
   return best === undefined ? Option.none() : Option.some(best.frame);
