@@ -5,7 +5,7 @@ import { Effect, Option } from "effect";
 import { ReplacementInfo } from "../src/core/clipCommands.ts";
 import { LiveComposition, defineVideo } from "../src/core/composition.ts";
 import { exportComposition, exportPlan } from "../src/core/compositionExport.ts";
-import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
+import { liveComposition, saveFilm, saveCommand } from "../src/core/compositionStore.ts";
 import { createItem } from "../src/core/items.ts";
 import { runChecked } from "../src/core/process.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -204,6 +204,75 @@ video(
       expect(Option.getOrThrow(yield* liveComposition(item)).revision).toBe(muted.revision);
       expect(yield* ws.digest(src)).toBe(before);
       expect(yield* ws.exists(item.dir + "/" + base.film.output)).toBeFalse();
+    }),
+  15000,
+);
+
+video(
+  "volume preserves encoded pictures and replacement keeps the following cache boundaries",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Boundaries" });
+      const src = "test.mp4";
+      yield* runChecked("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=30:duration=14",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=440:d=14",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        yield* ws.abs(item.dir + "/" + src),
+      ]);
+
+      const film = defineVideo({
+        version: 1,
+        output: "Result.mp4",
+        width: 160,
+        height: 90,
+        fps: { num: 30, den: 1 },
+        scenes: [{ id: "source", frames: 420, background: "#000000", video: { src }, layers: [] }],
+      });
+
+      const publish = Effect.fnUntraced(function* (revision: string) {
+        const plan = yield* exportPlan(item, revision);
+
+        return yield* exportComposition(item, plan, () => Effect.void);
+      });
+
+      yield* saveFilm(item, film, undefined);
+      const start = Option.getOrThrow(yield* liveComposition(item));
+      yield* publish(start.revision);
+
+      const muted = yield* saveCommand(
+        item.id,
+        { kind: "volume", range: { from: 45, until: 75 }, level: 0 },
+        start.revision,
+        "board",
+      );
+
+      const quiet = yield* publish(muted.revision);
+      expect(quiet.encoded).toBe(0);
+      expect(quiet.mixed).toBeTrue();
+
+      const edited = yield* saveCommand(
+        item.id,
+        { kind: "replace", range: { from: 210, until: 270 }, src, offset: 40 },
+        muted.revision,
+        "agent",
+      );
+
+      const changed = yield* publish(edited.revision);
+      expect(changed.encoded).toBeLessThanOrEqual(90);
+      expect(changed.mixed).toBeFalse();
     }),
   15000,
 );

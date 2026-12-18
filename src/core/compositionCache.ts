@@ -58,7 +58,50 @@ export function splitRange(shots: readonly Shot[], range: FrameRange) {
   });
 }
 
-function pictureParts(film: Composition, parts: readonly Part[]) {
+function joinPictures(left: Part, right: Part): Part | undefined {
+  const a = left.shot.scene;
+  const b = right.shot.scene;
+
+  if (
+    a.clip === undefined ||
+    b.clip === undefined ||
+    a.clip.id !== b.clip.id ||
+    a.clip.until !== b.clip.from ||
+    left.until < a.frames ||
+    right.from !== 0 ||
+    a.layers.length !== 0 ||
+    b.layers.length !== 0 ||
+    a.fadeOut !== undefined ||
+    b.fadeIn !== undefined ||
+    b.fadeOut !== undefined ||
+    a.background !== b.background ||
+    a.video === undefined ||
+    b.video === undefined ||
+    a.video.src !== b.video.src ||
+    (a.video.speed ?? 1) !== (b.video.speed ?? 1) ||
+    Math.abs(sourceAt(a.video, a.frames) - sourceAt(b.video, 0)) > 1e-7
+  )
+    return;
+  const scene = { ...a, frames: a.frames + b.frames, clip: { ...a.clip, until: b.clip.until } };
+
+  return {
+    shot: { from: left.shot.from, until: right.shot.until, scene },
+    from: left.from,
+    until: a.frames + right.until,
+  };
+}
+
+function pictureParts(film: Composition, input: readonly Part[]) {
+  const parts: Part[] = [];
+
+  for (const part of input) {
+    const previous = parts.at(-1);
+    const joined = previous !== undefined ? joinPictures(previous, part) : undefined;
+
+    if (joined !== undefined) parts[parts.length - 1] = joined;
+    else parts.push(part);
+  }
+
   const fps = film.fps.num / film.fps.den;
   const step = Math.round(3 * fps);
   const normalLoad = film.width * film.height * fps <= 1920 * 1080 * 30;
@@ -70,6 +113,7 @@ function pictureParts(film: Composition, parts: readonly Part[]) {
     const wholeShot =
       normalLoad &&
       parts.length > 1 &&
+      scene.clip === undefined &&
       scene.video !== undefined &&
       scene.frames <= step * 2 &&
       scene.layers.every(
@@ -79,6 +123,11 @@ function pictureParts(film: Composition, parts: readonly Part[]) {
     if (until - part.from <= step || wholeShot) return [part];
     const sparse = normalLoad && scene.frames >= step * 6 && scene.video !== undefined;
     const span = sparse ? 2 * step : step;
+    const clip = scene.clip;
+
+    const origin =
+      clip === undefined ? 0 : Math.round((clip.from * scene.frames) / (clip.until - clip.from));
+
     const pieces: Part[] = [];
 
     const append = (from: number, end: number) => {
@@ -87,7 +136,7 @@ function pictureParts(film: Composition, parts: readonly Part[]) {
     };
 
     for (let offset = part.from; offset < until;) {
-      const start = Math.floor(offset / span) * span;
+      const start = Math.floor((offset + origin) / span) * span - origin;
       const end = Math.min(until, start + span);
 
       if (sparse) {
