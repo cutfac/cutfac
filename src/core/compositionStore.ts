@@ -13,6 +13,7 @@ import {
 } from "./composition.ts";
 import { commitRevision, type RevisionEdit } from "./compositionHistory.ts";
 import { patchScenes, type ScenePatch } from "./compositionPatch.ts";
+import { reviewChanges, writeReviewedFilm } from "./compositionReview.ts";
 import {
   directory,
   currentRevision,
@@ -113,9 +114,15 @@ export const liveComposition = Effect.fn("composition.live")(function* (item: Fi
   if (Option.isNone(loaded)) return Option.none<LiveComposition>();
   const current = loaded.value;
   const { film } = current;
-  const previous = yield* readSnapshot(latest(item));
+
+  const [previous, review] = yield* Effect.all(
+    [readSnapshot(latest(item)), reviewChanges(item, current)],
+    { concurrency: 2 },
+  );
 
   if (Option.isNone(previous)) {
+    if (Option.isSome(review))
+      return Option.some<LiveComposition>({ ...current, changes: review.value, published: false });
     const draft = firstDraft(item);
 
     const before = (yield* ws.exists(draft))
@@ -150,15 +157,11 @@ export const liveComposition = Effect.fn("composition.live")(function* (item: Fi
       saved.digest,
     );
 
-  if (published)
-    return Option.some<LiveComposition>({ ...current, published, changes: saved.changes ?? [] });
-  const changes = changedRanges(saved.film, film, replaced);
+  const changes = Option.getOrElse(review, () =>
+    published ? (saved.changes ?? []) : changedRanges(saved.film, film, replaced),
+  );
 
-  return Option.some<LiveComposition>({
-    ...current,
-    changes: changes.toSorted((a, b) => a.from - b.from),
-    published,
-  });
+  return Option.some<LiveComposition>({ ...current, changes, published });
 });
 
 const acquire = Effect.fnUntraced(function* (item: Pick<Item, "id">) {
@@ -393,6 +396,7 @@ export const placeRevision = Effect.fn("composition.placeRevision")(function* (
 ) {
   const ws = yield* Workspace;
   const saved = yield* openRevision(item, revision);
+  const before = yield* currentRevision(item);
   const output = saved.film.output;
 
   if (master !== undefined) {
@@ -423,7 +427,7 @@ export const placeRevision = Effect.fn("composition.placeRevision")(function* (
     }
   }
 
-  yield* ws.writeText(sourceFile(item), yield* encodeFilm(saved.film).pipe(Effect.orDie));
+  yield* writeReviewedFilm(item, before, saved, yield* encodeFilm(saved.film).pipe(Effect.orDie));
 
   return saved;
 });

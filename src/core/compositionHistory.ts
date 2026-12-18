@@ -1,10 +1,10 @@
 import { Effect, Option } from "effect";
 
+import { writeReviewedFilm } from "./compositionReview.ts";
 import {
   encodeFilm,
   matchesRevision,
   rememberRevision,
-  sourceFile,
   type Revision,
 } from "./compositionRevision.ts";
 import type { HistoryDoc, MediaVersion } from "./historySchema.ts";
@@ -108,7 +108,6 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
   edit?: RevisionEdit,
   saved?: { text: string; feedbackId: string | undefined },
 ) {
-  const ws = yield* Workspace;
   const media = next.film.output;
 
   const request = item.doc.feedback.findLast(
@@ -122,7 +121,21 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
 
   const pending = edit === undefined && (request?.variants?.wanted ?? 1) > 1;
   const text = saved?.text ?? (yield* encodeFilm(next.film).pipe(Effect.orDie));
-  const write = ws.writeText(sourceFile(item), text);
+
+  const origin =
+    edit?.feedbackId !== undefined
+      ? item.doc.feedback.find((f) => f.id === edit.feedbackId)
+      : edit === undefined
+        ? request
+        : undefined;
+
+  const write = writeReviewedFilm(
+    item,
+    before,
+    next,
+    text,
+    edit?.cause === "restore" ? undefined : origin?.context?.beforeRevision,
+  );
 
   if (pending) {
     yield* rememberRevision(item, next);
