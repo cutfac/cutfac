@@ -36,3 +36,21 @@ it.live("quitting saves first, then stops what the services opened, running work
     expect(events.at(-1)).toBe("quit");
   }),
 );
+
+it.live(
+  "closing the last window with nothing left to save still finishes after async teardown",
+  () =>
+    Effect.gen(function* () {
+      const runtime = ManagedRuntime.make(
+        Layer.effectDiscard(Effect.addFinalizer(() => Effect.sleep("1 millis"))),
+      );
+
+      yield* Effect.promise(() => runtime.context());
+
+      const result = yield* Effect.promise(() =>
+        runtime.runPromiseExit(Effect.as(shutDown(runtime, Effect.void), "quit")),
+      );
+
+      expect(yield* result).toBe("quit");
+    }),
+);
