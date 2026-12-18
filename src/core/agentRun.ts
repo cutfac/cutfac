@@ -46,7 +46,7 @@ import {
   firstLine,
   runsLayer,
 } from "./runRegistry.ts";
-import type { AgentName, AgentPick, AgentRun, ItemDoc } from "./schema.ts";
+import type { AgentName, AgentPick, AgentRun, EditContext, ItemDoc } from "./schema.ts";
 import { sourceHosts } from "./sources.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
@@ -57,16 +57,32 @@ export interface RunInput extends AgentPick {
   readonly feedbackId: string;
 }
 
+/** The request's context without the earlier run's "after" side, which a retry's result replaces. */
+const withoutAfter = (context: EditContext | undefined): EditContext | undefined => {
+  if (context === undefined || (context.after === undefined && context.afterRevision === undefined))
+    return context;
+
+  const { after: _after, afterRevision: _afterRevision, ...rest } = context;
+
+  return rest;
+};
+
 /** A request with a run is no longer waiting for its turn; the run keeps its model and effort. */
 const setRun = (itemId: string, feedbackId: string, run: AgentRun) =>
   mutateItem(itemId, (doc) =>
-    updateFeedback(doc, itemId, feedbackId, (entry) => ({
-      ...entry,
-      run,
-      waiting: undefined,
-      model: undefined,
-      effort: undefined,
-    })),
+    updateFeedback(doc, itemId, feedbackId, (entry) => {
+      const base = {
+        ...entry,
+        run,
+        waiting: undefined,
+        model: undefined,
+        effort: undefined,
+      };
+
+      return run.status === "running" && entry.run?.id !== run.id
+        ? { ...base, context: withoutAfter(entry.context) }
+        : base;
+    }),
   );
 
 const byStart = Order.mapInput(Order.String, (run: AgentRun) => run.startedAt);
