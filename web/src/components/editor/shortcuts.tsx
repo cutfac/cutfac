@@ -51,6 +51,10 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
       ],
     },
     {
+      title: t.strip.strip,
+      rows: [[t.strip.compareShortcut, ["B"]]],
+    },
+    {
       title: t.shortcuts.changes,
       rows: [
         [t.shortcuts.undo, [EDIT_KEYS.undo]],

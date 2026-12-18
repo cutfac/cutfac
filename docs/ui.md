@@ -156,3 +156,28 @@ stands open.
 
 An empty page has no box around it: its icon, words and the one way to start stand in the open, and
 the title bar doesn't repeat that way. A dashed edge marks only a place to drop files.
+
+## Storyboard strip
+
+The editor's video plays as before. Above the timeline, a thin strip shows the cuts of the
+production that made the film, each as wide as its span in the film, with a small drawing and its
+number. It follows the timeline's zoom, and the cut under the playhead gets a brand ring. A small
+toggle at its right hides it; the choice is stored under `cutfac.storyStrip` and it starts shown.
+
+- Clicking a cut selects its span. A request sent while that span is unchanged names the cut, so
+  the agent gets the cut's plan with it, and the selection chip and the sent request read
+  "5번 컷 · 0:11.0–0:14.0". Changing the range drops the cut.
+- Double-clicking a cut with a style frame, or pressing B while the playhead is in one, opens the
+  cut beside the video: its style frame on the left and the same stage on the right, without
+  remounting the player. Esc or the close button closes it. The slider moves the player across the
+  planned frames that still play in the film, and the button saves that frame as the
+  representative frame for the style check. Away from the saved frame the label reads "미리보기"
+  and the status hides; at the saved frame one short line says whether the check matches or which
+  layers differ.
+- When video edits break the one cut, one span mapping, the cut stays in the strip as a muted
+  segment labelled "N · 영상에서 바뀜" wherever it plays, and cuts no longer in the film show as
+  chips at the strip's right end. The production plan dialog shows the same label instead of the
+  select-in-video button.
+- The production plan dialog reports a saved style check ("제작 확인: 시안과 같음" or "n곳 다름").
+  Without one it only counts the style frame layers the current video uses, never claiming a match
+  nobody checked.

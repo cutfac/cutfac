@@ -234,7 +234,8 @@ export function ComposerBox({
         )}
         {isEmptyTarget(target) && !selectionLabel ? null : (
           <span className="flex w-fit items-center gap-1 rounded-full bg-selection py-0.5 pr-0.5 pl-2.5 text-xs font-medium text-selection-foreground tabular-nums">
-            {selectionLabel ?? describeTarget(target, t.target.boxAt)}
+            {selectionLabel ??
+              describeTarget(target, t.target.boxAt, (cut) => t.strip.cutLabel(cut.number))}
             <Button
               variant="ghost"
               pill

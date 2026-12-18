@@ -20,7 +20,7 @@ export const creativeEn = {
   allShots: "All shots",
   closeUp: "Zoom to selection",
   fullFrame: "Whole frame",
-  usedLayers: (n: number, total: number) => n + " of " + total + " original layers used",
+  usedLayers: (n: number, total: number) => "Style layers in current video: " + n + "/" + total,
   noShot: "No shot in this version",
   retrySave: "Retry save",
   discard: "Discard my changes",

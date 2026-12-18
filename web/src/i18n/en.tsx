@@ -14,6 +14,7 @@ import { reportsEn } from "./reports-en.tsx";
 import { settingsEn } from "./settings-en.tsx";
 import { shellEn } from "./shell-en.tsx";
 import { startEn } from "./start-en.tsx";
+import { stripEn } from "./strip-en.ts";
 import { trustEn } from "./trust-en.tsx";
 import { workspacesEn } from "./workspaces-en.tsx";
 
@@ -29,6 +30,7 @@ export const en = {
   ...editorEn,
   ...chatEn,
   creative: creativeEn,
+  strip: stripEn,
   ...composerEn,
   onboarding: onboardingEn,
   start: startEn,

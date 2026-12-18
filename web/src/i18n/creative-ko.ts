@@ -22,7 +22,7 @@ export const creativeKo: typeof creativeEn = {
   allShots: "모든 컷",
   closeUp: "선택 영역 확대",
   fullFrame: "전체 구도",
-  usedLayers: (n, total) => "시안 레이어 " + n + "/" + total + " 사용",
+  usedLayers: (n, total) => "현재 영상의 시안 레이어 " + n + "/" + total + "개",
   noShot: "이 버전에 없는 컷",
   retrySave: "저장 다시 시도",
   discard: "내 변경 버리기",

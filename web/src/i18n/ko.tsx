@@ -15,6 +15,7 @@ import { reportsKo } from "./reports-ko.tsx";
 import { settingsKo } from "./settings-ko.tsx";
 import { shellKo } from "./shell-ko.tsx";
 import { startKo } from "./start-ko.tsx";
+import { stripKo } from "./strip-ko.ts";
 import { trustKo } from "./trust-ko.tsx";
 import { workspacesKo } from "./workspaces-ko.tsx";
 
@@ -27,6 +28,7 @@ export const ko: Messages = {
   ...editorKo,
   ...chatKo,
   creative: creativeKo,
+  strip: stripKo,
   ...composerKo,
   onboarding: onboardingKo,
   start: startKo,

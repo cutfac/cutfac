@@ -1,0 +1,266 @@
+import { describe, expect, test } from "bun:test";
+
+import { Option } from "effect";
+
+import { sliceClip, retimeClip } from "../src/core/clipSlice.ts";
+import { defineVideo, type Composition, type Scene } from "../src/core/composition.ts";
+import type { Concept, Shot } from "../src/core/storyboard.ts";
+import { frameInFilm } from "../src/core/styleFrameCheck.ts";
+import type { Feedback } from "../web/src/api.ts";
+import { stripEn } from "../web/src/i18n/strip-en.ts";
+import { stripKo } from "../web/src/i18n/strip-ko.ts";
+import { cutMap, frameTime, productionFor, type CutMapSegment } from "../web/src/lib/cut-map.ts";
+import { readSessions } from "../web/src/lib/editor-snapshot.ts";
+import {
+  cutRef,
+  describeRequestTarget,
+  describeTarget,
+  NO_TARGET,
+  withRange,
+  withRegion,
+} from "../web/src/lib/target.ts";
+
+const shot = (id: string): Shot => ({
+  id,
+  seconds: 1,
+  sketch: "🌱",
+  visual: `Shot ${id}`,
+  line: "",
+  purpose: "Beat",
+});
+
+const plan = (...ids: string[]): Concept => ({
+  title: "Plan",
+  why: "Test",
+  shots: ids.map((id) => shot(id)),
+});
+
+const scene = (id: string, frames = 30, clip?: Scene["clip"]): Scene => {
+  const base: Scene = { id, frames, background: "#000000", layers: [] };
+
+  return clip === undefined ? base : { ...base, clip };
+};
+
+const brief = (segments: readonly CutMapSegment[]) =>
+  segments.map((segment) =>
+    segment.kind === "extra"
+      ? { kind: segment.kind }
+      : { kind: segment.kind, from: segment.from, until: segment.until, number: segment.number },
+  );
+
+const video = (scenes: readonly Scene[]): Composition =>
+  defineVideo({
+    version: 1,
+    output: "Output.mp4",
+    width: 160,
+    height: 90,
+    fps: { num: 30, den: 1 },
+    scenes: [...scenes],
+  });
+
+const boxAt = (time: string) => `box at ${time}`;
+
+const cutEn = (cut: { number: number }) => stripEn.cutLabel(cut.number);
+
+const cutKo = (cut: { number: number }) => stripKo.cutLabel(cut.number);
+
+describe("cut map", () => {
+  test("a contiguous cut maps to its span in the film", () => {
+    const film = video([scene("a", 60)]);
+    const map = cutMap(film, plan("a"));
+
+    expect(brief(map.segments)).toEqual([{ kind: "cut", from: 0, until: 2, number: 1 }]);
+    expect(map.missing).toEqual([]);
+  });
+
+  test("an adjacent split stays one cut instead of turning changed", () => {
+    const source = scene("a", 60);
+    const film = video([sliceClip(source, 0, 30, "a-left"), sliceClip(source, 30, 60, "a-right")]);
+    const map = cutMap(film, plan("a"));
+
+    expect(map.segments).toHaveLength(1);
+    expect(map.segments[0]).toMatchObject({ kind: "cut", from: 0, until: 2, number: 1 });
+  });
+
+  test("adjacent duplicate scenes of the same clip are separate changed pieces", () => {
+    const film = video([
+      scene("a-one", 30, { id: "a", from: 0, until: 30 }),
+      scene("a-two", 30, { id: "a", from: 0, until: 30 }),
+    ]);
+
+    const map = cutMap(film, plan("a"));
+
+    expect(brief(map.segments)).toEqual([
+      { kind: "changed", from: 0, until: 1, number: 1 },
+      { kind: "changed", from: 1, until: 2, number: 1 },
+    ]);
+  });
+
+  test("split halves reordered back to back are separate changed pieces, not one cut", () => {
+    const source = scene("a", 60);
+
+    const film = video([sliceClip(source, 30, 60, "a-late"), sliceClip(source, 0, 30, "a-early")]);
+
+    const map = cutMap(film, plan("a"));
+
+    expect(brief(map.segments)).toEqual([
+      { kind: "changed", from: 0, until: 1, number: 1 },
+      { kind: "changed", from: 1, until: 2, number: 1 },
+    ]);
+  });
+
+  test("a split cut reordered across another shot becomes changed segments carrying its cut number", () => {
+    const source = scene("a", 60);
+
+    const film = video([
+      sliceClip(source, 30, 60, "a-late"),
+      scene("b", 30),
+      sliceClip(source, 0, 30, "a-early"),
+    ]);
+
+    const map = cutMap(film, plan("a", "b"));
+
+    expect(brief(map.segments)).toEqual([
+      { kind: "changed", from: 0, until: 1, number: 1 },
+      { kind: "cut", from: 1, until: 2, number: 2 },
+      { kind: "changed", from: 2, until: 3, number: 1 },
+    ]);
+  });
+
+  test("a deleted shot is reported missing instead of vanishing from the map", () => {
+    const film = video([scene("a", 30)]);
+    const map = cutMap(film, plan("a", "b"));
+
+    expect(brief(map.segments)).toEqual([{ kind: "cut", from: 0, until: 1, number: 1 }]);
+    expect(map.missing.map((entry) => [entry.number, entry.shot.id])).toEqual([[2, "b"]]);
+  });
+
+  test("a duplicated shot is reported as changed at each appearance", () => {
+    const film = video([
+      scene("a-one", 30, { id: "a", from: 0, until: 30 }),
+      scene("b", 30),
+      scene("a-two", 30, { id: "a", from: 30, until: 60 }),
+    ]);
+
+    const map = cutMap(film, plan("a", "b"));
+
+    expect(brief(map.segments)).toEqual([
+      { kind: "changed", from: 0, until: 1, number: 1 },
+      { kind: "cut", from: 1, until: 2, number: 2 },
+      { kind: "changed", from: 2, until: 3, number: 1 },
+    ]);
+  });
+
+  test("frameTime lands on the film time frameInFilm checks across a split and a retime speed change", () => {
+    const retimed = retimeClip(scene("a", 60), 2);
+
+    const film = video([
+      sliceClip(retimed, 0, 15, "a-left"),
+      sliceClip(retimed, 15, 30, "a-right"),
+    ]);
+
+    for (const frame of [0, 1, 15, 29, 30, 45, 59]) {
+      const placed = Option.getOrThrow(frameInFilm(film, "a", frame));
+      expect(Option.getOrThrow(frameTime(film, "a", frame))).toBe(placed.seconds);
+    }
+
+    expect(Option.getOrThrow(frameTime(film, "a", 30))).toBe(0.5);
+    expect(Option.getOrThrow(frameTime(film, "a", 45))).toBe(23 / 30);
+    expect(Option.isNone(frameTime(film, "a", 60))).toBeTrue();
+    expect(Option.isNone(frameTime(film, "missing", 0))).toBeTrue();
+  });
+
+  test("productionFor prefers the production whose history made the film", () => {
+    const film = video([scene("a", 30)]);
+
+    const older: Feedback = {
+      id: "older",
+      at: "2026-01-01T00:00:00.000Z",
+      author: "me",
+      body: "Make",
+      status: "open",
+      creative: { kind: "produce", plan: plan("a") },
+    };
+
+    const newer: Feedback = {
+      ...older,
+      id: "newer",
+      at: "2026-01-02T00:00:00.000Z",
+    };
+
+    const history = [
+      {
+        id: "v1",
+        media: "Output.mp4",
+        file: "History/output-1.mp4",
+        at: "2026-01-01T00:00:00.000Z",
+        size: 1,
+        feedbackId: "older",
+      },
+    ];
+
+    expect(Option.getOrThrow(productionFor([older], history, film)).feedback.id).toBe("older");
+    expect(Option.getOrThrow(productionFor([older, newer], history, film)).feedback.id).toBe(
+      "older",
+    );
+    expect(Option.isNone(productionFor([newer], history, film))).toBeFalse();
+  });
+});
+
+test("a selected cut survives the editor session snapshot", () => {
+  const cut = { production: "prod", shot: "a", number: 1, start: 0, end: 2 };
+
+  const json = JSON.stringify({
+    version: 1,
+    workspace: "/work",
+    items: [
+      {
+        id: "news",
+        time: 0,
+        muted: false,
+        target: { start: 0, end: 2, cut },
+        loop: true,
+        tab: "chat",
+        message: "",
+        versions: 1,
+        boxMessage: "",
+        boxVersions: 1,
+        attachments: [],
+        boxAttachments: [],
+        history: false,
+      },
+    ],
+  });
+
+  expect(readSessions("/work", json)[0]?.target).toEqual({ start: 0, end: 2, cut });
+});
+
+test("a target chip names the selected cut before its range", () => {
+  const cut = { production: "prod", shot: "a", number: 5, start: 11, end: 14 };
+  const target = { start: 11, end: 14, cut };
+
+  expect(describeTarget(target, boxAt, cutEn)).toBe("Cut 5 · 0:11.0–0:14.0");
+  expect(describeTarget(target, boxAt, cutKo)).toBe("5번 컷 · 0:11.0–0:14.0");
+  expect(describeTarget({ start: 11.5, end: 14, cut }, boxAt, cutEn)).toBe("0:11.5–0:14.0");
+  expect(
+    describeRequestTarget(
+      { start: 11, end: 14 },
+      { production: "prod", shot: "a", number: 5 },
+      boxAt,
+      cutKo,
+    ),
+  ).toBe("5번 컷 · 0:11.0–0:14.0");
+});
+
+test("a request names the cut only while the target still spans the cut", () => {
+  const cut = { production: "prod", shot: "a", number: 1, start: 0, end: 2 };
+  const target = { start: 0, end: 2, cut };
+
+  expect(cutRef(target)).toEqual(Option.some({ production: "prod", shot: "a", number: 1 }));
+  expect(cutRef({ start: 0.5, end: 2, cut })).toEqual(Option.none());
+  expect(cutRef(withRange(target, 0.5, 2, 30))).toEqual(Option.none());
+  expect(cutRef(withRegion(target, { x: 0.1, y: 0.1, w: 0.2, h: 0.2, at: 1 }))).toEqual(
+    Option.some({ production: "prod", shot: "a", number: 1 }),
+  );
+  expect(cutRef(NO_TARGET)).toEqual(Option.none());
+});

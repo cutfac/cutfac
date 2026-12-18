@@ -1,0 +1,299 @@
+import { Option } from "effect";
+import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
+
+import { cn } from "@/lib/utils";
+
+import { secondsAt, totalFrames, type Composition } from "../../../../src/core/composition.ts";
+import type { Concept, Shot } from "../../../../src/core/storyboard.ts";
+import type { ItemDetail } from "../../api.ts";
+import { useMessages } from "../../i18n/index.ts";
+import type { LiveFilm } from "../../lib/composition-clip.ts";
+import { cutMap, productionFor, type CutMapSegment } from "../../lib/cut-map.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
+import { usePlayer, type Player } from "../../lib/player.ts";
+import { readStored, writeStored } from "../../lib/storage.ts";
+import { clampUnit, percent, type Target } from "../../lib/target.ts";
+import type { TimelineWindow } from "../../lib/timeline-window.ts";
+import { StoryDrawing } from "./story-shot.tsx";
+
+const STORAGE_KEY = "cutfac.storyStrip";
+
+/** The same guard as the editor's single-key shortcuts: typing keeps its letters. */
+const TEXT_ENTRY =
+  "input, textarea, select, [contenteditable=''], [contenteditable='true'], [role='dialog'], [role='listbox'], [role='menu']";
+
+const within = (target: EventTarget | null, selector: string) =>
+  target instanceof Element && target.closest(selector) !== null;
+
+export interface CompareCut {
+  readonly production: string;
+  readonly number: number;
+  readonly shot: Shot;
+}
+
+interface StoryStripProps {
+  item: ItemDetail;
+  live: LiveFilm | undefined;
+  player: Player;
+  target: Target;
+  retarget: (next: Target) => void;
+  onCompare: (cut: CompareCut) => void;
+}
+
+export function StoryStrip({ item, live, player, target, retarget, onCompare }: StoryStripProps) {
+  const film = live?.film;
+
+  const production = useMemo(
+    () =>
+      film === undefined
+        ? Option.none()
+        : productionFor(item.doc.feedback, item.history.versions, film),
+    [film, item.doc.feedback, item.history.versions],
+  );
+
+  const found = Option.getOrUndefined(production);
+
+  if (film === undefined || found === undefined) return null;
+
+  return (
+    <StoryStripView
+      film={film}
+      production={found.feedback.id}
+      plan={found.plan}
+      player={player}
+      target={target}
+      retarget={retarget}
+      onCompare={onCompare}
+    />
+  );
+}
+
+function cutUnder(segments: readonly CutMapSegment[], time: number) {
+  for (const segment of segments) {
+    if (segment.kind === "extra" || segment.shot.id === undefined) continue;
+
+    if (time < segment.from || time >= segment.until) continue;
+
+    return segment;
+  }
+
+  return undefined;
+}
+
+function activeSpan(segments: readonly CutMapSegment[], time: number) {
+  const segment = cutUnder(segments, time);
+
+  return segment === undefined ? undefined : { from: segment.from, until: segment.until };
+}
+
+function StoryStripView({
+  film,
+  production,
+  plan,
+  player,
+  target,
+  retarget,
+  onCompare,
+}: {
+  film: Composition;
+  production: string;
+  plan: Concept;
+  player: Player;
+  target: Target;
+  retarget: (next: Target) => void;
+  onCompare: (cut: CompareCut) => void;
+}) {
+  const t = useMessages().strip;
+  const [shown, setShown] = useState(() => readStored(STORAGE_KEY) !== "off");
+  const map = useMemo(() => cutMap(film, plan), [film, plan]);
+  const segments = map.segments;
+  const duration = usePlayer(player, (state) => state.duration);
+  const [zoom] = useSessionField("zoom");
+  const total = secondsAt(film.fps, totalFrames(film));
+  const view: TimelineWindow = zoom ?? { start: 0, end: duration > 0 ? duration : total };
+  const span = view.end - view.start;
+
+  const [active, setActive] = useState<{ from: number; until: number } | undefined>(() =>
+    activeSpan(segments, player.getState().time),
+  );
+
+  useEffect(() => {
+    const update = () => {
+      const next = activeSpan(segments, player.getState().time);
+
+      setActive((current) => {
+        if (next === undefined) return current === undefined ? current : undefined;
+
+        return current?.from === next.from && current.until === next.until ? current : next;
+      });
+    };
+
+    update();
+
+    return player.subscribe(update);
+  }, [player, segments]);
+
+  const onKey = useEffectEvent((event: KeyboardEvent) => {
+    if (event.code !== "KeyB" || event.repeat) return;
+
+    if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+
+    if (event.defaultPrevented || within(event.target, TEXT_ENTRY)) return;
+    const segment = cutUnder(segments, player.getState().time);
+
+    if (segment === undefined || segment.shot.id === undefined) return;
+
+    if (segment.shot.frame === undefined) return;
+    event.preventDefault();
+    onCompare({ production, number: segment.number, shot: segment.shot });
+  });
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => onKey(event);
+
+    addEventListener("keydown", listener);
+
+    return () => removeEventListener("keydown", listener);
+  }, []);
+
+  function toggle() {
+    const next = !shown;
+
+    setShown(next);
+    writeStored(STORAGE_KEY, next ? "on" : "off");
+  }
+
+  function selectSegment(segment: CutMapSegment) {
+    if (segment.kind === "extra" || segment.shot.id === undefined) return;
+
+    retarget({
+      start: segment.from,
+      end: segment.until,
+      cut: {
+        production,
+        shot: segment.shot.id,
+        number: segment.number,
+        start: segment.from,
+        end: segment.until,
+      },
+    });
+  }
+
+  function compareSegment(segment: CutMapSegment) {
+    if (segment.kind === "extra" || segment.shot.id === undefined) return;
+
+    if (segment.shot.frame === undefined) return;
+
+    onCompare({ production, number: segment.number, shot: segment.shot });
+  }
+
+  return (
+    <section aria-label={t.strip} className="flex min-w-0 shrink-0 flex-col gap-1 select-none">
+      <div className="flex min-h-5 min-w-0 items-center gap-2 text-xs">
+        <span className="shrink-0 font-medium text-muted-foreground">{t.strip}</span>
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+          {map.missing.map(({ number }) => (
+            <span
+              key={number}
+              title={t.missingTip}
+              className="min-w-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
+            >
+              {t.changedCut(number)}
+            </span>
+          ))}
+        </div>
+        <button
+          type="button"
+          aria-expanded={shown}
+          aria-label={shown ? t.hide : t.show}
+          title={shown ? t.hide : t.show}
+          onClick={toggle}
+          className="ml-auto flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1 text-xs text-muted-foreground outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-selection"
+        >
+          {shown ? <ChevronDownIcon className="size-3" /> : <ChevronRightIcon className="size-3" />}
+          {shown ? t.hide : t.show}
+        </button>
+      </div>
+      {shown ? (
+        <div className="relative h-8 overflow-hidden rounded-2xl bg-muted">
+          {span > 0
+            ? segments.map((segment, index) => {
+                const left = clampUnit((segment.from - view.start) / span);
+                const right = clampUnit((segment.until - view.start) / span);
+
+                if (right <= left) return null;
+                const position = { "--start": percent(left), "--width": percent(right - left) };
+
+                if (segment.kind === "extra")
+                  return (
+                    <div
+                      key={`extra-${index}`}
+                      aria-hidden="true"
+                      style={position}
+                      className="pointer-events-none absolute inset-y-0.5 left-(--start) w-(--width) min-w-0.5 rounded-lg bg-foreground/5"
+                    />
+                  );
+
+                const line = [segment.shot.line.trim(), segment.shot.purpose.trim()]
+                  .filter(Boolean)
+                  .join("\n");
+
+                const title =
+                  segment.kind === "changed"
+                    ? `${t.changedInVideo}\n${line || segment.shot.visual}`
+                    : line || segment.shot.visual;
+
+                const isActive = active?.from === segment.from && active.until === segment.until;
+
+                const isSelected =
+                  target.cut !== undefined &&
+                  target.cut.production === production &&
+                  target.cut.shot === segment.shot.id &&
+                  target.cut.number === segment.number &&
+                  target.start === target.cut.start &&
+                  target.end === target.cut.end;
+
+                return (
+                  <button
+                    key={`${segment.kind}-${segment.number}-${segment.from}-${index}`}
+                    type="button"
+                    title={title}
+                    aria-label={
+                      segment.kind === "cut" ? String(segment.number) : t.changedCut(segment.number)
+                    }
+                    style={position}
+                    onClick={() => selectSegment(segment)}
+                    onDoubleClick={(event) => {
+                      event.preventDefault();
+                      selectSegment(segment);
+                      compareSegment(segment);
+                    }}
+                    className={cn(
+                      "absolute inset-y-0.5 left-(--start) flex w-(--width) min-w-1 items-center gap-1 overflow-hidden rounded-lg px-1 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-selection",
+                      segment.kind === "cut"
+                        ? "bg-background text-foreground hover:bg-muted/60"
+                        : "bg-muted-foreground/15 text-muted-foreground hover:bg-muted-foreground/20",
+                      isSelected && "bg-selection/15",
+                      isActive && "ring-2 ring-brand ring-inset",
+                    )}
+                  >
+                    {segment.kind === "cut" ? (
+                      <>
+                        <span className="flex size-5 shrink-0 items-center justify-evenly overflow-hidden rounded-md bg-muted text-xs leading-none">
+                          <StoryDrawing shot={segment.shot} />
+                        </span>
+                        <span className="shrink-0 font-medium tabular-nums">{segment.number}</span>
+                      </>
+                    ) : (
+                      <span className="truncate font-medium">{t.changedCut(segment.number)}</span>
+                    )}
+                  </button>
+                );
+              })
+            : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}

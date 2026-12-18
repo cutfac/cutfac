@@ -3,8 +3,12 @@ import { Option, Schema } from "effect";
 import { resolveAnchor } from "../../../src/core/clipSelection.ts";
 import { secondsAt, type Composition } from "../../../src/core/composition.ts";
 import type { SelectionAnchor } from "../../../src/core/compositionTime.ts";
+import type { ShotRef } from "../../../src/core/shotRef.ts";
 import type { FollowUp, Region } from "../api.ts";
 import { formatEdge } from "./time.ts";
+
+/** A storyboard cut selected on the film: its shot identity and the span it played in the film. */
+export type CutTarget = ShotRef & { readonly start: number; readonly end: number };
 
 /** What an edit request points at: a range (or a point) and optionally a box on one frame. */
 export interface Target {
@@ -12,6 +16,7 @@ export interface Target {
   readonly start?: number;
   readonly end?: number;
   readonly region?: Region;
+  readonly cut?: CutTarget;
 }
 
 /** A target still being assembled, before it is handed out read-only. */
@@ -31,9 +36,15 @@ export const isEmptyTarget = (target: Target) =>
 
 export const hasRange = (target: Target) => target.start !== undefined;
 
-/** `0:03.2–0:05.0 · box at 0:04.0`, with `boxAt` wording the box part in the board's language. */
-export function describeTarget(target: Target, boxAt: (time: string) => string): string {
+function describeParts(
+  target: Target,
+  cut: ShotRef | undefined,
+  boxAt: (time: string) => string,
+  cutAt?: ((cut: ShotRef) => string) | undefined,
+): string {
   const parts: string[] = [];
+
+  if (cut !== undefined && cutAt !== undefined) parts.push(cutAt(cut));
 
   if (target.start !== undefined) {
     parts.push(
@@ -48,11 +59,31 @@ export function describeTarget(target: Target, boxAt: (time: string) => string):
   return parts.join(" · ");
 }
 
+/** `5번 컷 · 0:03.2–0:05.0 · box at 0:04.0`, with `boxAt` and `cutAt` wording the parts. */
+export function describeTarget(
+  target: Target,
+  boxAt: (time: string) => string,
+  cutAt?: (cut: ShotRef) => string,
+): string {
+  return describeParts(target, Option.getOrUndefined(cutRef(target)), boxAt, cutAt);
+}
+
+/** A sent request's description, with its stored `shot` naming the cut in front of the range. */
+export function describeRequestTarget(
+  target: Target,
+  shot: ShotRef | undefined,
+  boxAt: (time: string) => string,
+  cutAt?: (cut: ShotRef) => string,
+): string {
+  return describeParts(target, shot, boxAt, cutAt);
+}
+
 /** A target from its parts, leaving out the ones that are not set. */
 function targetFrom(
   start: number | undefined,
   end: number | undefined,
   region: Region | undefined,
+  cut?: CutTarget | undefined,
 ) {
   const target: TargetDraft = {};
 
@@ -62,8 +93,24 @@ function targetFrom(
 
   if (region !== undefined) target.region = region;
 
+  if (cut !== undefined) target.cut = cut;
+
   return target;
 }
+
+/** The selected cut, while the target still spans exactly what the cut spanned when picked. */
+const sameCut = (target: Target) =>
+  target.cut !== undefined && target.start === target.cut.start && target.end === target.cut.end
+    ? target.cut
+    : undefined;
+
+/** The storyboard cut a request on this target names: none once the range moved off the cut. */
+export const cutRef = (target: Target): Option.Option<ShotRef> =>
+  Option.map(Option.fromUndefinedOr(sameCut(target)), ({ production, shot, number }) => ({
+    production,
+    shot,
+    number,
+  }));
 
 export function withRange(target: Target, from: number, to?: number, fps?: number): Target {
   const a = snap(from, fps);
@@ -131,10 +178,10 @@ export function outsideRange(target: Target, at: number, fps?: number): boolean 
 }
 
 export const withRegion = (target: Target, region: Region | undefined): Target =>
-  targetFrom(target.start, target.end, region);
+  targetFrom(target.start, target.end, region, sameCut(target));
 
 export const withoutRegion = (target: Target): Target =>
-  targetFrom(target.start, target.end, undefined);
+  targetFrom(target.start, target.end, undefined, sameCut(target));
 
 /** Where a past request pointed. */
 export function targetOf(feedback: FollowUp, film?: Composition): Target {

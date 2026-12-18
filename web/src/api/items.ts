@@ -14,6 +14,7 @@ import {
   ModelSettings,
   type Region,
 } from "../../../src/core/schema.ts";
+import type { ShotRef } from "../../../src/core/shotRef.ts";
 import { VideoPreview } from "../../../src/core/videoPreviewSchema.ts";
 import { RenderState } from "../lib/render.ts";
 import { Ok, q, request, send, uploadForm, type Upload } from "./client.ts";
@@ -144,6 +145,7 @@ export interface EditInput extends ModelSettings {
   timecode?: number;
   end?: number;
   region?: Region;
+  shot?: ShotRef;
   attachments?: ReadonlyArray<string>;
   variants?: number;
   agent: AgentChoice;

@@ -15,25 +15,22 @@ import {
   ReferenceStrip,
   useAttachments,
 } from "../components/editor/attachments.tsx";
+import type { BoxAsk } from "../components/editor/box-prompt.tsx";
 import { Chat, ChatComposer, ChatTabs } from "../components/editor/chat.tsx";
 import { editInput, preferredAgent, sendRequest } from "../components/editor/composer.tsx";
-import { CompositionBar } from "../components/editor/composition.tsx";
 import { useStoryPage } from "../components/editor/creative-page.ts";
 import { Details } from "../components/editor/details.tsx";
 import { SectionGrip } from "../components/editor/dock-grip.tsx";
-import { PreviewBar } from "../components/editor/history-preview.tsx";
+import { EditorStage } from "../components/editor/editor-stage.tsx";
 import { useItemHistory, VersionHistory } from "../components/editor/history.tsx";
-import { MediaStrip, NoMedia } from "../components/editor/item-media.tsx";
+import { MediaStrip } from "../components/editor/item-media.tsx";
 import { Toolbar } from "../components/editor/item-toolbar.tsx";
 import { ItemDock } from "../components/editor/planning-dock.tsx";
-import { RenderFrame, RenderProvider } from "../components/editor/render-card.tsx";
-import { SampleGuideCard, useSampleGuide } from "../components/editor/sample-guide.tsx";
-import { SceneStrip } from "../components/editor/scene-strip.tsx";
+import { RenderProvider } from "../components/editor/render-card.tsx";
+import { useSampleGuide } from "../components/editor/sample-guide.tsx";
 import { ShortcutsDialog } from "../components/editor/shortcuts.tsx";
-import { Stage } from "../components/editor/stage.tsx";
 import { StoryStage } from "../components/editor/storyboard.tsx";
-import { Timeline } from "../components/editor/timeline.tsx";
-import { Transport } from "../components/editor/transport.tsx";
+import { ItemDir } from "../components/editor/style-artwork.tsx";
 import { useEditorPlayback } from "../components/editor/use-editor-playback.ts";
 import { useSelection } from "../components/editor/use-selection.ts";
 import { useAgentStatuses, useLive, useModelPicks } from "../hooks.ts";
@@ -44,10 +41,9 @@ import { useEditorSession, useSessionField } from "../lib/editor-session.ts";
 import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
 import { chatSelection } from "../lib/models.ts";
-import { renderedName } from "../lib/render.ts";
 import { pinsOn } from "../lib/requests.ts";
 import { askingOf, NO_RUN, reduceRun, type LiveRun } from "../lib/run.ts";
-import { NO_TARGET, withoutRange, withRange, withRegion } from "../lib/target.ts";
+import { NO_TARGET, withRange } from "../lib/target.ts";
 
 export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
   const session = useEditorSession();
@@ -101,9 +97,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
 
   const { target, ghost, loop, setLoop, point, clear, retarget, show, pick, applied } =
     useSelection(player, files, media, film);
-
-  const selectRange = (from: number, to?: number) =>
-    point((current) => withRange(current, from, to, playback.fps));
 
   const page = useStoryPage(item, run, editing || versionView.open || !!preview);
   const running = item !== undefined && (item.running || run.status === "running");
@@ -198,8 +191,45 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
     agent !== "opencode" &&
     (!latest || (latest.agent === agent && latest.model === picks[agent].model));
 
+  const ask: BoxAsk = {
+    item,
+    agent,
+    steering,
+    files: boxFiles,
+    suggestion: guide.suggestion,
+    onSend: (body, versions, attachments, delivery) =>
+      sendRequest(
+        item,
+        editInput(
+          body,
+          agent,
+          picks[agent],
+          media,
+          target,
+          versions,
+          attachments,
+          delivery,
+          live?.revision,
+        ),
+        setData,
+        setRun,
+        clips.prepare,
+      ).then((sentTo) => {
+        setTab("chat");
+        versionView.close();
+
+        // `/feedback` leaves the box drawn, so the request about it can still follow.
+        if (sentTo === "item") {
+          clearSubmitted();
+          guide.sent(versions);
+        }
+
+        return sentTo;
+      }),
+  };
+
   return (
-    <>
+    <ItemDir value={item?.dir}>
       <InTitleBar>
         <Toolbar
           live={filmError ? undefined : live}
@@ -236,157 +266,45 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
           page ? (
             <StoryStage />
           ) : (
-            <>
-              <CompositionBar
-                doc={preview ? undefined : live}
-                clips={clips}
-                error={filmError}
-                onFilm={onFilm}
-                player={player}
-                onSelect={(from, to) => {
-                  point(() => withRange(NO_TARGET, from, to, playback.fps));
-                  setLoop(true);
-                  player.setLoop({ start: from, end: to });
-                  player.playFrom(from);
-                }}
-              />
-              {media === undefined ? (
-                <NoMedia
-                  item={item}
-                  run={run}
-                  view={renderView}
-                  onItem={setData}
-                  onUploaded={setMediaName}
-                />
-              ) : (
-                <>
-                  {preview === undefined ? (
-                    <SampleGuideCard guide={guide} />
-                  ) : (
-                    <PreviewBar
-                      item={item}
-                      version={preview}
-                      running={running}
-                      onRestore={() =>
-                        versionView.restore((version) => history.restore(item.id, version))
-                      }
-                      onClose={() => versionView.show(undefined)}
-                    />
-                  )}
-                  <RenderFrame
-                    view={renderView}
-                    ratio={ratio ?? 9 / 16}
-                    previous={
-                      !live &&
-                      renderView.render?.status === "running" &&
-                      Option.contains(renderedName(renderView.render, item.dir), media.name)
-                    }
-                  >
-                    <Stage
-                      clips={clips}
-                      media={media}
-                      live={live}
-                      player={player}
-                      src={videoSrc ?? versionView.src(item, media)}
-                      poster={playback.cached?.poster}
-                      kind={media.kind}
-                      ratio={ratio}
-                      region={preview === undefined ? target.region : undefined}
-                      ghost={preview === undefined ? ghost?.region : undefined}
-                      onRegion={(region) => point((current) => withRegion(current, region))}
-                      ask={{
-                        item,
-                        agent,
-                        steering,
-                        files: boxFiles,
-                        suggestion: guide.suggestion,
-                        onSend: (body, versions, attachments, delivery) =>
-                          sendRequest(
-                            item,
-                            editInput(
-                              body,
-                              agent,
-                              picks[agent],
-                              media,
-                              target,
-                              versions,
-                              attachments,
-                              delivery,
-                              live?.revision,
-                            ),
-                            setData,
-                            setRun,
-                            clips.prepare,
-                          ).then((sentTo) => {
-                            setTab("chat");
-                            versionView.close();
-
-                            // `/feedback` leaves the box drawn, so the request about it can still follow.
-                            if (sentTo === "item") {
-                              clearSubmitted();
-                              guide.sent(versions);
-                            }
-
-                            return sentTo;
-                          }),
-                      }}
-                      onAttach={attachToChat}
-                      pins={pins}
-                      onPin={(feedback) => {
-                        show(feedback);
-                        setTab("chat");
-                      }}
-                      drawable={preview === undefined}
-                    />
-                  </RenderFrame>
-                  {video ? (
-                    <>
-                      <Timeline
-                        live={live}
-                        player={player}
-                        src={versionView.src(item, media)}
-                        playback={playback}
-                        target={clips.target}
-                        ghost={ghost}
-                        onRange={selectRange}
-                        onMarked={() => {
-                          if (!editing) focusComposer();
-                        }}
-                        onUnmarked={() => point(withoutRange)}
-                        pins={pins}
-                      />
-                      <Transport
-                        fps={playback.fps}
-                        onRange={selectRange}
-                        duration={playback.duration}
-                        player={player}
-                        target={clips.target}
-                        loop={loop}
-                        onLoop={setLoop}
-                      />
-                    </>
-                  ) : (
-                    <p className="text-center text-xs text-muted-foreground">{t.item.imageHint}</p>
-                  )}
-                </>
-              )}
-              {item.sequence !== undefined && preview === undefined ? (
-                <SceneStrip
-                  key={item.sequence.batch}
-                  item={item}
-                  track={item.sequence}
-                  media={rendered}
-                  target={target}
-                  onRefresh={(name) => {
-                    player.pause();
-                    clear();
-                    setMediaName(name);
-                    player.seek(0);
-                    reload();
-                  }}
-                />
-              ) : null}
-            </>
+            <EditorStage
+              item={item}
+              run={run}
+              running={running}
+              player={player}
+              live={live}
+              clips={clips}
+              filmError={filmError}
+              onFilm={onFilm}
+              playback={playback}
+              media={media}
+              rendered={rendered}
+              ratio={ratio}
+              video={video}
+              videoSrc={videoSrc}
+              versionView={versionView}
+              restoreVersion={(version) => history.restore(item.id, version)}
+              renderView={renderView}
+              guide={guide}
+              pins={pins}
+              target={target}
+              ghost={ghost}
+              loop={loop}
+              setLoop={setLoop}
+              point={point}
+              clear={clear}
+              retarget={retarget}
+              setItem={setData}
+              setMediaName={setMediaName}
+              reload={reload}
+              editing={editing}
+              focusComposer={focusComposer}
+              ask={ask}
+              onAttach={attachToChat}
+              onPin={(feedback) => {
+                show(feedback);
+                setTab("chat");
+              }}
+            />
           )
         }
         // A strip shows once it holds something to choose from: a second file, or a file kept for agents.
@@ -502,6 +420,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
         }
       />
       <ShortcutsDialog open={shortcuts} onOpenChange={setShortcuts} />
-    </>
+    </ItemDir>
   );
 }

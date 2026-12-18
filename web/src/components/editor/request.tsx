@@ -32,7 +32,7 @@ import {
   type MaterialState,
 } from "../../lib/requests.ts";
 import { closingReply, runView, type LiveRun } from "../../lib/run.ts";
-import { describeTarget, isEmptyTarget, targetOf, type Target } from "../../lib/target.ts";
+import { describeRequestTarget, isEmptyTarget, targetOf, type Target } from "../../lib/target.ts";
 import { clockTime } from "../../lib/time.ts";
 import type { OnAnswer } from "./approval-card.tsx";
 import { SentAttachments } from "./attachments.tsx";
@@ -211,7 +211,7 @@ function UserMessage({
   children,
 }: {
   item: ItemDetail;
-  feedback: FollowUp & Pick<Feedback, "creative" | "storyboard">;
+  feedback: FollowUp & Pick<Feedback, "creative" | "shot" | "storyboard">;
   number?: number;
   actions: RequestActions;
   waiting?: { edit: () => void; cancel: () => void } | undefined;
@@ -244,7 +244,11 @@ function UserMessage({
         {isEmptyTarget(target) ? null : (
           <Button variant="soft" pill size="xs" title={t.chat.showTarget} onClick={show}>
             <CrosshairIcon data-icon="inline-start" />
-            <span className="tabular-nums">{describeTarget(target, t.target.boxAt)}</span>
+            <span className="tabular-nums">
+              {describeRequestTarget(target, feedback.shot, t.target.boxAt, (cut) =>
+                t.strip.cutLabel(cut.number),
+              )}
+            </span>
           </Button>
         )}
         {children ?? (

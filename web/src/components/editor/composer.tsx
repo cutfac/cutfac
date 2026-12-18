@@ -32,7 +32,7 @@ import { errorText, sendFailed } from "../../lib/notify.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
-import { isEmptyTarget, type Target } from "../../lib/target.ts";
+import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
 import { usePlanning } from "./planning-context.ts";
@@ -79,6 +79,10 @@ export function editInput(
   if (target.end !== undefined) input.end = target.end;
 
   if (target.region !== undefined) input.region = target.region;
+
+  const shot = cutRef(target);
+
+  if (Option.isSome(shot)) input.shot = shot.value;
 
   return input;
 }

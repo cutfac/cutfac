@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { PanelsTopLeftIcon, ScanIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { SelectionArea } from "@/components/selection-area";
 import { Button } from "@/components/ui/button";
@@ -8,12 +8,41 @@ import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/
 
 import { clipSpan } from "../../../../src/core/clipSlice.ts";
 import type { CreativeRequest } from "../../../../src/core/creative.ts";
+import type { StyleCheckView } from "../../../../src/core/styleCheckSchema.ts";
 import type { Feedback, ItemDetail } from "../../api.ts";
-import { useMessages } from "../../i18n/index.ts";
+import { getStyleCheck } from "../../api/styleCheck.ts";
+import { useMessages, type Messages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { sceneTarget, type Beat } from "../../lib/storyboard.ts";
 import { PlanPreview } from "./plan-preview.tsx";
 import type { RequestActions } from "./request.tsx";
+
+function productionStatus(
+  check: StyleCheckView | null | undefined,
+  shotId: string,
+  missingFromFilm: boolean,
+  t: Messages["strip"],
+) {
+  const saved = check?.saved?.shots.find((entry) => entry.shot === shotId);
+
+  if (saved === undefined) return undefined;
+
+  if (missingFromFilm) return t.checkChanged;
+  const current = check?.current.find((entry) => entry.shot === shotId);
+
+  if (current === undefined) return undefined;
+
+  if (current.state === "changed") return t.checkChanged;
+
+  if (current.state === "matches") return t.checkMatches;
+
+  return t.checkDiffers(
+    Math.max(
+      1,
+      current.layers.reduce((sum, layer) => sum + layer.issues.length, 0),
+    ),
+  );
+}
 
 export function ProductionPlan({
   item,
@@ -26,8 +55,9 @@ export function ProductionPlan({
   feedback: Feedback;
   creative: CreativeRequest;
 }) {
-  const { creative: t } = useMessages();
+  const { creative: t, strip: s } = useMessages();
   const [open, setOpen] = useState(false);
+  const [check, setCheck] = useState<StyleCheckView | null | undefined>(undefined);
   const heading = useRef<HTMLHeadingElement>(null);
   const [, pick] = useSessionField("storyPick");
   const [history] = useSessionField("history");
@@ -44,13 +74,30 @@ export function ProductionPlan({
       .map((v) => v.media),
   );
 
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+
+    getStyleCheck(item.id, feedback.id).then(
+      (view) => {
+        if (!cancelled) setCheck(view);
+      },
+      () => {
+        if (!cancelled) setCheck(null);
+      },
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, item.id, feedback.id]);
+
   function shotAction({ shot, number }: Beat) {
     const film = actions.film;
 
     if (!film || !files.has(film.output) || !shot.id || history || editing) return null;
     const target = sceneTarget(film, shot.id);
-
-    if (Option.isNone(target)) return null;
+    const status = productionStatus(check, shot.id, Option.isNone(target), s);
 
     const used = shot.frame?.layers.filter((source) =>
       film.scenes.some(
@@ -61,6 +108,27 @@ export function ProductionPlan({
           ),
       ),
     ).length;
+
+    const detail =
+      status !== undefined ? (
+        <span className="text-xs text-muted-foreground" title={s.checkTip}>
+          {status}
+        </span>
+      ) : shot.frame && used !== undefined ? (
+        <span className="text-xs text-muted-foreground" title={s.currentLayersTip}>
+          {t.usedLayers(used, shot.frame.layers.length)}
+        </span>
+      ) : null;
+
+    if (Option.isNone(target))
+      return (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground" title={s.changedTip}>
+            {s.changedInVideo}
+          </span>
+          {detail}
+        </div>
+      );
 
     return (
       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -76,11 +144,7 @@ export function ProductionPlan({
           <ScanIcon />
           {t.selectInVideo}
         </Button>
-        {shot.frame && used !== undefined && (
-          <span className="text-xs text-muted-foreground">
-            {t.usedLayers(used, shot.frame.layers.length)}
-          </span>
-        )}
+        {detail}
       </div>
     );
   }
@@ -89,7 +153,11 @@ export function ProductionPlan({
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (next) actions.compare();
+        if (next) {
+          actions.compare();
+          setCheck(undefined);
+        }
+
         setOpen(next);
       }}
     >

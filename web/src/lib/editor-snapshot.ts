@@ -3,6 +3,7 @@ import { Option, Schema } from "effect";
 import { Caption, FrameRange, LiveComposition } from "../../../src/core/composition.ts";
 import { DraftPlan, DraftOutline } from "../../../src/core/planning.ts";
 import { MAX_VARIANTS } from "../../../src/core/schema.ts";
+import { ShotRef } from "../../../src/core/shotRef.ts";
 import { StorySelection } from "../../../src/core/storyboard.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import { SavedSelection, selected } from "./selection-memory.ts";
@@ -16,6 +17,19 @@ const text = Schema.String.check(Schema.isMaxLength(128 * 1024));
 
 const zoom = Schema.Struct({ start: seconds, end: seconds }).check(
   Schema.makeFilter((v) => v.end > v.start),
+);
+
+const cut = Schema.Struct({
+  ...ShotRef.fields,
+  start: seconds,
+  end: seconds,
+}).check(Schema.makeFilter((v) => v.end > v.start));
+
+const target = Schema.Struct({
+  ...selected.fields,
+  cut: Schema.optionalKey(cut),
+}).check(
+  Schema.makeFilter((t) => t.end === undefined || (t.start !== undefined && t.end > t.start)),
 );
 
 const draft = Schema.Struct({
@@ -87,7 +101,7 @@ const snapshot = Schema.Struct({
   created: Schema.optional(Schema.String),
   time: seconds,
   muted: Schema.Boolean,
-  target: selected,
+  target,
   selection: Schema.optional(SavedSelection),
   loop: Schema.Boolean,
   media: Schema.optional(Schema.String),

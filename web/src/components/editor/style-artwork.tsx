@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { createContext, use, useState } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -8,6 +8,20 @@ import { useMessages } from "../../i18n/index.ts";
 import type { Box } from "../../lib/box.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { useStoryInteraction } from "./story-interaction.tsx";
+
+/**
+ * The open item's folder, from the view's own item state. The session's item is set after the first
+ * render and cleared when the workspace changes, without notifying, so memoized artwork reading it
+ * would stay on the missing-file message.
+ */
+export const ItemDir = createContext<string | undefined>(undefined);
+
+function useItemDir() {
+  const fromView = use(ItemDir);
+  const fromSession = useEditorSession().item?.dir;
+
+  return fromView ?? fromSession;
+}
 
 function focus(width: number, height: number, region?: Box) {
   if (!region) return { x: 0, y: 0, w: width, h: height };
@@ -55,7 +69,7 @@ export function StyleArtwork({
   title: string;
   region?: Box | undefined;
 }) {
-  const dir = useEditorSession().item?.dir;
+  const dir = useItemDir();
   const t = useMessages().story;
   const [failed, setFailed] = useState("");
   const { width, height, layers, background } = frame;
@@ -98,7 +112,7 @@ export function StyleArtwork({
 
 export function StyleLayers({ frame }: { frame: StyleFrame }) {
   const { state, dispatch } = useStoryInteraction();
-  const dir = useEditorSession().item?.dir;
+  const dir = useItemDir();
   const t = useMessages().story;
 
   if (!dir) return null;
