@@ -6,9 +6,12 @@ import {
   PREVIEW_FRAMES as FRAMES,
   type VideoPreview,
 } from "../../../src/core/videoPreviewSchema.ts";
+import type { Samples } from "./clip-frames.ts";
 import type { TimelineWindow } from "./timeline-window.ts";
 
 export { FRAMES };
+
+type View = TimelineWindow | Samples;
 
 type Still = Omit<VideoPreview, "fps" | "frames">;
 
@@ -31,7 +34,7 @@ export type Grab = (
   slots: ReadonlyArray<number>,
   onFrame: (slot: number, frame: string) => void,
   wanted: () => boolean,
-  view?: TimelineWindow,
+  view?: View,
 ) => Promise<Still | void>;
 
 interface Strip {
@@ -41,8 +44,12 @@ interface Strip {
   failed: boolean;
 }
 
-const keyOf = (src: string, view?: TimelineWindow) =>
-  view ? `${src}#${view.start},${view.end}` : src;
+const keyOf = (src: string, view?: View) =>
+  view && "samples" in view
+    ? JSON.stringify(view.samples)
+    : view
+      ? `${src}#${view.start},${view.end}`
+      : src;
 
 const missing = (frames: Frames) =>
   frames.flatMap((frame, slot) => (Option.isNone(frame) ? [slot] : []));
@@ -53,6 +60,7 @@ const missing = (frames: Frames) =>
  */
 export function filmstripStore(grab: Grab) {
   const strips = new Map<string, Strip>();
+  const pictures = new Map<string, string>();
 
   /** Most recently watched last; past `KEPT`, drop the oldest strips nothing is watching or grabbing. */
   function touch(src: string, strip: Strip) {
@@ -71,14 +79,22 @@ export function filmstripStore(grab: Grab) {
     }
   }
 
-  function fill(src: string, strip: Strip, save: SaveStrip | undefined, view?: TimelineWindow) {
-    const slots = missing(strip.frames);
+  function fill(src: string, strip: Strip, save: SaveStrip | undefined, view?: View) {
+    const samples = view && "samples" in view ? view.samples : undefined;
+    const slots = missing(strip.frames).filter((i) => !samples || !!samples[i]);
 
     if (strip.grabbing || strip.failed || slots.length === 0 || strip.watchers.size === 0) return;
 
     strip.grabbing = true;
 
     const onFrame = (slot: number, frame: string) => {
+      const sample = samples?.[slot];
+
+      if (sample) {
+        if (pictures.size >= KEPT * FRAMES) pictures.delete(pictures.keys().next().value!);
+        pictures.set(JSON.stringify(sample), frame);
+      }
+
       strip.frames = strip.frames.map((old, index) => (index === slot ? Option.some(frame) : old));
 
       for (const notify of strip.watchers) notify();
@@ -104,14 +120,16 @@ export function filmstripStore(grab: Grab) {
   }
 
   return {
-    frames: (src: string, view?: TimelineWindow): Frames =>
-      strips.get(keyOf(src, view))?.frames ?? EMPTY,
+    frames: (src: string, view?: View): Frames => strips.get(keyOf(src, view))?.frames ?? EMPTY,
 
-    watch(src: string, onChange: () => void, save?: SaveStrip, view?: TimelineWindow): () => void {
+    watch(src: string, onChange: () => void, save?: SaveStrip, view?: View): () => void {
       const key = keyOf(src, view);
 
       const strip = strips.get(key) ?? {
-        frames: EMPTY,
+        frames:
+          view && "samples" in view
+            ? view.samples.map((s) => Option.fromUndefinedOr(s && pictures.get(JSON.stringify(s))))
+            : EMPTY,
         watchers: new Set(),
         grabbing: false,
         failed: false,
@@ -152,10 +170,12 @@ function once(target: HTMLMediaElement, event: string): Promise<void> {
  * Seek an off-screen video to each slot's moment and draw it as a small JPEG data URL. Every seek
  * decodes from the keyframe before it, so a frame of a heavy video takes a tenth of a second or so.
  */
-const grabFrames: Grab = async (src, slots, onFrame, wanted, view) => {
+const capture: Grab = async (src, slots, onFrame, wanted, view) => {
   const video = document.createElement("video");
   video.muted = true;
   video.preload = "metadata";
+
+  if (!src.startsWith("/")) video.crossOrigin = "anonymous";
   video.src = src;
 
   try {
@@ -182,7 +202,8 @@ const grabFrames: Grab = async (src, slots, onFrame, wanted, view) => {
       poster = canvas.toDataURL("image/jpeg", 0.8);
     }
 
-    const { start, end } = view ?? { start: 0, end: duration };
+    const planned = view && "samples" in view ? view.samples : undefined;
+    const { start, end } = view && "start" in view ? view : { start: 0, end: duration };
 
     canvas.height = FRAME_HEIGHT;
     canvas.width = Math.max(1, Math.min(224, Math.round((FRAME_HEIGHT * width) / height)));
@@ -191,7 +212,7 @@ const grabFrames: Grab = async (src, slots, onFrame, wanted, view) => {
       if (!wanted()) return;
 
       video.currentTime = Math.min(
-        start + ((slot + 0.5) / FRAMES) * (end - start),
+        planned ? planned[slot]!.time + 0.00001 : start + ((slot + 0.5) / FRAMES) * (end - start),
         Math.max(0, duration - 0.0001),
       );
       await once(video, "seeked");
@@ -205,6 +226,29 @@ const grabFrames: Grab = async (src, slots, onFrame, wanted, view) => {
     video.removeAttribute("src");
     video.load();
   }
+};
+
+const grabFrames: Grab = async (src, slots, onFrame, wanted, view) => {
+  if (!view || !("samples" in view)) return capture(src, slots, onFrame, wanted, view);
+  const groups = new Map<string, number[]>();
+
+  for (const slot of slots) {
+    const file = view.samples[slot]!.src;
+    const group = groups.get(file) ?? [];
+    group.push(slot);
+    groups.set(file, group);
+  }
+
+  let failed = false;
+
+  for (const [file, indices] of groups) {
+    if (!wanted()) return;
+    await capture(file, indices, onFrame, wanted, view).catch(() => {
+      failed = true;
+    });
+  }
+
+  if (failed) throw new Error("Unavailable timeline thumbnails");
 };
 
 export const filmstrips = filmstripStore(grabFrames);

@@ -126,6 +126,7 @@ export function useEditorPlayback(
 
   const under =
     scene?.video &&
+    !scene.clip &&
     (scene.video.offset ?? 0) === 0 &&
     !scene.video.phase &&
     (scene.video.speed ?? 1) === 1

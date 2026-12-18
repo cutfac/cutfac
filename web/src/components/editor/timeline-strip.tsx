@@ -1,7 +1,17 @@
 import { Option } from "effect";
-import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { timeline, totalFrames, type LiveComposition } from "../../../../src/core/composition.ts";
+import { playbackUrl } from "../../api/client.ts";
+import { clipFrames } from "../../lib/clip-frames.ts";
+import { sourceUrl, type LiveFilm } from "../../lib/composition-clip.ts";
 import { filmstrips, type Frames } from "../../lib/filmstrip.ts";
 import type { Player } from "../../lib/player.ts";
 import { percent } from "../../lib/target.ts";
@@ -52,6 +62,21 @@ function useFilmstrip(
   return cached ? cached.frames.map((frame) => Option.some(frame)) : overlay(frames, under.frames);
 }
 
+function useClipFrames(doc: LiveFilm | undefined, zoom: TimelineWindow | undefined) {
+  const plan = useMemo(
+    () => (doc ? clipFrames(doc.film, (src) => playbackUrl(sourceUrl(doc, src)), zoom) : undefined),
+    [doc, zoom],
+  );
+
+  const watch = useCallback(
+    (notify: () => void) =>
+      plan ? filmstrips.watch("", notify, undefined, plan) : () => undefined,
+    [plan],
+  );
+
+  return useSyncExternalStore(watch, () => filmstrips.frames("", plan));
+}
+
 function CompositionStrip({
   doc,
   frames,
@@ -82,7 +107,8 @@ function CompositionStrip({
             <div
               key={scene.id}
               style={{
-                "--fill": thumbnails ? "transparent" : scene.background,
+                "--fill":
+                  thumbnails && (scene.video || doc.published) ? "transparent" : scene.background,
                 "--frames": visible(from, until),
               }}
               className="@container relative flex min-w-0 flex-(--frames) items-center justify-center overflow-hidden border-r border-background/50 bg-(--fill) last:border-0"
@@ -152,7 +178,7 @@ export function TimelineStrip({
 }: {
   zoom: TimelineWindow | undefined;
   player: Player;
-  live: LiveComposition | undefined;
+  live: LiveFilm | undefined;
   playback: Preview;
   src: string;
 }) {
@@ -162,15 +188,13 @@ export function TimelineStrip({
     zoom,
   );
 
+  const edited = live && !live.published && !playback.footage ? live : undefined;
+  const samples = useClipFrames(edited, zoom);
+
   const preview = !zoom && playback.cached && (!live || playback.footage) ? player : undefined;
 
   return live ? (
-    <CompositionStrip
-      preview={preview}
-      doc={live}
-      zoom={zoom}
-      frames={live.published || playback.footage ? frames : []}
-    />
+    <CompositionStrip preview={preview} doc={live} zoom={zoom} frames={edited ? samples : frames} />
   ) : (
     <FrameStrip frames={frames} preview={preview} />
   );

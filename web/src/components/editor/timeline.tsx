@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useMemo, useState, type PointerEvent } from "react";
 
-import { type LiveComposition } from "../../../../src/core/composition.ts";
 import type { Region } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import type { LiveFilm } from "../../lib/composition-clip.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { usePlayer, type Player } from "../../lib/player.ts";
 import type { Pin } from "../../lib/requests.ts";
@@ -70,7 +70,7 @@ function pinnedAt(scrub: Scrub | undefined, target: Target): number | undefined 
 }
 
 interface TimelineProps {
-  live?: LiveComposition | undefined;
+  live?: LiveFilm | undefined;
   player: Player;
   src: string;
   playback: Preview;
