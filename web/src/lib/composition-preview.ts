@@ -134,6 +134,7 @@ export class CompositionPreview {
     if (this.#doc?.revision === doc.revision && !doc.editing && !this.#doc.editing) return;
 
     if (this.#doc?.film === doc.film && this.#doc.revision === doc.revision) return;
+    const before = this.#doc?.film;
     const attaching = this.#doc === undefined || this.#poster >= 0;
     clearTimeout(this.#prepare);
     this.#poster = -1;
@@ -162,6 +163,7 @@ export class CompositionPreview {
       secondsAt(fps, totalFrames(doc.film)),
       width / height,
       secondsAt(fps, 1),
+      before ? { before, after: doc.film } : undefined,
     );
     this.#paint();
   }

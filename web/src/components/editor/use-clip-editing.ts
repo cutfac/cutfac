@@ -1,0 +1,226 @@
+import { Option, Result } from "effect";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+
+import type { ClipCommand } from "../../../../src/core/clipCommands.ts";
+import { anchorSelection, positionAfter } from "../../../../src/core/clipSelection.ts";
+import {
+  changedRanges,
+  secondsAt,
+  totalFrames,
+  type Composition,
+  type LiveComposition,
+} from "../../../../src/core/composition.ts";
+import type { ItemDetail } from "../../api.ts";
+import { useMessages } from "../../i18n/index.ts";
+import {
+  openFootage,
+  previewCommand,
+  saveCommand,
+  startFilm,
+  type Footage,
+  type PrepareFootage,
+} from "../../lib/clip-edit.ts";
+import type { LiveFilm } from "../../lib/composition-preview.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { sendFailed } from "../../lib/notify.ts";
+import { NO_TARGET, projectTarget, type Target } from "../../lib/target.ts";
+
+export type ClipEditing = ReturnType<typeof useClipEditing>;
+
+export interface LayerPick {
+  sceneId: string;
+  layerId: string;
+  revision: string;
+}
+
+export function useClipEditing(
+  item: ItemDetail | undefined,
+  doc: LiveFilm | undefined,
+  file: Footage | undefined,
+  blocked: boolean,
+  commit: (next: LiveComposition) => void,
+) {
+  const { render: t } = useMessages();
+  const session = useEditorSession();
+  const { player } = session;
+  const lock = useRef(false);
+  const [pending, setPending] = useState(false);
+
+  const [preview, setPreview] = useState<{
+    doc: LiveFilm;
+    raw: string | undefined;
+    original: Target;
+    projected: Target;
+  }>();
+
+  const [selection] = useSessionField("target");
+  const raw = file && JSON.stringify([file.id, file.name, file.stamp]);
+  const ready = useRef<{ key: string; opening: Promise<LiveFilm> } | undefined>(undefined);
+  useEffect(() => {
+    if (
+      !raw ||
+      !file ||
+      blocked ||
+      (selection.start === undefined && !selection.region) ||
+      ready.current?.key === raw
+    )
+      return;
+    const opening = openFootage(file);
+    ready.current = { key: raw, opening };
+    void opening.catch(() => {
+      if (ready.current?.opening === opening) ready.current = undefined;
+    });
+  }, [raw, file, blocked, selection.start, selection.region]);
+  const [picked, pick] = useState<LayerPick>();
+  const canEdit = !!(file || doc) && !blocked && !pending;
+
+  function open(source: Footage) {
+    return ready.current && ready.current.key === raw ? ready.current.opening : openFootage(source);
+  }
+
+  const prepare: PrepareFootage | undefined =
+    file &&
+    canEdit &&
+    !item?.sequence &&
+    !item?.doc.format &&
+    (selection.start !== undefined || selection.region)
+      ? async () => {
+          if (lock.current) throw new Error(t.stale);
+          lock.current = true;
+          setPending(true);
+          player.pause();
+          const media = session.get("media");
+
+          try {
+            const base = await open(file);
+
+            if (session.get("media") !== media || session.get("target") !== selection)
+              throw new Error(t.stale);
+            const saved = await startFilm(base, file.name);
+
+            if (session.get("media") === media) session.set("media", saved.film.output);
+            commit(saved);
+
+            return { media: saved.film.output, revision: saved.revision };
+          } catch (error) {
+            ready.current = undefined;
+            throw error;
+          } finally {
+            lock.current = false;
+            setPending(false);
+          }
+        }
+      : undefined;
+
+  async function run(make: (film: Composition) => ClipCommand) {
+    if (!canEdit || lock.current || (!doc && !file)) return;
+    const target = session.get("target");
+    player.pause();
+    const time = player.position;
+    const media = session.get("media");
+    lock.current = true;
+    setPending(true);
+
+    try {
+      const base = doc ?? (await open(file!));
+
+      if (session.get("media") !== media || session.get("target") !== target) return;
+      const command = make(base.film);
+      const result = previewCommand(base, command);
+
+      if (Result.isFailure(result)) throw new Error(result.failure);
+      const draft = result.success;
+      const anchor = anchorSelection(base.film, target);
+
+      const projected =
+        command.kind === "delete"
+          ? NO_TARGET
+          : Option.isSome(anchor)
+            ? projectTarget(target, draft.film, anchor.value)
+            : target;
+
+      if (file) player.seekOnLoad(positionAfter(base.film, draft.film, time));
+      setPreview({
+        doc: { ...draft, changes: changedRanges(base.film, draft.film) },
+        raw,
+        original: target,
+        projected,
+      });
+      const saved = await saveCommand(base, command, file?.name);
+
+      if (
+        session.composition &&
+        session.composition.revision !== base.revision &&
+        session.composition.revision !== saved.revision
+      ) {
+        toast.warning(t.stale);
+
+        return;
+      }
+
+      const current = session.get("target");
+
+      if ((current === target || current.lost) && command.kind === "delete") {
+        const at = secondsAt(
+          saved.film.fps,
+          Math.min(command.range.from, totalFrames(saved.film) - 1),
+        );
+
+        session.set("target", NO_TARGET);
+        player.setLoop(undefined);
+        player.seek(at);
+      }
+
+      if (file && (session.get("media") === file.name || !session.get("media"))) {
+        session.set("media", saved.film.output);
+
+        if (current === target) session.set("target", projected);
+      }
+
+      if (picked && command.kind !== "removeLayer") pick({ ...picked, revision: saved.revision });
+      commit(saved);
+    } catch (error) {
+      if (file && session.get("media") === media) {
+        ready.current = undefined;
+        player.seekOnLoad(time);
+      }
+
+      sendFailed(error);
+    } finally {
+      setPreview(undefined);
+      setPending(false);
+      lock.current = false;
+    }
+  }
+
+  const sources = item
+    ? [
+        ...item.references
+          .filter((r) => !r.dir && /\.(mp4|webm|m4v|mov)$/i.test(r.path))
+          .map((r) => ({ path: r.path, name: r.name })),
+        ...item.media
+          .filter((m) => m.kind === "video" && m.name !== doc?.film.output)
+          .map((m) => ({ path: m.name, name: m.name })),
+      ]
+    : [];
+
+  const active =
+    preview && (raw ? preview.raw === raw : doc?.revision === preview.doc.revision)
+      ? preview
+      : undefined;
+
+  return {
+    doc,
+    file,
+    canEdit,
+    prepare,
+    pending,
+    sources,
+    pick,
+    picked: doc?.revision === picked?.revision && !blocked ? picked : undefined,
+    display: active?.doc ?? doc,
+    target: active?.original === selection ? active.projected : selection,
+    apply: (make: (film: Composition) => ClipCommand) => void run(make),
+  };
+}

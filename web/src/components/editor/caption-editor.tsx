@@ -12,8 +12,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 
-import { type Caption, LiveComposition, secondsAt } from "../../../../src/core/composition.ts";
-import { q, send, request } from "../../api/client.ts";
+import { type Caption, type LiveComposition, secondsAt } from "../../../../src/core/composition.ts";
 import { useMessages } from "../../i18n/index.ts";
 import {
   addCaption,
@@ -21,10 +20,11 @@ import {
   editCaption,
   matchesCaptionBase,
   moveCaption,
-  withCaption,
+  captionCommand,
   validTitle,
   type CaptionEdit,
 } from "../../lib/caption-edit.ts";
+import { openFootage, saveCommand, type Footage } from "../../lib/clip-edit.ts";
 import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -80,12 +80,6 @@ export function CaptionMenu({ doc, player }: CaptionProps) {
   );
 }
 
-export interface Footage {
-  id: string;
-  dir: string;
-  name: string;
-}
-
 export function AddOverlay({ file, player }: { file: Footage; player: Player }) {
   const [opening, setOpening] = useState(false);
   const [target] = useSessionField("target");
@@ -93,18 +87,14 @@ export function AddOverlay({ file, player }: { file: Footage; player: Player }) 
   const t = useMessages().render;
 
   async function start() {
-    const { id, dir, name } = file;
+    const { name } = file;
     player.pause();
     const time = player.getState().time;
     setOpening(true);
 
     try {
-      const live = await request(
-        LiveComposition,
-        "/api/item/composition/source" + q(id) + "&media=" + encodeURIComponent(name),
-      );
-
-      const draft = addCaption({ ...live, id, dir }, target, time, t.insertCaption);
+      const live = await openFootage(file);
+      const draft = addCaption(live, target, time, t.insertCaption);
       session.beginCaption({ ...draft, source: name });
     } catch (error) {
       sendFailed(error);
@@ -160,11 +150,7 @@ export function CaptionEditor({
     setEdit({ ...edit, pending: true });
 
     try {
-      const saved = await send(LiveComposition, "POST", "/api/item/composition" + q(doc.id), {
-        revision: base.revision,
-        source: edit.source,
-        film: withCaption(edit),
-      });
+      const saved = await saveCommand(base, captionCommand(edit), edit.source);
 
       onFilm(saved);
       setEdit(undefined);

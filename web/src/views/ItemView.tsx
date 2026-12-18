@@ -64,7 +64,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
     if (LiveState.$is("Loaded")(load)) session.rememberItem(load.data);
   }, [session, load]);
   const { player } = session;
-  const editing = useSyncExternalStore(session.subscribe, session.editing);
+  const captionEditing = useSyncExternalStore(session.subscribe, session.editing);
   const [selectedTarget] = useSessionField("target");
   const [run, setRun] = useState<LiveRun>(NO_RUN);
   const [shortcuts, setShortcuts] = useState(false);
@@ -91,9 +91,11 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
     setMediaName,
     live,
     filmError,
-    addOverlay,
+    clips,
     onFilm,
   } = useEditorPlayback(id, item, player, run, selectedTarget, reload);
+
+  const editing = captionEditing || clips.pending;
 
   const { target, ghost, loop, setLoop, point, clear, retarget, show, pick, applied } =
     useSelection(player, files, media, film);
@@ -225,15 +227,10 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
             <>
               <CompositionBar
                 doc={preview ? undefined : live}
-                file={addOverlay}
+                clips={clips}
                 error={filmError}
-                onFilm={(saved) => {
-                  if (session.editing()) setMediaName(saved.film.output);
-                  onFilm(saved);
-                  reload();
-                }}
+                onFilm={onFilm}
                 player={player}
-                busy={running || renderView.render?.status === "running"}
                 onSelect={(from, to) => {
                   point(() => withRange(NO_TARGET, from, to, playback.fps));
                   setLoop(true);
@@ -274,6 +271,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                     }
                   >
                     <Stage
+                      clips={clips}
                       media={media}
                       live={live}
                       player={player}
@@ -306,6 +304,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                             ),
                             setData,
                             setRun,
+                            clips.prepare,
                           ).then((sentTo) => {
                             setTab("chat");
                             versionView.close();
@@ -335,7 +334,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                         player={player}
                         src={versionView.src(item, media)}
                         playback={playback}
-                        target={target}
+                        target={clips.target}
                         ghost={ghost}
                         onRange={selectRange}
                         onMarked={() => {
@@ -349,7 +348,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                         onRange={selectRange}
                         duration={playback.duration}
                         player={player}
-                        target={target}
+                        target={clips.target}
                         loop={loop}
                         onLoop={setLoop}
                       />
@@ -446,7 +445,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                   </SelectionArea>
                 </TabsContent>
               </Tabs>
-              {editing && (
+              {captionEditing && (
                 <output className="px-3 text-center text-xs text-muted-foreground">
                   {t.render.finishCaption}
                 </output>
@@ -458,6 +457,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 item={item}
                 media={preview ? rendered : media}
                 revision={preview ? undefined : live?.revision}
+                prepare={clips.prepare}
                 hasContent={media !== undefined}
                 target={page ? NO_TARGET : target}
                 statuses={statuses}

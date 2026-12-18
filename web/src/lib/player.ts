@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from "react";
 
+import { positionAfter } from "../../../src/core/clipSelection.ts";
+import type { Composition } from "../../../src/core/composition.ts";
+
 export interface ScrubDisplay {
   show(time: number): boolean;
   seek(time: number): boolean;
@@ -205,9 +208,20 @@ export class Player {
     };
   }
 
-  updateComposition(duration: number, ratio: number, period: number) {
+  updateComposition(
+    duration: number,
+    ratio: number,
+    period: number,
+    edit?: { before: Composition; after: Composition },
+  ) {
     this.#period = period;
-    const time = clamp(this.#cue ?? this.#state.time, duration);
+    const current = this.#state.time;
+
+    const time = clamp(
+      this.#cue ?? (edit ? positionAfter(edit.before, edit.after, current) : current),
+      duration,
+    );
+
     this.#cue = undefined;
     this.#origin = performance.now() - time * 1000;
     this.#set({ ...this.#state, duration, time, ratio });

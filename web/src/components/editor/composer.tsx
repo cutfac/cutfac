@@ -19,6 +19,7 @@ import {
 } from "../../api.ts";
 import { agentInstalled } from "../../hooks.ts";
 import { currentLocale, useMessages } from "../../i18n/index.ts";
+import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import { chatAction, validOutline, type CreativeRequest } from "../../lib/creative.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
@@ -98,6 +99,7 @@ export async function sendRequest(
   input: EditInput,
   onItem: (item: ItemDetail, feedbackId: string) => void,
   onRun: OnRun,
+  prepare?: PrepareFootage,
 ): Promise<SentTo> {
   const feedback = feedbackCommand(input.body);
 
@@ -109,9 +111,11 @@ export async function sendRequest(
   onRun((run) => sendingRun(run, item, input));
 
   try {
-    const receipt = await postRequest(item, input);
+    const selected = input.timecode !== undefined || input.region !== undefined;
+    const request = prepare && selected ? { ...input, ...(await prepare()) } : input;
+    const receipt = await postRequest(item, request);
     onItem(receipt.item, receipt.feedbackId);
-    onRun((run) => sentRun(run, receipt, input));
+    onRun((run) => sentRun(run, receipt, request));
 
     return "item";
   } catch (cause) {
@@ -151,6 +155,7 @@ export interface ComposerProps {
   item: ItemDetail;
   media: Media | undefined;
   revision?: string | undefined;
+  prepare?: PrepareFootage | undefined;
   hasContent: boolean;
   target: Target;
   statuses: ReadonlyArray<AgentStatus> | undefined;
@@ -185,6 +190,7 @@ export function Composer({
   item,
   media,
   revision,
+  prepare,
   hasContent,
   target,
   statuses,
@@ -275,6 +281,7 @@ export function Composer({
           : editInput(text, agent, settings, media, target, versions, attached, delivery, revision),
         onItem,
         onRun,
+        prepare,
       );
 
       if (sentTo === "kept") return;

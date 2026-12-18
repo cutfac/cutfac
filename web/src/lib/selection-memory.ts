@@ -39,7 +39,7 @@ export function followTarget(
   if (saved.output !== doc.film.output) return { lost: true };
   const next = projectTarget(target, doc.film, saved.anchor);
 
-  if (next.lost) return next;
+  if (next.lost || player.getState().duration > 0) return next;
   const from = anchorOf(target);
   const to = anchorOf(next);
 
@@ -62,8 +62,7 @@ export function followTarget(
             ((time - target.start) * (next.end - next.start)) / (target.end - target.start)
           : to;
 
-      if (player.getState().duration > 0) player.seek(at);
-      else player.seekOnLoad(at);
+      player.seekOnLoad(at);
     }
   }
 

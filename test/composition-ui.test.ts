@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 
+import { Result } from "effect";
+
+import { applyClipCommand } from "../src/core/clipCommands.ts";
 import { changedRanges, timeline, type Caption } from "../src/core/composition.ts";
 import { addCaption, captionsAt, editCaption, withCaption } from "../web/src/lib/caption-edit.ts";
 import { BitmapCache, CompositionImages } from "../web/src/lib/composition-images.ts";
@@ -174,6 +177,39 @@ const film = (title: Caption): LiveFilm => ({
       { id: "closing", frames: 90, background: "#101010", layers: [] },
     ],
   },
+});
+
+test("keeping a selection and undoing it keep the playhead on the same picture", () => {
+  const before = film(caption);
+
+  const after = {
+    ...before,
+    film: Result.getOrThrow(
+      applyClipCommand(before.film, { kind: "trim", range: { from: 90, until: 120 } }),
+    ),
+  };
+
+  const player = new EditorSessions().open("news").player;
+  const close = player.attachComposition(() => undefined);
+
+  const show = (doc: LiveFilm, prior?: LiveFilm) =>
+    player.updateComposition(
+      (doc.film.scenes.reduce((n, s) => n + s.frames, 0) * 1001) / 30000,
+      16 / 9,
+      1001 / 30000,
+      prior ? { before: prior.film, after: doc.film } : undefined,
+    );
+
+  show(before);
+  player.seek(3.5035);
+  show(after, before);
+  expect(player.position).toBeCloseTo(0.5005, 6);
+  show(before, after);
+  expect(player.position).toBeCloseTo(3.5035, 6);
+  player.seekOnLoad(0.1);
+  show(after, before);
+  expect(player.position).toBe(0.1);
+  close();
 });
 
 test("a one-frame marker at 29.97 fps changes only that frame", () => {

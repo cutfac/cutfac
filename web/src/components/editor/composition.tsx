@@ -17,7 +17,10 @@ import { LiveState } from "../../lib/live.ts";
 import type { Player } from "../../lib/player.ts";
 import { formatEdge } from "../../lib/time.ts";
 import { reviewRanges } from "../../lib/timeline-window.ts";
-import { AddOverlay, type Footage, CaptionMenu, CaptionEditor } from "./caption-editor.tsx";
+import { AddOverlay, CaptionMenu, CaptionEditor } from "./caption-editor.tsx";
+import { RangeActions, SplitButton } from "./clip-actions.tsx";
+import { LayerMenu } from "./clip-layers.tsx";
+import type { ClipEditing } from "./use-clip-editing.ts";
 
 const FilmResponse = Schema.NullOr(LiveComposition);
 
@@ -122,16 +125,15 @@ export function CompositionCanvas({ doc, player, budget }: CanvasProps) {
 }
 
 interface BarProps {
-  file: Footage | undefined;
+  clips: ClipEditing;
   onFilm: (next: LiveComposition) => void;
   doc: LiveFilm | undefined;
   error: string | undefined;
   player: Player;
-  busy: boolean;
   onSelect: (start: number, end: number) => void;
 }
 
-export function CompositionBar({ doc, error, player, busy, onSelect, onFilm, file }: BarProps) {
+export function CompositionBar({ doc, error, player, clips, onSelect, onFilm }: BarProps) {
   const t = useMessages().render;
   const [edit] = useSessionField("caption");
   const [target, setTarget] = useSessionField("target");
@@ -156,39 +158,53 @@ export function CompositionBar({ doc, error, player, busy, onSelect, onFilm, fil
       </div>
     );
 
-  if (!doc) return file && !busy ? <AddOverlay file={file} player={player} /> : null;
+  if (!doc)
+    return clips.file && (clips.canEdit || clips.pending) ? (
+      <>
+        <div className="flex items-center justify-end gap-2">
+          <SplitButton clips={clips} />
+          <AddOverlay file={clips.file} player={player} />
+        </div>
+        <RangeActions clips={clips} />
+      </>
+    ) : null;
 
   if (edit) return <CaptionEditor doc={doc} edit={edit} onFilm={onFilm} />;
   const { film, changes, published } = doc;
 
   return (
-    <div className="flex min-h-7 min-w-0 items-center gap-2 text-xs">
-      <output className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
-        <span className="size-1.5 rounded-full bg-brand" />
-        {published ? t.ready : t.live}
-      </output>
-      <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
-        {reviewRanges(changes).map(({ from, until }) => {
-          const start = secondsAt(film.fps, from);
-          const end = secondsAt(film.fps, until);
-          const label = `${formatEdge(start)} – ${formatEdge(end)}`;
+    <>
+      <div className="flex min-h-7 min-w-0 items-center gap-2 text-xs">
+        <output className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+          <span className="size-1.5 rounded-full bg-brand" />
+          {clips.pending ? t.saving : published ? t.ready : t.live}
+        </output>
+        <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+          {reviewRanges(changes).map(({ from, until }) => {
+            const start = secondsAt(film.fps, from);
+            const end = secondsAt(film.fps, until);
+            const label = `${formatEdge(start)} – ${formatEdge(end)}`;
 
-          return (
-            <Button
-              key={from}
-              size="xs"
-              variant="ghost"
-              aria-label={t.reviewRange(label)}
-              title={t.reviewRange(label)}
-              onClick={() => onSelect(start, end)}
-            >
-              <PlayIcon data-icon="inline-start" />
-              {label}
-            </Button>
-          );
-        })}
+            return (
+              <Button
+                key={from}
+                size="xs"
+                variant="ghost"
+                aria-label={t.reviewRange(label)}
+                title={t.reviewRange(label)}
+                onClick={() => onSelect(start, end)}
+              >
+                <PlayIcon data-icon="inline-start" />
+                {label}
+              </Button>
+            );
+          })}
+        </div>
+        <SplitButton clips={clips} />
+        <LayerMenu doc={doc} clips={clips} player={player} />
+        <CaptionMenu doc={doc} player={player} />
       </div>
-      <CaptionMenu doc={doc} player={player} />
-    </div>
+      <RangeActions clips={clips} />
+    </>
   );
 }

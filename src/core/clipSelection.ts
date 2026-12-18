@@ -4,6 +4,7 @@ import { clipSpan } from "./clipSlice.ts";
 import {
   frameAt,
   frameUntil,
+  secondsAt,
   timeline,
   totalFrames,
   type Composition,
@@ -102,6 +103,41 @@ function locate(shots: readonly Shot[], spans: readonly ClipSpan[]): Option.Opti
   if (start === undefined || end === undefined) return Option.none();
 
   return Option.some({ from: Math.floor(start + EPSILON), until: Math.ceil(end - EPSILON) });
+}
+
+export function positionAfter(before: Composition, after: Composition, time: number): number {
+  if (before === after || before.output !== after.output) return time;
+  const frame = frameAt(before.fps, time);
+  const prior = timeline(before).find((s) => frame < s.until);
+
+  if (prior === undefined) return time;
+  const origin = clipSpan(prior.scene);
+  const local = Math.max(frame, (time * before.fps.num) / before.fps.den) - prior.from;
+  const point = origin.from + (local * (origin.until - origin.from)) / prior.scene.frames;
+  let closest = Infinity;
+  let position = time;
+
+  for (const shot of timeline(after)) {
+    const clip = clipSpan(shot.scene);
+
+    if (clip.id !== origin.id) continue;
+
+    if (point >= clip.from - EPSILON && point < clip.until - EPSILON) {
+      const fraction = Math.max(0, point - clip.from) / (clip.until - clip.from);
+      const next = secondsAt(after.fps, shot.from + fraction * shot.scene.frames);
+
+      return Math.abs(next - time) < EPSILON ? time : next;
+    }
+
+    const distance = Math.max(clip.from - point, point - clip.until);
+
+    if (distance < closest) {
+      position = secondsAt(after.fps, point < clip.from ? shot.from : shot.until);
+      closest = distance;
+    }
+  }
+
+  return position;
 }
 
 export function resolveAnchor(film: Composition, anchor: SelectionAnchor) {

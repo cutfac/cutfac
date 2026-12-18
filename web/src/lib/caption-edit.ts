@@ -1,5 +1,6 @@
-import { Schema } from "effect";
+import { Schema, Result } from "effect";
 
+import { editLayers, freeLayerId, type LayerCommand } from "../../../src/core/clipLayers.ts";
 import {
   Caption,
   frameAt,
@@ -13,7 +14,6 @@ import {
   type Composition,
   type FrameRange,
   type Shot,
-  type Visual,
 } from "../../../src/core/composition.ts";
 import type { LiveFilm } from "./composition-preview.ts";
 import type { Target } from "./target.ts";
@@ -49,15 +49,6 @@ export function captionsAt(film: Composition, time: number) {
     return [{ caption: layer, shot, bounds: layerBounds(layer, span, index, film.width) }];
   });
 }
-
-const freeId = (layers: readonly Visual[]) => {
-  const ids = new Set(layers.map((l) => l.id));
-  let n = 1;
-
-  while (ids.has(`caption-${n}`)) n++;
-
-  return `caption-${n}`;
-};
 
 export function editCaption(
   base: LiveFilm,
@@ -140,7 +131,7 @@ export function addCaption(
   const box = target.region;
 
   const caption: Caption = {
-    id: freeId(film.scenes.flatMap((s) => s.layers)),
+    id: freeLayerId(film.scenes.flatMap((s) => s.layers)),
     kind: "text",
     text,
     color: "#ffffff",
@@ -152,58 +143,22 @@ export function addCaption(
   return { base, range: { from, until }, caption };
 }
 
+export function captionCommand(edit: CaptionEdit): LayerCommand {
+  const { range, caption, shot } = edit;
+
+  if (!caption.text.trim() && shot)
+    return { kind: "removeLayer", sceneId: shot, layerId: caption.id, range };
+
+  return { kind: "caption", range, caption, ...(shot && { sceneId: shot }) };
+}
+
 export function withCaption(edit: CaptionEdit): Composition {
-  const { base, range, caption, shot } = edit;
-  const { film } = base;
-  const empty = !caption.text.trim();
+  const film = edit.base.film;
 
-  if (empty ? !shot : !validTitle(edit)) return film;
-  const shots = timeline(film);
-  const linked = !shot && shots.some((s) => range.from < s.until && s.until < range.until);
+  if (!edit.caption.text.trim() ? !edit.shot : !validTitle(edit)) return film;
+  const result = editLayers(film, captionCommand(edit));
 
-  return {
-    ...film,
-    scenes: shots.map(({ scene, from, until }) => {
-      if (
-        from >= range.until ||
-        until <= range.from ||
-        (shot !== undefined && scene.id !== shot && !caption.linked)
-      )
-        return scene;
-      const start = Math.max(from, range.from) - from;
-      const end = Math.min(until, range.until) - from;
-      const next = { ...caption, from: start, until: end, ...(linked && { linked: true }) };
-
-      if (!shot) return { ...scene, layers: [...scene.layers, next] };
-      const layers: Visual[] = [];
-
-      for (const layer of scene.layers) {
-        if (layer.kind !== "text" || layer.id !== caption.id) {
-          layers.push(layer);
-          continue;
-        }
-
-        const span = placement(layer, scene.frames);
-
-        const slicing = span.from < start || end < span.until;
-
-        const path =
-          slicing && (span.dx || span.dy)
-            ? { motion: layer.motion ?? { from: span.from, until: span.until } }
-            : {};
-
-        if (span.from < start)
-          layers.push({ ...layer, ...path, id: freeId(scene.layers), until: start });
-
-        if (!empty) layers.push({ ...next, ...path });
-
-        if (end < span.until)
-          layers.push({ ...layer, ...path, id: freeId([...scene.layers, ...layers]), from: end });
-      }
-
-      return { ...scene, layers };
-    }),
-  };
+  return Result.isSuccess(result) ? result.success : film;
 }
 
 export function moveCaption(edit: CaptionEdit, dx: number, dy: number): Caption {

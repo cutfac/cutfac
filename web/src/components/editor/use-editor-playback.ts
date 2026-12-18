@@ -1,7 +1,8 @@
 import { Option } from "effect";
 import { useSyncExternalStore } from "react";
 
-import { secondsAt, totalFrames } from "../../../../src/core/composition.ts";
+import { secondsAt, totalFrames, type LiveComposition } from "../../../../src/core/composition.ts";
+import { mediaStamp } from "../../../../src/core/videoPreviewSchema.ts";
 import type { ItemDetail, Media } from "../../api.ts";
 import { playbackUrl } from "../../api/client.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
@@ -15,6 +16,7 @@ import { useVersionPreview } from "./history.tsx";
 import { mediaUrl, shownMedia } from "./item-media.tsx";
 import { useItemRender } from "./render-card.tsx";
 import { aspectRatio } from "./stage.tsx";
+import { useClipEditing } from "./use-clip-editing.ts";
 
 export function useEditorPlayback(
   id: string,
@@ -32,7 +34,7 @@ export function useEditorPlayback(
   const imported = useSyncExternalStore(session.subscribe, session.imported);
   const source = composition.data === null ? (imported ?? null) : composition.data;
 
-  const live =
+  const base =
     source &&
     item &&
     (!preview || preview.revision) &&
@@ -73,7 +75,27 @@ export function useEditorPlayback(
     }
   });
 
-  const output = source?.film.output;
+  function onFilm(saved: LiveComposition) {
+    if (session.editing()) setMediaName(saved.film.output);
+    composition.setData(saved);
+    reload();
+  }
+
+  const file =
+    composition.data === null && !imported && !preview && selected?.kind === "video" && item
+      ? { id, dir: item.dir, name: selected.name, stamp: mediaStamp(selected) }
+      : undefined;
+
+  const clips = useClipEditing(
+    item,
+    base,
+    file,
+    !!preview || !!composition.error || !!item?.running || run.status === "running" || !!imported,
+    onFilm,
+  );
+
+  const live = clips.display;
+  const output = live?.film.output ?? source?.film.output;
   const master = item?.media.find((m) => m.name === output);
   const rendered = live ? master : selected;
 
@@ -86,7 +108,7 @@ export function useEditorPlayback(
       ? [master ?? virtual, ...item.media.filter((m) => m.name !== output)]
       : (item?.media ?? []);
 
-  const draft = source && !source.published ? output : undefined;
+  const draft = (live ?? source)?.published === false ? output : undefined;
 
   const media =
     source === undefined && !composition.error
@@ -158,11 +180,8 @@ export function useEditorPlayback(
     ratio,
     setMediaName,
     live,
-    addOverlay:
-      composition.data === null && !imported && !preview && !live && video && selected && item
-        ? { id, dir: item.dir, name: selected.name }
-        : undefined,
+    clips,
     filmError: composition.error,
-    onFilm: composition.setData,
+    onFilm,
   };
 }

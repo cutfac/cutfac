@@ -20,9 +20,11 @@ import type { Pin } from "../../lib/requests.ts";
 import { clampUnit } from "../../lib/target.ts";
 import { BoxPrompt, type BoxAsk } from "./box-prompt.tsx";
 import { CaptionDrag } from "./caption-editor.tsx";
+import { LayerHandles, hitGraphic } from "./clip-layers.tsx";
 import { CompositionCanvas } from "./composition.tsx";
 import { SourceVideo } from "./source-video.tsx";
 import { PinMark, AreaMark, RegionBox } from "./stage-marks.tsx";
+import type { ClipEditing } from "./use-clip-editing.ts";
 
 type Drag =
   | {
@@ -57,7 +59,7 @@ function pointOn(event: PointerEvent<HTMLElement>): Point {
   };
 }
 
-/** `[9x16]` → 0.5625; the frame's shape before the video itself says. */
+/** `[9x16]` → 0.5625; the frame's graphic before the video itself says. */
 export function aspectRatio(aspect: string | undefined): number | undefined {
   const match = /(\d+)x(\d+)/.exec(aspect ?? "");
 
@@ -70,6 +72,7 @@ export function aspectRatio(aspect: string | undefined): number | undefined {
 }
 
 interface StageProps {
+  clips: ClipEditing;
   live?: LiveFilm | undefined;
   player: Player;
   src: string;
@@ -100,6 +103,7 @@ interface StageProps {
  * play keep a numbered pin on their box.
  */
 export function Stage({
+  clips,
   live,
   player,
   src,
@@ -120,6 +124,7 @@ export function Stage({
   const pendingPlay = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(pendingPlay.current), []);
   const session = useEditorSession();
+  const [preview, setPreview] = useState<LiveFilm>();
   const [editing] = useSessionField("caption");
   const [target] = useSessionField("target");
 
@@ -147,6 +152,8 @@ export function Stage({
     // The box's own buttons and the pins take their clicks themselves.
     if (event.button !== 0 || grabbed?.closest("button") != null) return;
 
+    clips.pick(undefined);
+    setPreview(undefined);
     window.clearTimeout(pendingPlay.current);
     event.currentTarget.setPointerCapture(event.pointerId);
     const at = pointOn(event);
@@ -215,7 +222,11 @@ export function Stage({
       if (kind !== "video") return;
       const state = player.getState();
 
-      if (state.paused && titleAt(drag.from.y, state.time)) {
+      if (
+        state.paused &&
+        (titleAt(drag.from.y, state.time) ||
+          (live && clips.canEdit && hitGraphic(live, drag.from.x, drag.from.y, state.time)))
+      ) {
         pendingPlay.current = window.setTimeout(() => {
           if (player.getState() === state && !session.editing()) player.play();
         }, 225);
@@ -271,7 +282,28 @@ export function Stage({
             const rect = e.currentTarget.getBoundingClientRect();
             const hit = titleAt((e.clientY - rect.top) / rect.height, firstClick.current);
 
-            if (!hit) return;
+            if (!hit) {
+              if (!clips.canEdit || region || !drawable) return;
+
+              const graphic = hitGraphic(
+                live,
+                (e.clientX - rect.left) / rect.width,
+                (e.clientY - rect.top) / rect.height,
+                firstClick.current,
+              );
+
+              if (graphic) {
+                player.pause();
+                clips.pick({
+                  sceneId: graphic.sceneId,
+                  layerId: graphic.layer.id,
+                  revision: live.revision,
+                });
+              }
+
+              return;
+            }
+
             session.beginCaption(
               editCaption(live, target, hit.shot, hit.caption),
               firstClick.current,
@@ -284,7 +316,13 @@ export function Stage({
         >
           {live ? (
             <CompositionCanvas
-              doc={edit ? { ...edit.base, editing: true, film: withCaption(edit) } : live}
+              doc={
+                edit
+                  ? { ...edit.base, editing: true, film: withCaption(edit) }
+                  : preview && clips.picked && preview.revision === live.revision
+                    ? preview
+                    : live
+              }
               player={player}
             />
           ) : kind === "video" ? (
@@ -317,6 +355,9 @@ export function Stage({
             aria-hidden="true"
             className={cn("absolute inset-0", drawable && "cursor-crosshair")}
           />
+          {live && clips.picked && !edit && drawable && (
+            <LayerHandles player={player} clips={clips} doc={live} onPreview={setPreview} />
+          )}
           {edit && <CaptionDrag edit={edit} player={player} />}
           {ghost !== undefined && ghost !== region ? <AreaMark box={ghost} look="ghost" /> : null}
           {pins.map((pin) =>
