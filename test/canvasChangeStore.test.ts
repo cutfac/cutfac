@@ -9,7 +9,8 @@ import {
 } from "../src/core/canvasChange.ts";
 import { applyAgentCanvas, prepareCanvasRequest } from "../src/core/canvasEdit.ts";
 import { canvasSelection } from "../src/core/canvasLayout.ts";
-import { requestEdit, resolveEdit } from "../src/core/edits.ts";
+import { requestEdit, resolveEdit, resolveEditWithCanvas } from "../src/core/edits.ts";
+import { InvalidRequest } from "../src/core/errors.ts";
 import { createItem } from "../src/core/items.ts";
 import type { PlanningCanvas } from "../src/core/planningCanvas.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
@@ -451,5 +452,44 @@ it.effect("canvas-undo refuses to restore past 400 items and keeps the board rea
 
     expect(undone.canvas?.items).toHaveLength(400);
     expect(undone.canvas?.items.some((entry) => entry.id === "n0")).toBe(true);
+  }),
+);
+
+it.effect("a re-sent canvas resolve after its record was trimmed does not apply twice", () =>
+  Effect.gen(function* () {
+    const { item } = yield* openBoard();
+    const ws = yield* Workspace;
+    const file = item.dir + "/planning.json";
+
+    const { feedback } = yield* requestEdit(item.id, {
+      body: "Tidy the board",
+      canvas: { selected: [] },
+    });
+
+    const edit: CanvasEdit = {
+      ops: [{ op: "add", note: { x: 10, y: 20, text: "agent note" } }],
+    };
+
+    yield* resolveEditWithCanvas(item.id, feedback.id, "Added a note", undefined, undefined, edit);
+
+    for (let i = 0; i < 10; i += 1)
+      yield* applyAgentCanvas(
+        item.id,
+        `other-${i}`,
+        { selected: [], revision: 0 },
+        { ops: [{ op: "add", note: { x: 0, y: 0, text: `other ${i}` } }] },
+      );
+
+    const before = yield* readPlanning(item);
+    const text = yield* ws.readText(file);
+    expect(before.canvasChanges?.some((record) => record.feedback === feedback.id)).toBe(false);
+
+    const failure = yield* Effect.flip(
+      resolveEditWithCanvas(item.id, feedback.id, "Added a note", undefined, undefined, edit),
+    );
+
+    expect(failure).toBeInstanceOf(InvalidRequest);
+    expect(yield* ws.readText(file)).toBe(text);
+    expect(yield* readPlanning(item)).toEqual(before);
   }),
 );

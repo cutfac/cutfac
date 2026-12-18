@@ -80,6 +80,13 @@ export const applyAgentCanvas = Effect.fn("canvas.applyAgent")(
       return appliedOf(existing, true);
     }
 
+    const entry = item.doc.feedback.find((candidate) => candidate.id === feedbackId);
+
+    if (entry !== undefined && entry.status !== "open")
+      return yield* new InvalidRequest({
+        message: "This request's canvas change is already applied. Ask for more in a new request.",
+      });
+
     const canvas = canvasOf(book);
     const stamp = (book.revision ?? 0) + 1;
     const at = yield* nowIso;
