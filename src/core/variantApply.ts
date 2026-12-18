@@ -1,9 +1,11 @@
 import { Effect, Option, Result } from "effect";
 
+import { applyClipCommand } from "./clipCommands.ts";
 import {
   type Composition,
   type FrameRange,
   type LiveComposition,
+  timeline,
   totalFrames,
 } from "./composition.ts";
 import { describeFilm, openRevision, revisionFile } from "./compositionRevision.ts";
@@ -13,11 +15,18 @@ import { showsBaseline, snapshotAfter } from "./editSnapshots.ts";
 import { markKept } from "./editVariants.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { findFeedback, getItem } from "./items.ts";
-import { type MergeBlock, type MergeItem, type MergeSide, mergeVariant } from "./variantMerge.ts";
+import {
+  type MergeBlock,
+  type MergeItem,
+  type MergePart,
+  type MergeSide,
+  mergeVariant,
+} from "./variantMerge.ts";
 
 export interface VariantMergeOptions {
   readonly range?: FrameRange;
   readonly choices?: Readonly<Record<string, MergeSide>>;
+  readonly split?: boolean;
 }
 
 export type VariantMergeBlock = MergeBlock | "file" | "base" | "range" | "media";
@@ -34,6 +43,7 @@ export type VariantMergePreview =
       readonly taken: number;
       readonly outside: number;
       readonly changes: readonly FrameRange[];
+      readonly cuts: readonly number[];
       readonly film: LiveComposition;
     }
   | {
@@ -57,6 +67,42 @@ const NO_BASE =
 
 const LOST_RANGE =
   "Cutfac can't find this request's range in the video now. Select the range to take.";
+
+const SPLITTABLE: ReadonlySet<MergePart> = new Set(["footage", "voice", "look", "shot", "layer"]);
+
+const splitCuts = (film: Composition, items: readonly MergeItem[], range: FrameRange): number[] => {
+  const total = totalFrames(film);
+  const boundaries = new Set(timeline(film).map((shot) => shot.until));
+  const cuts = new Set<number>();
+
+  for (const item of items) {
+    if (item.kind !== "edge" || !SPLITTABLE.has(item.part) || item.mine === undefined) continue;
+
+    for (const edge of [range.from, range.until]) {
+      if (
+        edge > 0 &&
+        edge < total &&
+        !boundaries.has(edge) &&
+        item.mine.from < edge &&
+        edge < item.mine.until
+      )
+        cuts.add(edge);
+    }
+  }
+
+  return [...cuts].toSorted((a, b) => a - b);
+};
+
+const splitFilm = (film: Composition, cuts: readonly number[]) => {
+  let next: Result.Result<Composition, string> = Result.succeed(film);
+
+  for (const at of cuts) {
+    if (Result.isFailure(next)) return next;
+    next = applyClipCommand(next.success, { kind: "split", at });
+  }
+
+  return next;
+};
 
 export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")(function* (
   id: string,
@@ -160,17 +206,34 @@ export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")
     rangeFrom = "request";
   }
 
-  const merged = mergeVariant({
+  const input = {
     base: base.film,
     current: current.film,
     variant: variantDoc.film,
     range,
     ...(options?.choices !== undefined && { choices: options.choices }),
-  });
+  };
 
-  if (Result.isFailure(merged)) return unavailable(merged.failure.reason, merged.failure.message);
+  const plain = mergeVariant(input);
 
-  const merge = merged.success;
+  if (Result.isFailure(plain)) return unavailable(plain.failure.reason, plain.failure.message);
+
+  const cuts = splitCuts(current.film, plain.success.items, range);
+  let merge = plain.success;
+
+  if (options?.split === true && cuts.length > 0) {
+    const split = splitFilm(current.film, cuts);
+
+    if (Result.isFailure(split)) return unavailable("invalid", split.failure);
+
+    const remerged = mergeVariant({ ...input, current: split.success });
+
+    if (Result.isFailure(remerged))
+      return unavailable(remerged.failure.reason, remerged.failure.message);
+
+    merge = remerged.success;
+  }
+
   const described = yield* describeFilm(item, merge.film);
   const film: LiveComposition = { ...described, changes: merge.changes, published: false };
 
@@ -185,6 +248,7 @@ export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")
     taken: merge.taken,
     outside: merge.outside,
     changes: merge.changes,
+    cuts,
     film,
   };
 });

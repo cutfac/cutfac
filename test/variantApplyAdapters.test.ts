@@ -12,6 +12,7 @@ import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
 import { createItem, getItem } from "../src/core/items.ts";
+import { PartPreview, PartSummary } from "../src/core/variantMergeSchema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer, upToDateAgents } from "./mcpClient.ts";
@@ -79,6 +80,51 @@ const conflictSetup = Effect.fnUntraced(function* (title: string) {
 
   yield* resolveEdit(item.id, feedbackId, "One take");
   yield* saveLive(item.id, smallFilm("manual"));
+
+  return { id: item.id, feedbackId, variantId: variant.id };
+});
+
+const footageFilm = (src: string): Composition =>
+  defineVideo({
+    version: 1,
+    width: 160,
+    height: 90,
+    fps: { num: 30, den: 1 },
+    output: "Master.mp4",
+    scenes: [
+      defineScene({ id: "scene-01", frames: 30, background: "#111111", layers: [] }),
+      defineScene({
+        id: "scene-02",
+        frames: 30,
+        background: "#222222",
+        video: { src, offset: 0, volume: 0 },
+        layers: [],
+      }),
+    ],
+  });
+
+const splitSetup = Effect.fnUntraced(function* (title: string) {
+  const ws = yield* Workspace;
+  const item = yield* createItem({ title });
+  const base = footageFilm("a.mp4");
+
+  yield* ws.writeText(`${item.dir}/a.mp4`, "a");
+  yield* ws.writeText(`${item.dir}/b.mp4`, "b");
+  yield* saveFilm(item, base, undefined);
+
+  const requested = yield* requestEdit(item.id, {
+    media: base.output,
+    timecode: 1.5,
+    end: 2,
+    variants: 2,
+    body: "Change the second scene footage",
+  });
+
+  const feedbackId = requested.feedback.id;
+  const revision = yield* saveLive(item.id, footageFilm("b.mp4"));
+  const { variant } = yield* saveVariant(item.id, feedbackId, "Variant", base.output, revision);
+
+  yield* resolveEdit(item.id, feedbackId, "One take");
 
   return { id: item.id, feedbackId, variantId: variant.id };
 });
@@ -209,5 +255,69 @@ it.live("the variant tools preview without the film and apply with the preview r
     const f = item.doc.feedback.find((entry) => entry.id === feedbackId);
 
     expect(f?.variants?.combined).toBe(live.revision);
+  }),
+);
+
+it.live("apply_variant_part with split saves the same film as the board merge route", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const { id, feedbackId, variantId } = yield* splitSetup("Merge split MCP");
+    const { sendJson } = yield* boardServer();
+
+    const previewResponse = yield* sendJson("POST", `/api/item/edit/merge/preview?id=${id}`, {
+      feedbackId,
+      variantId,
+      split: true,
+    });
+
+    expect(previewResponse.status).toBe(200);
+
+    const boardPreview = yield* decodedOf(PartPreview, previewResponse);
+
+    expect(boardPreview.status).toBe("ready");
+
+    if (boardPreview.status !== "ready") return;
+
+    expect(boardPreview.range).toEqual({ from: 45, until: 60 });
+    expect(boardPreview.cuts).toEqual([45]);
+    expect(boardPreview.film.film.scenes.map((scene) => scene.id)).toEqual([
+      "scene-01",
+      "scene-02",
+      "scene-02-2",
+    ]);
+    expect(boardPreview.film.film.scenes[1]?.frames).toBe(15);
+    expect(boardPreview.film.film.scenes[1]?.video?.src).toBe("a.mp4");
+    expect(boardPreview.film.film.scenes[2]?.frames).toBe(15);
+    expect(boardPreview.film.film.scenes[2]?.video?.src).toBe("b.mp4");
+
+    yield* upToDateAgents;
+    const server = yield* mcpServer(ws.root);
+
+    const preview = yield* server.call(
+      "preview_variant_part",
+      { item: id, feedbackId, variantId, split: true },
+      PartSummary,
+    );
+
+    expect(preview.status).toBe("ready");
+
+    if (preview.status !== "ready") return;
+
+    expect(preview.cuts).toEqual([45]);
+    expect(preview.items).toEqual([]);
+
+    const applied = yield* server.call(
+      "apply_variant_part",
+      { item: id, feedbackId, variantId, revision: preview.revision, split: true },
+      Schema.Struct({ ok: Schema.Boolean, revision: Schema.String, taken: Schema.Finite }),
+    );
+
+    const live = yield* liveOf(id);
+
+    expect(applied.ok).toBe(true);
+    expect(applied.taken).toBeGreaterThan(0);
+    expect(applied.revision).toBe(boardPreview.film.revision);
+    expect(live.revision).toBe(boardPreview.film.revision);
+    expect(live.film).toEqual(boardPreview.film.film);
   }),
 );

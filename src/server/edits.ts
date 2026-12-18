@@ -17,6 +17,7 @@ import {
   applyVariantMerge,
   previewVariantMerge,
 } from "../core/variantApply.ts";
+import { PartRange, PartSide } from "../core/variantMergeSchema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { requireTrust } from "../core/workspaceTrust.ts";
 import { workOn } from "../plan.ts";
@@ -39,31 +40,31 @@ const PickBody = Schema.Struct({
   variantId: Schema.NonEmptyString,
 });
 
-const MergeSide = Schema.Literals(["mine", "theirs"]);
-
-const MergeRange = Schema.Struct({ from: Schema.Finite, until: Schema.Finite });
-
 const MergePreviewBody = Schema.Struct({
   feedbackId: Schema.NonEmptyString,
   variantId: Schema.NonEmptyString,
-  range: Schema.optional(MergeRange),
-  choices: Schema.optional(Schema.Record(Schema.String, MergeSide)),
+  range: Schema.optional(PartRange),
+  choices: Schema.optional(Schema.Record(Schema.String, PartSide)),
+  split: Schema.optional(Schema.Boolean),
 });
 
 const MergeApplyBody = Schema.Struct({
   feedbackId: Schema.NonEmptyString,
   variantId: Schema.NonEmptyString,
   revision: Schema.NonEmptyString,
-  range: Schema.optional(MergeRange),
-  choices: Schema.optional(Schema.Record(Schema.String, MergeSide)),
+  range: Schema.optional(PartRange),
+  choices: Schema.optional(Schema.Record(Schema.String, PartSide)),
+  split: Schema.optional(Schema.Boolean),
 });
 
 const mergeOptions = (body: {
   readonly range?: { readonly from: number; readonly until: number } | undefined;
   readonly choices?: Readonly<Record<string, "mine" | "theirs">> | undefined;
+  readonly split?: boolean | undefined;
 }): VariantMergeOptions => ({
   ...(body.range !== undefined && { range: body.range }),
   ...(body.choices !== undefined && { choices: body.choices }),
+  ...(body.split !== undefined && { split: body.split }),
 });
 
 const ResolveBody = Schema.Struct({
