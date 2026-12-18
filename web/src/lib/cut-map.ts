@@ -18,10 +18,7 @@ const CONTINUES = 1e-6;
 function headOf(history: HistoryDoc, media: string): MediaVersion | undefined {
   const id = history.heads[media]?.version;
 
-  return (
-    (id === undefined ? undefined : history.versions.find((version) => version.id === id)) ??
-    history.versions.findLast((version) => version.media === media)
-  );
+  return id === undefined ? undefined : history.versions.find((version) => version.id === id);
 }
 
 const continuesInSource = (before: ClipSpan, after: ClipSpan) =>
@@ -32,7 +29,12 @@ export interface Production {
   readonly plan: Concept;
 }
 
-/** The production request whose storyboard made this film: the one covering the most of its cuts, then the restored head, then the newest. */
+/**
+ * The production whose storyboard made this film. Among productions covering the most of the
+ * film's cuts, prefers the head's production, then the newest that made a version of this media,
+ * then the newest. When none covers a cut, prefers the head's production, then the newest that
+ * made a version of it, whose cuts then show as missing on this earlier film.
+ */
 export function productionFor(
   feedback: readonly Feedback[],
   history: HistoryDoc,
@@ -56,6 +58,11 @@ export function productionFor(
 
   if (candidates.length === 0) return Option.none();
 
+  const madeFilm = (id: string) =>
+    versions.some(
+      (version) => version.media === film.output && madeBy(versions, version).feedbackId === id,
+    );
+
   const head = headOf(history, film.output);
   const headFeedbackId = head === undefined ? undefined : madeBy(versions, head).feedbackId;
   const top = Math.max(...candidates.map(({ covered }) => covered));
@@ -63,17 +70,16 @@ export function productionFor(
   if (top > 0) {
     const best = candidates.filter(({ covered }) => covered === top);
     const atHead = best.find(({ feedback: entry }) => entry.id === headFeedbackId);
+    const madeBest = best.findLast(({ feedback: entry }) => madeFilm(entry.id));
 
-    return Option.some(atHead ?? best.at(-1)!);
+    return Option.some(atHead ?? madeBest ?? best.at(-1)!);
   }
 
   const headProduction = candidates.find(({ feedback: entry }) => entry.id === headFeedbackId);
 
   if (headProduction !== undefined) return Option.some(headProduction);
 
-  const made = candidates.filter(({ feedback: entry }) =>
-    versions.some((version) => version.feedbackId === entry.id && version.media === film.output),
-  );
+  const made = candidates.filter(({ feedback: entry }) => madeFilm(entry.id));
 
   return Option.fromUndefinedOr(made.at(-1));
 }

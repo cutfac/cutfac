@@ -73,6 +73,11 @@ const restoredVersion = (id: string, source: string): MediaVersion => ({
   source,
 });
 
+const editedVersion = (id: string): MediaVersion => ({
+  ...videoVersion(id),
+  cause: "edit",
+});
+
 const historyDoc = (versions: readonly MediaVersion[], head: string): HistoryDoc => ({
   cursor: 0,
   entries: [],
@@ -245,7 +250,7 @@ describe("cut map", () => {
     expect(Option.getOrThrow(productionFor([older, newer], history, film)).feedback.id).toBe(
       "older",
     );
-    expect(Option.isNone(productionFor([newer], history, film))).toBeFalse();
+    expect(Option.getOrThrow(productionFor([newer], history, film)).feedback.id).toBe("newer");
   });
 
   test("productionFor keeps a production whose planned cuts are all gone when it made the film", () => {
@@ -258,15 +263,20 @@ describe("cut map", () => {
     expect(cutMap(film, found.plan).missing.map((entry) => entry.number)).toEqual([1, 2]);
   });
 
+  test("productionFor keeps the production that made the film when the head is not a production's version", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const p1 = production("p1", ["a", "b"]);
+    const p2 = production("p2", ["a", "b", "c"]);
+    const history = historyDoc([videoVersion("v1", "p1"), editedVersion("v2")], "v2");
+
+    expect(Option.getOrThrow(productionFor([p1, p2], history, film)).feedback.id).toBe("p1");
+  });
+
   test("productionFor prefers the production covering more of the film over a newer overlapping one", () => {
     const film = video([scene("a", 30), scene("b", 30)]);
     const p1 = production("p1", ["a", "b"]);
     const p2 = production("p2", ["b", "c"]);
-
-    const history = historyDoc(
-      [videoVersion("v1", "p1"), videoVersion("v2", "p2"), restoredVersion("v3", "v1")],
-      "v3",
-    );
+    const history = historyDoc([videoVersion("v1", "p1"), videoVersion("v2", "p2")], "v2");
 
     expect(Option.getOrThrow(productionFor([p1, p2], history, film)).feedback.id).toBe("p1");
   });
