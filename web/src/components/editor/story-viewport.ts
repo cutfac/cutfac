@@ -17,7 +17,11 @@ export function useStoryViewport(
   const { selection, index } = state.context;
   const playing = state.matches({ ready: "playing" });
   const editing = state.matches({ ready: "editing" });
-  const asking = state.matches({ ready: "asking" }) || state.matches("submitting");
+
+  const asking =
+    state.context.ends.length === 0 &&
+    (state.matches({ ready: "asking" }) || state.matches("submitting"));
+
   const idle = state.matches({ ready: "idle" }) || state.matches({ ready: "lost" });
   const view = useCanvasWindow();
   const flow = useReactFlow<ShotNode>();
@@ -32,7 +36,7 @@ export function useStoryViewport(
   const selected =
     asking && selection ? nodes.filter((n) => selection.selected.includes(n.data.number)) : [];
 
-  const focused = playing || editing ? nodes[index] : undefined;
+  const focused = editing ? nodes[index] : undefined;
   const bounds = getNodesBounds(focused ? [focused] : selected);
   const { x, y, width: w, height: h } = bounds;
   const count = nodes.length;

@@ -155,7 +155,9 @@ function ScenePlan({
                     {i + 1}
                   </span>
                 </div>
-                <p className="line-clamp-2 text-xs">{shot.line || shot.visual}</p>
+                <p className="line-clamp-2 text-xs" title={shot.visual}>
+                  {shot.line || shot.purpose || shot.visual}
+                </p>
               </li>
             );
           })}

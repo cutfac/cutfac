@@ -39,7 +39,7 @@ export function StoryProvider({ children }: { children: ReactNode }) {
     }
 
     if (adjusted.value !== selection) {
-      dispatch({ type: "select", target: adjusted.value });
+      dispatch({ type: "select", target: adjusted.value, ...(text && { text }) });
 
       return;
     }
@@ -48,8 +48,8 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   }, [session, key, asking, shots, selection, text, dispatch]);
 
   useLayoutEffect(() => {
-    if (!selection && text) session.rememberRequest(key);
-  }, [selection, text, key, session]);
+    if (!selection) session.rememberRequest(key);
+  }, [selection, key, session]);
 
   return <StoryInteraction value={{ state, dispatch }}>{children}</StoryInteraction>;
 }

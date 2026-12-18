@@ -73,6 +73,79 @@ export function StoryPrompt({
 
   if (!selection) return null;
 
+  const form = (
+    <div className="pointer-events-auto max-h-full shrink-0 overflow-y-auto rounded-3xl bg-popover shadow-xl ring-1 ring-foreground/10">
+      <InputGroup variant="floating">
+        <InputGroupAddon align="block-start">
+          <ScanIcon />
+          <span className="truncate font-medium text-foreground">
+            {t.story.selection(shotNumbers(selection.selected))}
+            {selection.region && ` · ${t.story.region} ${selection.subjects ?? ""}`}
+          </span>
+          <Button
+            className="ml-auto"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={t.story.close}
+            disabled={sending}
+            onClick={close}
+          >
+            <XIcon />
+          </Button>
+        </InputGroupAddon>
+        {!!attachments.length && (
+          <InputGroupAddon align="block-start">
+            <span className="truncate">
+              {attachments.map((path) => path.split("/").at(-1)).join(" · ")}
+            </span>
+          </InputGroupAddon>
+        )}
+        <InputGroupTextarea
+          ref={input}
+          rows={1}
+          className="max-h-24"
+          aria-label={t.story.ask}
+          placeholder={t.story.ask}
+          value={text}
+          readOnly={sending}
+          onChange={(e) => dispatch({ type: "write", text: e.target.value })}
+          onKeyDown={sendOnEnter({
+            onEnter: send,
+            onEscape: (event) => {
+              event.preventDefault();
+              close();
+            },
+          })}
+        />
+        <InputGroupAddon align="block-end">
+          <span className="text-xs">
+            {agent === "queue" ? t.story.copyMode : agentLabel(agent)}
+          </span>
+          <InputGroupButton
+            variant="default"
+            className="ml-auto"
+            size="icon-sm"
+            aria-label={agent === "queue" ? t.composer.queue : t.story.send}
+            disabled={!ready}
+            onClick={send}
+          >
+            {sending ? <Spinner /> : <ArrowUpIcon />}
+          </InputGroupButton>
+        </InputGroupAddon>
+      </InputGroup>
+      {error !== undefined && (
+        <p
+          role="alert"
+          className="max-h-16 overflow-auto px-3 pb-2 text-xs text-destructive select-text"
+        >
+          {errorText(error)}
+        </p>
+      )}
+    </div>
+  );
+
+  if (state.context.ends.length) return form;
+
   return (
     <div
       className="pointer-events-none absolute inset-y-2 left-(--x) z-10 flex w-[min(22rem,calc(100%-1rem))] flex-col data-[above=true]:flex-col-reverse"
@@ -83,68 +156,7 @@ export function StoryPrompt({
       }}
     >
       <div className="h-(--offset)" />
-      <div className="pointer-events-auto max-h-full shrink-0 overflow-y-auto rounded-3xl bg-popover shadow-xl ring-1 ring-foreground/10">
-        <InputGroup variant="floating">
-          <InputGroupAddon align="block-start">
-            <ScanIcon />
-            <span className="truncate font-medium text-foreground">
-              {t.story.selection(shotNumbers(selection.selected))}
-              {selection.region && ` · ${t.story.region} ${selection.subjects ?? ""}`}
-            </span>
-            <Button
-              className="ml-auto"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={t.story.close}
-              disabled={sending}
-              onClick={close}
-            >
-              <XIcon />
-            </Button>
-          </InputGroupAddon>
-          {!!attachments.length && (
-            <InputGroupAddon align="block-start">
-              <span className="truncate">
-                {attachments.map((path) => path.split("/").at(-1)).join(" · ")}
-              </span>
-            </InputGroupAddon>
-          )}
-          <InputGroupTextarea
-            ref={input}
-            rows={1}
-            className="max-h-24"
-            aria-label={t.story.ask}
-            placeholder={t.story.ask}
-            value={text}
-            readOnly={sending}
-            onChange={(e) => dispatch({ type: "write", text: e.target.value })}
-            onKeyDown={sendOnEnter({ onEnter: send, onEscape: close })}
-          />
-          <InputGroupAddon align="block-end">
-            <span className="text-xs">
-              {agent === "queue" ? t.story.copyMode : agentLabel(agent)}
-            </span>
-            <InputGroupButton
-              variant="default"
-              className="ml-auto"
-              size="icon-sm"
-              aria-label={agent === "queue" ? t.composer.queue : t.story.send}
-              disabled={!ready}
-              onClick={send}
-            >
-              {sending ? <Spinner /> : <ArrowUpIcon />}
-            </InputGroupButton>
-          </InputGroupAddon>
-        </InputGroup>
-        {error !== undefined && (
-          <p
-            role="alert"
-            className="max-h-16 overflow-auto px-3 pb-2 text-xs text-destructive select-text"
-          >
-            {errorText(error)}
-          </p>
-        )}
-      </div>
+      {form}
     </div>
   );
 }

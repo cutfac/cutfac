@@ -16,7 +16,7 @@ const symbols = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export const WIDTH = 266;
 
-export const HEIGHT = 294;
+export const HEIGHT = 312;
 
 export type ShotNode = Node<
   {
@@ -40,12 +40,32 @@ export type ShotNode = Node<
   "shot"
 >;
 
+export function StoryDrawing({ shot }: { shot: Shot }) {
+  return (
+    <>
+      {validDrawing(shot.drawing) ? (
+        <Sketch path={shot.drawing} title={shot.visual} className="size-full" />
+      ) : (
+        Array.from(symbols.segment(shot.sketch))
+          .filter((x) => x.segment.trim())
+          .slice(0, 3)
+          .map(({ index, segment }) => (
+            <span data-subject key={index} aria-hidden>
+              {segment}
+            </span>
+          ))
+      )}
+    </>
+  );
+}
+
 function ShotCard({ data }: NodeProps<ShotNode>) {
   const t = useMessages().story;
   const compact = useViewportStore((s) => s.transform[2] < 0.65);
   const small = useViewportStore((s) => s.transform[2] < 0.43);
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked } = data;
+  const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
 
   return (
     <article
@@ -166,43 +186,32 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
             }}
             title={small ? [shot.line, shot.visual].filter(Boolean).join("\n") : shot.purpose}
             className={cn(
-              "relative mb-3 flex h-32 shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
+              "relative mb-2 flex h-32 shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
               compact ? "text-6xl" : "text-5xl",
               tiny && "mb-0 h-auto flex-1 text-8xl",
             )}
           >
-            {validDrawing(shot.drawing) ? (
-              <Sketch path={shot.drawing} title={shot.visual} className="size-full" />
-            ) : (
-              Array.from(symbols.segment(shot.sketch))
-                .filter((x) => x.segment.trim())
-                .slice(0, 3)
-                .map(({ index, segment }) => (
-                  <span data-subject key={index} aria-hidden>
-                    {segment}
-                  </span>
-                ))
-            )}
+            <StoryDrawing shot={shot} />
             {data.region && <AreaMark box={data.region} look="set" />}
           </button>
           <div
             className={cn(
-              "grid min-h-0 content-start gap-1.5 wrap-anywhere break-keep",
+              "grid min-h-0 content-start gap-1 wrap-anywhere break-keep",
               tiny && "sr-only",
             )}
           >
             <p
               className={cn(
                 "line-clamp-2 font-semibold",
-                compact ? "text-2xl" : "text-base",
+                compact ? "text-2xl" : "text-base leading-5",
                 small && "text-3xl leading-tight",
               )}
-              title={shot.line}
+              title={heading}
             >
-              {shot.line || (compact ? shot.visual : "…")}
+              {heading}
             </p>
-            {!compact && (
-              <p className="line-clamp-3 text-sm text-muted-foreground" title={shot.visual}>
+            {!compact && heading !== shot.visual && (
+              <p className="line-clamp-4 text-sm text-muted-foreground" title={shot.visual}>
                 {shot.visual}
               </p>
             )}

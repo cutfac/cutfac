@@ -1,5 +1,5 @@
 import { PanelsTopLeftIcon, XIcon } from "lucide-react";
-import { createContext, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, use, useLayoutEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 
@@ -131,26 +131,14 @@ export function CanvasHost({
   child: Window | undefined;
   children: ReactNode;
 }) {
-  const home = useRef<HTMLDivElement>(null);
-  // Move one portal host between documents so the flow, selection and draft stay mounted.
-  const [host] = useState(() => document.createElement("div"));
+  const canvas = <CanvasWindow value={child}>{children}</CanvasWindow>;
 
-  useLayoutEffect(() => {
-    const parent = child?.document.body ?? home.current!;
-    host.setAttribute(
-      "class",
-      child
-        ? "flex h-dvh min-w-0 flex-col gap-2 overflow-hidden bg-background p-3"
-        : "flex min-h-0 min-w-0 flex-1 flex-col",
-    );
-    parent.append(host);
+  if (!child) return <div className="flex min-h-0 min-w-0 flex-1 flex-col">{canvas}</div>;
 
-    return () => host.remove();
-  }, [child, host]);
-
-  return (
-    <div ref={home} className={child ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
-      <CanvasWindow value={child}>{createPortal(children, host)}</CanvasWindow>
-    </div>
+  return createPortal(
+    <div className="flex h-dvh min-w-0 flex-col gap-2 overflow-hidden bg-background p-3">
+      {canvas}
+    </div>,
+    child.document.body,
   );
 }

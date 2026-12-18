@@ -58,18 +58,23 @@ versions of that item's plan. Choosing another version keeps the alternatives av
 | `src/core/planningResult.ts` | Decode the agent's result, match it to the request, and apply a complete set of changes to the selected shots. |
 | `RunRegistry` and feedback | Schedule agent work, stream progress and keep the request and its immutable input in `item.yaml`. |
 | `PlanningProvider` | Save any pending edits before dispatch. Send the same selection, references and version through the canvas or chat. Preserve the user's location when a reply arrives late. |
-| `storyMachine` and React Flow | XState owns selection, editing, playback and submission. React Flow draws the current version. The separate window hosts the same React tree and shares the main window's session. |
+| `storyMachine` and React Flow | XState owns selection, editing, playback and submission. React Flow draws the current version. The canvas mounts in the active window. Its controller and state machine stay in the main window so selection and prompts survive a window change. |
 
 The board saves partial edits with `POST /api/item/planning`. Each draft names its base
 version and the token the writer saw. Another writer changing that token causes a conflict.
 The author can keep a separate version or reload. A document revision orders incoming saves.
 The editor session keeps unacknowledged changes and unsent prompts locally. A shot selection
 follows stable IDs across insertions. Removing a selected shot pauses the request until the
-user chooses a new target.
+user chooses a new target. In a pacing preview, marking a region pauses the shot in place.
+The prompt stays next to the frame. Closing it leaves playback paused at that position.
+The open request survives reloads. Within a session, returning to the same shot IDs and
+region also restores a dismissed draft.
 
 An agent reads the request via `list_open_feedback` and its context via `get_item`. Return one
 result in `resolve_feedback.planning` using `ideas`, `outline`, `concepts` or `changes`. The same
-decoder accepts older fenced replies. Results are keyed by request and alternative. An
+decoder accepts older fenced replies. Each idea can describe a production approach. A
+recommendation points to a 1-based choice and explains the tradeoff. It never selects
+a card on the user's behalf. Results are keyed by request and alternative. An
 identical retry is safe. A late proposal remains a separate version if the user has moved on.
 Opening older items derives versions from feedback until the first planning write. A damaged
 plan reports an error and leaves the video editor available.

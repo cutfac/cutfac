@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { Effect, Option, Schema } from "effect";
-import { createActor, waitFor } from "xstate";
+import { createActor, SimulatedClock, waitFor } from "xstate";
 
 import type { Composition } from "../src/core/composition.ts";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
@@ -212,6 +212,66 @@ test("a storyboard jump uses the current video range, without including an unrel
   expect(Option.getOrThrow(sceneTarget(film, "turn"))).toEqual({ start: 0.5, end: 1 });
   expect(Option.isNone(sceneTarget({ ...film, scenes: [b, a, c] }, "turn"))).toBe(true);
   expect(Option.isNone(sceneTarget(film, "missing"))).toBe(true);
+});
+
+test("pausing a preview holds the cut and seeking restarts its own duration", () => {
+  const clock = new SimulatedClock();
+  const actor = createActor(storyMachine, { clock }).start();
+
+  try {
+    actor.send({
+      type: "select",
+      target: { selected: [3], region: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 } },
+    });
+    actor.send({ type: "play", ends: [1, 6, 9] });
+    expect(actor.getSnapshot().context.selection).toBeUndefined();
+    actor.send({ type: "pause" });
+    clock.increment(1900);
+    expect(actor.getSnapshot().context.index).toBe(0);
+    actor.send({ type: "seek", index: 1 });
+    expect(actor.getSnapshot().context.index).toBe(1);
+    actor.send({ type: "resume" });
+    clock.increment(4500);
+    expect(actor.getSnapshot().context.index).toBe(1);
+    clock.increment(600);
+    expect(actor.getSnapshot().context.index).toBe(2);
+    actor.send({ type: "seek", index: 0 });
+    clock.increment(1200);
+    expect(actor.getSnapshot().context.index).toBe(1);
+    actor.send({ type: "select", target: { selected: [2] } });
+    clock.increment(12000);
+    expect(actor.getSnapshot().context.selection?.selected).toEqual([2]);
+    actor.send({ type: "cancel" });
+    actor.send({ type: "resume" });
+    clock.increment(5500);
+    expect(actor.getSnapshot().context.index).toBe(2);
+  } finally {
+    actor.stop();
+  }
+});
+
+test("a request stays with its shot and marked area when the user looks at another cut", () => {
+  const actor = createActor(storyMachine).start();
+
+  try {
+    const target = {
+      selected: [2] as const,
+      shotIds: ["door"],
+      region: { x: 0.1, y: 0.2, w: 0.4, h: 0.5 },
+    };
+
+    actor.send({ type: "select", target });
+    actor.send({ type: "write", text: "Move the handle" });
+    actor.send({ type: "cancel" });
+    actor.send({ type: "select", target: { selected: [2], shotIds: ["window"] } });
+    expect(actor.getSnapshot().context.text).toBe("");
+    actor.send({ type: "select", target: { selected: [3], shotIds: ["door"] } });
+    expect(actor.getSnapshot().context.text).toBe("");
+    actor.send({ type: "select", target: { ...target, selected: [3] } });
+    expect(actor.getSnapshot().context.text).toBe("Move the handle");
+  } finally {
+    actor.stop();
+  }
 });
 
 test("double submit sends once and a failed request can retry with the same selection and text", async () => {

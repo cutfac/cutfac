@@ -11,6 +11,7 @@ import {
   MaximizeIcon,
   MinusIcon,
   MousePointer2Icon,
+  PauseIcon,
   PlayIcon,
   PlusIcon,
   SquareIcon,
@@ -37,6 +38,7 @@ import { CanvasExit } from "./canvas-window.tsx";
 import type { BoardPage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { AreaMark } from "./stage-marks.tsx";
+import { StoryPlayer } from "./story-player.tsx";
 import { StoryPrompt } from "./story-prompt.tsx";
 import { StoryScript } from "./story-script.tsx";
 import { useStoryControls, useStorySelection } from "./story-selection.ts";
@@ -114,6 +116,7 @@ function Canvas({
   const editing = state.matches({ ready: "editing" });
   const pan = state.matches({ ready: "panning" });
   const playing = state.matches({ ready: "playing" });
+  const previewing = state.context.ends.length > 0;
   const comparing = state.matches({ ready: "comparing" });
   const { edit, updated } = page;
   const shown = comparing && edit ? edit.plan : plan;
@@ -122,7 +125,7 @@ function Canvas({
   const columns = columnsFor(beats.length, width, height);
   const valid = validPlan(plan);
   const blocked = busy || page.pending || page.queued || submitting || comparing;
-  const locked = blocked || playing || !page.version;
+  const locked = blocked || previewing || !page.version;
   const cancel = () => dispatch({ type: "cancel" });
 
   function choose(target: StoryTarget | undefined) {
@@ -169,7 +172,7 @@ function Canvas({
         ? edit.shotIds.includes(shot.id)
         : edit?.plan.shots.length === shown.shots.length && edit.selected.includes(number);
 
-    const active = playing
+    const active = previewing
       ? index === i
       : selection
         ? selection.selected.includes(number)
@@ -192,7 +195,7 @@ function Canvas({
         locked,
         only: beats.length === 1,
         next: number < beats.length && number % columns !== 0,
-        region: active && !playing ? (selection ? selection.region : edit?.region) : undefined,
+        region: active && !previewing ? (selection ? selection.region : edit?.region) : undefined,
         choose: () => {
           if (!blocked) choose({ selected: [number] });
         },
@@ -210,6 +213,18 @@ function Canvas({
   });
 
   const bounds = useStoryViewport(nodes, width, height, attachments.length > 0);
+
+  const prompt = (asking || submitting) && selection && (
+    <StoryPrompt
+      state={state}
+      dispatch={dispatch}
+      submit={send}
+      attachments={attachments}
+      agent={agent}
+      blocked={!valid || busy}
+      bounds={bounds}
+    />
+  );
 
   return (
     <section aria-label={t.board} className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
@@ -232,7 +247,7 @@ function Canvas({
             size="sm"
             variant={comparing ? "secondary" : "ghost"}
             aria-pressed={comparing}
-            disabled={submitting}
+            disabled={submitting || previewing}
             onClick={() => (comparing ? cancel() : dispatch({ type: "compare" }))}
           >
             <Columns2Icon />
@@ -258,10 +273,13 @@ function Canvas({
         <div
           className={cn(
             "absolute inset-0 touch-none",
+            previewing && "invisible",
             !pan &&
               "[&_.react-flow__pane]:cursor-crosshair [&_[data-story-frame]]:cursor-crosshair",
             pan && "[&_[data-story-frame]]:cursor-grab",
           )}
+          inert={previewing}
+          aria-hidden={previewing}
           {...events}
         >
           <ReactFlow<ShotNode>
@@ -291,16 +309,12 @@ function Canvas({
           </ReactFlow>
           {outline && <AreaMark box={outline} look="draft" />}
         </div>
-        {(asking || submitting) && selection && (
-          <StoryPrompt
-            state={state}
-            dispatch={dispatch}
-            submit={send}
-            attachments={attachments}
-            agent={agent}
-            blocked={!valid || busy}
-            bounds={bounds}
-          />
+        {previewing ? (
+          <StoryPlayer beats={beats} blocked={blocked} choose={choose}>
+            {prompt}
+          </StoryPlayer>
+        ) : (
+          prompt
         )}
         {page.pending && edit && (
           <output className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover px-3 py-2 text-sm whitespace-nowrap shadow">
@@ -349,62 +363,75 @@ function Canvas({
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1">
+        {previewing ? (
           <Button
-            size="icon-sm"
-            variant={!pan ? "secondary" : "ghost"}
-            aria-pressed={!pan}
-            aria-label={t.select}
-            title={t.select}
-            disabled={submitting}
-            onClick={cancel}
+            size="sm"
+            variant="secondary"
+            disabled={asking || submitting}
+            onClick={() => dispatch({ type: playing ? "pause" : "resume" })}
           >
-            <MousePointer2Icon />
+            {playing ? <PauseIcon /> : <PlayIcon />}
+            {playing ? t.pause : t.resume}
           </Button>
-          <Button
-            size="icon-sm"
-            variant={pan ? "secondary" : "ghost"}
-            aria-pressed={pan}
-            aria-label={t.pan}
-            title={t.pan}
-            disabled={submitting}
-            onClick={() => (pan ? cancel() : dispatch({ type: "pan" }))}
-          >
-            <HandIcon />
-          </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label={t.zoomOut}
-            title={t.zoomOut}
-            onClick={() => void flow.zoomOut()}
-          >
-            <MinusIcon />
-          </Button>
-          <Zoom />
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label={t.zoomIn}
-            title={t.zoomIn}
-            onClick={() => void flow.zoomIn()}
-          >
-            <PlusIcon />
-          </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label={t.fit}
-            title={t.fit}
-            onClick={() => void flow.fitView(fit)}
-          >
-            <MaximizeIcon />
-          </Button>
-        </div>
+        ) : (
+          <div className="flex items-center gap-1">
+            <Button
+              size="icon-sm"
+              variant={!pan ? "secondary" : "ghost"}
+              aria-pressed={!pan}
+              aria-label={t.select}
+              title={t.select}
+              disabled={submitting}
+              onClick={cancel}
+            >
+              <MousePointer2Icon />
+            </Button>
+            <Button
+              size="icon-sm"
+              variant={pan ? "secondary" : "ghost"}
+              aria-pressed={pan}
+              aria-label={t.pan}
+              title={t.pan}
+              disabled={submitting}
+              onClick={() => (pan ? cancel() : dispatch({ type: "pan" }))}
+            >
+              <HandIcon />
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={t.zoomOut}
+              title={t.zoomOut}
+              onClick={() => void flow.zoomOut()}
+            >
+              <MinusIcon />
+            </Button>
+            <Zoom />
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={t.zoomIn}
+              title={t.zoomIn}
+              onClick={() => void flow.zoomIn()}
+            >
+              <PlusIcon />
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={t.fit}
+              title={t.fit}
+              onClick={() => void flow.fitView(fit)}
+            >
+              <MaximizeIcon />
+            </Button>
+          </div>
+        )}
         <div className="flex items-center gap-1">
           <StoryVoice shot={playing ? beats[index]?.shot : undefined} index={index} />
           <StoryScript
             beats={beats}
+            why={shown.why}
             locked={locked}
             choose={(number) => {
               choose({ selected: [number] });
@@ -413,19 +440,19 @@ function Canvas({
           <Button
             size="sm"
             variant="outline"
-            disabled={!valid || submitting}
+            disabled={previewing ? asking || submitting : !valid || blocked}
             title={t.preview}
             onClick={() =>
-              playing ? cancel() : dispatch({ type: "play", ends: beats.map((b) => b.end) })
+              previewing ? cancel() : dispatch({ type: "play", ends: beats.map((b) => b.end) })
             }
           >
-            {playing ? <SquareIcon /> : <PlayIcon />}
-            {playing ? t.stop : t.play}
+            {previewing ? <SquareIcon /> : <PlayIcon />}
+            {previewing ? t.stop : t.play}
           </Button>
         </div>
       </div>
       <p className="text-center text-xs break-keep text-muted-foreground">
-        {!valid ? t.invalid : playing ? t.preview : pan ? t.panHint : t.instructions}
+        {!valid ? t.invalid : previewing ? t.markHere : pan ? t.panHint : t.instructions}
       </p>
     </section>
   );

@@ -17,7 +17,6 @@ export function useStoryControls(fit: { padding: number; maxZoom: number }) {
   const resize = useEffectEvent(() => {
     if (
       state.matches({ ready: "asking" }) ||
-      state.matches({ ready: "playing" }) ||
       state.matches({ ready: "editing" }) ||
       state.matches("submitting")
     )
@@ -89,6 +88,7 @@ export function useStorySelection(
   choose: (target: StoryTarget | undefined) => void,
   mark: () => void,
   marking: boolean,
+  singleFrame = false,
 ) {
   const flow = useReactFlow<Node<{ number: number }>>();
   const [drag, setDrag] = useState<Drag>();
@@ -139,8 +139,16 @@ export function useStorySelection(
     reset();
 
     if (disabled || !marking) return;
-    const from = flow.screenToFlowPosition(drag.from);
     const to = { x: event.clientX, y: event.clientY };
+    const click = Math.hypot(to.x - drag.from.x, to.y - drag.from.y) < 4;
+
+    if (singleFrame && drag.frame && drag.number) {
+      choose({ selected: [drag.number], ...(!click && marked(drag.frame, drag.from, to)) });
+
+      return;
+    }
+
+    const from = flow.screenToFlowPosition(drag.from);
     const area = boxBetween(from, flow.screenToFlowPosition(to));
 
     const nodes = flow.getIntersectingNodes({
@@ -149,8 +157,6 @@ export function useStorySelection(
       width: Math.max(1, area.w),
       height: Math.max(1, area.h),
     });
-
-    const click = Math.hypot(to.x - drag.from.x, to.y - drag.from.y) < 4;
 
     const numbers =
       click && drag.number
