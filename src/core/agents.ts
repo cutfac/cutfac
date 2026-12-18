@@ -19,7 +19,8 @@ import {
   codexModels,
 } from "./models.ts";
 import { connectOpenCode, openCodeConnected, openCodeModels } from "./openCode.ts";
-import { run, which } from "./process.ts";
+import { run as runProcess, which } from "./process.ts";
+import type { RunToken } from "./runOwnership.ts";
 import type { AgentName } from "./schema.ts";
 import { Workspace, slugify } from "./workspace.ts";
 
@@ -102,9 +103,15 @@ export const MCP_USER_ONLY_TOOLS = ["send_feedback_to_cutfac"] as const satisfie
 const MCP_FILE = ".mcp.json";
 
 /** How an agent should start this workspace's MCP server. */
-export const mcpLaunch = (cli: CliEntry, root: string): McpLaunch => ({
+export const mcpLaunch = (cli: CliEntry, root: string, run?: RunToken): McpLaunch => ({
   command: cli.command,
-  args: [...cli.args, "mcp", "--workspace", root],
+  args: [
+    ...cli.args,
+    "mcp",
+    "--workspace",
+    root,
+    ...(run === undefined ? [] : ["--run", JSON.stringify(run)]),
+  ],
 });
 
 const McpFile = Schema.fromJsonString(Schema.JsonObject, { space: 2 });
@@ -333,12 +340,19 @@ export const connectCodex = Effect.fn("agents.connectCodex")(function* (launch: 
   const name = codexServerName(ws.config.name);
 
   for (const stale of [codexNameUnder(LEGACY_SERVER_NAME, ws.config.name), name]) {
-    const existing = yield* run(codex.value, ["mcp", "get", stale]);
+    const existing = yield* runProcess(codex.value, ["mcp", "get", stale]);
 
-    if (existing.code === 0) yield* run(codex.value, ["mcp", "remove", stale]);
+    if (existing.code === 0) yield* runProcess(codex.value, ["mcp", "remove", stale]);
   }
 
-  const added = yield* run(codex.value, ["mcp", "add", name, "--", launch.command, ...launch.args]);
+  const added = yield* runProcess(codex.value, [
+    "mcp",
+    "add",
+    name,
+    "--",
+    launch.command,
+    ...launch.args,
+  ]);
 
   const connection: AgentConnection =
     added.code === 0
@@ -396,7 +410,7 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
     onSome: (bin) =>
       Effect.all(
         [
-          run(bin, ["mcp", "get", codexServerName(ws.config.name), "--json"]).pipe(
+          runProcess(bin, ["mcp", "get", codexServerName(ws.config.name), "--json"]).pipe(
             Effect.map(
               (result) =>
                 result.code === 0 &&

@@ -22,6 +22,7 @@ import {
 import { answeredWithError } from "../core/logFile.ts";
 import type { Workspace } from "../core/workspace.ts";
 import { FreeLimitReached } from "../plan.ts";
+import { type McpRun, guardRun } from "./runGuard.ts";
 
 export const describe = (description: string) => ({ description });
 
@@ -106,14 +107,21 @@ type ToolServices =
   | FileSystem.FileSystem
   | Path.Path
   | HttpClient.HttpClient
-  | ChildProcessSpawner.ChildProcessSpawner;
+  | ChildProcessSpawner.ChildProcessSpawner
+  | McpRun;
 
 /** Runs a core operation as a tool's result, with the services captured when the server starts. */
 export const toolRunner = Effect.gen(function* () {
   const services = yield* Effect.context<ToolServices>();
 
-  return <A, E extends { readonly message: string }>(effect: Effect.Effect<A, E, ToolServices>) =>
-    Effect.provideContext(effect, services).pipe(logFailure);
+  const run = <A, E extends { readonly message: string }>(
+    effect: Effect.Effect<A, E, ToolServices>,
+  ) => Effect.provideContext(effect, services).pipe(logFailure);
+
+  return Object.assign(run, {
+    write: <A, E extends { readonly message: string }>(effect: Effect.Effect<A, E, ToolServices>) =>
+      Effect.provideContext(Effect.andThen(guardRun(), effect), services).pipe(logFailure),
+  });
 });
 
 export const Id = Schema.String.annotate(describe("item id, such as hooks/first-try"));

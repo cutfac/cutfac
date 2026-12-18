@@ -82,6 +82,7 @@ const teamSite = Effect.gen(function* () {
 export interface McpOptions {
   readonly agents?: FakeAgentDir["Service"];
   readonly env?: Readonly<Record<string, string>>;
+  readonly args?: ReadonlyArray<string>;
 }
 
 export const mcpServer = Effect.fnUntraced(function* (root: string, options: McpOptions = {}) {
@@ -95,18 +96,22 @@ export const mcpServer = Effect.fnUntraced(function* (root: string, options: Mcp
   const lastId = yield* Ref.make(0);
 
   const handle = yield* spawner.spawn(
-    ChildProcess.make(process.execPath, [CLI, "mcp", "--workspace", root], {
-      env: {
-        HOME: home,
-        CLAUDE_CONFIG_DIR: home,
-        CODEX_HOME: home,
-        CUTFAC_FEEDBACK_URL: team.url,
-        PATH: `${join(agents.dir, "bin")}:${process.env["PATH"] ?? ""}`,
-        ...options.env,
+    ChildProcess.make(
+      process.execPath,
+      [CLI, "mcp", "--workspace", root, ...(options.args ?? [])],
+      {
+        env: {
+          HOME: home,
+          CLAUDE_CONFIG_DIR: home,
+          CODEX_HOME: home,
+          CUTFAC_FEEDBACK_URL: team.url,
+          PATH: `${join(agents.dir, "bin")}:${process.env["PATH"] ?? ""}`,
+          ...options.env,
+        },
+        extendEnv: true,
+        stdin: Stream.fromQueue(lines),
       },
-      extendEnv: true,
-      stdin: Stream.fromQueue(lines),
-    }),
+    ),
   );
 
   const answer = (response: RpcResponse) =>

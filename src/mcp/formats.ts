@@ -109,7 +109,7 @@ export const formatsHandlers = FormatsToolkit.toLayer(
         ),
 
       save_format: (input) =>
-        run(
+        run.write(
           Effect.gen(function* () {
             const format = yield* saveFormat(input);
 

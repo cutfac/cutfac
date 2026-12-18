@@ -111,7 +111,7 @@ export const reviewHandlers = ReviewToolkit.toLayer(
         ),
 
       review_media: ({ id, file, times, transitions, safeZones }) =>
-        run(
+        run.write(
           Effect.gen(function* () {
             const { dir, ...review } = yield* reviewMedia(id, file, {
               times,

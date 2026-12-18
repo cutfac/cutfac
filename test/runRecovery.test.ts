@@ -27,6 +27,7 @@ const runningRun = (id: string, overrides: Partial<AgentRun> = {}): AgentRun => 
   startedAt: "2026-01-01T00:00:00.000Z",
   id,
   host: 999999,
+  owned: true,
   ...overrides,
 });
 

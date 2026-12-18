@@ -36,6 +36,7 @@ import { codexServers } from "./mcpServers.ts";
 import { openCodeEnv } from "./openCode.ts";
 import { isPlanning } from "./planningResult.ts";
 import { finishPlanning } from "./planningStore.ts";
+import type { RunToken } from "./runOwnership.ts";
 import {
   type Emit,
   type RunSpec,
@@ -130,9 +131,10 @@ const runServers = Effect.fnUntraced(function* (
   cli: CliEntry | undefined,
   agent: AgentName,
   bin: string,
+  token: RunToken,
 ) {
   const ws = yield* Workspace;
-  const launch = cli === undefined ? undefined : mcpLaunch(cli, ws.root);
+  const launch = cli === undefined ? undefined : mcpLaunch(cli, ws.root, token);
 
   if (agent === "opencode") return { openCodeLaunch: launch, env: yield* openCodeEnv };
 
@@ -154,6 +156,7 @@ const runServers = Effect.fnUntraced(function* (
 
 const performEdit = Effect.fnUntraced(function* (
   cli: CliEntry | undefined,
+  runId: string,
   input: RunInput,
   emit: Emit,
   record: RecordRun,
@@ -175,7 +178,13 @@ const performEdit = Effect.fnUntraced(function* (
   const bin = yield* agentBin(agent);
   const trust = yield* requireTrust(agent);
   const prompt = yield* buildEditPrompt(item, f, agent);
-  const servers = yield* runServers(cli, agent, bin);
+
+  const servers = yield* runServers(cli, agent, bin, {
+    item: itemId,
+    request: feedbackId,
+    run: runId,
+  });
+
   const permissions = yield* runPermissions(agent);
   const images = yield* editImages(item, f);
 
@@ -261,6 +270,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
     const startedAt = yield* nowIso;
     const runId = yield* newUuid;
     const host = process.pid;
+    const owned = cli !== undefined;
     const began = yield* Ref.make(false);
     const { emit, compacted } = yield* noteCompaction(report);
 
@@ -278,6 +288,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
         const run = {
           id: runId,
           host,
+          owned,
           agent,
           model,
           effort,
@@ -318,7 +329,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
       yield* record(state);
     }).pipe(Effect.ignore({ log: true }));
 
-    yield* performEdit(cli, input, emit, record, ask, ready, began).pipe(
+    yield* performEdit(cli, runId, input, emit, record, ask, ready, began).pipe(
       Effect.catch(recordFailure),
       Effect.onInterrupt(() => recordStop),
     );

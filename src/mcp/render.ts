@@ -28,6 +28,7 @@ import { SCENE_HINT } from "../core/sceneRender.ts";
 import { SceneProgress, SceneSpecs } from "../core/sceneSchema.ts";
 import { Region } from "../core/schema.ts";
 import { workOn } from "../plan.ts";
+import { guardWrite } from "./runGuard.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
 /**
@@ -208,6 +209,8 @@ export const renderHandlers = RenderToolkit.toLayer(
                 });
               yield* workOn(id);
 
+              yield* guardWrite(id, change.feedbackId);
+
               const updated =
                 "kind" in change
                   ? yield* saveCommand(id, change, revision, "agent")
@@ -222,7 +225,10 @@ export const renderHandlers = RenderToolkit.toLayer(
 
             const item = yield* getItem(id);
 
-            if (film !== undefined) yield* workOn(id);
+            if (film !== undefined) {
+              yield* workOn(id);
+              yield* guardWrite(id, feedbackId);
+            }
 
             const resizedArtwork =
               film !== undefined && feedbackId !== undefined
@@ -280,6 +286,7 @@ export const renderHandlers = RenderToolkit.toLayer(
 
               if (Option.isNone(current)) {
                 yield* workOn(id);
+                yield* guardWrite(id, undefined);
                 yield* renders.start({
                   item: id,
                   command: COMPOSITION_COMMAND,
@@ -303,6 +310,7 @@ export const renderHandlers = RenderToolkit.toLayer(
             // A call repeating the running render's command only waits on it, as a retry would.
             if (command !== undefined && Option.isNone(current)) {
               yield* workOn(id);
+              yield* guardWrite(id, undefined);
               yield* renders.start({ item: id, command, cwd, output, label, scenes });
             } else if (
               command !== undefined &&

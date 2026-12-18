@@ -30,7 +30,7 @@ export const briefHandlers = BriefToolkit.toLayer(
 
     return BriefToolkit.of({
       update_brief: (patch) =>
-        run(
+        run.write(
           Effect.gen(function* () {
             const brief = yield* updateBrief(patch);
 

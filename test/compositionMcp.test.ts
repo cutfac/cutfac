@@ -3,12 +3,13 @@ import { expect, test } from "bun:test";
 import { Effect, Layer, Schema } from "effect";
 
 import { LiveComposition, type Composition } from "../src/core/composition.ts";
-import { loadFilm } from "../src/core/compositionStore.ts";
+import { loadFilm, saveFilm } from "../src/core/compositionStore.ts";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
 import { requestEdit, pickVariant } from "../src/core/edits.ts";
 import { undo } from "../src/core/history.ts";
 import { readHistory } from "../src/core/historyStore.ts";
-import { addFeedback, createItem, getItem } from "../src/core/items.ts";
+import { addFeedback, createItem, getItem, mutateItem } from "../src/core/items.ts";
+import { nowIso } from "../src/core/time.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer, upToDateAgents } from "./mcpClient.ts";
@@ -230,11 +231,11 @@ live(
   () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;
-      const { id } = yield* createItem({ title: "Anchor" });
+      const item = yield* createItem({ title: "Anchor" });
+      const { id } = item;
       yield* upToDateAgents;
-      const server = yield* mcpServer(ws.root);
       const initial = title(18);
-      const first = yield* server.call("compose", { id, film: initial }, Doc);
+      yield* saveFilm(item, initial, undefined);
       const region = { at: 12.1, x: 0.25, y: 0.25, w: 0.5, h: 0.5 };
 
       const { feedback } = yield* requestEdit(
@@ -242,6 +243,33 @@ live(
         { body: "Replace the highlighted shot", timecode: 12, end: 13, region },
         { agent: "codex" },
       );
+
+      const startedAt = yield* nowIso;
+      yield* mutateItem(id, (doc) =>
+        Effect.succeed({
+          ...doc,
+          feedback: doc.feedback.map((entry) =>
+            entry.id === feedback.id
+              ? {
+                  ...entry,
+                  waiting: undefined,
+                  run: {
+                    agent: "codex" as const,
+                    status: "running" as const,
+                    startedAt,
+                    id: "run-1",
+                    host: process.pid,
+                    owned: true,
+                  },
+                }
+              : entry,
+          ),
+        }),
+      );
+
+      const token = { item: id, request: feedback.id, run: "run-1" };
+      const server = yield* mcpServer(ws.root, { args: ["--run", JSON.stringify(token)] });
+      const first = yield* server.call("compose", { id }, Doc);
 
       const intro = { id: "intro", frames: 90, background: "#101010", layers: [] };
       const inserted = { ...initial, scenes: [intro, ...initial.scenes] };

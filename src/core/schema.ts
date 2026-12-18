@@ -200,6 +200,8 @@ export const AgentRun = Schema.Struct({
   id: Schema.optional(Schema.String),
   /** The app server process that runs it. */
   host: Schema.optional(Schema.Int),
+  /** Its MCP server holds the run token, so an agent without it cannot write to the request. */
+  owned: Schema.optional(Schema.Boolean),
   /** The app closed before the run ended. */
   interrupted: Schema.optional(Schema.Boolean),
 });

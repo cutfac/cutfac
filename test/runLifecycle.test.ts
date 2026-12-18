@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test";
+import { join } from "node:path";
 
-import { Deferred, Effect, Fiber, Layer, Option, Ref } from "effect";
+import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Ref } from "effect";
 import type { Crypto } from "effect";
 
 import { type RunInput, editRuns, runEdit } from "../src/core/agentRun.ts";
@@ -116,6 +117,7 @@ const runningRun = (id: string, overrides: Partial<AgentRun> = {}): AgentRun => 
   startedAt: "2026-01-01T00:00:00.000Z",
   id,
   host: 999999,
+  owned: true,
   ...overrides,
 });
 
@@ -157,6 +159,7 @@ describe("a run's claim over its request", () => {
       expect(claimed.run).toMatchObject({
         status: "running",
         host: process.pid,
+        owned: false,
       });
       expect(claimed.run?.id).toBeString();
       expect(claimed.waiting).toBeUndefined();
@@ -182,6 +185,7 @@ describe("a run's claim over its request", () => {
         startedAt: "2026-01-01T00:00:00.000Z",
         id: "run-old",
         host: process.pid,
+        owned: false,
         error: "boom",
       });
 
@@ -423,6 +427,44 @@ describe("stopping a run", () => {
       expect(saved.run?.status).toBe("done");
       expect(saved.run?.reply).toBe("Done.");
       expect(saved.run?.finishedAt).toBeDefined();
+    }),
+  );
+});
+
+describe("the run's MCP token", () => {
+  it.live("passes this run's token to the MCP server the agent starts", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      const fs = yield* FileSystem.FileSystem;
+      yield* fakes.bin(
+        "claude",
+        `head -n 1 >/dev/null
+printf '%s\\0' "$@" > "${fakes.calls}/args"
+echo '{"type":"result","subtype":"success","session_id":"s1","result":"Done."}'
+`,
+      );
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Clip" });
+      const { feedback } = yield* addFeedback(item.id, { body: "Trim it" });
+      const cli = { command: "bun", args: ["/opt/cutfac/src/cli.ts"] };
+
+      yield* runEdit(cli)(
+        { itemId: item.id, feedbackId: feedback.id, agent: "claude" },
+        () => Effect.void,
+        refuse,
+      ).pipe(Effect.provideService(EditMaterial, material()));
+
+      const argv = (yield* Effect.orDie(fs.readFileString(join(fakes.calls, "args")))).split("\0");
+      const config = JSON.parse(argv[argv.indexOf("--mcp-config") + 1] ?? "{}");
+      const args: ReadonlyArray<string> = config.mcpServers.cutfac.args;
+      const run = (yield* findFeedback(yield* getItem(item.id), feedback.id)).run;
+
+      expect(run?.owned).toBe(true);
+      expect(run?.id).toBeString();
+      expect(args.slice(0, 4)).toEqual(["/opt/cutfac/src/cli.ts", "mcp", "--workspace", ws.root]);
+      expect(args[args.indexOf("--run") + 1]).toBe(
+        JSON.stringify({ item: item.id, request: feedback.id, run: run?.id }),
+      );
     }),
   );
 });

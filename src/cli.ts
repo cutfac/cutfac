@@ -16,15 +16,17 @@ import {
 } from "./core/agents.ts";
 import { agentSetup } from "./core/agentSetup.ts";
 import { COMPILED } from "./core/build.ts";
-import { describeError } from "./core/errors.ts";
+import { describeError, InvalidRequest } from "./core/errors.ts";
 import { learn, learnInputOf } from "./core/learn.ts";
 import { logDir, logToFile } from "./core/logFile.ts";
+import { type RunToken, RunTokenJson } from "./core/runOwnership.ts";
 import { AGENTS } from "./core/schema.ts";
 import { syncSkill } from "./core/skill.ts";
 import { Workspace } from "./core/workspace.ts";
 import { CONFIG_FILE, initWorkspace } from "./core/workspaceRoot.ts";
 import { trustCreated } from "./core/workspaceTrust.ts";
 import { errorReports } from "./errorReports.ts";
+import { McpRun } from "./mcp/runGuard.ts";
 import { MCP_VERSION, mcpLayer } from "./mcp/server.ts";
 import { appData } from "./plan.ts";
 import { serverLayer } from "./server/app.ts";
@@ -243,11 +245,41 @@ const serve = Command.make(
   }),
 ).pipe(Command.withDescription("Serve the web board and local API"));
 
-const mcp = Command.make("mcp", { workspace: workspaceFlag }, ({ workspace }) =>
-  // stdout carries the protocol, so nothing here may print to it.
-  Layer.launch(
-    mcpLayer.pipe(Layer.provide([appData, Workspace.layer(workspace), processLog("mcp")])),
-  ),
+const decodeRun = (value: Option.Option<string>) =>
+  Option.isNone(value)
+    ? Effect.succeed(Option.none<RunToken>())
+    : Schema.decodeEffect(RunTokenJson)(value.value).pipe(
+        Effect.mapError(
+          (error) => new InvalidRequest({ message: `Invalid --run token: ${error.message}` }),
+        ),
+        Effect.asSome,
+      );
+
+const mcp = Command.make(
+  "mcp",
+  {
+    workspace: workspaceFlag,
+    run: Flag.String("run").pipe(
+      Flag.withDescription("Run token from the board's agent run"),
+      Flag.optional,
+    ),
+  },
+  ({ workspace, run }) =>
+    Effect.gen(function* () {
+      const token = yield* decodeRun(run);
+
+      // stdout carries the protocol, so nothing here may print to it.
+      return yield* Layer.launch(
+        mcpLayer.pipe(
+          Layer.provide([
+            McpRun.layer(token),
+            appData,
+            Workspace.layer(workspace),
+            processLog("mcp"),
+          ]),
+        ),
+      );
+    }),
 ).pipe(
   Command.withDescription("Run the MCP server over stdio for Claude Code, Codex and OpenCode"),
 );

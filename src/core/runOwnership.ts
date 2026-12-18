@@ -1,6 +1,17 @@
-import { Effect, Predicate } from "effect";
+import { Effect, Predicate, Schema } from "effect";
 
 import type { AgentRun } from "./schema.ts";
+
+/** Which run an MCP server may write for. */
+export const RunToken = Schema.Struct({
+  item: Schema.String,
+  request: Schema.String,
+  run: Schema.String,
+});
+
+export type RunToken = typeof RunToken.Type;
+
+export const RunTokenJson = Schema.fromJsonString(RunToken);
 
 /** Whether the process with `pid` is alive. */
 export const processAlive = (pid: number): Effect.Effect<boolean> =>

@@ -36,7 +36,7 @@ export const learnHandlers = LearnToolkit.toLayer(
 
     return LearnToolkit.of({
       learn: ({ source }) =>
-        run(
+        run.write(
           Effect.gen(function* () {
             const { learned, warnings } = yield* learn(learnInputOf(source));
 

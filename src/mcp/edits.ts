@@ -8,6 +8,7 @@ import { PlanningResult } from "../core/planningResult.ts";
 import { Feedback, Variant } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { workOn } from "../plan.ts";
+import { guardWrite } from "./runGuard.ts";
 import { AbsDir, Id, Ok, describe, tool, toolRunner } from "./tool.ts";
 
 const OpenFeedbackEntry = Schema.Struct({
@@ -24,7 +25,7 @@ const ListOpenFeedback = tool("list_open_feedback", {
     "context holds item-relative files prepared for you: clip (the range), frame (red box = region), before (saved copy). " +
     "variants.wanted asks for that many versions to compare (see save_variant); variants.saved lists the ones saved so far. " +
     "For a planning request, return the structured result in resolve_feedback.planning. " +
-    "Requests with `waiting` set, or a `run` still running, are the board's agent's; leave them unless the user asks.",
+    "Cutfac refuses writes to a request that is `waiting`, or whose `run` belongs to another live board run (`owned`), even if the user asks; cancel or stop it on the board first. A run's own request is not affected.",
   success: Schema.Struct({ feedback: Schema.Array(OpenFeedbackEntry) }),
   readonly: true,
 });
@@ -106,21 +107,29 @@ export const editsHandlers = EditsToolkit.toLayer(
 
       resolve_feedback: ({ item, feedbackId, resolution, suggestion, planning }) =>
         run(
-          Effect.as(resolveEdit(item, feedbackId, resolution, suggestion, planning), {
-            ok: true,
-          } as const),
+          Effect.gen(function* () {
+            yield* guardWrite(item, feedbackId);
+
+            return yield* Effect.as(
+              resolveEdit(item, feedbackId, resolution, suggestion, planning),
+              {
+                ok: true,
+              } as const,
+            );
+          }),
         ),
 
       save_variant: ({ item, feedbackId, label, media }) =>
         run(
-          Effect.map(
-            Effect.andThen(workOn(item), saveVariant(item, feedbackId, label, media)),
-            ({ variant, saved, wanted }) => ({
-              variant,
-              saved,
-              wanted,
-            }),
-          ),
+          Effect.gen(function* () {
+            yield* workOn(item);
+
+            yield* guardWrite(item, feedbackId);
+
+            const { variant, saved, wanted } = yield* saveVariant(item, feedbackId, label, media);
+
+            return { variant, saved, wanted };
+          }),
         ),
     });
   }),

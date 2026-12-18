@@ -11,6 +11,7 @@ import { itemReferences, listReferences } from "../core/references.ts";
 import { Aspect, ItemDoc, ItemPatch, ItemStatus } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { createCountedItem, freeVersionNote, planStatus, workOn } from "../plan.ts";
+import { guardRun } from "./runGuard.ts";
 import {
   AbsDir,
   AwaitingDecision,
@@ -180,6 +181,9 @@ export const itemsHandlers = ItemsToolkit.toLayer(
           Effect.gen(function* () {
             yield* workOn(id);
             const item = yield* getItem(id);
+
+            yield* guardRun();
+
             const path = yield* addLinkedVideo(itemReferences(item), url);
 
             return { path };
@@ -230,7 +234,7 @@ export const itemsHandlers = ItemsToolkit.toLayer(
         ),
 
       create_item: (input) =>
-        run(
+        run.write(
           Effect.gen(function* () {
             const item = yield* createCountedItem(input);
 
@@ -244,11 +248,19 @@ export const itemsHandlers = ItemsToolkit.toLayer(
 
       update_item: ({ id, ...patch }) =>
         run(
-          Effect.map(Effect.andThen(workOn(id), updateDetails(id, patch)), (item) => ({
-            id: item.id,
-            status: item.doc.status,
-            updated: item.doc.updated,
-          })),
+          Effect.gen(function* () {
+            yield* workOn(id);
+
+            yield* guardRun();
+
+            const item = yield* updateDetails(id, patch);
+
+            return {
+              id: item.id,
+              status: item.doc.status,
+              updated: item.doc.updated,
+            };
+          }),
         ),
     });
   }),

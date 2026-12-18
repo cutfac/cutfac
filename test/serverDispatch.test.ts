@@ -378,7 +378,7 @@ it.live("starts a retry only when its previous run's host is gone", () =>
 
     if (deadPid === undefined) return yield* Effect.die("The child process reported no pid");
 
-    const markRunning = (feedbackId: string, host: number) =>
+    const markRunning = (feedbackId: string, host: number, owned: boolean) =>
       mutateItem(item.id, (doc) =>
         updateFeedback(doc, item.id, feedbackId, (entry) => ({
           ...entry,
@@ -388,12 +388,13 @@ it.live("starts a retry only when its previous run's host is gone", () =>
             startedAt: "2026-01-01T00:00:00.000Z",
             host,
             id: `${feedbackId}-run`,
+            owned,
           },
         })),
       );
 
-    yield* markRunning(live.feedback.id, process.pid);
-    yield* markRunning(dead.feedback.id, deadPid);
+    yield* markRunning(live.feedback.id, process.pid, false);
+    yield* markRunning(dead.feedback.id, deadPid, true);
 
     const registry = yield* makeRunRegistry<RunInput, never>({
       key: (input) => input.itemId,
