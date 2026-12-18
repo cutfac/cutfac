@@ -81,6 +81,30 @@ export function useEditorPlayback(
     reload();
   }
 
+  /**
+   * Shows `doc` right away, keeping the held composition's publication state, and returns what was
+   * held so a failed step can put it back.
+   */
+  function showComposition(doc: LiveComposition): LiveComposition | undefined {
+    const held = composition.data ?? undefined;
+
+    if (held === undefined) {
+      composition.setData(doc);
+
+      return undefined;
+    }
+
+    const { published, changes, sinceExport } = held;
+
+    composition.setData(
+      sinceExport === undefined
+        ? { ...doc, published, changes }
+        : { ...doc, published, changes, sinceExport },
+    );
+
+    return held;
+  }
+
   const file =
     composition.data === null && !imported && !preview && selected?.kind === "video" && item
       ? { id, dir: item.dir, name: selected.name, stamp: mediaStamp(selected) }
@@ -184,5 +208,7 @@ export function useEditorPlayback(
     clips,
     filmError: composition.error,
     onFilm,
+    showComposition,
+    reloadComposition: composition.reload,
   };
 }

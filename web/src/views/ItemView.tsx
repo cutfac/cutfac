@@ -93,6 +93,8 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
     filmError,
     clips,
     onFilm,
+    showComposition,
+    reloadComposition,
   } = useEditorPlayback(id, item, player, run, selectedTarget, reload);
 
   const editing = captionEditing || clips.pending;
@@ -105,7 +107,15 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
 
   const page = useStoryPage(item, run, editing || versionView.open || !!preview);
   const running = item !== undefined && (item.running || run.status === "running");
-  const history = useItemHistory(setData);
+
+  const history = useItemHistory(
+    setData,
+    item,
+    live === undefined ? undefined : { output: live.film.output, revision: live.revision },
+    showComposition,
+    reloadComposition,
+  );
+
   const chatFiles = useAttachments(id, setData);
   const boxFiles = useAttachments(id, setData, "boxAttachments");
   const guide = useSampleGuide(id, player, target.region);
