@@ -17,7 +17,7 @@ import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("planning"), fakeAgents));
 
-const receipt = Schema.Struct({ feedbackId: Schema.String, prompt: Schema.String });
+const receipt = Schema.Struct({ feedbackId: Schema.String });
 
 const frame = { sketch: "", visual: "Platform", purpose: "Opening", seconds: 2, line: "Go" };
 

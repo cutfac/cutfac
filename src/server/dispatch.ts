@@ -1,9 +1,10 @@
 import { Effect, Option } from "effect";
 
 import { RunRegistry } from "../core/agentRun.ts";
-import { requestEdit, steerEdit } from "../core/edits.ts";
-import { waitingLine } from "../core/editWaiting.ts";
-import { getItem } from "../core/items.ts";
+import { EditMaterial } from "../core/editMaterial.ts";
+import { acceptEdit, steerEdit } from "../core/edits.ts";
+import { leftLine, waitingLine } from "../core/editWaiting.ts";
+import { findFeedback, getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";
 import type {
   AgentChoice,
@@ -26,24 +27,16 @@ const queuedInstead = (reason: string): Dispatch => ({
   warnings: [`${reason}; the request is queued instead`],
 });
 
+const MISSED_STEER =
+  "The agent finished before your message reached it, so it went as a new request.";
+
+const RUN_TOOK_ITEM = "Another run took this item first; the request is waiting in line.";
+
 /** Why `agent` can't start in this workspace now, if it can't. */
 const cannotStart = Effect.fnUntraced(function* (agent: AgentName) {
   if (Option.isNone(yield* which(agent))) return Option.some(`${agent} CLI not found on PATH`);
 
   return Option.fromUndefinedOr(yield* trustProblem(agent));
-});
-
-/** Start the agent on a recorded request, or leave it queued when the agent cannot start. */
-const dispatch = Effect.fnUntraced(function* (itemId: string, feedbackId: string, pick: AgentPick) {
-  const runs = yield* RunRegistry;
-  const problem = yield* cannotStart(pick.agent);
-
-  if (Option.isSome(problem)) return queuedInstead(problem.value);
-
-  return yield* runs.start({ itemId, feedbackId, ...pick }).pipe(
-    Effect.as<Dispatch>({ sent: pick.agent, warnings: [] }),
-    Effect.catchTag("Conflict", (error) => Effect.succeed(queuedInstead(error.message))),
-  );
 });
 
 /**
@@ -57,16 +50,18 @@ export const sendEdit = Effect.fnUntraced(function* (
   delivery: Delivery = "queue",
 ) {
   const runs = yield* RunRegistry;
+  const material = yield* EditMaterial;
 
   if (via === "queue") {
-    const queued: Dispatch = { sent: "queue", warnings: [] };
+    const accepted = yield* acceptEdit(id, input);
+    yield* material.prepare(id, accepted.feedback.id, accepted.live);
 
-    return { requested: yield* requestEdit(id, input), dispatched: queued };
+    return { requested: accepted, dispatched: { sent: "queue", warnings: [] } satisfies Dispatch };
   }
 
   const active = yield* runs.active(id);
 
-  if (
+  const steerTarget =
     input.creative === undefined &&
     input.storyboard === undefined &&
     delivery === "steer" &&
@@ -74,32 +69,74 @@ export const sendEdit = Effect.fnUntraced(function* (
     Option.isSome(active) &&
     active.value.input.agent === via &&
     (settings.model === undefined || settings.model === active.value.input.model)
-  ) {
-    const { input: run, steer } = active.value;
-    const dispatched: Dispatch = { sent: via, steered: true, warnings: [] };
+      ? active.value
+      : undefined;
 
-    return { requested: yield* steerEdit(id, run.feedbackId, input, steer), dispatched };
+  const missed: ReadonlyArray<string> = steerTarget === undefined ? [] : [MISSED_STEER];
+
+  if (steerTarget !== undefined) {
+    const steered = yield* steerEdit(id, steerTarget.input.feedbackId, input, steerTarget.steer);
+
+    if (Option.isSome(steered)) {
+      return {
+        requested: steered.value,
+        dispatched: { sent: via, steered: true, warnings: [] } satisfies Dispatch,
+      };
+    }
   }
 
   const pick: AgentPick = { agent: via, ...settings };
-  const busy = Option.isSome(active) || waitingLine((yield* getItem(id)).doc).length > 0;
 
-  if (!busy) {
-    const requested = yield* requestEdit(id, input);
-
-    return { requested, dispatched: yield* dispatch(id, requested.feedback.id, pick) };
-  }
+  const busy =
+    Option.isSome(yield* runs.active(id)) || waitingLine((yield* getItem(id)).doc).length > 0;
 
   const problem = yield* cannotStart(via);
 
   if (Option.isSome(problem)) {
+    const accepted = yield* acceptEdit(id, input);
+    yield* material.prepare(id, accepted.feedback.id, accepted.live);
+    const dispatched = queuedInstead(problem.value);
+
     return {
-      requested: yield* requestEdit(id, input),
-      dispatched: queuedInstead(problem.value),
+      requested: accepted,
+      dispatched: {
+        ...dispatched,
+        warnings: [...missed, ...dispatched.warnings],
+      } satisfies Dispatch,
     };
   }
 
-  const waiting: Dispatch = { sent: via, warnings: [] };
+  const accepted = yield* acceptEdit(id, input, pick);
+  yield* material.prepare(id, accepted.feedback.id, accepted.live);
 
-  return { requested: yield* requestEdit(id, input, pick), dispatched: waiting };
+  if (busy) {
+    return {
+      requested: accepted,
+      dispatched: { sent: via, warnings: missed } satisfies Dispatch,
+    };
+  }
+
+  const started = yield* runs.start({ itemId: id, feedbackId: accepted.feedback.id, ...pick }).pipe(
+    Effect.as(true),
+    Effect.catchTag("Conflict", () => Effect.succeed(false)),
+  );
+
+  if (!started) {
+    return {
+      requested: accepted,
+      dispatched: {
+        sent: via,
+        warnings: [...missed, RUN_TOOK_ITEM],
+      } satisfies Dispatch,
+    };
+  }
+
+  // The run's first save takes the request out of the line; this answer shows it out already.
+  const item = leftLine(accepted.item, accepted.feedback.id);
+  const feedback = yield* findFeedback(item, accepted.feedback.id);
+
+  return {
+    requested: { ...accepted, item, feedback },
+    dispatched: { sent: via, warnings: missed } satisfies Dispatch,
+  };
 });

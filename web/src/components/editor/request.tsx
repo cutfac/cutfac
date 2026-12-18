@@ -24,7 +24,13 @@ import { useLocale, useMessages } from "../../i18n/index.ts";
 import { isPlanning } from "../../lib/creative.ts";
 import { AGENTS, agentTitle, answerer } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
-import { asksUser, hasResult, runOffer } from "../../lib/requests.ts";
+import {
+  asksUser,
+  hasResult,
+  materialState,
+  runOffer,
+  type MaterialState,
+} from "../../lib/requests.ts";
 import { closingReply, runView, type LiveRun } from "../../lib/run.ts";
 import { describeTarget, isEmptyTarget, targetOf, type Target } from "../../lib/target.ts";
 import { clockTime } from "../../lib/time.ts";
@@ -81,6 +87,7 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
   const result = hasResult(item, feedback, state.running);
   const open = feedback.status === "open" && feedback.decision === undefined;
   const offer = runOffer(open, state, result);
+  const material = materialState(feedback, open);
 
   const versions =
     item.planning?.versions.filter((v) => v.feedbackId === feedback.id && !v.manual) ?? [];
@@ -102,6 +109,7 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
         number={number}
         actions={actions}
         waiting={ahead === undefined ? undefined : { edit, cancel }}
+        material={material}
       >
         {rewording && ahead !== undefined ? (
           <Reword
@@ -141,7 +149,12 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
                       {message.question ? (
                         <p className="whitespace-pre-wrap">{message.question}</p>
                       ) : null}
-                      <UserMessage item={item} feedback={message} actions={actions} />
+                      <UserMessage
+                        item={item}
+                        feedback={message}
+                        actions={actions}
+                        duringRun={message.question === undefined}
+                      />
                     </>
                   ),
                 }))}
@@ -193,6 +206,8 @@ function UserMessage({
   number,
   actions,
   waiting,
+  material,
+  duringRun,
   children,
 }: {
   item: ItemDetail;
@@ -200,6 +215,8 @@ function UserMessage({
   number?: number;
   actions: RequestActions;
   waiting?: { edit: () => void; cancel: () => void } | undefined;
+  material?: MaterialState | undefined;
+  duringRun?: boolean | undefined;
   children?: ReactNode;
 }) {
   const target = targetOf(feedback, actions.film);
@@ -221,6 +238,9 @@ function UserMessage({
   return (
     <Message align="end">
       <MessageContent>
+        {duringRun ? (
+          <p className="self-end text-xs text-muted-foreground">{t.chat.sentDuringRun}</p>
+        ) : null}
         {isEmptyTarget(target) ? null : (
           <Button variant="soft" pill size="xs" title={t.chat.showTarget} onClick={show}>
             <CrosshairIcon data-icon="inline-start" />
@@ -263,6 +283,14 @@ function UserMessage({
           {Option.match(about, { onNone: () => "", onSome: (name) => `${name} · ` })}
           {clockTime(feedback.at, locale)}
         </MessageFooter>
+        {material?.preparing ? (
+          <p className="self-end text-xs text-muted-foreground">{t.chat.preparing}</p>
+        ) : null}
+        {material?.warning === undefined ? null : (
+          <p role="alert" className="self-end text-xs text-destructive">
+            {t.chat.materialWarning(material.warning)}
+          </p>
+        )}
       </MessageContent>
     </Message>
   );

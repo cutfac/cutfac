@@ -6,6 +6,7 @@ import { ConfigProvider, Context, Effect, FileSystem, Layer, Option, type Schema
 import { runEdit } from "../src/core/agentRun.ts";
 import { AppData } from "../src/core/appData.ts";
 import { refuse } from "../src/core/approval.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem } from "../src/core/items.ts";
 import {
   type McpServersStatus,
@@ -46,7 +47,11 @@ const agentHome = Layer.unwrap(
 ).pipe(Layer.orDie);
 
 const it = testEffect(
-  agentHome.pipe(Layer.provideMerge(Layer.merge(tempWorkspace("Servers"), fakeAgents))),
+  EditMaterial.layer.pipe(
+    Layer.provideMerge(
+      agentHome.pipe(Layer.provideMerge(Layer.merge(tempWorkspace("Servers"), fakeAgents))),
+    ),
+  ),
 );
 
 const writeConfig = (file: string, text: string) =>

@@ -1,5 +1,5 @@
 import { BunHttpServer } from "@effect/platform-bun";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Option } from "effect";
 import {
   FetchHttpClient,
   HttpRouter,
@@ -11,8 +11,10 @@ import {
 import { RunRegistry } from "../core/agentRun.ts";
 import type { CliEntry } from "../core/agents.ts";
 import { FootagePreview } from "../core/compositionSource.ts";
+import { EditMaterial } from "../core/editMaterial.ts";
 import { ImportRuns } from "../core/importRun.ts";
 import { Renders } from "../core/render.ts";
+import { settleInterruptedRuns } from "../core/runRecovery.ts";
 import { ScrubPreview } from "../core/scrubPreview.ts";
 import { agentRoutes } from "./agents.ts";
 import { approvalRoutes } from "./approvals.ts";
@@ -96,12 +98,34 @@ export const routes = (options: ServerOptions) => {
   return options.webDir === undefined ? api : Layer.merge(api, boardRoutes(options.webDir));
 };
 
+/** Settles runs a previous server left behind, then remakes material it left half made. */
+const recovery = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const material = yield* EditMaterial;
+    const runs = yield* RunRegistry;
+
+    const isLive = (itemId: string, feedbackId: string) =>
+      Effect.map(
+        runs.active(itemId),
+        Option.exists((run) => run.input.feedbackId === feedbackId),
+      );
+
+    yield* Effect.forkScoped(Effect.andThen(settleInterruptedRuns(isLive), material.resume));
+  }),
+);
+
+const runtime = (options: ListenOptions) =>
+  recovery.pipe(
+    Layer.provideMerge(RunRegistry.layer(options.cli)),
+    Layer.provideMerge(EditMaterial.layer),
+  );
+
 /** The board and its API on a local port. Needs the workspace; brings everything else. */
 export const serverLayer = (options: ListenOptions) =>
   HttpRouter.serve(Layer.merge(routes(options), requestGuard(options.hostname)), {
     disableLogger: true,
   }).pipe(
-    Layer.provide(Layer.mergeAll(RunRegistry.layer(options.cli), ImportRuns.layer)),
+    Layer.provide(Layer.mergeAll(runtime(options), ImportRuns.layer)),
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(
       BunHttpServer.layer({

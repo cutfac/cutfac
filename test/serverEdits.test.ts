@@ -32,17 +32,21 @@ describe("routes", () => {
 
       expect(edit.status).toBe(200);
 
-      const queued = yield* decodedOf(
-        Schema.Struct({ feedbackId: Schema.String, sent: Schema.String, prompt: Schema.String }),
-        edit,
+      const receipt = yield* jsonOf(edit);
+
+      const queued = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({ feedbackId: Schema.String, sent: Schema.String }),
+      )(receipt);
+
+      expect(receipt).not.toHaveProperty("prompt");
+      expect(queued.sent).toBe("queue");
+
+      const prompt = yield* decodedOf(
+        Schema.Struct({ prompt: Schema.String }),
+        yield* send(`/api/item/edit/prompt?id=hook&feedbackId=${queued.feedbackId}`),
       );
 
-      expect(queued.sent).toBe("queue");
-      expect(queued.prompt).toContain("Request: Make the first second punchier");
-
-      const prompt = yield* send(`/api/item/edit/prompt?id=hook&feedbackId=${queued.feedbackId}`);
-
-      expect(yield* jsonOf(prompt)).toEqual({ prompt: queued.prompt });
+      expect(prompt.prompt).toContain("Request: Make the first second punchier");
 
       const stop = yield* sendJson("POST", "/api/item/edit/stop?id=hook", {});
 

@@ -1,11 +1,15 @@
 import { Effect, Option } from "effect";
 
+import { anchorSelection } from "./clipSelection.ts";
+import type { LiveComposition } from "./composition.ts";
 import { chooseRevision } from "./compositionEdits.ts";
+import { rememberRevision } from "./compositionRevision.ts";
 import { liveComposition, restoreComposition } from "./compositionStore.ts";
 import { newUuid } from "./crypto.ts";
 import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { buildContext } from "./editContext.ts";
-import { itemRel, keptFile, variantCodeDir } from "./editFiles.ts";
+import { editDir, itemRel, keptFile, variantCodeDir } from "./editFiles.ts";
+import { prepareMaterial } from "./editMaterial.ts";
 import { editImages, followUpPrompt } from "./editPrompt.ts";
 import { saveBefore, snapshotAfter } from "./editSnapshots.ts";
 import { hasVersions, markKept, pendingVariants } from "./editVariants.ts";
@@ -35,6 +39,14 @@ export interface EditRequested {
   readonly feedback: Feedback;
   /** Context files that could not be made; the request stands without them. */
   readonly warnings: ReadonlyArray<string>;
+}
+
+export interface EditAccepted {
+  readonly item: Item;
+  readonly feedback: Feedback;
+  readonly warnings: ReadonlyArray<string>;
+  /** The film the request was made on, so material does not open it again. */
+  readonly live: LiveComposition | undefined;
 }
 
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
@@ -100,9 +112,10 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
   const images = yield* editImages(current, followUp);
 
   if (!(yield* steer(message.id, text, images))) {
-    return yield* new Conflict({
-      message: "The agent finished before it received your message. Send it again.",
-    });
+    const ws = yield* Workspace;
+    yield* ws.remove(editDir(current, message.id)).pipe(Effect.ignore);
+
+    return Option.none<EditRequested>();
   }
 
   const item = yield* mutateItem(id, (doc) =>
@@ -116,17 +129,20 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
     })),
   );
 
-  return { item, feedback: yield* findFeedback(item, feedbackId), warnings: made?.warnings ?? [] };
+  return Option.some<EditRequested>({
+    item,
+    feedback: yield* findFeedback(item, feedbackId),
+    warnings: made?.warnings ?? [],
+  });
 });
 
 /**
- * Record an edit request and prepare what the agent needs: the selected range as a clip, the
- * frame with the region drawn on it, and a snapshot of the media as it is now (the "before" side
- * of the comparison). A request without media is about the item as a whole, such as making its
- * first video. A request `waiting` for the board's agent gets its snapshot when its turn comes,
- * so it starts from what the requests before it left.
+ * Record an edit request: fix its film revision and selection, and mark `preparing` when the
+ * range or frame must be made later. A request without media is about the item as a whole, such
+ * as making its first video. A request `waiting` for the board's agent gets its "before" side
+ * when its turn comes, so it starts from what the requests before it left.
  */
-export const requestEdit = Effect.fn("edits.requestEdit")(function* (
+export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
   id: string,
   input: FeedbackInput,
   waiting?: AgentPick,
@@ -139,7 +155,32 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
       ? yield* preparePlanning(id, input)
       : input;
 
-  const fresh = yield* addFeedback(id, { ...prepared, media: media?.name }, waiting);
+  const film = media?.live;
+  let fixed: EditContext | undefined;
+
+  if (film !== undefined) {
+    yield* rememberRevision(current, film);
+
+    const anchor = anchorSelection(film.film, {
+      start: input.timecode,
+      end: input.end,
+      region: input.region,
+    });
+
+    const base: EditContext = { revision: film.revision };
+
+    fixed = Option.isSome(anchor) ? { ...base, anchor: anchor.value } : base;
+  }
+
+  const makesFiles =
+    media !== undefined &&
+    (film !== undefined
+      ? input.timecode !== undefined || input.region !== undefined
+      : media.kind === "image" || input.timecode !== undefined || input.region !== undefined);
+
+  if (makesFiles) fixed = { ...fixed, preparing: true };
+
+  const fresh = yield* addFeedback(id, { ...prepared, media: media?.name }, waiting, fixed);
 
   const warnings = yield* freezeProduction(fresh.item, fresh.feedback).pipe(
     Effect.match({
@@ -153,37 +194,49 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   const answered = yield* answerQuestions(fresh.item, fresh.feedback.id);
   const added = { item: answered, feedback: yield* findFeedback(answered, fresh.feedback.id) };
 
-  const before =
-    waiting === undefined ? yield* saveBefore(added.item, added.feedback, media?.live) : undefined;
-
-  if (media === undefined) {
-    const result: EditRequested = { item: added.item, feedback: added.feedback, warnings };
-
-    return result;
+  if (waiting !== undefined) {
+    return {
+      item: added.item,
+      feedback: added.feedback,
+      warnings,
+      live: film,
+    } satisfies EditAccepted;
   }
 
-  const made = yield* buildContext(
-    added.item,
-    added.feedback,
-    media.name,
-    media.kind,
-    media.live,
-    before !== undefined && "master" in before ? before.master : undefined,
-  );
-
-  const context: EditContext = { ...made.context, ...before, revision: media.live?.revision };
+  const baseline = yield* nowIso;
+  const before = yield* saveBefore(added.item, added.feedback, film);
 
   const item = yield* mutateItem(id, (doc) =>
-    updateFeedback(doc, id, added.feedback.id, (entry) => ({ ...entry, context })),
+    updateFeedback(doc, id, added.feedback.id, (entry) => ({
+      ...entry,
+      baseline,
+      context: before === undefined ? entry.context : { ...entry.context, ...before },
+    })),
   );
 
-  const result: EditRequested = {
+  return {
     item,
     feedback: yield* findFeedback(item, added.feedback.id),
-    warnings: [...warnings, ...made.warnings],
-  };
+    warnings,
+    live: film,
+  } satisfies EditAccepted;
+});
 
-  return result;
+/** Record an edit request and wait for its material files. */
+export const requestEdit = Effect.fn("edits.requestEdit")(function* (
+  id: string,
+  input: FeedbackInput,
+  waiting?: AgentPick,
+) {
+  const accepted = yield* acceptEdit(id, input, waiting);
+  const material = yield* prepareMaterial(id, accepted.feedback.id, accepted.live);
+  const item = yield* getItem(id);
+
+  return {
+    item,
+    feedback: yield* findFeedback(item, accepted.feedback.id),
+    warnings: [...accepted.warnings, ...material],
+  } satisfies EditRequested;
 });
 
 /** Resolve a request and keep the result for comparison. Used by agents (MCP) and the runner. */

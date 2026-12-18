@@ -5,6 +5,7 @@ import { Effect, Layer, Ref, Schema } from "effect";
 import type { RunEvent } from "../src/core/agentParse.ts";
 import { runEdit } from "../src/core/agentRun.ts";
 import { refuse } from "../src/core/approval.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem, getItem, mutateItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
@@ -19,7 +20,11 @@ import {
   tempWorkspace,
 } from "./support.ts";
 
-const it = testEffect(Layer.merge(tempWorkspace("Codex edits"), fakeAgents));
+const it = testEffect(
+  EditMaterial.layer.pipe(
+    Layer.provideMerge(Layer.merge(tempWorkspace("Codex edits"), fakeAgents)),
+  ),
+);
 
 it.live(
   "a draft sent through resolve_feedback survives the final one-line reply and reopening",

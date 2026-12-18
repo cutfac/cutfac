@@ -3,7 +3,7 @@ import { Effect } from "effect";
 import { editDir } from "./editFiles.ts";
 import { saveBefore } from "./editSnapshots.ts";
 import { InvalidRequest, type NotFound } from "./errors.ts";
-import { findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
+import { findFeedback, getItem, type Item, mutateItem, updateFeedback } from "./items.ts";
 import type { AgentName, AgentPick, Feedback, ItemDoc } from "./schema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
@@ -24,32 +24,58 @@ export const waitingPick = (f: Waiting): AgentPick => ({
 /** The requests waiting for the board's agent on an item, in the order they were made. */
 export const waitingLine = (doc: ItemDoc): ReadonlyArray<Waiting> => doc.feedback.filter(isWaiting);
 
+const hasBefore = (f: Feedback) =>
+  f.baseline !== undefined ||
+  f.context?.before !== undefined ||
+  f.context?.beforeRevision !== undefined;
+
 /**
  * Ready a request for its run. One that waited for others on the item leaves the line, so it can
  * no longer be reworded or cancelled, and starts from what they left: the media is saved as its
- * "before" side now, and its changes count from now.
+ * "before" side now, and its changes count from now. A request that already has its "before"
+ * side keeps it.
  */
 export const beginEdit = Effect.fn("edits.beginEdit")(function* (id: string, feedbackId: string) {
   const item = yield* getItem(id);
   const f = yield* findFeedback(item, feedbackId);
+  const started = f.waiting !== undefined;
+  const saved = hasBefore(f);
 
-  if (f.waiting === undefined) return { item, feedback: f };
+  if (!started && saved) return { item, feedback: f };
 
-  const baseline = yield* nowIso;
-  const before = yield* saveBefore(item, f);
+  const baseline = saved ? undefined : yield* nowIso;
+  const before = saved ? undefined : yield* saveBefore(item, f);
 
   const next = yield* mutateItem(id, (doc) =>
-    updateFeedback(doc, id, feedbackId, (entry) => ({
-      ...entry,
-      waiting: undefined,
-      model: undefined,
-      effort: undefined,
-      baseline,
-      context: before === undefined ? entry.context : { ...entry.context, ...before },
-    })),
+    updateFeedback(doc, id, feedbackId, (entry) => {
+      const moved: Feedback = started
+        ? { ...entry, waiting: undefined, model: undefined, effort: undefined }
+        : entry;
+
+      if (saved) return moved;
+
+      return {
+        ...moved,
+        baseline,
+        context: before === undefined ? moved.context : { ...moved.context, ...before },
+      };
+    }),
   );
 
   return { item: next, feedback: yield* findFeedback(next, feedbackId) };
+});
+
+/** `item` once the run started for the request saves it: out of the waiting line. */
+export const leftLine = (item: Item, feedbackId: string): Item => ({
+  ...item,
+  doc: {
+    ...item.doc,
+    feedback: item.doc.feedback.map((entry) =>
+      entry.id === feedbackId
+        ? { ...entry, waiting: undefined, model: undefined, effort: undefined }
+        : entry,
+    ),
+  },
 });
 
 /** Change what a request still waiting for its turn asks for. */

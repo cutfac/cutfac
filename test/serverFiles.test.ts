@@ -110,7 +110,12 @@ describe("routes", () => {
           attachments: ["references/logo.png"],
         });
 
-        const { prompt } = yield* decodedOf(Schema.Struct({ prompt: Schema.String }), edit);
+        const { feedbackId } = yield* decodedOf(Schema.Struct({ feedbackId: Schema.String }), edit);
+
+        const { prompt } = yield* decodedOf(
+          Schema.Struct({ prompt: Schema.String }),
+          yield* send(`/api/item/edit/prompt?id=clip&feedbackId=${feedbackId}`),
+        );
 
         expect(prompt).toContain(`${ws.root}/items/clip/references/logo.png`);
 

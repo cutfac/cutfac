@@ -1,4 +1,14 @@
-import { Array, Context, type Crypto, type Deferred, Effect, Option, Order } from "effect";
+import {
+  Array,
+  Cause,
+  Context,
+  type Crypto,
+  type Deferred,
+  Effect,
+  Option,
+  Order,
+  Ref,
+} from "effect";
 
 import { agentBin, agentInvocation } from "./agentCommand.ts";
 import { runPermissions } from "./agentPermissions.ts";
@@ -12,6 +22,7 @@ import {
 import { converse, noteCompaction } from "./agentTurn.ts";
 import type { Ask } from "./approval.ts";
 import { newUuid } from "./crypto.ts";
+import { EditMaterial } from "./editMaterial.ts";
 import { buildEditPrompt, editImages } from "./editPrompt.ts";
 import { editReply } from "./editReply.ts";
 import { resolveEdit } from "./edits.ts";
@@ -76,7 +87,7 @@ const failedBefore = (doc: ItemDoc): number => {
 /** Where a run stands, as each save of it says. */
 type RunState = Pick<
   AgentRun,
-  "status" | "reply" | "suggestion" | "error" | "signedOut" | "effortKeepsCache"
+  "status" | "reply" | "suggestion" | "error" | "signedOut" | "effortKeepsCache" | "interrupted"
 >;
 
 /** Saves the run as it stands now, with what every save of it carries. */
@@ -148,21 +159,25 @@ const performEdit = Effect.fnUntraced(function* (
   record: RecordRun,
   ask: Ask,
   ready: Deferred.Deferred<Steer> | undefined,
+  began: Ref.Ref<boolean>,
 ) {
   const { itemId, feedbackId, agent, model, effort } = input;
   const pick: AgentPick = { agent, model, effort };
   // Before anything can fail, so the board shows the run, and any error, on this request.
   yield* emit({ type: "start", subject: feedbackId, ...pick });
-  // First write, so a request that waited leaves the line before anything else can change it.
+  // Claim the request before preparing material or doing anything that can fail.
+  yield* record({ status: "running" });
+  const warnings = yield* (yield* EditMaterial).ready(itemId, feedbackId);
+  yield* Effect.forEach(warnings, (warning) => Effect.logWarning(warning), { discard: true });
+  // First write of the "before" side, once the material is ready.
   const { item, feedback: f } = yield* beginEdit(itemId, feedbackId);
+  yield* Ref.set(began, true);
   const bin = yield* agentBin(agent);
   const trust = yield* requireTrust(agent);
   const prompt = yield* buildEditPrompt(item, f, agent);
   const servers = yield* runServers(cli, agent, bin);
   const permissions = yield* runPermissions(agent);
   const images = yield* editImages(item, f);
-
-  yield* record({ status: "running" });
 
   const { reply, failure, signedOut, effortKeepsCache } = yield* askingTrusted(
     trust,
@@ -244,6 +259,9 @@ export const runEdit = (cli: CliEntry | undefined) =>
   ) {
     const { itemId, feedbackId, agent, model, effort } = input;
     const startedAt = yield* nowIso;
+    const runId = yield* newUuid;
+    const host = process.pid;
+    const began = yield* Ref.make(false);
     const { emit, compacted } = yield* noteCompaction(report);
 
     // Read before this run's first save replaces the run it retries.
@@ -256,7 +274,18 @@ export const runEdit = (cli: CliEntry | undefined) =>
       Effect.gen(function* () {
         const finishedAt = state.status === "running" ? undefined : yield* nowIso;
         const failedInARow = state.status === "failed" ? before + 1 : undefined;
-        const run = { agent, model, effort, startedAt, ...state, failedInARow, finishedAt };
+
+        const run = {
+          id: runId,
+          host,
+          agent,
+          model,
+          effort,
+          startedAt,
+          ...state,
+          failedInARow,
+          finishedAt,
+        };
 
         return yield* setRun(itemId, feedbackId, { ...run, compacted: yield* compacted });
       });
@@ -267,12 +296,29 @@ export const runEdit = (cli: CliEntry | undefined) =>
         emit({ type: "error", error: error.message }),
       );
 
-    const recordStop = Effect.andThen(
-      snapshotAfter(itemId, feedbackId),
-      record({ status: "stopped" }),
-    ).pipe(Effect.ignore({ log: true }));
+    const recordStop = Effect.gen(function* () {
+      const item = yield* getItem(itemId);
+      const run = (yield* findFeedback(item, feedbackId)).run;
 
-    yield* performEdit(cli, input, emit, record, ask, ready).pipe(
+      if (run === undefined || run.id !== runId) return;
+
+      if (run.status === "done" || run.status === "failed") return;
+
+      if (yield* Ref.get(began)) {
+        yield* snapshotAfter(itemId, feedbackId).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not save the result of a stopped run", Cause.pretty(cause)),
+          ),
+        );
+      }
+
+      const state: RunState =
+        run.interrupted === true ? { status: "stopped", interrupted: true } : { status: "stopped" };
+
+      yield* record(state);
+    }).pipe(Effect.ignore({ log: true }));
+
+    yield* performEdit(cli, input, emit, record, ask, ready, began).pipe(
       Effect.catch(recordFailure),
       Effect.onInterrupt(() => recordStop),
     );
@@ -317,6 +363,42 @@ export const editRuns = <R>(
 
       for (const { id } of messages) yield* emit({ type: "follow-up", id });
     }).pipe(Effect.ignore({ log: true })),
+  stopping: ({ itemId, feedbackId, agent, model, effort }, reason) =>
+    Effect.gen(function* () {
+      const at = yield* nowIso;
+
+      yield* mutateItem(itemId, (doc) =>
+        updateFeedback(doc, itemId, feedbackId, (entry) => {
+          if (entry.run?.status === "running") {
+            const stopped = { ...entry.run, status: "stopped" as const };
+
+            return {
+              ...entry,
+              run: reason === "shutdown" ? { ...stopped, interrupted: true } : stopped,
+            };
+          }
+
+          if (entry.waiting === undefined) return entry;
+
+          const stopped = {
+            agent,
+            model,
+            effort,
+            status: "stopped" as const,
+            startedAt: at,
+            finishedAt: at,
+          };
+
+          return {
+            ...entry,
+            run: reason === "shutdown" ? { ...stopped, interrupted: true } : stopped,
+            waiting: undefined,
+            model: undefined,
+            effort: undefined,
+          };
+        }),
+      );
+    }).pipe(Effect.asVoid, Effect.ignore({ log: true })),
   next: nextWaiting,
 });
 

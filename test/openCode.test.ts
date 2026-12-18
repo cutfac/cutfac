@@ -7,12 +7,17 @@ import type { ParsedLine } from "../src/core/agentParse.ts";
 import { runEdit } from "../src/core/agentRun.ts";
 import { agentStatus } from "../src/core/agents.ts";
 import { refuse } from "../src/core/approval.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
 
-const it = testEffect(Layer.merge(tempWorkspace("OpenCode edits"), fakeAgents));
+const it = testEffect(
+  EditMaterial.layer.pipe(
+    Layer.provideMerge(Layer.merge(tempWorkspace("OpenCode edits"), fakeAgents)),
+  ),
+);
 
 it.live("OpenCode discovers provider-qualified models and notices a moved MCP workspace", () =>
   Effect.gen(function* () {

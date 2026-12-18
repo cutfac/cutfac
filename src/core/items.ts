@@ -8,6 +8,7 @@ import { aspectOf, extension, type MediaFile, mediaKind, probe, toMediaFiles } f
 import { checkAttachments } from "./references.ts";
 import {
   type AgentPick,
+  type EditContext,
   type Feedback,
   type FeedbackInput,
   ItemDoc,
@@ -322,6 +323,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   id: string,
   input: FeedbackInput,
   waiting?: AgentPick,
+  context?: EditContext,
 ) {
   const entry: Feedback = {
     ...(yield* feedbackMessage(id, input, yield* shortId)),
@@ -336,6 +338,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
     waiting: waiting?.agent,
     model: waiting?.model,
     effort: waiting?.effort,
+    context,
     status: "open",
   };
 

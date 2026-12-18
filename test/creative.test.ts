@@ -120,12 +120,17 @@ it.live(
         });
 
       const prepared = yield* decodedOf(
-        Schema.Struct({ prompt: Schema.String, feedbackId: Schema.String }),
+        Schema.Struct({ feedbackId: Schema.String }),
         yield* post({ kind: "board", seed: "Autumn morning", ideas: [idea], outline }),
       );
 
-      expect(prepared.prompt).toContain("Just in time");
-      expect(prepared.prompt).not.toContain("Render an H.264");
+      const { prompt: preparedPrompt } = yield* decodedOf(
+        Schema.Struct({ prompt: Schema.String }),
+        yield* send("/api/item/edit/prompt?id=" + item.id + "&feedbackId=" + prepared.feedbackId),
+      );
+
+      expect(preparedPrompt).toContain("Just in time");
+      expect(preparedPrompt).not.toContain("Render an H.264");
 
       yield* sendJson("POST", "/api/item/edit?id=" + item.id, {
         body: "Change the final line",

@@ -324,6 +324,8 @@ export interface RunView {
   readonly suggestion: Option.Option<string>;
   readonly error: Option.Option<string>;
   readonly signedOut: boolean;
+  /** The saved run stopped because the app closed, not because the user stopped it. */
+  readonly interrupted: boolean;
   /** When the saved run started, which tells it apart from the item's other runs. */
   readonly startedAt: Option.Option<string>;
   /** How many runs on the item in a row failed, ending with this one; 0 when it didn't fail. */
@@ -342,15 +344,15 @@ export function runView(
 ): RunView {
   const streamed = Option.getOrUndefined(live);
   const status = streamed?.status ?? saved?.status;
-  const interrupted = streamed === undefined && status === "running" && !alive;
-  const running = status === "running" && !interrupted;
+  const cutOff = streamed === undefined && status === "running" && !alive;
+  const running = status === "running" && !cutOff;
   // A run streamed without a model ran on the default, whatever an older saved run used.
   const named = streamed ?? saved;
 
   return {
     agent: Option.fromUndefinedOr(streamed?.agent ?? saved?.agent),
     settings: { model: named?.model, effort: named?.effort },
-    status: Option.fromUndefinedOr(interrupted ? "stopped" : status),
+    status: Option.fromUndefinedOr(cutOff ? "stopped" : status),
     running,
     compacting: running && streamed?.compacting === true,
     steps: streamed?.steps ?? (saved?.compacted === true ? [COMPACTION] : []),
@@ -359,6 +361,7 @@ export function runView(
     suggestion: Option.fromUndefinedOr(named?.suggestion),
     error: Option.fromUndefinedOr(streamed?.error ?? saved?.error),
     signedOut: named?.signedOut === true,
+    interrupted: streamed === undefined && saved?.interrupted === true,
     startedAt: Option.fromUndefinedOr(saved?.startedAt),
     // A failure just streamed counts once until the saved run says how many came before it.
     failedInARow: status === "failed" ? (saved?.failedInARow ?? 1) : 0,

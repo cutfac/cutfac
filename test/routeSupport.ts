@@ -4,10 +4,12 @@ import { Context, Effect, Layer, Option, Schema } from "effect";
 import { FetchHttpClient, HttpRouter } from "effect/http";
 
 import { RunRegistry } from "../src/core/agentRun.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { ImportRuns } from "../src/core/importRun.ts";
 import type { Workspace } from "../src/core/workspace.ts";
 import { DesktopData } from "../src/plan.ts";
 import { routes } from "../src/server/app.ts";
+import type { TestServices } from "./support.ts";
 
 export const jsonOf = (response: Response) =>
   Effect.promise((): Promise<Schema.Json> => response.json());
@@ -36,14 +38,25 @@ export const requester = (
 };
 
 export const boardServer = (
-  options: { readonly desktopData?: string; readonly webDir?: string } = {},
+  options: {
+    readonly desktopData?: string;
+    readonly webDir?: string;
+    readonly material?: Layer.Layer<EditMaterial, never, TestServices>;
+    readonly runs?: Layer.Layer<RunRegistry, never, TestServices>;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const base = yield* Effect.context<Workspace | BunServices.BunServices>();
+    const material = options.material ?? EditMaterial.layer;
+
+    const runs =
+      options.runs === undefined
+        ? RunRegistry.layer(undefined).pipe(Layer.provideMerge(material))
+        : Layer.mergeAll(options.runs, material);
 
     const services = yield* Layer.build(
       Layer.mergeAll(
-        RunRegistry.layer(undefined),
+        runs,
         ImportRuns.layer,
         FetchHttpClient.layer,
         BunHttpPlatform.layer,

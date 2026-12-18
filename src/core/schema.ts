@@ -132,6 +132,12 @@ export const EditContext = Schema.Struct({
   after: Schema.optional(
     Schema.String.annotate(describe("snapshot of the media once the request was handled")),
   ),
+  preparing: Schema.optional(
+    Schema.Boolean.annotate(describe("the request's context files are still being made")),
+  ),
+  warnings: Schema.optional(
+    Schema.Array(Schema.String).annotate(describe("context files that could not be made, and why")),
+  ),
 });
 
 export type EditContext = typeof EditContext.Type;
@@ -190,6 +196,12 @@ export const AgentRun = Schema.Struct({
    * agent said during the run; left out when it did not say.
    */
   effortKeepsCache: Schema.optional(Schema.Boolean),
+  /** The id of this run; its MCP server acts only while this run is running. */
+  id: Schema.optional(Schema.String),
+  /** The app server process that runs it. */
+  host: Schema.optional(Schema.Int),
+  /** The app closed before the run ended. */
+  interrupted: Schema.optional(Schema.Boolean),
 });
 
 export type AgentRun = typeof AgentRun.Type;

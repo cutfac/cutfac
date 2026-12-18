@@ -5,6 +5,7 @@ import { Option } from "effect";
 import type { AgentRun, Feedback, RunMessage } from "../web/src/api.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { ko } from "../web/src/i18n/ko.tsx";
+import { materialState } from "../web/src/lib/requests.ts";
 import {
   closingReply,
   groupSteps,
@@ -233,6 +234,7 @@ describe("run transcript", () => {
       suggestion: Option.none(),
       error: Option.none(),
       signedOut: false,
+      interrupted: false,
       startedAt: Option.some("2026-10-12T00:00:00.000Z"),
       failedInARow: 0,
     });
@@ -309,6 +311,48 @@ describe("run transcript", () => {
       status: Option.none(),
       running: false,
     });
+  });
+
+  test("a saved run stopped because the app closed says it was interrupted, unless streaming", () => {
+    const closed: AgentRun = {
+      agent: "claude",
+      status: "stopped",
+      startedAt: "2026-10-12T00:00:00.000Z",
+      interrupted: true,
+    };
+
+    const streamed = fold([{ type: "start", subject: "f1", agent: "claude" }, { type: "stopped" }]);
+
+    expect(runView(closed, Option.none(), false).interrupted).toBe(true);
+    expect(runView(closed, Option.some(streamed), false).interrupted).toBe(false);
+    expect(runView({ ...closed, interrupted: false }, Option.none(), false).interrupted).toBe(
+      false,
+    );
+  });
+});
+
+const requestWith = (extra: Partial<Feedback> = {}): Feedback => ({
+  id: "a",
+  at: "2026-10-12T00:00:00.000Z",
+  author: "user",
+  body: "Brighter",
+  status: "open",
+  ...extra,
+});
+
+describe("material state", () => {
+  test("says an open request still prepares its material, and shows the first warning either way", () => {
+    const context = { preparing: true, warnings: ["clip.mp4: failed", "frame.png: failed"] };
+
+    expect(materialState(requestWith({ context }), true)).toEqual({
+      preparing: true,
+      warning: "clip.mp4: failed",
+    });
+    expect(materialState(requestWith({ context }), false)).toEqual({
+      preparing: false,
+      warning: "clip.mp4: failed",
+    });
+    expect(materialState(requestWith(), true)).toEqual({ preparing: false, warning: undefined });
   });
 });
 

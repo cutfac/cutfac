@@ -33,6 +33,10 @@ export const chatEn = {
     stop: "Stop",
     failed: "The agent failed.",
     stopped: "Stopped before it finished.",
+    interrupted: "Stopped because the app closed. Nothing runs again until you try again.",
+    preparing: "Preparing the clip and frame for the agent…",
+    materialWarning: (warning: string) => `Some reference files could not be made: ${warning}`,
+    sentDuringRun: "Sent while the agent was working",
     notSent:
       "Not sent to an agent yet. Run it here, or copy the prompt into Claude Code, Codex, or OpenCode.",
     showSteps: (count: number) => (count === 1 ? "Show 1 step" : `Show ${count} steps`),

@@ -126,7 +126,9 @@ export function RunReport({
           ),
         ),
         Match.when({ _tag: "Some", value: "stopped" }, () => (
-          <p className="text-sm text-muted-foreground">{t.chat.stopped}</p>
+          <p className="text-sm text-muted-foreground">
+            {run.interrupted ? t.chat.interrupted : t.chat.stopped}
+          </p>
         )),
         Match.orElse(() => null),
       )}

@@ -96,8 +96,8 @@ describe("the board's API client against the server's routes: items and the work
       variants: 2,
     });
 
-    expect(asked).toMatchObject({ sent: "queue", prompt: expect.stringContaining("Punchier") });
-    expect(asked.warnings.length).toBeGreaterThan(0);
+    expect(asked).toMatchObject({ sent: "queue" });
+    expect(asked.prompt).toBeUndefined();
 
     const request = asked.item.doc.feedback.find((f) => f.id === asked.feedbackId);
 
@@ -110,7 +110,14 @@ describe("the board's API client against the server's routes: items and the work
       variants: { wanted: 2, saved: [] },
       context: { before: expect.stringContaining("before") },
     });
-    expect(await api.editPrompt(id, asked.feedbackId)).toEqual({ prompt: asked.prompt });
+
+    const prepared = await api.editPrompt(id, asked.feedbackId);
+
+    expect(prepared.prompt).toContain("Punchier");
+
+    const readied = (await api.item(id)).doc.feedback.find((f) => f.id === asked.feedbackId);
+
+    expect(readied?.context?.warnings?.length).toBeGreaterThan(0);
 
     await writeFile(join(t.root, asked.item.dir, video), "big captions");
     await t.run(saveVariant(id, asked.feedbackId, "Big captions"));

@@ -86,6 +86,24 @@ export function hasResult(
   );
 }
 
+/**
+ * What a request card says about the clip and frame made for the agent: whether an open request
+ * still waits on them, and the first reference file that could not be made.
+ */
+export interface MaterialState {
+  readonly preparing: boolean;
+  readonly warning: string | undefined;
+}
+
+export function materialState(feedback: Feedback, open: boolean): MaterialState {
+  const context = feedback.context;
+
+  return {
+    preparing: open && context?.preparing === true,
+    warning: context?.warnings?.[0],
+  };
+}
+
 /** A caption can contain a question mark, even at the end of a finished answer. */
 const closingQuestion = (reply: string, suggestion: Option.Option<string>) =>
   replyBlocks(reply).question !== undefined ||

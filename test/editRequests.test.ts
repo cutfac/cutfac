@@ -243,7 +243,11 @@ describe("the waiting line", () => {
         { agent: "claude" },
       );
 
-      expect(plain.feedback.baseline).toBeUndefined();
+      const plainBefore = plain.feedback.context?.before ?? "";
+
+      expect(plain.feedback.baseline).toBeDefined();
+      expect(plainBefore).toBe(`edits/${plain.feedback.id}/before.mp4`);
+      expect(yield* ws.readText(inItem(id, plainBefore))).toBe("first");
       expect(waiting.feedback.waiting).toBe("claude");
       expect(waiting.feedback.context?.before).toBeUndefined();
       expect(waitingLine(waiting.item.doc).map((f) => f.id)).toEqual([waiting.feedback.id]);

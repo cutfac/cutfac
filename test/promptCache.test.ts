@@ -5,11 +5,16 @@ import { Effect, Layer, type Schema } from "effect";
 import { runEdit } from "../src/core/agentRun.ts";
 import { refuse } from "../src/core/approval.ts";
 import { parseClaudeLine } from "../src/core/claudeStream.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { testEffect } from "./effect.ts";
 import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
 
-const it = testEffect(Layer.merge(tempWorkspace("Prompt cache"), fakeAgents));
+const it = testEffect(
+  EditMaterial.layer.pipe(
+    Layer.provideMerge(Layer.merge(tempWorkspace("Prompt cache"), fakeAgents)),
+  ),
+);
 
 /** What a line of Claude Code's stream-json with `fields` says about keeping the cache. */
 const keepsCache = (fields: Schema.JsonObject) =>

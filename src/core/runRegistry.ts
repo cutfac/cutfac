@@ -11,6 +11,7 @@ import {
   type Scope,
   Semaphore,
   Stream,
+  Ref,
 } from "effect";
 
 import type { RunEvent } from "./agentParse.ts";
@@ -66,6 +67,12 @@ export interface RunSpec<I, R> {
     replies: ReadonlyArray<{ question: string; body: string }>,
     emit: Emit,
   ) => Effect.Effect<void, never, R>;
+  /**
+   * Runs before the key's run is interrupted, such as to mark it stopped on disk, so a late write
+   * from the agent is refused. Runs inside the registry lock: it must not call registry operations
+   * (emit, start, stop, and so on).
+   */
+  readonly stopping?: (input: I, reason: "stop" | "shutdown") => Effect.Effect<void, never, R>;
   /**
    * What the key has lined up after a run that finished its work, if anything. A run must take
    * itself out of the line when it starts, or it would be offered again.
@@ -196,6 +203,27 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
   // subscriber would see an event twice or miss it.
   const lock = yield* Semaphore.make(1);
   const locked = lock.withPermits(1);
+  const closing = yield* Ref.make(false);
+
+  // Finalizers run last-in-first-out, so this stops live runs before the FiberSet above interrupts
+  // them when the registry's scope closes.
+  yield* Effect.addFinalizer(() =>
+    locked(
+      Effect.gen(function* () {
+        yield* Ref.set(closing, true);
+
+        if (spec.stopping === undefined) return;
+
+        for (const channel of channels.values()) {
+          const run = channel.live;
+
+          if (run === undefined) continue;
+
+          yield* spec.stopping(run.input, "shutdown").pipe(Effect.provideContext(context));
+        }
+      }),
+    ),
+  );
 
   const channelFor = (key: string) =>
     locked(
@@ -246,6 +274,8 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
     channel.turns.withPermits(1)(
       Effect.gen(function* () {
         if (spec.next === undefined || channel.live !== undefined) return;
+
+        if (yield* locked(Ref.get(closing))) return;
         const next = yield* spec.next(input);
 
         if (Option.isSome(next)) yield* start(next.value).pipe(Effect.ignore);
@@ -278,6 +308,10 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
 
       yield* locked(
         Effect.gen(function* () {
+          if (yield* Ref.get(closing)) {
+            return yield* new Conflict({ message: "The app is closing" });
+          }
+
           if (channel.live !== undefined) return yield* new Conflict({ message: spec.busy });
 
           // The run's first event waits for this lock, so its fiber is known by then.
@@ -299,8 +333,23 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
 
   const stop = (key: string) =>
     Effect.gen(function* () {
-      // Read under the lock, which a starting run holds until its fiber is known.
-      const fiber = yield* locked(Effect.sync(() => channels.get(key)?.live?.fiber));
+      const read = yield* Effect.sync(() => channels.get(key)?.live);
+
+      if (read === undefined) return false;
+
+      // Hold the lock while stopping runs, so the run cannot report its end and no other run can
+      // start on the key. If this run ended after it was read, leave the item to whatever is there.
+      const fiber = yield* locked(
+        Effect.gen(function* () {
+          if (channels.get(key)?.live !== read || read.fiber === undefined) return undefined;
+
+          if (spec.stopping !== undefined) {
+            yield* spec.stopping(read.input, "stop").pipe(Effect.provideContext(context));
+          }
+
+          return read.fiber;
+        }),
+      );
 
       if (fiber === undefined) return false;
 

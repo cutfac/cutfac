@@ -28,7 +28,7 @@ import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
-import { sendFailed } from "../../lib/notify.ts";
+import { errorText, sendFailed } from "../../lib/notify.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
@@ -127,14 +127,19 @@ export async function sendRequest(
 
 /**
  * Put the request on the item for the agent, saying what it warned of; when it went to no agent,
- * its prompt is copied to paste into one.
+ * its prompt is fetched and copied to paste into one, without holding up the send.
  */
 export async function postRequest(item: ItemDetail, input: EditInput): Promise<EditReceipt> {
   const receipt = await api.requestEdit(item.id, { ...input, locale: currentLocale() });
 
   for (const warning of receipt.warnings) toast.warning(warning);
 
-  if (receipt.sent === "queue") copyPrompt(receipt.prompt);
+  if (receipt.sent === "queue") {
+    void api.editPrompt(item.id, receipt.feedbackId).then(
+      ({ prompt }) => copyPrompt(prompt),
+      (cause) => toast.error(errorText(cause)),
+    );
+  }
 
   return receipt;
 }

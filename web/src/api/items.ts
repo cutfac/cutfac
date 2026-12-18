@@ -111,7 +111,7 @@ export const EditReceipt = Schema.Struct({
   sent: AgentChoice,
   steered: Schema.optional(Schema.Boolean),
   warnings: Schema.Array(Schema.String),
-  prompt: Schema.String,
+  prompt: Schema.optional(Schema.String),
 });
 
 export type EditReceipt = typeof EditReceipt.Type;

@@ -9,6 +9,7 @@ import { FetchHttpClient, HttpRouter } from "effect/http";
 
 import { RunRegistry } from "../src/core/agentRun.ts";
 import { AppData } from "../src/core/appData.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { ImportRuns } from "../src/core/importRun.ts";
 import { ReportKey } from "../src/errorReports.ts";
 import { DesktopData } from "../src/plan.ts";
@@ -168,7 +169,7 @@ export async function startBoardServer(t: TestWorkspace, fakes: FakeAgents): Pro
 
     const runtime = ManagedRuntime.make(
       Layer.mergeAll(
-        RunRegistry.layer(undefined),
+        RunRegistry.layer(undefined).pipe(Layer.provideMerge(EditMaterial.layer)),
         ImportRuns.layer,
         FetchHttpClient.layer,
         BunHttpPlatform.layer,

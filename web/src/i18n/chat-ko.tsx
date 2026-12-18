@@ -31,6 +31,10 @@ export const chatKo: ChatMessages = {
     stop: "중지",
     failed: "에이전트가 실패했어요.",
     stopped: "끝나기 전에 중지했어요.",
+    interrupted: "앱이 닫혀서 작업이 멈췄어요. 다시 시도하기 전에는 실행하지 않아요.",
+    preparing: "에이전트가 볼 구간 영상과 프레임을 준비하고 있어요…",
+    materialWarning: (warning) => `참고 자료 일부를 만들지 못했어요: ${warning}`,
+    sentDuringRun: "작업 중에 보낸 메시지",
     notSent:
       "아직 에이전트에게 보내지 않았어요. 여기서 실행하거나 프롬프트를 복사해서 Claude Code, Codex, OpenCode 중 하나에 붙여넣으세요.",
     showSteps: (count) => `단계 ${count}개 보기`,

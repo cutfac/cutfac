@@ -15,6 +15,7 @@ import {
 import { runEdit } from "../src/core/agentRun.ts";
 import { AppData } from "../src/core/appData.ts";
 import { refuse } from "../src/core/approval.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem } from "../src/core/items.ts";
 import type { AgentName } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -28,7 +29,11 @@ import {
   tempWorkspace,
 } from "./support.ts";
 
-const it = testEffect(Layer.merge(tempWorkspace("Permissions"), fakeAgents));
+const it = testEffect(
+  EditMaterial.layer.pipe(
+    Layer.provideMerge(Layer.merge(tempWorkspace("Permissions"), fakeAgents)),
+  ),
+);
 
 test("Claude's flags leave the user's mode to Claude, or set one of Cutfac's over it", () => {
   expect(claudePermissionFlags("follow")).toEqual([]);

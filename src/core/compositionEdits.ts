@@ -21,14 +21,13 @@ import type { Item } from "./items.ts";
 import type { Feedback, EditContext } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
 
-export const saveSelection = Effect.fn("composition.saveSelection")(function* (
+/** Where the published film `live` keeps its master copy, importing it if needed. */
+const masterOf = Effect.fnUntraced(function* (
   item: Item,
   live: LiveComposition,
+  output: Effect.Success<ReturnType<typeof assertOutput>>,
 ) {
   const ws = yield* Workspace;
-  const before = yield* rememberRevision(item, live);
-  const output = yield* assertOutput(item, live.film);
-  yield* trackDraft(item, live);
 
   const master = Option.isSome(output)
     ? `history/compositions/${output.value.digest}.mp4`
@@ -39,6 +38,23 @@ export const saveSelection = Effect.fn("composition.saveSelection")(function* (
       yield* ws.regularFile(`${item.dir}/${live.film.output}`),
       `${item.dir}/${master}`,
     );
+
+  return master;
+});
+
+/** The master copy of `live`'s published output, for reuse when making its selection. */
+export const masterForSelection = Effect.fnUntraced(function* (item: Item, live: LiveComposition) {
+  return yield* masterOf(item, live, yield* assertOutput(item, live.film));
+});
+
+export const saveSelection = Effect.fn("composition.saveSelection")(function* (
+  item: Item,
+  live: LiveComposition,
+) {
+  const before = yield* rememberRevision(item, live);
+  const output = yield* assertOutput(item, live.film);
+  yield* trackDraft(item, live);
+  const master = yield* masterOf(item, live, output);
   const context: EditContext = { before, beforeRevision: live.revision, master };
 
   return context;

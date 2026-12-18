@@ -4,11 +4,23 @@ import { Effect, Layer } from "effect";
 
 import { runEdit } from "../src/core/agentRun.ts";
 import { refuse } from "../src/core/approval.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { testEffect } from "./effect.ts";
 import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
 
-const it = testEffect(Layer.merge(tempWorkspace("Failed in a row"), fakeAgents));
+const material = Layer.succeed(
+  EditMaterial,
+  EditMaterial.of({
+    prepare: () => Effect.void,
+    ready: () => Effect.succeed<ReadonlyArray<string>>([]),
+    resume: Effect.void,
+  }),
+);
+
+const it = testEffect(
+  Layer.merge(Layer.merge(tempWorkspace("Failed in a row"), fakeAgents), material),
+);
 
 const FAILS = `head -n 1 >/dev/null
 echo '{"type":"result","subtype":"success","is_error":true,"session_id":"s1","result":"API Error: 500"}'

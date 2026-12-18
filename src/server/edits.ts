@@ -3,12 +3,14 @@ import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import { agentBin } from "../core/agentCommand.ts";
 import { RunRegistry } from "../core/agentRun.ts";
+import { EditMaterial } from "../core/editMaterial.ts";
 import { buildEditPrompt } from "../core/editPrompt.ts";
 import { approveEdit, pickVariant, resolveEdit, restoreBefore } from "../core/edits.ts";
 import { pruneVersions } from "../core/editVariants.ts";
 import { cancelWaiting, rewordWaiting, waitingLine, waitingPick } from "../core/editWaiting.ts";
-import { InvalidRequest } from "../core/errors.ts";
+import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { type Item, addFeedback, findFeedback, getItem } from "../core/items.ts";
+import { runIsLive } from "../core/runOwnership.ts";
 import { AgentChoice, AgentName, Delivery, FeedbackInput, ModelSettings } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { requireTrust } from "../core/workspaceTrust.ts";
@@ -93,10 +95,6 @@ const editRoute = Effect.gen(function* () {
         sent: dispatched.sent,
         steered: dispatched.steered,
         warnings: [...requested.warnings, ...dispatched.warnings],
-        prompt:
-          dispatched.steered === true
-            ? input.body
-            : yield* buildEditPrompt(requested.item, requested.feedback),
       };
     }),
   );
@@ -112,9 +110,16 @@ const runRoute = Effect.gen(function* () {
 
   const body = yield* HttpServerRequest.schemaBodyJson(RunBody);
   const { feedbackId, agent = defaultAgent(ws), ...settings } = body;
+  const request = yield* findFeedback(yield* getItem(id), feedbackId);
+
+  if (request.status !== "open")
+    return yield* new InvalidRequest({ message: "Only an open request can run" });
+
+  if (yield* runIsLive(request.run))
+    return yield* new Conflict({ message: "Another run is working on this request" });
+
   yield* agentBin(agent);
   yield* requireTrust(agent);
-  yield* findFeedback(yield* getItem(id), feedbackId);
   yield* runs.exclusive(id, runs.start({ itemId: id, feedbackId, agent, ...settings }));
 
   return { ok: true };
@@ -199,6 +204,9 @@ export const editRoutes = HttpRouter.addAll([
     "/api/item/edit/prompt",
     Effect.gen(function* () {
       const query = yield* HttpServerRequest.schemaSearchParams(FeedbackQuery);
+      const material = yield* EditMaterial;
+
+      yield* material.ready(query.id, query.feedbackId);
       const item = yield* getItem(query.id);
       const feedback = yield* findFeedback(item, query.feedbackId);
 

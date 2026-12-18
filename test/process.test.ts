@@ -5,6 +5,7 @@ import { Effect, FileSystem, Layer } from "effect";
 
 import { runEdit } from "../src/core/agentRun.ts";
 import { refuse } from "../src/core/approval.ts";
+import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem } from "../src/core/items.ts";
 import { run } from "../src/core/process.ts";
 import { testEffect } from "./effect.ts";
@@ -12,7 +13,9 @@ import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
 
 const DAEMON = "CODEX_APP_SERVER_USE_LOCAL_DAEMON";
 
-const it = testEffect(Layer.merge(tempWorkspace("Daemon"), fakeAgents));
+const it = testEffect(
+  EditMaterial.layer.pipe(Layer.provideMerge(Layer.merge(tempWorkspace("Daemon"), fakeAgents))),
+);
 
 const withDaemonSetting = Effect.acquireRelease(
   Effect.sync(() => {
