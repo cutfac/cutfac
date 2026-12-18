@@ -31,6 +31,7 @@ import { Conflict, InvalidRequest } from "./errors.ts";
 import { byteLength } from "./fileName.ts";
 import { withItemLock } from "./itemLock.ts";
 import { getItem, type Item } from "./items.ts";
+import { applyArtwork, resizedArtwork } from "./styleFrameStore.ts";
 import { Workspace, type FileStat } from "./workspace.ts";
 
 const Stamp = Schema.Struct({ size: Schema.Int, mtime: Schema.Finite });
@@ -257,7 +258,11 @@ export const saveProduction = Effect.fn("composition.saveProduction")(
           "This production request is no longer open for this film. Check get_item before saving.",
       });
 
-    yield* writeFilm(item, film, expected, undefined, feedbackId);
+    const { plan } = request.creative;
+    const ready = plan !== undefined ? yield* applyArtwork(item, film, plan) : film;
+    yield* writeFilm(item, ready, expected, undefined, feedbackId);
+
+    return plan === undefined ? [] : resizedArtwork(ready, plan);
   },
   (effect, id) => withFilmLock({ id }, effect),
 );

@@ -17,12 +17,14 @@ import type { Item } from "./items.ts";
 import { languageName } from "./language.ts";
 import type { Format } from "./library.ts";
 import { mediaKind } from "./media.ts";
+import { planContext } from "./planning.ts";
 import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import { SCENE_HINT } from "./sceneRender.ts";
 import { sceneAddress } from "./sceneSchema.ts";
 import type { AgentName, Feedback, FollowUp } from "./schema.ts";
 import { planningRequest, planningInstructions } from "./storyboard.ts";
+import { styleFrameInstructions } from "./styleFramePrompt.ts";
 import { isVideoLink } from "./videoLinks.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -433,7 +435,17 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
       ),
     ),
     ...(f.creative !== undefined ? creativeInstructions(f.creative, writtenIn) : []),
-    ...(planning && f.creative === undefined ? planningInstructions(writtenIn, f.storyboard) : []),
+    ...(f.storyboard?.styleFrames === true
+      ? styleFrameInstructions(
+          f.storyboard,
+          item.dir,
+          f.id,
+          writtenIn,
+          planContext(item.doc.feedback, f),
+        )
+      : planning && f.creative === undefined
+        ? planningInstructions(writtenIn, f.storyboard)
+        : []),
     ...(planning
       ? []
       : [

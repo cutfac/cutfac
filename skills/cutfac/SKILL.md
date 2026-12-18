@@ -274,7 +274,7 @@ brainstorming with an empty workspace, suggest self-contained subjects immediate
 learned material and attachments when available. Separate evidence from creative assumptions.
 
 Check the feedback in `list_open_feedback` or `get_item`. Use its saved snapshot even when a newer
-draft exists. For a planning request, leave media and workspace files untouched. Call
+draft exists. Leave files untouched when planning, except for requested color artwork. Call
 `resolve_feedback` with a short resolution and exactly one result object in `planning`.
 
 - `creative.kind` of `ideas` asks for distinct openings, payoffs and reasons to watch. Give each
@@ -284,7 +284,13 @@ draft exists. For a planning request, leave media and workspace files untouched.
 - `outline` asks for one `outline` with the complete script. Preserve the chosen approach. Separate
   dialogue, captions and silent actions, and describe the sound or intentional silence.
 - `board` asks for `concepts` with the storyboard in shot order. Use seconds for lengths.
-- For `storyboard.selected` send `changes` with one complete shot per selected number.
+- For `storyboard.styleFrames` create reusable still artwork for just the selected shots. Put new
+  PNG, WebP or JPEG layers in `artwork/<feedbackId>/` beneath the item folder. Return `frames`
+  with each shot number, width, height, background and image layers in drawing order. Each
+  layer names an id and item-relative src. Optional x and y are center coordinates. Omit size
+  and position for full-canvas images. Reuse pinned src paths from the approved board for shared
+  backgrounds and subjects. Keep text separate. Leave the film and earlier artwork untouched.
+- For other `storyboard.selected` requests send `changes` with one complete shot per selected number.
   Keep each shot ID and leave every other shot out. A region uses fractions of that sketch.
 - For `auto` or `conversation` choose the result that fits the request. Only produce media for
   an explicit production request.
@@ -292,7 +298,9 @@ draft exists. For a planning request, leave media and workspace files untouched.
 For `creative.kind` of `produce`, the selected shots take precedence over the earlier script.
 For a full editable film pass the production `feedbackId` alongside `film` to `compose`. Where
 one shot becomes one scene, use its shot ID as the scene ID. The user can then select that
-scene from the approved plan after editing the timeline.
+scene from the approved plan after editing the timeline. For shots with a color `frame` use
+its canvas size and image layers. Keep the IDs, paths and order when adding animation. With
+the production `feedbackId`, `compose` inserts the stack automatically if omitted.
 
 ## References in an item's chat
 

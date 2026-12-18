@@ -205,7 +205,7 @@ export const resolveEdit = Effect.fn("edits.resolveEdit")(function* (
     if (isPlanning(entry))
       return yield* new InvalidRequest({
         message:
-          "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, or changes as requested.",
+          "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, changes, or frames as requested.",
       });
   }
 

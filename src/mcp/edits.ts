@@ -42,7 +42,7 @@ const ResolveFeedback = tool("resolve_feedback", {
     planning: Schema.optional(
       PlanningResult.annotate(
         describe(
-          "Planning result for the canvas. Supply ideas, outline, concepts or only the selected shot changes.",
+          "Planning result for the canvas. Supply ideas, outline, concepts, or selected shot changes. For storyboard.styleFrames supply only frames for selected numbers, with item-relative artwork paths.",
         ),
       ),
     ),

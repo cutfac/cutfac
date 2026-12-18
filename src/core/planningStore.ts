@@ -25,6 +25,7 @@ import {
 } from "./planningResult.ts";
 import type { Feedback, FeedbackInput } from "./schema.ts";
 import { Concept } from "./storyboard.ts";
+import { checkArtwork, colorBoard } from "./styleFrameStore.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -215,7 +216,16 @@ const recordPlanning = Effect.fn("planning.record")(
   function* (id: string, feedbackId: string, result: PlanningResult) {
     const item = yield* getItem(id);
     const entry = yield* findFeedback(item, feedbackId);
-    const works = plansFrom(entry, result);
+
+    const works: readonly PlanValue[] =
+      "frames" in result && entry.storyboard?.styleFrames === true
+        ? [
+            {
+              kind: "board",
+              plan: yield* colorBoard(item, feedbackId, entry.storyboard, result.frames),
+            },
+          ]
+        : plansFrom(entry, result);
 
     if (works.length === 0)
       return yield* invalid(
@@ -338,6 +348,9 @@ export const preparePlanning = Effect.fn("planning.prepare")(
       return yield* conflict();
 
     if (input.storyboard !== undefined && current.plan === undefined) return yield* conflict();
+
+    if (request?.kind === "produce" && current.plan !== undefined)
+      yield* checkArtwork(item, current.plan);
 
     if (book !== original) yield* write(item, book);
 

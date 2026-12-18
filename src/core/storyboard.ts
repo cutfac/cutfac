@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 import { FrameBox, insideFrame } from "./schemaFields.ts";
+import { StyleFrame } from "./styleFrame.ts";
 
 export const STORYBOARD = "/storyboard";
 
@@ -9,7 +10,7 @@ export const planningRequest = (body: string) =>
 
 const required = Schema.String.check(Schema.isPattern(/\S/));
 
-export const Shot = Schema.Struct({
+export const SketchShot = Schema.Struct({
   id: Schema.optionalKey(Schema.NonEmptyString),
   seconds: Schema.Finite.check(Schema.isBetween({ minimum: 0.01, maximum: 3600 })),
   sketch: Schema.String,
@@ -18,6 +19,8 @@ export const Shot = Schema.Struct({
   line: Schema.String,
   purpose: Schema.String,
 });
+
+export const Shot = Schema.Struct({ ...SketchShot.fields, frame: Schema.optionalKey(StyleFrame) });
 
 export type Shot = typeof Shot.Type;
 
@@ -30,6 +33,7 @@ export const Concept = Schema.Struct({
 export type Concept = typeof Concept.Type;
 
 export const StorySelection = Schema.Struct({
+  styleFrames: Schema.optionalKey(Schema.Literal(true)),
   shotIds: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
   selected: Schema.NonEmptyArray(Schema.Int.check(Schema.isGreaterThan(0))),
   region: Schema.optionalKey(FrameBox.check(insideFrame)),
@@ -71,6 +75,7 @@ const revise = (edit: StoryboardEdit) => [
         "The marked region is relative to the sketch, with x/y from the top left and w/h as fractions of the frame. Subjects are the symbols touched by the box. Edit that detail in the shot description and sketch. Preserve unrelated details.",
       ]
     : []),
+  "The user is editing shot notes. Existing frame image layers are preserved automatically. Leave frame out of changes. Do not generate new image files.",
   "When a shot has a drawing, return the revised simple 240 by 128 SVG path d string in drawing. Preserve the drawing for text-only edits.",
   "Return a changes array with exactly one complete shot per selected number, using number for the original shot number. Preserve shot IDs. Keep fields the user did not ask to change. Do not include other shots or propose new concepts.",
 ];

@@ -47,7 +47,7 @@ const Compose = tool("compose", {
     film: Schema.optional(Composition),
     feedbackId: Schema.optional(Schema.NonEmptyString).annotate(
       describe(
-        "With film, the open production request whose approved plan this creates. For patch and command, use their own feedbackId.",
+        "With film, the open production request whose approved plan this creates. Keep approved style frame IDs and layers. Omitted image stacks are added to matching scene IDs. For patch and command, use their own feedbackId.",
       ),
     ),
     patch: Schema.optional(ScenePatch),
@@ -56,6 +56,16 @@ const Compose = tool("compose", {
   }),
   success: Schema.Struct({
     composition: Schema.optional(LiveComposition),
+    resizedArtwork: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          shot: Schema.String,
+          layer: Schema.String,
+          planned: Schema.Array(Schema.Int),
+          actual: Schema.Array(Schema.Int),
+        }),
+      ),
+    ),
     updated: Schema.optional(
       Schema.Struct({ revision: Schema.String, changes: Schema.Array(FrameRange) }),
     ),
@@ -212,12 +222,15 @@ export const renderHandlers = RenderToolkit.toLayer(
 
             const item = yield* getItem(id);
 
-            if (film !== undefined) {
-              yield* workOn(id);
+            if (film !== undefined) yield* workOn(id);
 
-              if (feedbackId !== undefined) yield* saveProduction(id, film, revision, feedbackId);
-              else yield* saveFilm(item, film, revision);
-            }
+            const resizedArtwork =
+              film !== undefined && feedbackId !== undefined
+                ? yield* saveProduction(id, film, revision, feedbackId)
+                : [];
+
+            if (film !== undefined && feedbackId === undefined)
+              yield* saveFilm(item, film, revision);
 
             const current = yield* liveComposition(item);
 
@@ -228,12 +241,15 @@ export const renderHandlers = RenderToolkit.toLayer(
             return {
               composition: Option.getOrUndefined(current),
               ...targets,
+              ...(resizedArtwork.length > 0 && { resizedArtwork }),
               next:
-                targets.unavailableSelections.length > 0
-                  ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times."
-                  : Option.isSome(current)
-                    ? "Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
-                    : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.",
+                resizedArtwork.length > 0
+                  ? "Saved. Review resizedArtwork before rendering. Planned and actual sizes are [width, height]. Check that co-moving artwork stays aligned. Correct any unintended scale changes with this revision."
+                  : targets.unavailableSelections.length > 0
+                    ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times."
+                    : Option.isSome(current)
+                      ? "Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
+                      : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.",
             };
           }),
         ),

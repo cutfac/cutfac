@@ -3,7 +3,8 @@ import { Option, Schema } from "effect";
 import { Scene } from "./compositionScene.ts";
 import { Outline, Pitch, planningOnly, type CreativeRequest } from "./creative.ts";
 import { slugify } from "./fileName.ts";
-import { Concept, Shot, planningRequest, type StoryboardEdit } from "./storyboard.ts";
+import { Concept, SketchShot, planningRequest, type StoryboardEdit } from "./storyboard.ts";
+import { FrameProposal } from "./styleFrame.ts";
 
 const directions = Schema.Struct({
   ideas: Schema.NonEmptyArray(Pitch),
@@ -18,9 +19,17 @@ const directions = Schema.Struct({
 export const PlanningResult = Schema.Union([
   directions,
   Schema.Struct({ outline: Outline }),
-  Schema.Struct({ concepts: Schema.NonEmptyArray(Concept) }),
   Schema.Struct({
-    changes: Schema.NonEmptyArray(Schema.Struct({ number: Schema.Int, ...Shot.fields })),
+    concepts: Schema.NonEmptyArray(
+      Schema.Struct({
+        ...Concept.fields,
+        shots: Schema.Array(SketchShot).check(Schema.isMinLength(1)),
+      }),
+    ),
+  }),
+  Schema.Struct({ frames: Schema.NonEmptyArray(FrameProposal) }),
+  Schema.Struct({
+    changes: Schema.NonEmptyArray(Schema.Struct({ number: Schema.Int, ...SketchShot.fields })),
   }),
 ]);
 
@@ -84,7 +93,11 @@ function revise(
     if (next === undefined) return before;
     const { id: _, ...content } = next;
 
-    return before.id !== undefined ? { ...content, id: before.id } : content;
+    return {
+      ...content,
+      ...(before.id !== undefined && { id: before.id }),
+      ...(before.frame && { frame: before.frame }),
+    };
   });
 
   return Option.some({ ...edit.plan, shots });
@@ -94,7 +107,7 @@ export function plansFrom(entry: PlanningRequest, result: PlanningResult): reado
   const request = entry.creative;
 
   if (entry.storyboard !== undefined) {
-    if (!("changes" in result)) return [];
+    if (entry.storyboard.styleFrames === true || !("changes" in result)) return [];
 
     return Option.toArray(
       Option.map(revise(entry.storyboard, result.changes), (plan) => ({

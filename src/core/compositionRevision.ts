@@ -21,7 +21,7 @@ export const directory = (item: FilmFolder) => `${item.dir}/history/compositions
 
 export const revisionFile = (key: string) => `history/compositions/revisions/${fileKey(key)}.json`;
 
-const assetFile = (digest: string, src: string) =>
+export const assetFile = (digest: string, src: string) =>
   `history/compositions/assets/${digest}.${extension(src)}`;
 
 const Draft = Schema.fromJsonString(

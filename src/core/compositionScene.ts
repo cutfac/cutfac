@@ -68,7 +68,13 @@ export const Caption = Schema.Struct({
 
 export type Caption = typeof Caption.Type;
 
-const panel = { ...positionFields, motion, width: integer(1, 4096), height: integer(1, 4096) };
+const size = integer(1, 4096);
+
+const panel = { ...positionFields, motion, width: size, height: size };
+
+export const imageFile = localFile.check(Schema.isPattern(/\.(png|webp|jpe?g)$/iu));
+
+export const imagePlacement = { id: name, x: point, y: point, width: size, height: size };
 
 export const Visual = Schema.Union([
   Caption,
@@ -76,7 +82,7 @@ export const Visual = Schema.Union([
   Schema.Struct({
     ...panel,
     kind: Schema.Literal("image"),
-    src: localFile.check(Schema.isPattern(/\.(png|webp|jpe?g)$/iu)),
+    src: imageFile,
   }),
 ]);
 
