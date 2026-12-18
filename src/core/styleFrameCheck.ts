@@ -6,12 +6,17 @@ import type { Shot } from "./storyboard.ts";
 import type { LayerCheck, ShotCheck } from "./styleCheckSchema.ts";
 import type { StyleFrame } from "./styleFrame.ts";
 import {
-  coincidePlanned,
+  clamp,
+  coincidingPairs,
   layerVerdict,
-  pairApart,
+  prepareShot,
   resolveLayer,
   scaledPlanned,
   scanApart,
+  sceneOf,
+  type ApartFinding,
+  type SceneContext,
+  type ShotContext,
 } from "./styleFrameLayers.ts";
 
 export type FramedShot = { readonly id: string; readonly frame: StyleFrame } & Partial<Shot>;
@@ -31,9 +36,6 @@ export interface PlannedRange {
 }
 
 const SOURCE_EPSILON = 1e-6;
-
-const clamp = (value: number, minimum: number, maximum: number) =>
-  Math.min(maximum, Math.max(minimum, value));
 
 export function shotFrameRanges(film: Composition, shotId: string): PlannedRange[] {
   return timeline(film)
@@ -134,6 +136,8 @@ function evaluateShot(
   number: number,
   frame: number,
   by: ShotCheck["by"],
+  context: ShotContext,
+  findings: readonly ApartFinding[],
 ): EvaluatedShot {
   const present = nearestPresentFrame(film, shot.id, frame);
 
@@ -171,9 +175,10 @@ function evaluateShot(
   }
 
   const { scene, local, seconds } = placed.value;
+  const sceneContext = sceneOf(context, scene);
 
-  const resolved = shot.frame.layers.map((layer) =>
-    resolveLayer(film, shot.frame, scene, layer, local, true),
+  const resolved = shot.frame.layers.map((_, index) =>
+    resolveLayer(film, context.style, sceneContext, index, local),
   );
 
   const verdicts = resolved.map((entry) => layerVerdict(film, entry));
@@ -197,30 +202,7 @@ function evaluateShot(
     if (firstBreak === undefined || site.timeline < firstBreak.timeline) firstBreak = site;
   };
 
-  const pairs: Array<readonly [number, number]> = [];
-
-  for (let i = 0; i < resolved.length; i++) {
-    const a = resolved[i];
-
-    if (a === undefined) continue;
-
-    for (let j = i + 1; j < resolved.length; j++) {
-      const b = resolved[j];
-
-      if (b === undefined || !coincidePlanned(a.planned, b.planned)) continue;
-      pairs.push([i, j]);
-
-      if (pairApart(film, a, b))
-        markApart(i, j, {
-          timeline: placed.value.timeline,
-          frame: checkedFrame,
-          time: seconds,
-        });
-    }
-  }
-
-  for (const finding of scanApart(film, shot.frame, shot.id, pairs))
-    markApart(finding.a, finding.b, finding);
+  for (const finding of findings) markApart(finding.a, finding.b, finding);
 
   const layers: LayerCheck[] = shot.frame.layers.map((layer, index) => {
     const entry = resolved[index];
@@ -275,13 +257,16 @@ export function checkShot(
   frame: number,
   by: ShotCheck["by"],
 ): ShotCheck {
-  const first = evaluateShot(film, shot, number, frame, by);
+  const context = prepareShot(film, shot.frame);
+  const pairs = coincidingPairs(context.style);
+  const findings = scanApart(film, context, shot.id, pairs);
+  const first = evaluateShot(film, shot, number, frame, by, context, findings);
 
   if (by !== "auto" || first.break === undefined) return first.check;
 
   if (first.break.frame === first.check.frame) return first.check;
 
-  return evaluateShot(film, shot, number, first.break.frame, by).check;
+  return evaluateShot(film, shot, number, first.break.frame, by, context, findings).check;
 }
 
 const MAX_SCAN = 900;
@@ -342,13 +327,18 @@ function plannedFrames(film: Composition, shotId: string): number[] {
   return [...new Set(sampled)].toSorted((a, b) => a - b);
 }
 
-function scoreAt(film: Composition, frame: StyleFrame, scene: Scene, local: number): FrameScore {
+function scoreAt(
+  film: Composition,
+  context: ShotContext,
+  scene: SceneContext,
+  local: number,
+): FrameScore {
   let absent = 0;
   let hidden = 0;
   let geometry = 0;
 
-  for (const layer of frame.layers) {
-    const resolved = resolveLayer(film, frame, scene, layer, local, true);
+  for (const layer of context.style.layers) {
+    const resolved = resolveLayer(film, context.style, scene, layer.index, local);
 
     if (resolved.instances.length === 0) {
       if (resolved.matched) hidden++;
@@ -382,13 +372,15 @@ export function bestFrame(
   shotId: string,
   styleFrame: StyleFrame,
 ): Option.Option<number> {
+  const context = prepareShot(film, styleFrame);
   let best: { readonly frame: number; readonly score: FrameScore } | undefined;
 
   for (const frame of plannedFrames(film, shotId)) {
     const placed = frameInFilm(film, shotId, frame);
 
     if (Option.isNone(placed)) continue;
-    const score = scoreAt(film, styleFrame, placed.value.scene, placed.value.local);
+    const scene = sceneOf(context, placed.value.scene);
+    const score = scoreAt(film, context, scene, placed.value.local);
 
     if (best === undefined || compareScores(score, best.score) <= 0) best = { frame, score };
   }

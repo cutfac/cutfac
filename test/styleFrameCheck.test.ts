@@ -215,6 +215,44 @@ test("bestFrame picks the latest frame where layers finish easing into place", (
   expect(Option.getOrThrow(bestFrame(film([scene]), "move", style))).toBe(59);
 });
 
+test("bestFrame prefers a visible resized layer over hidden or missing frames", () => {
+  const style = frame([image("orb", 10, 10, 10, 10, "a")], 180, 320);
+
+  const hidden: Scene = {
+    id: "shot-5",
+    frames: 60,
+    background: "#101943",
+    layers: [picture("orb", 90, 160, 4096, 4096, { from: 1 })],
+  };
+
+  expect(Option.getOrThrow(bestFrame(film([hidden], 180, 320), "shot-5", style))).toBe(59);
+
+  const tiny = frame([image("orb", 10, 10, 1, 1, "a")], 180, 320);
+
+  const missing = film(
+    [
+      {
+        id: "shot-5-a",
+        frames: 1,
+        clip: { id: "shot-5", from: 0, until: 1 },
+        background: "#101943",
+        layers: [picture("sky", 90, 160, 180, 320, { src: styleSrc("c") })],
+      },
+      {
+        id: "shot-5-b",
+        frames: 59,
+        clip: { id: "shot-5", from: 1, until: 60 },
+        background: "#101943",
+        layers: [picture("orb", 90, 160, 4096, 4096)],
+      },
+    ],
+    180,
+    320,
+  );
+
+  expect(Option.getOrThrow(bestFrame(missing, "shot-5", tiny))).toBe(59);
+});
+
 const it = testEffect(tempWorkspace("style-check"));
 
 const storeStyle = frame([image("orb", 90, 160, 90, 90)], 180, 320);

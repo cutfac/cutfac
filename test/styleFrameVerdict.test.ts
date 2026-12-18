@@ -96,7 +96,7 @@ test("an auto-chosen frame moves to the first frame where a coinciding pair come
   expect(agentOrb?.apartAt).toEqual({ frame: 60, time: 2 });
 });
 
-test("intended growth, single-layer motion, and an absent partner do not flag apart", () => {
+test("intended growth, co-moving partners, one moving partner, and an absent partner do not flag apart", () => {
   const style = frame([
     image("orb", 693, 725, 510, 510, "a"),
     image("crust", 693, 725, 510, 510, "b"),
@@ -139,6 +139,35 @@ test("intended growth, single-layer motion, and an absent partner do not flag ap
   };
 
   expect(checkShot(film([motion]), target, 5, 59, "auto").state).toBe("matches");
+
+  const openingStyle = frame([
+    image("box", 540, 960, 400, 300, "a"),
+    image("lid", 540, 960, 400, 300, "b"),
+  ]);
+
+  const opening: Scene = {
+    id: "shot-5",
+    frames: 90,
+    background: "#101943",
+    layers: [
+      picture("box", 540, 960, 400, 300),
+      picture("lid", 540, 960, 400, 300, { src: styleSrc("b"), toX: 900, toY: 300 }),
+    ],
+  };
+
+  const openingSource = film([opening]);
+  const openingPicked = Option.getOrThrow(bestFrame(openingSource, "shot-5", openingStyle));
+
+  const openingCheck = checkShot(
+    openingSource,
+    shot("shot-5", openingStyle),
+    5,
+    openingPicked,
+    "auto",
+  );
+
+  expect(openingPicked).toBe(0);
+  expect(openingCheck.state).toBe("matches");
 
   const absent: Scene = {
     id: "shot-5",
@@ -256,40 +285,187 @@ test("renamed pieces with the approved artwork match without an id or originId",
   expect(checkShot(film([renamed]), target, 5, 10, "auto").state).toBe("matches");
 });
 
-test("bestFrame prefers a visible resized layer over hidden or missing frames", () => {
-  const style = frame([image("orb", 10, 10, 10, 10, "a")], 180, 320);
+test("full-canvas style layers are never paired for apart checks", () => {
+  const style = frame([
+    image("sky", 540, 960, 1080, 1920, "a"),
+    image("shop", 540, 960, 1080, 1920, "b"),
+  ]);
 
-  const hidden: Scene = {
-    id: "shot-5",
-    frames: 60,
-    background: "#101943",
-    layers: [picture("orb", 90, 160, 4096, 4096, { from: 1 })],
-  };
+  const target = shot("shot-5", style);
 
-  expect(Option.getOrThrow(bestFrame(film([hidden], 180, 320), "shot-5", style))).toBe(59);
+  const source = film([
+    {
+      id: "shot-5",
+      frames: 90,
+      background: "#101943",
+      layers: [
+        picture("sky", 540, 960, 1080, 1920, { toX: 400 }),
+        picture("shop", 540, 960, 1080, 1920, { src: styleSrc("b"), toX: 300 }),
+      ],
+    },
+  ]);
 
-  const tiny = frame([image("orb", 10, 10, 1, 1, "a")], 180, 320);
+  const picked = Option.getOrThrow(bestFrame(source, "shot-5", style));
+  const check = checkShot(source, target, 5, picked, "auto");
 
-  const missing = film(
-    [
-      {
-        id: "shot-5-a",
-        frames: 1,
-        clip: { id: "shot-5", from: 0, until: 1 },
-        background: "#101943",
-        layers: [picture("sky", 90, 160, 180, 320, { src: styleSrc("c") })],
-      },
-      {
-        id: "shot-5-b",
-        frames: 59,
-        clip: { id: "shot-5", from: 1, until: 60 },
-        background: "#101943",
-        layers: [picture("orb", 90, 160, 4096, 4096)],
-      },
-    ],
-    180,
-    320,
+  expect(picked).toBe(0);
+  expect(check.state).toBe("matches");
+  expect(check.layers.every((layer) => layer.issues.length === 0)).toBe(true);
+});
+
+test("paired layers match by instance instead of cross product, while different growth stays apart", () => {
+  const style = frame([
+    image("orb", 693, 725, 510, 510, "a"),
+    image("crust", 693, 725, 510, 510, "b"),
+  ]);
+
+  const target = shot("shot-5", style);
+
+  const overlap = film([
+    {
+      id: "shot-5",
+      frames: 60,
+      background: "#101943",
+      layers: [
+        picture("orb", 693, 725, 510, 510, { until: 34 }),
+        picture("orb-big", 693, 725, 720, 720, { originId: "orb", from: 30 }),
+        picture("crust", 693, 725, 510, 510, { src: styleSrc("b"), until: 34 }),
+        picture("crust-big", 693, 725, 720, 720, {
+          src: styleSrc("b"),
+          originId: "crust",
+          from: 30,
+        }),
+      ],
+    },
+  ]);
+
+  const picked = Option.getOrThrow(bestFrame(overlap, "shot-5", style));
+  const check = checkShot(overlap, target, 5, picked, "auto");
+
+  expect(picked).toBe(29);
+  expect(check.state).toBe("matches");
+
+  const growth = film([
+    {
+      id: "shot-5",
+      frames: 60,
+      background: "#101943",
+      layers: [
+        picture("orb", 693, 725, 510, 510, { until: 20 }),
+        picture("orb-2", 693, 725, 580, 580, { originId: "orb", from: 20, until: 40 }),
+        picture("orb-3", 693, 725, 720, 720, { originId: "orb", from: 40 }),
+        picture("crust", 693, 725, 510, 510, { src: styleSrc("b"), until: 30 }),
+        picture("crust-2", 693, 725, 720, 720, {
+          src: styleSrc("b"),
+          originId: "crust",
+          from: 30,
+        }),
+      ],
+    },
+  ]);
+
+  const growthCheck = checkShot(
+    growth,
+    target,
+    5,
+    Option.getOrThrow(bestFrame(growth, "shot-5", style)),
+    "auto",
   );
 
-  expect(Option.getOrThrow(bestFrame(missing, "shot-5", tiny))).toBe(59);
+  const orb = growthCheck.layers.find((layer) => layer.layer === "orb");
+
+  expect(growthCheck.frame).toBe(20);
+  expect(growthCheck.state).toBe("differs");
+  expect(orb?.issues).toContain("resized");
+  expect(orb?.issues).toContain("apart");
+});
+
+test("a one-frame timing offset between partners is not apart", () => {
+  const style = frame([
+    image("orb", 693, 725, 510, 510, "a"),
+    image("crust", 693, 725, 510, 510, "b"),
+  ]);
+
+  const target = shot("shot-5", style);
+
+  const source = film([
+    {
+      id: "shot-5",
+      frames: 60,
+      background: "#101943",
+      layers: [
+        picture("orb", 693, 725, 510, 510, { until: 30 }),
+        picture("orb-big", 693, 725, 720, 720, { originId: "orb", from: 30 }),
+        picture("crust", 693, 725, 510, 510, { src: styleSrc("b"), until: 29 }),
+        picture("crust-big", 693, 725, 720, 720, {
+          src: styleSrc("b"),
+          originId: "crust",
+          from: 29,
+        }),
+      ],
+    },
+  ]);
+
+  const picked = Option.getOrThrow(bestFrame(source, "shot-5", style));
+  const check = checkShot(source, target, 5, picked, "auto");
+
+  expect(picked).toBe(28);
+  expect(check.state).toBe("matches");
+  expect(check.layers.every((layer) => layer.issues.length === 0)).toBe(true);
+});
+
+test("the scan falls back to unambiguous artwork when a late piece has no originId", () => {
+  const style = frame([
+    image("orb", 693, 725, 510, 510, "a"),
+    image("crust", 693, 725, 510, 510, "b"),
+  ]);
+
+  const target = shot("shot-5", style);
+
+  const source = film([
+    {
+      id: "shot-5",
+      frames: 90,
+      background: "#101943",
+      layers: [
+        picture("orb", 693, 725, 510, 510, { from: 45, until: 60 }),
+        picture("orb-late", 693, 725, 720, 720, { from: 60 }),
+        picture("crust", 693, 725, 510, 510, { src: styleSrc("b"), from: 45 }),
+      ],
+    },
+  ]);
+
+  const picked = Option.getOrThrow(bestFrame(source, "shot-5", style));
+  const check = checkShot(source, target, 5, picked, "auto");
+  const orb = check.layers.find((layer) => layer.layer === "orb");
+
+  expect(picked).toBe(59);
+  expect(check.frame).toBe(60);
+  expect(check.state).toBe("differs");
+  expect(orb?.issues).toContain("resized");
+  expect(orb?.issues).toContain("apart");
+});
+
+test("artwork fallback is skipped when two style layers share the artwork", () => {
+  const style = frame([
+    image("star1", 200, 200, 100, 100, "a"),
+    image("star2", 200, 800, 100, 100, "a"),
+  ]);
+
+  const target = shot("shot-5", style);
+
+  const source = film([
+    {
+      id: "shot-5",
+      frames: 30,
+      background: "#101943",
+      layers: [picture("s-one", 200, 200, 100, 100), picture("s-two", 200, 800, 100, 100)],
+    },
+  ]);
+
+  const picked = Option.getOrThrow(bestFrame(source, "shot-5", style));
+  const check = checkShot(source, target, 5, picked, "auto");
+
+  expect(check.state).toBe("differs");
+  expect(check.layers.map((layer) => layer.issues)).toEqual([["missing"], ["missing"]]);
 });

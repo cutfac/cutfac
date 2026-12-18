@@ -2,7 +2,6 @@ import { clipSpan } from "./clipSlice.ts";
 import {
   layerBounds,
   placement,
-  progressAt,
   secondsAt,
   timeline,
   type Composition,
@@ -17,6 +16,11 @@ type Box = LayerCheck["planned"];
 type Issue = LayerCheck["issues"][number];
 
 type StyleLayer = StyleFrame["layers"][number];
+
+type Span = ReturnType<typeof placement>;
+
+export const clamp = (value: number, minimum: number, maximum: number) =>
+  Math.min(maximum, Math.max(minimum, value));
 
 export interface VisibleInstance {
   readonly layer: Visual;
@@ -40,6 +44,40 @@ export interface ApartFinding extends ApartSite {
   readonly a: number;
   readonly b: number;
   readonly timeline: number;
+}
+
+export interface StyleLayerContext {
+  readonly index: number;
+  readonly layer: StyleLayer;
+  readonly planned: Box;
+  readonly artwork: string;
+  readonly uniqueArtwork: boolean;
+  readonly fullCanvas: boolean;
+}
+
+export interface StyleContext {
+  readonly layers: readonly StyleLayerContext[];
+}
+
+interface SceneLayerContext {
+  readonly layer: Visual;
+  readonly artwork: string | undefined;
+  readonly moving: boolean;
+  readonly span: Span;
+  readonly from: number;
+  readonly until: number;
+  readonly visible: boolean;
+}
+
+export interface SceneContext {
+  readonly frames: number;
+  readonly byName: ReadonlyMap<string, readonly SceneLayerContext[]>;
+  readonly byArtwork: ReadonlyMap<string, readonly SceneLayerContext[]>;
+}
+
+export interface ShotContext {
+  readonly style: StyleContext;
+  readonly scenes: Map<Scene, SceneContext>;
 }
 
 const ARTWORK = /^history\/compositions\/assets\/([a-f0-9]{64})\.[a-z0-9]+$/iu;
@@ -68,6 +106,17 @@ export const resizedFrom = (planned: Box, actual: Box) =>
   Math.abs(actual.width - planned.width) > planned.width * 0.03 ||
   Math.abs(actual.height - planned.height) > planned.height * 0.03;
 
+export const coversFrame = (film: Pick<Composition, "width" | "height">, planned: Box) => {
+  const full = {
+    x: film.width / 2,
+    y: film.height / 2,
+    width: film.width,
+    height: film.height,
+  };
+
+  return !movedFrom(planned, full, film) && !resizedFrom(planned, full);
+};
+
 export const coincidePlanned = (a: Box, b: Box) =>
   Math.abs(a.x - b.x) <= 1 &&
   Math.abs(a.y - b.y) <= 1 &&
@@ -81,31 +130,105 @@ const sizesCoincide = (a: Box, b: Box) =>
   Math.abs(a.width - b.width) <= Math.max(a.width, b.width) * 0.03 &&
   Math.abs(a.height - b.height) <= Math.max(a.height, b.height) * 0.03;
 
-const approvedArtwork = (layer: Visual, style: StyleLayer) =>
-  layer.kind === "image" && artworkIdentity(layer.src) === artworkIdentity(style.src);
-
-function instanceAt(
+export function prepareStyle(
   film: Pick<Composition, "width" | "height">,
-  scene: Scene,
-  style: StyleLayer,
-  layer: Visual,
-  local: number,
-): VisibleInstance {
-  const span = placement(layer, scene.frames);
-  const bounds = layerBounds(layer, span, local, film.width);
+  frame: StyleFrame,
+): StyleContext {
+  const identities = frame.layers.map((layer) => artworkIdentity(layer.src));
+  const counts = new Map<string, number>();
 
-  return {
-    layer,
-    actual: {
-      x: bounds.x + bounds.width / 2,
-      y: bounds.y + bounds.height / 2,
-      width: bounds.width,
-      height: bounds.height,
-    },
-    approved: approvedArtwork(layer, style),
-    moving: (span.dx !== 0 || span.dy !== 0) && progressAt(layer, span, local) < 1,
-  };
+  for (const identity of identities) counts.set(identity, (counts.get(identity) ?? 0) + 1);
+
+  const layers = frame.layers.map((layer, index): StyleLayerContext => {
+    const artwork = identities[index] ?? "";
+    const planned = scaledPlanned(film, frame, layer);
+
+    return {
+      index,
+      layer,
+      planned,
+      artwork,
+      uniqueArtwork: counts.get(artwork) === 1,
+      fullCanvas: coversFrame(film, planned),
+    };
+  });
+
+  return { layers };
 }
+
+export function coincidingPairs(style: StyleContext): Array<readonly [number, number]> {
+  const pairs: Array<readonly [number, number]> = [];
+
+  for (let i = 0; i < style.layers.length; i++) {
+    const a = style.layers[i];
+
+    if (a === undefined || a.fullCanvas) continue;
+
+    for (let j = i + 1; j < style.layers.length; j++) {
+      const b = style.layers[j];
+
+      if (b === undefined || b.fullCanvas || !coincidePlanned(a.planned, b.planned)) continue;
+      pairs.push([i, j]);
+    }
+  }
+
+  return pairs;
+}
+
+const addTo = (map: Map<string, SceneLayerContext[]>, key: string, layer: SceneLayerContext) => {
+  const list = map.get(key);
+
+  if (list === undefined) map.set(key, [layer]);
+  else list.push(layer);
+};
+
+function prepareScene(scene: Scene): SceneContext {
+  const byName = new Map<string, SceneLayerContext[]>();
+  const byArtwork = new Map<string, SceneLayerContext[]>();
+
+  for (const layer of scene.layers) {
+    const context: SceneLayerContext = {
+      layer,
+      artwork: layer.kind === "image" ? artworkIdentity(layer.src) : undefined,
+      moving: (layer.toX ?? layer.x) !== layer.x || (layer.toY ?? layer.y) !== layer.y,
+      span: placement(layer, scene.frames),
+      from: layer.from ?? 0,
+      until: layer.until ?? scene.frames,
+      visible: (layer.opacity ?? 1) !== 0,
+    };
+
+    addTo(byName, layer.id, context);
+
+    if (layer.originId !== undefined && layer.originId !== layer.id)
+      addTo(byName, layer.originId, context);
+
+    if (context.artwork !== undefined) addTo(byArtwork, context.artwork, context);
+  }
+
+  return { frames: scene.frames, byName, byArtwork };
+}
+
+export function prepareShot(
+  film: Pick<Composition, "width" | "height">,
+  frame: StyleFrame,
+): ShotContext {
+  return { style: prepareStyle(film, frame), scenes: new Map() };
+}
+
+export function sceneOf(context: ShotContext, scene: Scene): SceneContext {
+  const existing = context.scenes.get(scene);
+
+  if (existing !== undefined) return existing;
+
+  const prepared = prepareScene(scene);
+
+  context.scenes.set(scene, prepared);
+
+  return prepared;
+}
+
+const isVisible = (layer: SceneLayerContext, local: number) =>
+  layer.visible && layer.from <= local && local < layer.until;
 
 export interface LayerVerdict {
   readonly issues: Issue[];
@@ -114,35 +237,55 @@ export interface LayerVerdict {
 
 export function resolveLayer(
   film: Pick<Composition, "width" | "height">,
-  frame: StyleFrame,
-  scene: Scene,
-  style: StyleLayer,
+  style: StyleContext,
+  scene: SceneContext,
+  index: number,
   local: number,
-  fallbackArtwork: boolean,
 ): ResolvedLayer {
-  const planned = scaledPlanned(film, frame, style);
+  const prepared = style.layers[index];
 
-  const named = scene.layers.filter(
-    (layer) => layer.id === style.id || layer.originId === style.id,
-  );
+  if (prepared === undefined)
+    return { planned: { x: 0, y: 0, width: 0, height: 0 }, matched: false, instances: [] };
 
-  const visibleNamed = named.filter((layer) => visibleAt(layer, local, scene.frames));
+  const named = scene.byName.get(prepared.layer.id) ?? [];
   let matched = named.length > 0;
-  let chosen = visibleNamed;
 
-  if (chosen.length === 0 && fallbackArtwork) {
-    const artwork = scene.layers.filter((layer) => approvedArtwork(layer, style));
+  const visibleNamed: SceneLayerContext[] = [];
+
+  for (const layer of named) if (isVisible(layer, local)) visibleNamed.push(layer);
+
+  let chosen: readonly SceneLayerContext[] = visibleNamed;
+
+  if (chosen.length === 0 && prepared.uniqueArtwork) {
+    const artwork = scene.byArtwork.get(prepared.artwork) ?? [];
 
     if (artwork.length > 0) matched = true;
 
-    chosen = artwork.filter((layer) => visibleAt(layer, local, scene.frames));
+    const visible: SceneLayerContext[] = [];
+
+    for (const layer of artwork) if (isVisible(layer, local)) visible.push(layer);
+    chosen = visible;
   }
 
-  return {
-    planned,
-    matched,
-    instances: chosen.map((layer) => instanceAt(film, scene, style, layer, local)),
-  };
+  const instances: VisibleInstance[] = [];
+
+  for (const layer of chosen) {
+    const bounds = layerBounds(layer.layer, layer.span, local, film.width);
+
+    instances.push({
+      layer: layer.layer,
+      actual: {
+        x: bounds.x + bounds.width / 2,
+        y: bounds.y + bounds.height / 2,
+        width: bounds.width,
+        height: bounds.height,
+      },
+      approved: layer.artwork !== undefined && layer.artwork === prepared.artwork,
+      moving: layer.moving,
+    });
+  }
+
+  return { planned: prepared.planned, matched, instances };
 }
 
 export function layerVerdict(
@@ -177,6 +320,29 @@ export function layerVerdict(
   return { issues, ...(chosen !== undefined && { actual: chosen }) };
 }
 
+const instanceMatches = (
+  film: Pick<Composition, "width" | "height">,
+  first: VisibleInstance,
+  second: VisibleInstance,
+) =>
+  sizesCoincide(first.actual, second.actual) &&
+  (first.moving !== second.moving || positionsCoincide(first.actual, second.actual, film));
+
+const instancesApart = (
+  film: Pick<Composition, "width" | "height">,
+  a: ResolvedLayer,
+  b: ResolvedLayer,
+) => {
+  if (a.instances.length === 0 || b.instances.length === 0) return false;
+
+  const matched = (source: ResolvedLayer, target: ResolvedLayer) =>
+    source.instances.every((instance) =>
+      target.instances.some((other) => instanceMatches(film, instance, other)),
+    );
+
+  return !matched(a, b) || !matched(b, a);
+};
+
 export function pairApart(
   film: Pick<Composition, "width" | "height">,
   a: ResolvedLayer,
@@ -184,22 +350,10 @@ export function pairApart(
 ): boolean {
   if (!coincidePlanned(a.planned, b.planned)) return false;
 
-  if (a.instances.length === 0 || b.instances.length === 0) return false;
+  if (coversFrame(film, a.planned) || coversFrame(film, b.planned)) return false;
 
-  for (const first of a.instances) {
-    for (const second of b.instances) {
-      if (!sizesCoincide(first.actual, second.actual)) return true;
-
-      if (first.moving === second.moving && !positionsCoincide(first.actual, second.actual, film))
-        return true;
-    }
-  }
-
-  return false;
+  return instancesApart(film, a, b);
 }
-
-const clamp = (value: number, minimum: number, maximum: number) =>
-  Math.min(maximum, Math.max(minimum, value));
 
 const plannedFrameAt = (from: number, until: number, frames: number, local: number) => {
   const minimum = Math.max(0, Math.ceil(from));
@@ -208,63 +362,106 @@ const plannedFrameAt = (from: number, until: number, frames: number, local: numb
   return clamp(Math.round(from + (local * (until - from)) / frames), minimum, maximum);
 };
 
+interface ApartRun {
+  readonly startFrame: number;
+  readonly startTime: number;
+  readonly startTimeline: number;
+  readonly lastTimeline: number;
+  readonly length: number;
+}
+
+interface ScanningPair {
+  readonly a: number;
+  readonly b: number;
+  run: ApartRun | undefined;
+}
+
 export function scanApart(
   film: Composition,
-  style: StyleFrame,
+  context: ShotContext,
   shotId: string,
   pairs: ReadonlyArray<readonly [number, number]>,
 ): ApartFinding[] {
   if (pairs.length === 0) return [];
 
-  const remaining = [...pairs];
+  const remaining: ScanningPair[] = pairs.map(([a, b]) => ({ a, b, run: undefined }));
   const findings: ApartFinding[] = [];
+  const minimumFrames = Math.max(2, Math.ceil((film.fps.num / film.fps.den) * 0.1));
+  const resolved: Array<ResolvedLayer | undefined> = [];
+  const stamps: number[] = [];
+  let stamp = 0;
 
   for (const shot of timeline(film)) {
     const clip = clipSpan(shot.scene);
 
     if (clip.id !== shotId || clip.until <= clip.from || remaining.length === 0) continue;
 
+    const scene = sceneOf(context, shot.scene);
+
     for (let local = 0; local < shot.scene.frames && remaining.length > 0; local++) {
-      const resolved = new Map<number, ResolvedLayer>();
+      stamp++;
 
       const at = (index: number) => {
-        const cached = resolved.get(index);
+        const cached = resolved[index];
 
-        if (cached !== undefined) return cached;
+        if (stamps[index] === stamp && cached !== undefined) return cached;
 
-        const layer = style.layers[index];
+        const value = resolveLayer(film, context.style, scene, index, local);
 
-        if (layer === undefined) return undefined;
-
-        const value = resolveLayer(film, style, shot.scene, layer, local, false);
-
-        resolved.set(index, value);
+        resolved[index] = value;
+        stamps[index] = stamp;
 
         return value;
       };
+
+      const atFrame = shot.from + local;
 
       for (let position = 0; position < remaining.length;) {
         const pair = remaining[position];
 
         if (pair === undefined) break;
 
-        const a = at(pair[0]);
-        const b = at(pair[1]);
+        const a = at(pair.a);
+        const b = at(pair.b);
 
-        if (a !== undefined && b !== undefined && pairApart(film, a, b)) {
-          const atFrame = shot.from + local;
+        if (a === undefined || b === undefined || !instancesApart(film, a, b)) {
+          pair.run = undefined;
+          position++;
+          continue;
+        }
 
+        const previous = pair.run;
+
+        const run: ApartRun =
+          previous !== undefined && previous.lastTimeline === atFrame - 1
+            ? {
+                ...previous,
+                lastTimeline: atFrame,
+                length: previous.length + 1,
+              }
+            : {
+                startFrame: plannedFrameAt(clip.from, clip.until, shot.scene.frames, local),
+                startTime: secondsAt(film.fps, atFrame),
+                startTimeline: atFrame,
+                lastTimeline: atFrame,
+                length: 1,
+              };
+
+        pair.run = run;
+
+        if (run.length >= minimumFrames) {
           findings.push({
-            a: pair[0],
-            b: pair[1],
-            timeline: atFrame,
-            frame: plannedFrameAt(clip.from, clip.until, shot.scene.frames, local),
-            time: secondsAt(film.fps, atFrame),
+            a: pair.a,
+            b: pair.b,
+            timeline: run.startTimeline,
+            frame: run.startFrame,
+            time: run.startTime,
           });
           remaining.splice(position, 1);
-        } else {
-          position++;
+          continue;
         }
+
+        position++;
       }
     }
   }
