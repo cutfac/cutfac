@@ -20,6 +20,7 @@ import { Workspace } from "../src/core/workspace.ts";
 import { initWorkspace } from "../src/core/workspaceRoot.ts";
 import { clipStudy } from "./composition-clips.ts";
 import { compare } from "./composition-compare.ts";
+import { largeFilm } from "./composition-large.ts";
 
 interface Background {
   video?: Track;
@@ -393,6 +394,22 @@ const execute = Effect.gen(function* () {
     return yield* clipStudy.pipe(Effect.provide(Workspace.layer(root)));
 
   if (Bun.argv[3] === "--paired") return yield* compare.pipe(Effect.provide(Workspace.layer(root)));
+
+  if (Bun.argv[3] === "--large")
+    return yield* Effect.gen(function* () {
+      yield* Console.log("case,operation,ms");
+      const item = yield* createItem({ title: "장면 200개" });
+      const current = yield* getItem(item.id);
+      const before = yield* liveComposition(current);
+      const began = yield* Clock.currentTimeMillis;
+      yield* saveFilm(
+        current,
+        largeFilm(200, 12),
+        Option.getOrUndefined(Option.map(before, (doc) => doc.revision)),
+      );
+      const saved = yield* Clock.currentTimeMillis;
+      yield* Console.log(["large", "save", saved - began].join(","));
+    }).pipe(Effect.provide(Workspace.layer(root)));
   yield* Console.log(
     Bun.argv[3] === "--drafts"
       ? "case,operation,ms"
