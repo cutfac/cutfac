@@ -76,8 +76,9 @@ const revise = (edit: StoryboardEdit) => [
 ];
 
 export const planningInstructions = (language: string, edit?: StoryboardEdit, single = false) => [
-  "Planning only. Do not produce, render or change media or files. Do not publish.",
+  "Planning only. This is a writing and sketching task. Use the request and relevant workspace material. No device interaction, development setup or outside project history is needed. Do not produce, render or change media or files. Do not publish.",
   ...(edit !== undefined ? revise(edit) : single ? [] : initial),
+  "For each new shot use a short purpose naming the beat and a compact visual describing the visible action, framing and sound. Start with the most important change. Preserve continuity and account for the planned duration. Put only words that should be heard or seen in line. Keep the final reply to a useful sentence without restating the storyboard.",
   `Call resolve_feedback with the result object in planning and a short resolution in ${language}, without a suggestion. If the tool is unavailable, return ONLY a fenced storyboard block containing that JSON. Write values in ${language}. Each sketch is 1–3 emoji representing subjects from left to right, for preview only. Seconds are positive durations, not timestamps. Use an empty line string for silence. Include sound cues in visual.`,
   "```storyboard",
   edit !== undefined

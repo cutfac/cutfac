@@ -14,6 +14,7 @@ export const Pitch = Schema.Struct({
   hook: filled,
   premise: filled,
   why: filled,
+  approach: Schema.optionalKey(filled),
   seconds: Schema.Finite.check(Schema.isGreaterThan(0)),
   sketch: Schema.optionalKey(Schema.String),
   sources: Schema.optionalKey(Schema.Array(source)),
@@ -63,7 +64,7 @@ export const planningOnly = (request: CreativeRequest | undefined) =>
   request !== undefined && request.kind !== "auto" && request.kind !== "produce";
 
 const ideaExample =
-  '{"ideas":[{"title":"Short title","hook":"First visible action or line","premise":"What happens and how it ends","why":"Why this is worth making","seconds":15,"sketch":"🎬","sources":[{"label":"Example","url":"https://..."}]}]}';
+  '{"ideas":[{"title":"Short title","hook":"First visible action or line","premise":"What happens and how it ends","why":"Why viewers would stay","approach":"How to make this with available material","seconds":15,"sketch":"🎬","sources":[{"label":"Example","url":"https://..."}]}],"recommendation":{"number":1,"reason":"Why to start here given the brief and resources"}}';
 
 const outlineExample =
   '{"outline":{"title":"Working title","hook":"Opening","cast":"Characters or subjects and roles","story":"Beginning, turn and payoff","look":"Art direction and framing","sound":"Voice, music and sound cues","script":"Complete spoken lines and captions in order, separated by line breaks","drawing":"M 0 0 ..."}}';
@@ -72,14 +73,17 @@ const drawing =
   "Include an optional drawing field on the outline and each shot. It is a simple original SVG path d string of the shot or subjects for a line sketch on a 240 by 128 canvas (one path with subpaths, no markup, no fills, no external assets). Keep it compact and represent the composition clearly.";
 
 const explore = [
-  "Propose three distinct ideas. Give a concrete opening, story and payoff and a reason to make each. Consider the workspace brief, learned material and supplied references. With no context, choose accessible subjects. Avoid repeating previous ideas.",
+  "Give three distinct ideas unless the user asks otherwise. Vary the viewing experience, opening action and payoff. Use the brief, learned material and references when present. If the workspace is empty, invent stand-alone subjects now. Avoid repeating earlier ideas.",
+  "Make the first image easy to picture. Each premise must reveal the actual ending. Explain in why what makes a specific audience keep watching. Keep each field concise, with no repeated hook or generic performance claims.",
+  "For each idea provide approach, one short production method with the material needed. If assets are missing, offer an original treatment you can make immediately. Do not assume access to footage, family photos or performers. Recommend one starting point by 1-based number with a concrete reason it beats the others for this brief.",
   "If a reference is accessible, identify what makes it work and use that principle for an original direction. Distinguish observations from assumptions. Only include sources for examples you actually verified, using real http(s) links. Otherwise omit sources. Never invent evidence or metrics.",
 ];
 
 const develop =
-  "Write one coherent treatment and a complete script for the chosen direction. Blend multiple selected ideas deliberately. For a silent video, describe its silent beats. Preserve user edits and constraints. Do not break the treatment into shots yet.";
+  "Write one coherent treatment and a complete script for the chosen direction. Preserve the chosen production method, timing intent and user edits. Blend multiple selected ideas deliberately. Show a specific opening action, a turn and an ending that answers the opening. Keep the action physically legible at this length. In script separate spoken lines, on-screen text and silent actions with line breaks. Include a sound cue or intentional silence in sound. Do not break the treatment into shots yet.";
 
-const readOnly = "Planning only. Do not produce, render, change files or publish.";
+const readOnly =
+  "Planning only. Read the supplied material and relevant workspace context. No device interaction, development setup or external project history is needed. Do not produce, render, change files or publish.";
 
 export function creativeInstructions(request: CreativeRequest, language: string) {
   const { kind, conversation, placeholder: _, ...context } = request;
@@ -92,10 +96,11 @@ export function creativeInstructions(request: CreativeRequest, language: string)
   if (kind === "produce")
     return [
       ...material,
-      "Produce the approved video now. Follow the chosen direction, treatment, shot order, timing and dialogue. The latest shots override the earlier script. Sketches are framing guides. For an editable film, pass the production feedbackId alongside film to compose. When one scene represents one shot, use the shot id as the scene id and keep its layers individually editable. Do not publish.",
+      "Produce the approved video now. Follow the chosen production method, shot order, timing, visual direction and sound. The latest shots override earlier scripts and conversation. Use sketches as framing guides. Respect intentional silence. Do not publish.",
+      "Prefer an editable film. Pass this production feedbackId alongside film to compose, using the supplied shot ids as scene ids for matching shots. Keep dialogue and captions editable. Render the resulting revision. Compare the opening, payoff, timing, typography and sound with the approved plan when reviewing.",
     ];
 
-  const finish = `Call resolve_feedback with the result object in planning and a short resolution in ${language}, without a suggestion. When this tool is unavailable, return just a fenced creative block containing that JSON. Write the values in ${language}.`;
+  const finish = `Call resolve_feedback with the result object in planning and a short resolution in ${language}, without a suggestion. Keep your final reply to one useful sentence about the decision, without repeating the cards or listing tools. When this tool is unavailable, return just a fenced creative block containing that JSON. Write the values in ${language}.`;
 
   if (kind === "auto" || conversation === true)
     return [

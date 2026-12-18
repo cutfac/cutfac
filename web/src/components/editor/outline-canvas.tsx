@@ -25,6 +25,20 @@ export default function OutlineCanvas({
   const { creative: t } = useMessages();
   const valid = validOutline(outline);
 
+  function field(name: "hook" | "script" | "story" | "cast" | "look" | "sound") {
+    return (
+      <label className="grid content-start gap-1 text-sm">
+        <span className="font-medium">{t[name]}</span>
+        <Textarea
+          className={name === "script" ? "min-h-44" : "min-h-16"}
+          rows={name === "script" ? 8 : 2}
+          value={outline[name] ?? ""}
+          onChange={(e) => change({ ...outline, [name]: e.target.value })}
+        />
+      </label>
+    );
+  }
+
   return (
     <section aria-label={t.outline} className="flex min-h-0 flex-1 flex-col gap-3">
       <header className="flex flex-wrap items-center gap-2">
@@ -38,42 +52,31 @@ export default function OutlineCanvas({
         <CanvasExit close={close} />
       </header>
       <div className="@container min-h-0 flex-1 overflow-y-auto rounded-3xl border bg-muted/30 p-4">
-        <div className="mx-auto grid max-w-4xl gap-3 @xl:grid-cols-2">
-          <div className="grid items-center gap-2 rounded-2xl bg-card p-4 @xl:col-span-2 @xl:grid-cols-[1fr_auto]">
+        <div className="mx-auto grid max-w-5xl gap-3 @2xl:grid-cols-2">
+          <div className="grid items-center gap-2 rounded-2xl bg-card px-4 py-3 @2xl:col-span-2 @2xl:grid-cols-[1fr_auto]">
             <div className="grid gap-2">
               <Input
                 aria-label={t.title}
                 value={outline.title}
                 onChange={(e) => change({ ...outline, title: e.target.value })}
               />
-              <label className="grid gap-1 text-xs text-muted-foreground">
-                {t.hook}
-                <Textarea
-                  value={outline.hook}
-                  onChange={(e) => change({ ...outline, hook: e.target.value })}
-                />
-              </label>
+              {field("hook")}
             </div>
-            <Sketch path={outline.drawing} title={outline.look} className="w-48 max-w-full" />
+            <Sketch
+              path={outline.drawing}
+              title={outline.look}
+              className="w-52 max-w-full justify-self-center"
+            />
           </div>
-          {(["story", "script", "cast", "look", "sound"] as const).map((field) => (
-            <label
-              key={field}
-              className={
-                field === "script"
-                  ? "grid content-start gap-2 rounded-2xl bg-card p-4 @xl:row-span-4"
-                  : "grid content-start gap-2 rounded-2xl bg-card p-4"
-              }
-            >
-              <span className="text-sm font-medium">{t[field]}</span>
-              <Textarea
-                className={field === "script" ? "min-h-64" : "min-h-20"}
-                rows={field === "script" ? 9 : 2}
-                value={outline[field] ?? ""}
-                onChange={(e) => change({ ...outline, [field]: e.target.value })}
-              />
-            </label>
-          ))}
+          <div className="grid content-start gap-3 rounded-2xl bg-card p-4">
+            {field("story")}
+            {field("cast")}
+            {field("look")}
+          </div>
+          <div className="grid content-start gap-3 rounded-2xl bg-card p-4">
+            {field("script")}
+            {field("sound")}
+          </div>
         </div>
       </div>
       <p className="text-center text-xs text-muted-foreground">

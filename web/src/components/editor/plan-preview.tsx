@@ -50,9 +50,9 @@ function ShotCard({
           shot.sketch
         )}
       </div>
-      <p className="font-medium">{shot.line || "—"}</p>
+      {(shot.line || shot.purpose) && <p className="font-medium">{shot.line || shot.purpose}</p>}
       <p className="mt-1 text-muted-foreground">{shot.visual}</p>
-      {shot.purpose && <p className="text-xs text-muted-foreground">{shot.purpose}</p>}
+      {shot.line && shot.purpose && <p className="text-xs text-muted-foreground">{shot.purpose}</p>}
       {action}
     </div>
   );
@@ -115,7 +115,9 @@ export function PlanPreview({
     <article
       className={cn("grid min-w-0 gap-2", !previous && value.kind === "board" && "sm:grid-cols-2")}
     >
-      <h3 className="col-span-full text-base font-medium wrap-anywhere">{planTitle(value)}</h3>
+      {value.kind !== "ideas" && (
+        <h3 className="col-span-full text-base font-medium wrap-anywhere">{planTitle(value)}</h3>
+      )}
       {value.kind === "board" &&
         timeline(value.plan.shots).map((beat) => (
           <ShotCard
@@ -143,7 +145,21 @@ export function PlanPreview({
             <h4 className="font-semibold">{idea.title}</h4>
             <p>{idea.hook}</p>
             <p>{idea.premise}</p>
-            <p>{idea.why}</p>
+            <p className="mt-2">
+              <span className="mr-2 font-medium">{t.explain}</span>
+              {idea.why}
+            </p>
+            {idea.approach && (
+              <p>
+                <span className="mr-2 font-medium">{t.approach}</span>
+                {idea.approach}
+              </p>
+            )}
+            {value.recommendation?.number === i + 1 && (
+              <p className="mt-1 font-medium">
+                {t.recommended} · {value.recommendation.reason}
+              </p>
+            )}
           </div>
         ))}
     </article>

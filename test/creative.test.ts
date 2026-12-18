@@ -4,7 +4,7 @@ import { Effect, Schema } from "effect";
 
 import { createItem, getItem } from "../src/core/items.ts";
 import { planContext } from "../src/core/planning.ts";
-import { replyPlans } from "../src/core/planningResult.ts";
+import { planComment, replyPlans } from "../src/core/planningResult.ts";
 import type { Feedback } from "../src/core/schema.ts";
 import {
   actionFor,
@@ -45,7 +45,10 @@ const plan = {
 test("brainstorming keeps alternate ideas in history and accepts a new stage only on a conversational turn", () => {
   const reply =
     "An introduction\n```creative\n" +
-    JSON.stringify({ ideas: [idea, { ...idea, title: "Sun" }] }) +
+    JSON.stringify({
+      ideas: [idea, { ...idea, title: "Sun", approach: "Draw the shadows" }],
+      recommendation: { number: 2, reason: "The moving shadow closes the loop." },
+    }) +
     "\n```";
 
   const feedback: Feedback = {
@@ -59,6 +62,17 @@ test("brainstorming keeps alternate ideas in history and accepts a new stage onl
   };
 
   expect(previousWork([feedback])[0]?.title).toBe("Wind · Sun");
+  const result = replyPlans(feedback, reply)[0];
+
+  if (result?.kind !== "ideas") throw new Error("Expected ideas");
+  expect(result.ideas[1]?.approach).toBe("Draw the shadows");
+  expect(result.recommendation).toEqual({
+    number: 2,
+    reason: "The moving shadow closes the loop.",
+  });
+  expect(planComment(reply)).toBe("An introduction");
+  expect(planComment(JSON.stringify({ ideas: [idea] }))).toBe("");
+  expect(planComment("Start with the moving shadow.")).toBe("Start with the moving shadow.");
   const answer = JSON.stringify({ outline });
   expect(replyPlans(feedback, answer)).toHaveLength(0);
   const developed = chatAction({ kind: "ideas", options: [idea] }, "Develop the first idea");

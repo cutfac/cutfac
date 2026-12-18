@@ -277,8 +277,12 @@ Check the feedback in `list_open_feedback` or `get_item`. Use its saved snapshot
 draft exists. For a planning request, leave media and workspace files untouched. Call
 `resolve_feedback` with a short resolution and exactly one result object in `planning`.
 
-- `creative.kind` of `ideas` asks for `ideas` with concrete openings, payoffs and reasons.
-- `outline` asks for one `outline` with the complete script.
+- `creative.kind` of `ideas` asks for distinct openings, payoffs and reasons to watch. Give each
+  idea a practical `approach` using available material. When starting from scratch, suggest an
+  original treatment you can make. Include a `recommendation` with its 1-based idea `number` and
+  a `reason` tied to the brief and what you have.
+- `outline` asks for one `outline` with the complete script. Preserve the chosen approach. Separate
+  dialogue, captions and silent actions, and describe the sound or intentional silence.
 - `board` asks for `concepts` with the storyboard in shot order. Use seconds for lengths.
 - For `storyboard.selected` send `changes` with one complete shot per selected number.
   Keep each shot ID and leave every other shot out. A region uses fractions of that sketch.

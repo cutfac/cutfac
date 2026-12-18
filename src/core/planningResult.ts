@@ -5,8 +5,18 @@ import { Outline, Pitch, planningOnly, type CreativeRequest } from "./creative.t
 import { slugify } from "./fileName.ts";
 import { Concept, Shot, planningRequest, type StoryboardEdit } from "./storyboard.ts";
 
+const directions = Schema.Struct({
+  ideas: Schema.NonEmptyArray(Pitch),
+  recommendation: Schema.optionalKey(
+    Schema.Struct({
+      number: Schema.Int.check(Schema.isGreaterThan(0)),
+      reason: Schema.NonEmptyString,
+    }),
+  ),
+});
+
 export const PlanningResult = Schema.Union([
-  Schema.Struct({ ideas: Schema.NonEmptyArray(Pitch) }),
+  directions,
   Schema.Struct({ outline: Outline }),
   Schema.Struct({ concepts: Schema.NonEmptyArray(Concept) }),
   Schema.Struct({
@@ -17,7 +27,7 @@ export const PlanningResult = Schema.Union([
 export type PlanningResult = typeof PlanningResult.Type;
 
 export const PlanValue = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("ideas"), ideas: Schema.NonEmptyArray(Pitch) }),
+  Schema.Struct({ kind: Schema.Literal("ideas"), ...directions.fields }),
   Schema.Struct({ kind: Schema.Literal("outline"), outline: Outline }),
   Schema.Struct({ kind: Schema.Literal("board"), plan: Concept }),
 ]);
@@ -38,10 +48,21 @@ export function isPlanning(entry: PlanningRequest) {
 
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(PlanningResult));
 
+const trailingPlan = /```(?:creative|json|storyboard)\s*\n([\s\S]*?)\n```\s*$/;
+
 export function planningResult(text: string) {
-  const block = /```(?:creative|json|storyboard)\s*\n([\s\S]*?)\n```\s*$/.exec(text.trim());
+  const block = trailingPlan.exec(text.trim());
 
   return decode(block?.[1] ?? text);
+}
+
+export function planComment(text: string) {
+  const trimmed = text.trim();
+
+  if (Option.isNone(planningResult(trimmed))) return trimmed;
+  const block = trailingPlan.exec(trimmed);
+
+  return block !== null ? trimmed.slice(0, block.index).trim() : "";
 }
 
 function revise(
@@ -90,7 +111,16 @@ export function plansFrom(entry: PlanningRequest, result: PlanningResult): reado
   const flexible = request.kind === "auto" || request.conversation === true;
 
   if ("ideas" in result && (flexible || request.kind === "ideas"))
-    return [{ kind: "ideas", ideas: result.ideas }];
+    return [
+      {
+        kind: "ideas",
+        ideas: result.ideas,
+        ...(result.recommendation &&
+          result.recommendation.number <= result.ideas.length && {
+            recommendation: result.recommendation,
+          }),
+      },
+    ];
 
   if ("outline" in result && (flexible || request.kind === "outline"))
     return [{ kind: "outline", outline: result.outline }];

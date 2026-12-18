@@ -56,6 +56,7 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
     saved,
     book,
     parent,
+    approval: state.approvals.length > 0,
     question: !work && asksUser(item, entry, state),
     pending: !!entry.waiting || state.running,
     queued: entry.status === "open" && !entry.waiting && !entry.run && !state.running && !work,
@@ -75,6 +76,7 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
       ...info,
       kind: "ideas" as const,
       ideas: work.ideas,
+      recommendation: work.recommendation,
       selected: context.ideas ?? [],
       creative: context,
     };

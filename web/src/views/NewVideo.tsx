@@ -66,6 +66,11 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
   const noAgent = desktop && statuses && !statuses.some((s) => s.installed);
   const attached = files.uploads.length > 0 || !!footage;
 
+  const planningInput =
+    mode === "auto"
+      ? versions === 1 && (!text || initialStage(text) === "ideas")
+      : mode !== "direct";
+
   const prompts = {
     auto: c.auto,
     ideas: c.ideasInput,
@@ -220,7 +225,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
             <ComposerBox
               scope="new"
               ideas={false}
-              planning={mode !== "auto" && mode !== "direct"}
+              planning={planningInput}
               target={NO_TARGET}
               onClearTarget={() => undefined}
               body={body}
@@ -247,7 +252,7 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
           </div>
           <div className="flex flex-wrap justify-center gap-2">
             <Button
-              variant="secondary"
+              variant={!text && !attached && !footage && mode === "auto" ? "default" : "secondary"}
               disabled={sending || Option.isSome(feedbackCommand(text))}
               onClick={() => void send(true)}
             >

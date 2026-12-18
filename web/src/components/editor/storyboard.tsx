@@ -11,6 +11,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 
 import { planTitle, type PlanVersion } from "../../../../src/core/planning.ts";
+import { planComment } from "../../../../src/core/planningResult.ts";
 import type { Feedback, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { previousWork } from "../../lib/creative.ts";
@@ -100,6 +101,7 @@ export function Storyboard({
   const [editing] = useSessionField("caption");
   const edit = feedback.storyboard;
   const first = versions[0];
+  const comment = planComment(text);
 
   if (!first)
     return (
@@ -126,6 +128,7 @@ export function Storyboard({
         <PanelsTopLeftIcon className="size-4" />
         {edit ? t.updated(shotNumbers(edit.selected)) : c[first.value.kind]}
       </h3>
+      {comment && <Reply text={comment} />}
       {versions.map((v) => (
         <div
           key={v.id}
@@ -173,6 +176,7 @@ export function StoryStage() {
         return (
           <IdeaCanvas
             ideas={page.ideas}
+            recommendation={page.recommendation}
             selected={page.selected}
             disabled={disabled}
             choose={(selected) => change({ kind: "ideas", selected })}
