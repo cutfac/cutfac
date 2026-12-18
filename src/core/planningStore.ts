@@ -320,6 +320,18 @@ const recordPlanning = Effect.fn("planning.record")(
   (effect, id) => withItemLock("planning", { id }, effect),
 );
 
+/** Whether a planning request ends with a plan: one given, one in the reply, or one saved before. */
+export const planningResultFound = Effect.fn("planning.resultFound")(function* (
+  item: Item,
+  feedbackId: string,
+  text: string,
+  provided?: PlanningResult,
+) {
+  if (provided !== undefined || Option.isSome(planningResult(text))) return true;
+
+  return Option.isSome(latestVersion(yield* readPlanning(item), feedbackId));
+});
+
 export const finishPlanning = Effect.fn("planning.finish")(function* (
   id: string,
   feedbackId: string,
@@ -343,11 +355,7 @@ export const finishPlanning = Effect.fn("planning.finish")(function* (
     return true;
   }
 
-  const existing = yield* readPlanning(item);
-
-  if (Option.isSome(latestVersion(existing, feedbackId))) return true;
-
-  return false;
+  return yield* planningResultFound(item, feedbackId, text);
 });
 
 const samePlan = Schema.toEquivalence(Concept);

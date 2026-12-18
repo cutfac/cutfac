@@ -276,39 +276,48 @@ describe("canvas requests", () => {
     }),
   );
 
-  it.effect("ideas and /storyboard requests with canvas still require their planning result", () =>
-    Effect.gen(function* () {
-      const { item } = yield* canvasItem();
+  it.effect(
+    "ideas and /storyboard requests with canvas still require their planning result and leave the canvas",
+    () =>
+      Effect.gen(function* () {
+        const { item } = yield* canvasItem();
 
-      const ideas = yield* requestEdit(item.id, {
-        body: "Brainstorm these",
-        creative: { kind: "ideas" },
-        canvas: { selected: ["n1"] },
-      });
+        const ideas = yield* requestEdit(item.id, {
+          body: "Brainstorm these",
+          creative: { kind: "ideas" },
+          canvas: { selected: ["n1"] },
+        });
 
-      const refusedIdeas = yield* Effect.flip(
-        resolveEdit(item.id, ideas.feedback.id, "Tidied", undefined, undefined, {
-          ops: [{ op: "write", id: "n1", text: "New label" }],
-        }),
-      );
+        const refusedIdeas = yield* Effect.flip(
+          resolveEdit(item.id, ideas.feedback.id, "Tidied", undefined, undefined, {
+            ops: [{ op: "write", id: "n1", text: "New label" }],
+          }),
+        );
 
-      expect(refusedIdeas).toBeInstanceOf(InvalidRequest);
-      expect(refusedIdeas.message).toContain("Include the planning result");
+        expect(refusedIdeas).toBeInstanceOf(InvalidRequest);
+        expect(refusedIdeas.message).toContain("Include the planning result");
 
-      const slash = yield* requestEdit(item.id, {
-        body: "/storyboard a new film",
-        canvas: { selected: ["n1"] },
-      });
+        const slash = yield* requestEdit(item.id, {
+          body: "/storyboard a new film",
+          canvas: { selected: ["n1"] },
+        });
 
-      const refusedSlash = yield* Effect.flip(
-        resolveEdit(item.id, slash.feedback.id, "Tidied", undefined, undefined, {
-          ops: [{ op: "write", id: "n1", text: "New label" }],
-        }),
-      );
+        const refusedSlash = yield* Effect.flip(
+          resolveEdit(item.id, slash.feedback.id, "Tidied", undefined, undefined, {
+            ops: [{ op: "write", id: "n1", text: "New label" }],
+          }),
+        );
 
-      expect(refusedSlash).toBeInstanceOf(InvalidRequest);
-      expect(refusedSlash.message).toContain("Include the planning result");
-    }),
+        expect(refusedSlash).toBeInstanceOf(InvalidRequest);
+        expect(refusedSlash.message).toContain("Include the planning result");
+
+        const after = yield* readPlanning(yield* getItem(item.id));
+
+        expect(after.canvas?.items.find((entry) => entry.id === "n1")).toMatchObject({
+          text: "Label the opening",
+        });
+        expect(after.canvasChanges ?? []).toEqual([]);
+      }),
   );
 
   it.effect("two concurrent addFeedback calls with the same requestKey create one request", () =>

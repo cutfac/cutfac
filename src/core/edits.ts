@@ -30,7 +30,12 @@ import {
   withDecision,
 } from "./items.ts";
 import { isPlanning, type PlanningResult } from "./planningResult.ts";
-import { preparePlanning, freezeProduction, finishPlanning } from "./planningStore.ts";
+import {
+  preparePlanning,
+  freezeProduction,
+  finishPlanning,
+  planningResultFound,
+} from "./planningStore.ts";
 import { feedbackForKey } from "./requestKey.ts";
 import type { Steer } from "./runRegistry.ts";
 import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
@@ -296,31 +301,33 @@ export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(fu
       message: "This request is not about the canvas; leave out canvas.",
     });
 
+  const canvasOnly =
+    entry.canvas !== undefined &&
+    (entry.storyboard !== undefined ||
+      (!planningRequest(entry.body) &&
+        (entry.creative === undefined || entry.creative.conversation === true)));
+
+  if (
+    isPlanning(entry) &&
+    !canvasOnly &&
+    !(yield* planningResultFound(item, feedbackId, resolution, planning))
+  )
+    return yield* new InvalidRequest({
+      message:
+        "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, changes, or frames as requested.",
+    });
+
   const applied =
     canvas === undefined || entry.canvas === undefined
       ? undefined
       : yield* applyAgentCanvas(id, feedbackId, entry.canvas, canvas);
 
   if (isPlanning(entry) || entry.creative?.kind === "auto" || planning !== undefined) {
-    const saved = yield* finishPlanning(id, feedbackId, resolution, planning);
-
-    if (saved) {
+    if (yield* finishPlanning(id, feedbackId, resolution, planning)) {
       const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
 
       return { item: resolved, ...(applied !== undefined && { canvas: applied }) };
     }
-
-    const canvasOnly =
-      entry.canvas !== undefined &&
-      (entry.storyboard !== undefined ||
-        (!planningRequest(entry.body) &&
-          (entry.creative === undefined || entry.creative.conversation === true)));
-
-    if (isPlanning(entry) && !canvasOnly)
-      return yield* new InvalidRequest({
-        message:
-          "Include the planning result in resolve_feedback.planning. Use ideas, outline, concepts, changes, or frames as requested.",
-      });
   }
 
   if (entry.canvas === undefined) yield* snapshotAfter(id, feedbackId);
