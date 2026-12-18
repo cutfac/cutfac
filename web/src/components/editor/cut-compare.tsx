@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Match, Option } from "effect";
 import { XIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
@@ -110,28 +110,23 @@ function issueText(check: ShotCheck, order: readonly string[], t: Messages["stri
 
   for (const layer of check.layers) {
     for (const issue of layer.issues) {
-      switch (issue) {
-        case "missing":
-          add(t.missingLayer(layer.layer));
-          break;
-        case "hidden":
-          add(t.hiddenLayer(layer.layer));
-          break;
-        case "moved":
-          add(t.movedLayer(layer.layer));
-          break;
-        case "resized":
-          add(t.resizedLayer(layer.layer));
-          break;
-        case "apart": {
-          const names = [layer.layer, ...(layer.apartFrom ?? [])].toSorted(
-            (a, b) => rank(a) - rank(b),
-          );
-
-          add(t.apart(names.join("·")));
-          break;
-        }
-      }
+      add(
+        Match.value(issue).pipe(
+          Match.when("missing", () => t.missingLayer(layer.layer)),
+          Match.when("hidden", () => t.hiddenLayer(layer.layer)),
+          Match.when("replaced", () => t.replacedLayer(layer.layer)),
+          Match.when("moved", () => t.movedLayer(layer.layer)),
+          Match.when("resized", () => t.resizedLayer(layer.layer)),
+          Match.when("apart", () =>
+            t.apart(
+              [layer.layer, ...(layer.apartFrom ?? [])]
+                .toSorted((a, b) => rank(a) - rank(b))
+                .join("·"),
+            ),
+          ),
+          Match.exhaustive,
+        ),
+      );
     }
   }
 

@@ -22,6 +22,7 @@ export const stripEn = {
   changedStatus: "Changed in the video",
   missingLayer: (layer: string) => `${layer} missing`,
   hiddenLayer: (layer: string) => `${layer} hidden`,
+  replacedLayer: (layer: string) => `${layer} replaced`,
   movedLayer: (layer: string) => `${layer} moved`,
   resizedLayer: (layer: string) => `${layer} resized`,
   apart: (layers: string) => `${layers} no longer aligned`,

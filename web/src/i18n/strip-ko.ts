@@ -24,6 +24,7 @@ export const stripKo: typeof stripEn = {
   changedStatus: "영상에서 바뀜",
   missingLayer: (layer) => `${layer} 없음`,
   hiddenLayer: (layer) => `${layer} 안 보임`,
+  replacedLayer: (layer) => `${layer} 그림 다름`,
   movedLayer: (layer) => `${layer} 위치 다름`,
   resizedLayer: (layer) => `${layer} 크기 다름`,
   apart: (layers) => `${layers} 어긋남`,
