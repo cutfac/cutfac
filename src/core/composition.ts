@@ -243,9 +243,10 @@ export function relativeLayer(
 ): Visual {
   const span = placement(layer, frames);
   const moves = span.dx !== 0 || span.dy !== 0;
+  const { originId: _, ...visible } = layer;
 
   return {
-    ...layer,
+    ...visible,
     id: "_",
     from: Math.max(from, span.from),
     until: Math.min(until, span.until),

@@ -2,10 +2,10 @@ import { Option, Schema } from "effect";
 
 import { Caption, FrameRange, LiveComposition } from "../../../src/core/composition.ts";
 import { Outline } from "../../../src/core/creative.ts";
-import { MAX_VARIANTS, Region } from "../../../src/core/schema.ts";
+import { MAX_VARIANTS } from "../../../src/core/schema.ts";
 import { Concept, Shot } from "../../../src/core/storyboard.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
-import { SavedSelection } from "./selection-memory.ts";
+import { SavedSelection, selected } from "./selection-memory.ts";
 import type { Target } from "./target.ts";
 
 const seconds = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
@@ -13,15 +13,6 @@ const seconds = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 const versions = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_VARIANTS }));
 
 const text = Schema.String.check(Schema.isMaxLength(128 * 1024));
-
-const selected = Schema.Struct({
-  lost: Schema.optionalKey(Schema.Literal(true)),
-  start: Schema.optionalKey(seconds),
-  end: Schema.optionalKey(seconds),
-  region: Schema.optionalKey(Region),
-}).check(
-  Schema.makeFilter((t) => t.end === undefined || (t.start !== undefined && t.end > t.start)),
-);
 
 const zoom = Schema.Struct({ start: seconds, end: seconds }).check(
   Schema.makeFilter((v) => v.end > v.start),

@@ -1,42 +1,11 @@
 import { Option } from "effect";
 
 import type { ClipCommand } from "./clipCommands.ts";
+import { layersIn } from "./clipRegions.ts";
 import { anchorSelection, resolveAnchor } from "./clipSelection.ts";
-import {
-  secondsAt,
-  timeline,
-  layerBounds,
-  placement,
-  type FrameRange,
-  type Composition,
-} from "./composition.ts";
+import { secondsAt, timeline, type FrameRange } from "./composition.ts";
 import type { Revision } from "./compositionRevision.ts";
 import type { Item } from "./items.ts";
-import type { Region } from "./schema.ts";
-
-function layersIn(film: Composition, region: Region, frame: number) {
-  const shot = timeline(film).find((s) => s.until > frame);
-
-  if (shot === undefined) return [];
-  const index = frame - shot.from;
-
-  return shot.scene.layers.toReversed().flatMap((layer) => {
-    const span = placement(layer, shot.scene.frames);
-
-    if (layer.opacity === 0 || index < span.from || index >= span.until) return [];
-    const box = layerBounds(layer, span, index, film.width);
-
-    if (
-      box.x >= (region.x + region.w) * film.width ||
-      box.y >= (region.y + region.h) * film.height ||
-      box.x + box.width <= region.x * film.width ||
-      box.y + box.height <= region.y * film.height
-    )
-      return [];
-
-    return [{ scene: shot.scene.id, layer: layer.id }];
-  });
-}
 
 export function editSelections(item: Item, doc: Revision) {
   const { film } = doc;
@@ -76,7 +45,7 @@ export function editSelections(item: Item, doc: Revision) {
 
     const region =
       target.region !== undefined && mark !== undefined
-        ? { ...target.region, at: secondsAt(film.fps, mark) }
+        ? { ...target.region, ...resolved.value.region, at: secondsAt(film.fps, mark) }
         : undefined;
 
     return [
@@ -88,7 +57,13 @@ export function editSelections(item: Item, doc: Revision) {
           .filter((s) => range.from < s.until && range.until > s.from)
           .map((s) => s.scene.id),
         region,
-        ...(region !== undefined && mark !== undefined && { layers: layersIn(film, region, mark) }),
+        ...(region !== undefined &&
+          mark !== undefined && {
+            layers: layersIn(film, region, mark).map(({ sceneId, layerId }) => ({
+              sceneId,
+              layerId,
+            })),
+          }),
       },
     ];
   });
@@ -102,10 +77,17 @@ export function matchesSelection(
   feedbackId: string,
   command: ClipCommand | { readonly range: FrameRange },
 ) {
-  return editSelections(item, doc).selections.some(({ feedbackId: id, range }) => {
+  return editSelections(item, doc).selections.some(({ feedbackId: id, range, layers }) => {
     if (id !== feedbackId) return false;
 
     if ("at" in command) return command.at >= range.from && command.at < range.until;
+
+    if (
+      "layerId" in command &&
+      layers !== undefined &&
+      !layers.some((l) => l.layerId === command.layerId && l.sceneId === command.sceneId)
+    )
+      return false;
 
     return range.from === command.range.from && range.until === command.range.until;
   });

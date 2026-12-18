@@ -72,6 +72,16 @@ export const SelectionAnchor = Schema.Struct({
   fps: FrameRate,
   spans: Schema.NonEmptyArray(ClipSpan).check(Schema.isMaxLength(256)),
   mark: Schema.optionalKey(ClipSpan),
+  layer: Schema.optionalKey(
+    Schema.Struct({
+      id: Schema.NonEmptyString,
+      kind: Schema.Literals(["text", "image", "box"]),
+      x: Schema.Finite,
+      y: Schema.Finite,
+      w: Schema.Finite,
+      h: Schema.Finite,
+    }),
+  ),
 });
 
 export type SelectionAnchor = typeof SelectionAnchor.Type;

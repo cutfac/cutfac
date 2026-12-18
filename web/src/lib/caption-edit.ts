@@ -1,6 +1,11 @@
 import { Schema, Result } from "effect";
 
-import { editLayers, freeLayerId, type LayerCommand } from "../../../src/core/clipLayers.ts";
+import {
+  editLayers,
+  freeLayerId,
+  layerRange,
+  type LayerCommand,
+} from "../../../src/core/clipLayers.ts";
 import {
   Caption,
   frameAt,
@@ -56,30 +61,7 @@ export function editCaption(
   shot: Shot,
   caption: Caption,
 ): CaptionEdit {
-  const span = placement(caption, shot.scene.frames);
-  const range = { from: shot.from + span.from, until: shot.from + span.until };
-
-  if (caption.linked) {
-    const shots = timeline(base.film);
-    const middle = shots.findIndex((s) => s.scene.id === shot.scene.id);
-
-    for (const dir of [-1, 1]) {
-      for (let i = middle + dir; shots[i]; i += dir) {
-        const adjacent = shots[i];
-        const linked = adjacent?.scene.layers.find((l) => l.id === caption.id);
-
-        if (!adjacent || linked?.kind !== "text" || !linked.linked || linked.text !== caption.text)
-          break;
-        const local = placement(linked, adjacent.scene.frames);
-
-        if (dir === -1 && adjacent.from + local.until === range.from)
-          range.from = adjacent.from + local.from;
-        else if (dir === 1 && adjacent.from + local.from === range.until)
-          range.until = adjacent.from + local.until;
-        else break;
-      }
-    }
-  }
+  const range = layerRange(timeline(base.film), shot, caption);
 
   return retimeCaption({ base, shot: shot.scene.id, scope: range, range, caption }, target);
 }

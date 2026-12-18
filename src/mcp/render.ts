@@ -55,7 +55,7 @@ const Compose = tool("compose", {
         range: FrameRange,
         scenes: Schema.Array(Schema.String),
         layers: Schema.optionalKey(
-          Schema.Array(Schema.Struct({ scene: Schema.String, layer: Schema.String })),
+          Schema.Array(Schema.Struct({ sceneId: Schema.String, layerId: Schema.String })),
         ),
         region: Schema.optional(Region),
       }),

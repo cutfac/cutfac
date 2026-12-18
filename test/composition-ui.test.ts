@@ -437,4 +437,23 @@ test("an unsent range follows the same shot across a restart and refuses a delet
   });
   expect(reopened.get("target")).toEqual({ lost: true });
   expect(reopened.get("message")).toBe("Replace the ending");
+  reopened.rememberComposition(original);
+  expect(reopened.get("target")).toEqual({ start: 3.003, end: 4.004 });
+});
+
+test("an unsent selection keeps its exact source edges through speed rounding and undo", () => {
+  const active = new EditorSessions().open("news");
+  const before = film(caption);
+  active.rememberComposition(before);
+  const target = { start: (31 * 1001) / 30000, end: (33 * 1001) / 30000 };
+  active.set("target", target);
+
+  const faster = Result.getOrThrow(
+    applyClipCommand(before.film, { kind: "speed", rate: 2, range: { from: 0, until: 90 } }),
+  );
+
+  active.rememberComposition({ ...before, film: faster, revision: "faster" });
+  expect(active.get("target")).toEqual({ start: (15 * 1001) / 30000, end: (17 * 1001) / 30000 });
+  active.rememberComposition(before);
+  expect(active.get("target")).toEqual(target);
 });

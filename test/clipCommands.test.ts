@@ -16,6 +16,7 @@ import {
   totalFrames,
   type Composition,
 } from "../src/core/composition.ts";
+import { projectTarget } from "../web/src/lib/target.ts";
 
 const original = defineVideo({
   version: 1,
@@ -162,4 +163,54 @@ test("trimming preserves original in-points, and a new insert cannot silently br
 
   expect(Option.isNone(resolveAnchor(next, anchor))).toBeTrue();
   expect(at(next, 70)).toEqual(at(kept, 60));
+});
+
+test("a marked box follows its layer through motion, cuts and splits and refuses another layer in its place", () => {
+  const region = { at: 0.1, x: 0.04, y: 0.01, w: 0.03, h: 0.04 };
+  const target = { start: 0, end: 1, region };
+  const anchor = Option.getOrThrow(anchorSelection(original, target));
+  const selected = { sceneId: "first", layerId: "square", range: { from: 0, until: 30 } };
+  const moved = apply(original, { ...selected, kind: "move", dx: 160, dy: 45 });
+
+  const sliced = apply(moved, {
+    ...selected,
+    kind: "resize",
+    range: { from: 20, until: 30 },
+    width: 12,
+    height: 12,
+  });
+
+  const next = apply(sliced, { kind: "split", at: 2 });
+  const projected = projectTarget(target, next, anchor);
+  expect(projected.region?.x).toBeCloseTo(0.54);
+  expect(projected.region?.y).toBeCloseTo(0.26);
+  const gone = apply(original, { ...selected, kind: "removeLayer" });
+
+  const replaced = apply(gone, {
+    kind: "caption",
+    range: selected.range,
+    caption: { id: "other", kind: "text", x: 20, y: 10, size: 16, text: "new", color: "#ffffff" },
+  });
+
+  expect(projectTarget(target, replaced, anchor)).toEqual({ lost: true });
+});
+
+test("a range edit moves the same graphic across a cut without moving a namesake on another shot", () => {
+  const other = { ...original.scenes[1]!, layers: original.scenes[0]!.layers };
+  const before = { ...original, scenes: [original.scenes[0]!, other] };
+  const divided = apply(before, { kind: "split", at: 100 });
+
+  const next = apply(divided, {
+    kind: "move",
+    sceneId: "first",
+    layerId: "square",
+    range: { from: 50, until: 350 },
+    dx: 45,
+    dy: 10,
+  });
+
+  const box = at(next, 110);
+  expect(box.x).toBe(at(original, 110).x! + 45);
+  expect(at(next, 45).x).toBe(at(original, 45).x);
+  expect(at(next, 320)).toEqual(at(before, 320));
 });

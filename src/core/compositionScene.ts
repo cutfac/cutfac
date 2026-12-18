@@ -35,6 +35,7 @@ export const localFile = Schema.NonEmptyString.check(
 
 const positionFields = {
   id: name,
+  originId: Schema.optionalKey(name),
   x: point,
   y: point,
   toX: Schema.optionalKey(point),

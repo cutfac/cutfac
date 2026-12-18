@@ -231,16 +231,18 @@ export class EditorSession {
 
     if (saved || replaced) for (const listener of this.#listeners) listener();
   }
-  #followSelection() {
-    const doc = this.composition;
+  #followSelection(doc = this.composition) {
     const { target, media, previewId, caption } = this.#fields;
 
     if (!doc || previewId || caption || this.#restoring || (media && media !== doc.film.output))
       return;
 
-    if (this.#selection)
-      this.set("target", followTarget(this.player, target, this.#selection, doc));
-    else this.#selection = Option.getOrUndefined(rememberTarget(doc, media, target));
+    const saved = this.#selection;
+
+    if (saved) {
+      this.set("target", followTarget(this.player, target, saved, doc));
+      this.#selection = { ...saved, revision: doc.revision };
+    } else this.#selection = Option.getOrUndefined(rememberTarget(doc, this.#fields));
   }
   rememberComposition(value: LiveComposition | null) {
     this.composition = value;
@@ -339,9 +341,7 @@ export class EditorSession {
     this.#fields[key] = value;
 
     if (key === "target" || key === "media")
-      this.#selection = Option.getOrUndefined(
-        rememberTarget(this.composition, this.#fields.media, this.#fields.target),
-      );
+      this.#selection = Option.getOrUndefined(rememberTarget(this.composition, this.#fields));
 
     if (key === "media" && old !== undefined) this.#fields.zoom = undefined;
 

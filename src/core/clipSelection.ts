@@ -1,5 +1,6 @@
 import { Option } from "effect";
 
+import { focusLayer, followLayer } from "./clipRegions.ts";
 import { clipSpan } from "./clipSlice.ts";
 import {
   frameAt,
@@ -12,13 +13,14 @@ import {
   type Shot,
 } from "./composition.ts";
 import type { ClipSpan, SelectionAnchor } from "./compositionTime.ts";
+import type { Region } from "./schema.ts";
 
 const EPSILON = 1e-7;
 
 export interface TimedSelection {
   readonly start?: number | undefined;
   readonly end?: number | undefined;
-  readonly region?: { readonly at: number } | undefined;
+  readonly region?: ({ readonly at: number } & Partial<Region>) | undefined;
 }
 
 export function anchorSelection(
@@ -61,8 +63,18 @@ export function anchorSelection(
 
   const [first, ...rest] = spans;
 
+  const layer =
+    mark !== undefined && target.region !== undefined
+      ? focusLayer(film, target.region, mark)
+      : Option.none();
+
   return first !== undefined
-    ? Option.some({ fps, spans: [first, ...rest], ...(box !== undefined && { mark: box }) })
+    ? Option.some({
+        fps,
+        spans: [first, ...rest],
+        ...(box !== undefined && { mark: box }),
+        ...(Option.isSome(layer) && { layer: layer.value }),
+      })
     : Option.none();
 }
 
@@ -152,5 +164,18 @@ export function resolveAnchor(film: Composition, anchor: SelectionAnchor) {
 
   if (mark !== undefined && Option.isNone(mark)) return Option.none();
 
-  return Option.some({ range: range.value, mark: mark?.value.from });
+  const frame = mark?.value.from;
+
+  const region =
+    anchor.layer !== undefined && frame !== undefined
+      ? followLayer(film, anchor.layer, frame)
+      : undefined;
+
+  if (region !== undefined && Option.isNone(region)) return Option.none();
+
+  return Option.some({
+    range: range.value,
+    mark: frame,
+    ...(region !== undefined && { region: region.value }),
+  });
 }

@@ -253,6 +253,7 @@ live(
             scenes: Schema.Array(Schema.String),
             range: Schema.Struct({ from: Schema.Int, until: Schema.Int }),
             region: Schema.Struct({ at: Schema.Finite }),
+            layers: Schema.Array(Schema.Struct({ sceneId: Schema.String, layerId: Schema.String })),
           }),
         ),
       });
@@ -264,7 +265,12 @@ live(
       );
 
       expect(moved.selections).toEqual([
-        { scenes: ["middle"], range: { from: 450, until: 480 }, region: { at: 15.1 } },
+        {
+          scenes: ["middle"],
+          range: { from: 450, until: 480 },
+          region: { at: 15.1 },
+          layers: [{ sceneId: "middle", layerId: "title" }],
+        },
       ]);
       const substitute = { ...initial.scenes[1]!, id: "other" };
 

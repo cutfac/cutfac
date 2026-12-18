@@ -156,7 +156,7 @@ export function projectTarget(target: Target, film: Composition, anchor: Selecti
     target.start === undefined ? undefined : secondsAt(film.fps, range.from),
     target.end === undefined ? undefined : secondsAt(film.fps, range.until),
     target.region && mark !== undefined
-      ? { ...target.region, at: secondsAt(film.fps, mark) }
+      ? { ...target.region, ...result.value.region, at: secondsAt(film.fps, mark) }
       : undefined,
   );
 }
