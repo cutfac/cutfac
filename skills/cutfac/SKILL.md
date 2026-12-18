@@ -319,7 +319,10 @@ the production `feedbackId`, `compose` inserts the stack automatically if omitte
 rendering, call `check_style_frames` with that production `feedbackId`, open each pair image
 (style frame left, video frame right), fix obvious mismatches such as resized, moved, apart or
 hidden approved layers at the representative frame yourself, and check again before resolving.
-Pass a `note` for intended motion; the user's representative frame choice on the board wins.
+When a shot is reported changed, it no longer plays as one continuous part of the film (for
+example split around another scene, reordered or missing); restore the scene with that shot id
+as one continuous part, because a `note` never excuses a changed cut. Pass a `note` for intended
+motion; the user's representative frame choice on the board wins.
 
 ## References in an item's chat
 
