@@ -83,10 +83,7 @@ const changesRoute = Effect.gen(function* () {
         changes,
         runEvents(runs, id),
         renderEvents(ws, id),
-        ws.fileChanges(file).pipe(
-          Stream.debounce("3 millis"),
-          Stream.mapEffect(() => changed),
-        ),
+        ws.fileChanges(file).pipe(Stream.mapEffect(() => changed)),
       ],
       { concurrency: "unbounded" },
     ),
