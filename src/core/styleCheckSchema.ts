@@ -79,6 +79,11 @@ export const StyleCheckDoc = Schema.Struct({
   at: Schema.String,
   revision: Schema.optionalKey(Schema.String),
   media: Schema.optionalKey(Schema.String),
+  checked: Schema.optionalKey(Schema.Boolean).annotate(
+    describe(
+      "true when check_style_frames produced this check; absent when only board frame picks were saved",
+    ),
+  ),
   shots: Schema.Array(ShotCheck),
   notes: Schema.Array(Schema.String),
 });

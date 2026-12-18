@@ -281,7 +281,7 @@ it.live("choosing a representative frame saves the user's pick and later checks 
 
     expect(saved.shots[0]?.by).toBe("user");
     expect(saved.shots[0]?.frame).toBe(12);
-    expect(Option.isNone(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
+    expect(Option.isSome(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
 
     const { dir, doc, compared } = yield* checkStyleFrames(item.id, feedback.id, {
       frames: [{ shot: "shot-5", frame: 5 }],

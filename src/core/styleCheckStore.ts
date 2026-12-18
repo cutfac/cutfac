@@ -41,12 +41,6 @@ const stampOf = (doc: Pick<StyleCheckDoc, "revision" | "media">) => ({
   ...(doc.media !== undefined && { media: doc.media }),
 });
 
-const liveStamp = (live: Option.Option<LiveComposition>) =>
-  Option.match(live, {
-    onNone: () => ({}),
-    onSome: (doc) => ({ revision: doc.revision, media: doc.film.output }),
-  });
-
 const describesLive = (doc: StyleCheckDoc, live: LiveComposition | undefined) =>
   live === undefined
     ? doc.revision === undefined && doc.media === undefined
@@ -238,14 +232,17 @@ export const chooseStyleFrame = Effect.fn("styleCheck.chooseFrame")(
           ? previous.shots.map((entry) => (entry.shot === target.id ? chosen : entry))
           : [...previous.shots, chosen];
 
-    const doc: StyleCheckDoc = {
+    const base: StyleCheckDoc = {
       version: 1,
       production: choice.production,
       at: yield* nowIso,
-      ...(previous === null ? liveStamp(live) : stampOf(previous)),
       shots,
       notes: previous?.notes ?? [],
     };
+
+    const stamped: StyleCheckDoc = previous === null ? base : { ...base, ...stampOf(previous) };
+
+    const doc: StyleCheckDoc = previous?.checked === true ? { ...stamped, checked: true } : stamped;
 
     yield* writeStyleCheck(item, choice.production, doc);
     yield* removePair(item, styleCheckFolder(choice.production), target.number);
@@ -393,6 +390,7 @@ export const checkStyleFrames = Effect.fn("styleCheck.check")(
         revision: live.value.revision,
         media: live.value.film.output,
       }),
+      checked: true,
       shots,
       notes,
     };
@@ -426,9 +424,10 @@ export const styleCheckNeeded = Effect.fn("styleCheck.needed")(function* (
   const live = Option.getOrUndefined(yield* liveComposition(item));
   const saved = yield* readStyleCheck(item, feedbackId);
 
-  if (Option.exists(saved, (doc) => describesLive(doc, live))) return Option.none<string>();
+  if (Option.exists(saved, (doc) => doc.checked === true && describesLive(doc, live)))
+    return Option.none<string>();
 
-  if (Option.isSome(saved))
+  if (Option.exists(saved, (doc) => doc.checked === true))
     return Option.some(
       `The film changed since the last style frame check. Call check_style_frames with feedbackId ${feedbackId} again before resolving.`,
     );

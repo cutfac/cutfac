@@ -107,8 +107,65 @@ it.live("the resolve gate requires a style frame check even before any film is c
     expect(Option.isSome(needed)).toBe(true);
     expect(Option.getOrThrow(needed)).toContain("check_style_frames");
 
+    const chosen = yield* chooseStyleFrame(item.id, {
+      production: feedback.id,
+      shot: "shot-5",
+      frame: 10,
+    });
+
+    expect(chosen.saved?.shots[0]?.by).toBe("user");
+    expect(chosen.saved?.shots[0]?.frame).toBe(10);
+    expect(Option.isSome(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
+
     yield* checkStyleFrames(item.id, feedback.id);
 
+    expect(Option.isNone(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
+  }),
+);
+
+it.live("a board frame pick alone does not satisfy the style frame gate", () =>
+  Effect.gen(function* () {
+    const { item, feedback } = yield* produce();
+
+    yield* saveFilm(item, cut(90), undefined);
+
+    const chosen = yield* chooseStyleFrame(item.id, {
+      production: feedback.id,
+      shot: "shot-5",
+      frame: 10,
+    });
+
+    expect(chosen.saved?.shots[0]?.by).toBe("user");
+    expect(chosen.saved?.shots[0]?.frame).toBe(10);
+
+    const needed = yield* styleCheckNeeded(item.id, feedback.id);
+
+    expect(Option.isSome(needed)).toBe(true);
+    expect(Option.getOrThrow(needed)).toContain("check_style_frames");
+
+    const { doc } = yield* checkStyleFrames(item.id, feedback.id);
+
+    expect(doc.shots[0]?.by).toBe("user");
+    expect(doc.shots[0]?.frame).toBe(10);
+    expect(Option.isNone(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
+  }),
+);
+
+it.live("a board frame pick after an agent check keeps the gate satisfied", () =>
+  Effect.gen(function* () {
+    const { item, feedback } = yield* produce();
+
+    yield* saveFilm(item, cut(90), undefined);
+    yield* checkStyleFrames(item.id, feedback.id);
+
+    const chosen = yield* chooseStyleFrame(item.id, {
+      production: feedback.id,
+      shot: "shot-5",
+      frame: 10,
+    });
+
+    expect(chosen.saved?.shots[0]?.by).toBe("user");
+    expect(chosen.saved?.shots[0]?.frame).toBe(10);
     expect(Option.isNone(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
   }),
 );
