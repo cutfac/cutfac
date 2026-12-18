@@ -5,7 +5,8 @@ import { Effect, FileSystem, Option, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { InvalidRequest, NotFound } from "../src/core/errors.ts";
-import { createItem, importMedia } from "../src/core/items.ts";
+import { createItem } from "../src/core/items.ts";
+import { importMedia } from "../src/core/mediaImport.ts";
 import { runChecked } from "../src/core/process.ts";
 import {
   VERTICAL_SAFE_ZONE,

@@ -5,7 +5,7 @@ import { Effect, Option, Schema } from "effect";
 
 import { InvalidRequest } from "../src/core/errors.ts";
 import { FormatDoc } from "../src/core/formatSchema.ts";
-import { createItem, importMedia } from "../src/core/items.ts";
+import { createItem } from "../src/core/items.ts";
 import {
   aspectFromName,
   aspectOf,
@@ -14,6 +14,7 @@ import {
   parseShowinfoTimes,
   toMediaFiles,
 } from "../src/core/media.ts";
+import { importMedia } from "../src/core/mediaImport.ts";
 import { frameTimes } from "../src/core/preprocess.ts";
 import { runChecked } from "../src/core/process.ts";
 import { makeRenders } from "../src/core/render.ts";

@@ -6,8 +6,9 @@ import type { Approval } from "../core/approval.ts";
 import { sourceFile } from "../core/compositionRevision.ts";
 import { awaitsDecision } from "../core/editVariants.ts";
 import { readHistory } from "../core/historyStore.ts";
-import { type Item, getItem, importMedia, listItems } from "../core/items.ts";
+import { type Item, getItem, listItems } from "../core/items.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
+import { importMedia } from "../core/mediaImport.ts";
 import { PlanningChange } from "../core/planning.ts";
 import { changePlanning, planningDetail } from "../core/planningStore.ts";
 import {
