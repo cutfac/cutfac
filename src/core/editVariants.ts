@@ -4,7 +4,7 @@ import { rememberRevision } from "./compositionRevision.ts";
 import { liveComposition } from "./compositionStore.ts";
 import { saveCodeTo } from "./editCode.ts";
 import { isKeptFile, itemRel, variantCodeDir, variantsDir } from "./editFiles.ts";
-import { InvalidRequest } from "./errors.ts";
+import { Conflict, InvalidRequest } from "./errors.ts";
 import {
   type Decision,
   type Item,
@@ -53,6 +53,7 @@ export const saveVariant = Effect.fn("edits.saveVariant")(function* (
   feedbackId: string,
   label: string,
   mediaName?: string,
+  expected?: string,
 ) {
   const ws = yield* Workspace;
   const item = yield* getItem(id);
@@ -99,8 +100,25 @@ export const saveVariant = Effect.fn("edits.saveVariant")(function* (
     });
   }
 
+  if (live !== undefined) {
+    if (expected === undefined) {
+      return yield* new InvalidRequest({
+        message:
+          "Send revision: the composition.revision your last compose returned for this take.",
+      });
+    }
+
+    if (expected !== live.revision) {
+      return yield* new Conflict({
+        message:
+          "The video changed after your compose. Call compose with the item id, make this take again on the latest revision, then save it.",
+      });
+    }
+  }
+
   const variantId = replaced?.id ?? (yield* shortId);
   const revision = live?.revision;
+  const base = live === undefined ? undefined : (f.context?.beforeRevision ?? f.context?.revision);
   const draft = live === undefined ? undefined : yield* rememberRevision(item, live);
   let file = draft;
 
@@ -118,7 +136,14 @@ export const saveVariant = Effect.fn("edits.saveVariant")(function* (
     yield* saveCodeTo(item, code);
   }
 
-  const variant: Variant = { id: variantId, label: title, file, revision, at: yield* nowIso };
+  const variant: Variant = {
+    id: variantId,
+    label: title,
+    file,
+    revision,
+    ...(base !== undefined && { base }),
+    at: yield* nowIso,
+  };
 
   const next = yield* mutateItem(id, (doc) =>
     updateFeedback(doc, id, feedbackId, (entry) => {

@@ -200,8 +200,9 @@ and call `compose` with id alone to validate it and get the revision.
   `motion: {from, until}` on each piece and limit visibility with its own `from` and `until`.
   Give the pieces different IDs. For one title that crosses a scene cut, use matching text,
   the same ID and `linked: true` on adjoining scenes. Always keep unrelated layers intact.
-- Use `compose` then `save_variant` for each editable take. An MP4 is optional. The board
-  previews the saved films together. Choosing one saves the editable film. Export builds the MP4.
+- Use `compose` then `save_variant` for each editable take, passing the `revision` `compose`
+  returned. An MP4 is optional. The board previews the saved films together. Choosing one saves
+  the editable film. Export builds the MP4.
 
 ## Import a template from a link
 
@@ -362,11 +363,11 @@ the rest of `format.yaml` unchanged.
 
 A request with `variants.wanted` asks for that many distinct versions to compare side by side.
 Start each take from the same original. For a live film, call `compose` with the latest revision
-and save the take directly. For a file-based renderer, use `render` with the same media filename
-and a different `label` per take. Check each result and call `save_variant` with a short label
-describing the difference. Reusing a label replaces that take. Call `resolve_feedback` once
-after the last take. The original stays in place until the user picks one. You can also offer
-versions when a request leaves a real choice of look or pacing.
+and save the take with the revision `compose` returned. For a file-based renderer, use `render`
+with the same media filename and a different `label` per take. Check each result and call
+`save_variant` with a short label describing the difference. Reusing a label replaces that take.
+Call `resolve_feedback` once after the last take. The original stays in place until the user picks
+one. You can also offer versions when a request leaves a real choice of look or pacing.
 
 ## Rights
 

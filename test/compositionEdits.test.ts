@@ -165,8 +165,8 @@ it.live("three draft takes can be compared, picked, switched and undone without 
     const choices = [];
 
     for (const color of [green, blue, "#ffffff"]) {
-      yield* change(item, make(color));
-      const { variant } = yield* saveVariant(id, feedback.id, color);
+      const live = yield* change(item, make(color));
+      const { variant } = yield* saveVariant(id, feedback.id, color, undefined, live.revision);
       choices.push(variant.id);
     }
 
@@ -276,8 +276,8 @@ it.live("a new project can compare drafts before it has a film and undo a later 
     const options = [];
 
     for (const color of [red, blue]) {
-      yield* change(item, make(color));
-      const { variant } = yield* saveVariant(id, feedback.id, color);
+      const live = yield* change(item, make(color));
+      const { variant } = yield* saveVariant(id, feedback.id, color, undefined, live.revision);
       options.push(variant.id);
     }
 

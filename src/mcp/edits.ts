@@ -86,7 +86,7 @@ const ResolveFeedback = tool("resolve_feedback", {
 const SaveVariant = tool("save_variant", {
   description:
     "Save the media file as it is now as one version of an edit request, for the user to compare side by side and pick from on the board. " +
-    "For a live composition save each take with compose first and skip the MP4. For file-based edits render each version over the same file name, " +
+    "For a live composition save each take with compose first, pass the revision compose returned, and skip the MP4. For file-based edits render each version over the same file name, " +
     "then save it with a few words on how it differs. Saving under a label already used replaces that version. Call resolve_feedback once, after the last.",
   parameters: Schema.Struct({
     item: Id,
@@ -97,6 +97,13 @@ const SaveVariant = tool("save_variant", {
     media: Schema.optional(
       Schema.String.annotate(
         describe("the media file name; defaults to the request's file, or the item's only one"),
+      ),
+    ),
+    revision: Schema.optional(
+      Schema.String.annotate(
+        describe(
+          "for a live composition, required: the composition.revision your last compose returned for this take",
+        ),
       ),
     ),
   }),
@@ -164,14 +171,20 @@ export const editsHandlers = EditsToolkit.toLayer(
           }),
         ),
 
-      save_variant: ({ item, feedbackId, label, media }) =>
+      save_variant: ({ item, feedbackId, label, media, revision }) =>
         run(
           Effect.gen(function* () {
             yield* workOn(item);
 
             yield* guardWrite(item, feedbackId);
 
-            const { variant, saved, wanted } = yield* saveVariant(item, feedbackId, label, media);
+            const { variant, saved, wanted } = yield* saveVariant(
+              item,
+              feedbackId,
+              label,
+              media,
+              revision,
+            );
 
             return { variant, saved, wanted };
           }),

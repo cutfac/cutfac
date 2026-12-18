@@ -151,6 +151,11 @@ export const MAX_VARIANTS = 4;
 export const Variant = Schema.Struct({
   id: Schema.String,
   revision: Schema.optional(Schema.String),
+  base: Schema.optional(
+    Schema.String.annotate(
+      describe("revision this version was made from; part of it applies against this"),
+    ),
+  ),
   label: Schema.String.annotate(describe("how this version differs, in a few words")),
   file: Schema.String.annotate(describe("item-relative copy of the media as this version")),
   at: Schema.String,

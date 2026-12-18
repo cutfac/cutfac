@@ -166,7 +166,8 @@ folder and call `compose` to validate the saved document. Use the tool for concu
    If the job is running, call `render({ id })` to wait. Check `reuse.encoded` and `reuse.reused`
    on success. Verify the item and inspect the changed material and neighboring frames.
 5. Derive each take from the same starting film, passing the latest revision to `compose` each
-   time. Call `save_variant` after each save and `resolve_feedback` once at the end. The board
+   time. Call `save_variant` after each save with the revision `compose` returned, and
+   `resolve_feedback` once at the end. The board
    shows the original while the user compares the takes. For a new project the first selection
    establishes the film. A file-based renderer still supplies rendered versions.
 

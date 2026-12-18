@@ -83,7 +83,12 @@ describe("MCP run guard", () => {
         const base = yield* server.call("compose", { id, film }, Doc);
         yield* server.call(
           "save_variant",
-          { item: id, feedbackId: feedback.id, label: "bigger" },
+          {
+            item: id,
+            feedbackId: feedback.id,
+            label: "bigger",
+            revision: base.composition.revision,
+          },
           Choice,
         );
         yield* server.call(
@@ -122,7 +127,12 @@ describe("MCP run guard", () => {
         const variantError = yield* Effect.flip(
           server.call(
             "save_variant",
-            { item: id, feedbackId: feedback.id, label: "later" },
+            {
+              item: id,
+              feedbackId: feedback.id,
+              label: "later",
+              revision: base.composition.revision,
+            },
             Choice,
           ),
         );
@@ -216,7 +226,11 @@ describe("MCP run guard", () => {
           expect(resolveError.message).toContain(message);
 
           const variantError = yield* Effect.flip(
-            server.call("save_variant", { item: id, feedbackId, label: "one" }, Choice),
+            server.call(
+              "save_variant",
+              { item: id, feedbackId, label: "one", revision: base.composition.revision },
+              Choice,
+            ),
           );
 
           expect(variantError.message).toContain(message);
@@ -236,7 +250,12 @@ describe("MCP run guard", () => {
 
         yield* server.call(
           "save_variant",
-          { item: id, feedbackId: manual.feedback.id, label: "manual take" },
+          {
+            item: id,
+            feedbackId: manual.feedback.id,
+            label: "manual take",
+            revision: base.composition.revision,
+          },
           Choice,
         );
         yield* server.call(

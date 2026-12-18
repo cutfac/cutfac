@@ -272,7 +272,7 @@ const versionLines = (wanted: number, language: string) =>
     ? [
         "",
         `The user asked for ${wanted} versions to compare side by side and pick from. Make ${wanted} clearly different takes on the request, not small tweaks of one.`,
-        `Start every take from the same original. For an editable film use compose for each take, otherwise render to the same media name. Check the result and call save_variant with this feedback id and a few words in ${language} on how it differs. Reusing a label replaces that take.`,
+        `Start every take from the same original. For an editable film use compose for each take and pass the revision compose returned to save_variant, otherwise render to the same media name. Check the result and call save_variant with this feedback id and a few words in ${language} on how it differs. Reusing a label replaces that take.`,
         "Call resolve_feedback once, after the last version. The board then puts the media back as it was until the user picks one.",
         "",
       ]

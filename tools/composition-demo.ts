@@ -296,6 +296,8 @@ const runCase = Effect.fn("study.case")(function* (
         result.mixed,
       ].join(","),
     );
+
+    return live.revision;
   });
 
   if (drafts) {
@@ -334,9 +336,16 @@ const runCase = Effect.fn("study.case")(function* (
         const film = take(base, option);
         const started = yield* Clock.currentTimeMillis;
 
-        if (drafts) yield* save(film);
-        else yield* render("variant", film);
-        const { variant } = yield* saveVariant(item.id, feedback, option.label, base.output);
+        const revision = drafts
+          ? (yield* save(film)).live.revision
+          : yield* render("variant", film);
+        const { variant } = yield* saveVariant(
+          item.id,
+          feedback,
+          option.label,
+          base.output,
+          revision,
+        );
 
         if (drafts)
           yield* Console.log(

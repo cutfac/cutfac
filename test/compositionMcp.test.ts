@@ -128,7 +128,7 @@ live(
         expect(rendered.status).toBe("done");
 
         if (size !== 22) expect(rendered.reuse).toEqual({ encoded: 90, reused: 810 });
-        const saved = yield* server.call("save_variant", { ...target, label }, Choice);
+        const saved = yield* server.call("save_variant", { ...target, label, revision }, Choice);
         options.push(saved.variant.id);
       }
 
