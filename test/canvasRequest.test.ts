@@ -340,6 +340,19 @@ describe("canvas requests", () => {
       expect(stored.doc.feedback[0]?.requestKey).toBe("race-key");
     }),
   );
+
+  it.effect("a repeated addFeedback returns the stored request after its selection is gone", () =>
+    Effect.gen(function* () {
+      const { item } = yield* canvasItem();
+      const input = { body: "Tidy it", canvas: { selected: ["n1"] }, requestKey: "kept" };
+      const first = yield* addFeedback(item.id, input);
+      yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "remove", id: "n1" }] });
+
+      const again = yield* addFeedback(item.id, input);
+
+      expect(again.feedback.id).toBe(first.feedback.id);
+    }),
+  );
 });
 
 describe("canvas prompts", () => {

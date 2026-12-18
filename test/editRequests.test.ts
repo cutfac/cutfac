@@ -101,6 +101,20 @@ describe("edit requests in a workspace", () => {
     }),
   );
 
+  it.live("a repeated request waits for the material its first send left preparing", () =>
+    Effect.gen(function* () {
+      const id = yield* newItem;
+      const input = { body: "Trim the end", requestKey: "trim-once" };
+      const stored = yield* addFeedback(id, input, undefined, { preparing: true });
+
+      const again = yield* requestEdit(id, input);
+
+      expect(again.feedback.id).toBe(stored.feedback.id);
+      expect(again.feedback.context?.preparing).toBeUndefined();
+      expect(again.warnings).toEqual(["The request has no media to take a frame or clip from."]);
+    }),
+  );
+
   it.live("the prompt has the agent write to the user in the board's language", () =>
     Effect.gen(function* () {
       const id = yield* newItem;

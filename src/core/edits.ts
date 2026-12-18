@@ -266,9 +266,6 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   waiting?: AgentPick,
 ) {
   const accepted = yield* acceptEdit(id, input, waiting);
-
-  if (accepted.duplicate === true) return accepted;
-
   const material = yield* prepareMaterial(id, accepted.feedback.id, accepted.live);
   const item = yield* getItem(id);
 

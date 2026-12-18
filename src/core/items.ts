@@ -332,8 +332,13 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   context?: EditContext,
   preparedCanvas?: CanvasRequest,
 ) {
-  const shot =
-    input.shot === undefined ? undefined : yield* storedShot(yield* getItem(id), input.shot);
+  const current = yield* getItem(id);
+  const stored = feedbackForKey(current, input.requestKey);
+
+  if (Option.isSome(stored))
+    return { item: current, feedback: stored.value, duplicate: true as const };
+
+  const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
 
   const canvas =
     preparedCanvas ??
