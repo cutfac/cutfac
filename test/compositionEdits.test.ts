@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Option } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import { LiveComposition, defineVideo, type Composition } from "../src/core/composition.ts";
 import { exportComposition, exportPlan } from "../src/core/compositionExport.ts";
@@ -11,7 +11,7 @@ import { undo, redo } from "../src/core/history.ts";
 import { createItem, getItem, type Item } from "../src/core/items.ts";
 import { runChecked } from "../src/core/process.ts";
 import { Workspace } from "../src/core/workspace.ts";
-import { eventually, testEffect } from "./effect.ts";
+import { testEffect } from "./effect.ts";
 import { boardServer, decodedOf } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
 
@@ -76,7 +76,7 @@ video(
 );
 
 video(
-  "undo prepares a draft with relinked audio and leaves redo available",
+  "undo relinks the audio without publishing until export and leaves redo available",
   () =>
     Effect.gen(function* () {
       const { sendJson } = yield* boardServer();
@@ -97,13 +97,17 @@ video(
       yield* ws.remove(path);
       const result = yield* sendJson("POST", "/api/item/history/undo?id=return", {});
       expect(result.status).toBe(200);
-      yield* eventually(
-        liveComposition(item).pipe(
-          Effect.map((film) =>
-            Option.exists(film, (doc) => doc.film.scenes[0]?.background === red && doc.published),
-          ),
-        ),
-      ).pipe(Effect.timeout("7 seconds"));
+      const draft = Option.getOrThrow(yield* liveComposition(item));
+      expect(draft.published).toBeFalse();
+
+      const exported = yield* sendJson("POST", "/api/item/composition/download?id=return", {
+        revision: draft.revision,
+        focus: 0,
+      });
+
+      const { file } = yield* decodedOf(Schema.Struct({ file: Schema.String }), exported);
+      expect(yield* ws.digest(file)).toBe(yield* ws.digest(item.dir + "/Master.mp4"));
+      expect(Option.getOrThrow(yield* liveComposition(item)).published).toBeTrue();
       yield* redo(item.id);
       expect(yield* loadFilm(item)).toEqual(make(blue));
     }),

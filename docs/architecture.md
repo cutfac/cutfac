@@ -55,8 +55,10 @@ draws incoming revisions on a canvas, using a bounded cache for recent frames.
 
 The undo stack, marked frames and comparisons can all refer to a film revision. The item keeps
 its saved documents and pinned sources in `history/compositions/`. MP4 export uses shared jobs
-with independent video segments and a continuous soundtrack. The board can prepare the selected
-revision in the background. A stale job cannot replace a newer export.
+with independent video segments and a continuous soundtrack. Only an explicit export or render request
+builds the full MP4. A download pins the requested revision and keeps the verified file
+by digest so a later edit cannot change the copy being saved. The latest published film and
+the review ranges for the last edit or request live separately under `history/compositions/`.
 
 The editor starts the playable file through `/files/` with HTTP byte ranges. A separate
 `/api/item/preview` request supplies the poster, 16 timeline frames, dimensions, duration and

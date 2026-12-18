@@ -10,6 +10,7 @@ import {
   FrameIndex,
   textHeight,
 } from "../core/composition.ts";
+import { downloadComposition } from "../core/compositionDownload.ts";
 import { exportPlan } from "../core/compositionExport.ts";
 import { openRevision } from "../core/compositionRevision.ts";
 import { editableSource, FootagePreview } from "../core/compositionSource.ts";
@@ -118,11 +119,7 @@ export const compositionRoutes = HttpRouter.addAll(
               yield* saveFilm(item, film, undefined, { cause: "edit", base });
             }
 
-            const live = yield* liveComposition(item);
-
-            if (Option.isSome(live)) yield* renders.prepare(id, live.value.revision);
-
-            return Option.getOrNull(live);
+            return Option.getOrNull(yield* liveComposition(item));
           }),
         ),
       ),
@@ -164,6 +161,24 @@ export const compositionRoutes = HttpRouter.addAll(
       ),
       json(
         "POST",
+        "/api/item/composition/download",
+        withId((id) =>
+          Effect.gen(function* () {
+            const { revision, focus } = yield* HttpServerRequest.schemaBodyJson(Export);
+            const runs = yield* RunRegistry;
+
+            if (yield* runs.isRunning(id))
+              return yield* new Conflict({
+                message: "Wait for the current edit before exporting.",
+              });
+            const item = yield* getItem(id);
+
+            return yield* downloadComposition(item, revision, focus, renders, workOn(id));
+          }),
+        ),
+      ),
+      json(
+        "POST",
         "/api/item/composition/export",
         withId((id) =>
           Effect.gen(function* () {
@@ -182,7 +197,7 @@ export const compositionRoutes = HttpRouter.addAll(
 
             if (
               Option.isSome(current) &&
-              current.value.background === true &&
+              current.value.output === plan.output &&
               current.value.revision === plan.revision
             )
               return current.value;

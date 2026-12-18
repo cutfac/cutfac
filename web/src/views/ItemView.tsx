@@ -195,6 +195,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     <>
       <InTitleBar>
         <Toolbar
+          live={filmError ? undefined : live}
           item={item}
           editing={editing || preview !== undefined}
           media={editing || download === undefined ? undefined : `${item.dir}/${download.name}`}
@@ -221,7 +222,6 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 reload();
               }}
               player={player}
-              view={renderView}
               busy={running || renderView.render?.status === "running"}
               onSelect={(from, to) => {
                 point(() => withRange(NO_TARGET, from, to, playback.fps));

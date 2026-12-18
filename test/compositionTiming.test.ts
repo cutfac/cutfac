@@ -336,7 +336,7 @@ live(
 );
 
 live(
-  "an obsolete background render stops quietly and the latest revision still exports",
+  "a requested download finishes for its captured edit without publishing over a newer edit",
   () =>
     Effect.gen(function* () {
       const item = yield* createItem({ title: "Latest" });
@@ -345,12 +345,18 @@ live(
       const plan = yield* exportPlan(item, before.revision);
       const jobs = yield* makeRenders;
       const request = { item: item.id, command: COMPOSITION_COMMAND };
-      yield* jobs.start({ ...request, composition: { ...plan, background: true } });
+      yield* jobs.start({ ...request, composition: { ...plan, download: before } });
       yield* saveFilm(item, cut([caption(0, "After")]), before.revision);
-      expect(Option.getOrThrow(yield* jobs.wait(item.id, "5 seconds")).status).toBe("stopped");
+      const ready = Option.getOrThrow(yield* jobs.wait(item.id, "5 seconds"));
+      expect(ready.status).toBe("done");
+      const ws = yield* Workspace;
+      expect(yield* ws.exists(item.dir + "/Master.mp4")).toBeFalse();
+      const digest = Option.getOrThrow(Option.fromUndefinedOr(ready.digest));
+      expect(yield* ws.digest(item.dir + "/" + ready.output)).toBe(digest);
       const current = Option.getOrThrow(yield* liveComposition(item));
       yield* jobs.start({ ...request, composition: yield* exportPlan(item, current.revision) });
       expect(Option.getOrThrow(yield* jobs.wait(item.id, "5 seconds")).status).toBe("done");
+      expect(yield* ws.digest(item.dir + "/Master.mp4")).not.toBe(digest);
       expect(
         Option.getOrThrow(yield* liveComposition(yield* getItem(item.id))).published,
       ).toBeTrue();
@@ -367,7 +373,7 @@ it.live("abandoning the only subscriber cancels the encoder and releases its key
     const stopped = yield* Deferred.make<void>();
 
     const active = yield* Effect.forkChild(
-      materialize("shot.mp4", dir, "background", () =>
+      materialize("shot.mp4", dir, "export", () =>
         Deferred.succeed(began, undefined).pipe(
           Effect.andThen(Effect.never),
           Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),

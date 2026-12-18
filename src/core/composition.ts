@@ -471,6 +471,7 @@ export const LiveComposition = Schema.Struct({
   revision: Schema.String,
   assets: Schema.Record(Schema.String, Schema.String),
   changes: Schema.Array(FrameRange),
+  sinceExport: Schema.optionalKey(Schema.Array(FrameRange)),
   published: Schema.Boolean,
 });
 

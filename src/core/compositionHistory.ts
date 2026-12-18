@@ -7,6 +7,7 @@ import {
   rememberRevision,
   type Revision,
 } from "./compositionRevision.ts";
+import { Conflict } from "./errors.ts";
 import type { HistoryDoc, MediaVersion } from "./historySchema.ts";
 import { mutateHistory, pushEntry } from "./historyStore.ts";
 import { type Item, shortId } from "./items.ts";
@@ -163,6 +164,30 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
   );
 });
 
+export const savedMaster = (digest: string) => `history/compositions/${digest}.mp4`;
+
+export const retainMaster = Effect.fn("composition.retainMaster")(function* (
+  item: Item,
+  file: string,
+  digest: string,
+) {
+  const ws = yield* Workspace;
+  const master = savedMaster(digest);
+  const dest = `${item.dir}/${master}`;
+
+  if (!(yield* ws.exists(dest))) {
+    yield* ws.safeDirectory(`${item.dir}/history/compositions`);
+    yield* ws.importFile(yield* ws.regularFile(file), dest);
+  }
+
+  yield* ws.regularFile(dest);
+
+  if ((yield* ws.digest(dest)) !== digest)
+    return yield* new Conflict({ message: "The saved video no longer matches this export." });
+
+  return master;
+});
+
 export const recordPublished = Effect.fn("composition.recordPublished")(function* (
   item: Item,
   doc: Revision,
@@ -177,11 +202,8 @@ export const recordPublished = Effect.fn("composition.recordPublished")(function
       if (head === undefined) return;
 
       if (next === history) yield* rememberRevision(item, doc);
-      const master = `history/compositions/${yield* ws.digest(`${item.dir}/${media}`)}.mp4`;
-      const dest = `${item.dir}/${master}`;
-
-      if (!(yield* ws.exists(dest)))
-        yield* ws.importFile(yield* ws.regularFile(`${item.dir}/${media}`), dest);
+      const file = `${item.dir}/${media}`;
+      const master = yield* retainMaster(item, file, yield* ws.digest(file));
       yield* save({
         ...next,
         versions: next.versions.map((v) => (v.id === head.version ? { ...v, master } : v)),

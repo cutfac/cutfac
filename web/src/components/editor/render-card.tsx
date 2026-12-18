@@ -222,9 +222,8 @@ export function RenderFrame({
   const [outer, setOuter] = useState<HTMLDivElement | null>(null);
   const [box, setBox] = useState<HTMLDivElement | null>(null);
   const t = useMessages();
-  const quiet = view.render?.background && view.render.status !== "failed";
-  const opening = !quiet && view.render?.first && view.render.status === "done";
-  const showing = !quiet && !opening && (view.render !== undefined || Option.isSome(view.shell));
+  const opening = view.render?.first && view.render.status === "done";
+  const showing = !opening && (view.render !== undefined || Option.isSome(view.shell));
   // Decided on the whole area, line included: the line under the frame shrinks the stage, which
   // would otherwise make room beside it and flip the card back and forth.
   const beside = frameIn(useSize(outer), ratio).left >= CARD_WIDTH + CARD_GAP * 2;

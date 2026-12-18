@@ -135,7 +135,9 @@ export function useEditorPlayback(
     : filePreview;
 
   const ratio = (video ? playback.ratio : undefined) ?? aspectRatio(media?.aspect);
-  const download = preview || (live && !live.published) ? undefined : rendered;
+
+  const download =
+    preview || live || composition.error || source === undefined ? undefined : rendered;
 
   return {
     versionView,

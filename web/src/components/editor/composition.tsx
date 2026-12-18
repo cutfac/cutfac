@@ -1,17 +1,12 @@
 import { Option, Schema } from "effect";
-import { PlayIcon, FilmIcon, CircleAlertIcon, CircleStopIcon } from "lucide-react";
+import { PlayIcon, CircleAlertIcon } from "lucide-react";
 import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 
 import { SelectionArea } from "@/components/selection-area";
 import { Button } from "@/components/ui/button";
 
-import {
-  frameAt,
-  LiveComposition,
-  secondsAt,
-  totalFrames,
-} from "../../../../src/core/composition.ts";
-import { q, request, send } from "../../api/client.ts";
+import { LiveComposition, secondsAt } from "../../../../src/core/composition.ts";
+import { q, request } from "../../api/client.ts";
 import { onItemEvent } from "../../api/events.ts";
 import { useLive } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -19,13 +14,10 @@ import { CompositionPreview, type LiveFilm } from "../../lib/composition-preview
 import { EditorContext } from "../../lib/editor-context.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { LiveState } from "../../lib/live.ts";
-import { sendFailed } from "../../lib/notify.ts";
 import type { Player } from "../../lib/player.ts";
-import { RenderState } from "../../lib/render.ts";
 import { formatEdge } from "../../lib/time.ts";
 import { reviewRanges } from "../../lib/timeline-window.ts";
 import { AddOverlay, type Footage, CaptionMenu, CaptionEditor } from "./caption-editor.tsx";
-import { runningLine, type RenderView } from "./render-card.tsx";
 
 const FilmResponse = Schema.NullOr(LiveComposition);
 
@@ -136,27 +128,11 @@ interface BarProps {
   error: string | undefined;
   player: Player;
   busy: boolean;
-  view: RenderView;
   onSelect: (start: number, end: number) => void;
 }
 
-export function CompositionBar({
-  doc,
-  error,
-  player,
-  busy,
-  onSelect,
-  onFilm,
-  file,
-  view,
-}: BarProps) {
-  const messages = useMessages();
-  const t = messages.render;
-
-  const preparing =
-    view.render?.background && view.render.status === "running" ? view.render : undefined;
-
-  const [pending, setPending] = useState(false);
+export function CompositionBar({ doc, error, player, busy, onSelect, onFilm, file }: BarProps) {
+  const t = useMessages().render;
   const [edit] = useSessionField("caption");
 
   if (error)
@@ -172,18 +148,7 @@ export function CompositionBar({
   if (!doc) return file && !busy ? <AddOverlay file={file} player={player} /> : null;
 
   if (edit) return <CaptionEditor doc={doc} edit={edit} onFilm={onFilm} />;
-  const { film, changes, revision, published } = doc;
-
-  const publish = () => {
-    if (busy || pending) return;
-    setPending(true);
-    void send(RenderState, "POST", "/api/item/composition/export" + q(doc.id), {
-      revision,
-      focus: Math.min(totalFrames(film) - 1, frameAt(film.fps, player.getState().time)),
-    })
-      .catch(sendFailed)
-      .finally(() => setPending(false));
-  };
+  const { film, changes, published } = doc;
 
   return (
     <div className="flex min-h-7 min-w-0 items-center gap-2 text-xs">
@@ -213,19 +178,6 @@ export function CompositionBar({
         })}
       </div>
       <CaptionMenu doc={doc} player={player} />
-      {preparing ? (
-        <Button size="xs" variant="soft" onClick={view.stop} aria-label={t.stop} title={t.stop}>
-          <CircleStopIcon data-icon="inline-start" />
-          <span aria-live="off" className="tabular-nums">
-            {runningLine(preparing, messages)}
-          </span>
-        </Button>
-      ) : published ? null : (
-        <Button size="xs" disabled={busy || pending} onClick={publish}>
-          <FilmIcon data-icon="inline-start" />
-          {t.makeMP4}
-        </Button>
-      )}
     </div>
   );
 }

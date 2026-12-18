@@ -298,6 +298,16 @@ describe("running a render", () => {
     }),
   );
 
+  it.live("the board can join an export owned by the agent process", () =>
+    Effect.gen(function* () {
+      const renders = yield* makeRenders;
+      yield* savedRender("clip", "running", process.ppid);
+      expect(Option.getOrThrow(yield* renders.current("clip")).owner).toBe(process.ppid);
+      yield* savedRender("clip", "done", process.ppid);
+      expect(Option.getOrThrow(yield* renders.wait("clip", "1 second")).status).toBe("done");
+    }),
+  );
+
   it.live("lists only the renders still going on", () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;

@@ -26,7 +26,7 @@ export const renderKo: RenderMessages = {
   assetError: "소스를 불러오지 못했어요. 파일을 확인해 주세요.",
   invalid: "미리보기를 갱신할 수 없어요. composition.json을 확인해 주세요.",
   reviewRange: (range: string) => `${range} 변경 구간 재생`,
-  makeMP4: "MP4 만들기",
+  exporting: "내보내는 중",
   stages: { preparing: "준비", frames: "프레임", encoding: "인코딩" },
   frames: (done, total) => `${done}/${total} 프레임`,
   elapsed: (time) => `${time} 지남`,

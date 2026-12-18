@@ -66,6 +66,7 @@ export const Reference = Schema.Struct({
 export type Reference = typeof Reference.Type;
 
 export const ItemSummary = Schema.Struct({
+  hasComposition: Schema.optionalKey(Schema.Boolean),
   id: Schema.String,
   dir: Schema.String,
   title: Schema.String,

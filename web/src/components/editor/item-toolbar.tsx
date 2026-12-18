@@ -24,9 +24,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { api, STATUSES, type ItemDetail, type Status } from "../../api.ts";
 import { href } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { downloadFile } from "../../lib/download.ts";
+import type { LiveFilm } from "../../lib/composition-preview.ts";
+import { useDownload } from "../../lib/download.ts";
 import { EDIT_KEYS, type EditCommand } from "../../lib/edit-commands.ts";
-import { exportName } from "../../lib/exportName.ts";
+import { useEditorSession } from "../../lib/editor-session.ts";
 import { redoable, undoable } from "../../lib/history.ts";
 import { agentTitle } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -40,6 +41,7 @@ import { Hint, keepFocus } from "./hint.tsx";
 export function Toolbar({
   item,
   media,
+  live,
   running,
   editing,
   agent,
@@ -53,6 +55,7 @@ export function Toolbar({
   item: ItemDetail;
   /** The media file shown, from the workspace's root, to download; none while there is none. */
   media: string | undefined;
+  live: LiveFilm | undefined;
   running: boolean;
   editing: boolean;
   agent: LiveRun["agent"];
@@ -70,12 +73,16 @@ export function Toolbar({
   const parent = item.sequence?.parent;
   const inScene = parent !== undefined && parent !== item.id;
 
-  function exportMedia(path: string) {
-    downloadFile(path, exportName(item.doc.title, path, item.media.length > 1));
+  const download = useDownload(item.id);
+  const { player } = useEditorSession();
+
+  const source = live ? { doc: live } : media ? { path: media } : undefined;
+
+  function afterSave(path: string) {
     api.pruneVersions(item.id).then(onItem, sendFailed);
     api.verify(item.id).then((reports) => {
       const failed = reports
-        .find((report) => path.endsWith(`/${report.file}`))
+        .find((report) => path === report.file || path.endsWith(`/${report.file}`))
         ?.checks.filter((check) => !check.ok);
 
       if (failed !== undefined && failed.length > 0)
@@ -156,10 +163,26 @@ export function Toolbar({
           </Button>
         </Hint>
       </div>
-      {media === undefined ? null : (
-        <Button variant="outline" size="sm" onClick={() => exportMedia(media)}>
-          <DownloadIcon data-icon="inline-start" />
-          {t.item.download}
+      {editing || !source ? null : (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={download.busy || (!!live && running)}
+          onClick={() => {
+            download.start({
+              title: item.doc.title,
+              media: item.media,
+              source: "doc" in source ? { doc: source.doc, time: player.getState().time } : source,
+              onSaved: afterSave,
+            });
+          }}
+        >
+          {download.busy ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <DownloadIcon data-icon="inline-start" />
+          )}
+          {download.busy ? t.render.exporting : t.item.download}
         </Button>
       )}
       <Select

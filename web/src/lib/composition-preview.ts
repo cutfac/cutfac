@@ -80,6 +80,7 @@ export class CompositionPreview {
     private readonly warn: (failed: boolean) => void,
     private readonly budget = PREVIEW_BYTES,
     private readonly previews?: EditorPreviews,
+    private readonly onPoster?: () => void,
   ) {
     if (budget === PREVIEW_BYTES) {
       this.#scrub = new ScrubFrames(this.#invalidate, player.stripFrame, previews?.sheets);
@@ -268,7 +269,7 @@ export class CompositionPreview {
 
     const temporary = picture ? undefined : quick;
 
-    if (!dragging) {
+    if (!dragging && !this.onPoster) {
       this.#audio.sync(doc, scene.audio, local, paused, muted);
       this.#music.sync(doc, music, time, paused, muted, "clock");
     }
@@ -276,12 +277,13 @@ export class CompositionPreview {
     if (index === this.#frame) return;
     const loop = this.player.loop;
 
-    const next =
-      !dragging &&
-      loop &&
-      frameAt(fps, loop.end) <= shot.until &&
-      loop.start <= time &&
-      time < loop.end
+    const next = this.onPoster
+      ? undefined
+      : !dragging &&
+          loop &&
+          frameAt(fps, loop.end) <= shot.until &&
+          loop.start <= time &&
+          time < loop.end
         ? this.#shots.find((s) => s.until > frameAt(fps, loop.start))
         : this.#shots[at + this.#direction];
 
@@ -338,10 +340,14 @@ export class CompositionPreview {
       }
 
       const current = new Set(requests.map((r) => r.key));
-      requests.push(...future);
 
-      if (next) for (const entry of next.layers) if (entry.asset) requests.push(entry.asset);
-      requests.push(...past.toReversed());
+      if (!this.onPoster) {
+        requests.push(...future);
+
+        if (next) for (const entry of next.layers) if (entry.asset) requests.push(entry.asset);
+        requests.push(...past.toReversed());
+      }
+
       this.#images.plan(requests, current);
       this.#window = { shot, next, layers, from, until, keys: [...current] };
     }
@@ -404,6 +410,7 @@ export class CompositionPreview {
     }
 
     this.#frame = temporary ? -1 : index;
+    this.onPoster?.();
 
     if (paused && !dragging && scene.video && !temporary)
       this.#scrub?.warm(doc, scene.video.src, sourceTime, end);

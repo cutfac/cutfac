@@ -16,7 +16,8 @@ a broken save the editor keeps the last good frame and shows the problem.
    it directly. The **Captions** menu also lists titles at the playhead. Set the text, size
    and color, drag on the picture to reposition the title, then choose **Apply**. To remove
    only part of a caption, select that interval, clear the text and choose **Delete caption**.
-3. Follow the highlighted changes on the timeline. Select a changed range above the preview
+3. The timeline highlights the latest direct edit or all changes in the current agent request.
+   Select a changed range above the preview
    to play it on a loop. Undo, redo and version history also work for drafts without an MP4.
 4. Open another video in the sidebar. The pencil marks drafts. The six most recent
    in-progress videos and any unfinished requests stay in reach beyond the usual eight rows.
@@ -27,10 +28,12 @@ a broken save the editor keeps the last good frame and shows the problem.
    available. It drops references to missing attachments and leaves all sends and saves
    to the user. If an agent saved a different revision, the board shows the latest picture
    and keeps the pending text. Copy the text before canceling to apply it to a different revision.
-5. Choose **Render MP4** for an immediate export. After a direct save, approval, take selection
-   or change from version history (including undo and redo), the board can start the latest MP4 after 2.5 seconds of inactivity if no edit is waiting.
-   You can continue editing and switch videos while it runs. Download becomes available when the
-   file matches the current film. Stopping an export leaves the last completed file intact.
+5. Choose **Export** in the editor or on a board card. Saving, approving, selecting a take
+   and navigating history update the preview without starting a full encode. Export reuses a
+   verified MP4 when available. Otherwise, it builds the revision you requested and asks
+   where to save it. You can keep editing or open another video. If you make a newer edit,
+   the requested copy stays available and the newer draft stays active. Stopping an export
+   leaves the last completed file intact.
 
 To overlay text on an existing video, select it and choose **Add caption**. The editor opens
 a temporary film. Cancel to leave the source alone. Apply to save the edit with a new output
@@ -125,7 +128,8 @@ folder and call `compose` to validate the saved document. Use the tool for concu
 
 ## Agent workflow
 
-1. Read `compose({ id })`. It returns the film, revision, published status and changed frame ranges.
+1. Read `compose({ id })`. It returns the film, revision, published status and review ranges in `changes`.
+   When there is a previous export, `sinceExport` covers all changes since that export.
    `selections` maps open requests to scene IDs, global frame ranges and any normalized box.
 2. For a local change send `compose({ id, revision, patch })`. The patch carries a global
    frame range and the changed scenes in full. Keep their IDs and durations. Include
@@ -138,7 +142,7 @@ folder and call `compose` to validate the saved document. Use the tool for concu
    using the **new** revision. For a clip, extend `until`. Pass the returned `output` to
    `review_media` as `file`, with clip-relative times. Use `times: [0], transitions: []` for a still.
    These reviews live under `review/ranges/` and leave the master alone.
-4. To export, call `render({ id, composition: revision, focus: 360 })`. Focus is optional.
+4. When the user requests a complete file, call `render({ id, composition: revision, focus: 360 })`. Focus is optional.
    If the job is running, call `render({ id })` to wait. Check `reuse.encoded` and `reuse.reused`
    on success. Verify the item and inspect the changed material and neighboring frames.
 5. Derive each take from the same starting film, passing the latest revision to `compose` each
@@ -256,7 +260,7 @@ can split on one or two title edges, falling back to the middle for dense sequen
 change can invalidate a whole window. The gold marks on the timeline show the affected
 intervals, which can be shorter than the segments the encoder needs.
 
-A shared queue orders requested ranges ahead of exports and idle work. It favors the focus
+A shared queue orders requested ranges ahead of full exports. It favors the focus
 frame, raises a job's priority when a foreground request joins it and ages queued jobs to
 prevent starvation. Cancelling one consumer keeps a shared encode alive for the others.
 The last cancellation releases the work and scratch files. The process runs up to two

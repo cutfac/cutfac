@@ -13,7 +13,7 @@ import {
 } from "./composition.ts";
 import { encodeParts, engineVersion, splitRange, type Report } from "./compositionCache.ts";
 import { assembleParts, mediaOptions, type Assets } from "./compositionEncode.ts";
-import { recordPublished } from "./compositionHistory.ts";
+import { recordPublished, retainMaster } from "./compositionHistory.ts";
 import { currentRevision, pinSource } from "./compositionRevision.ts";
 import type { Priority } from "./compositionScheduler.ts";
 import {
@@ -38,7 +38,7 @@ export interface ExportPlan {
   readonly output: string;
   readonly focus?: TimelineFrame | undefined;
   readonly range?: FrameRange | undefined;
-  readonly background?: boolean;
+  readonly download?: LiveComposition;
   readonly record?: boolean | undefined;
 }
 
@@ -258,7 +258,9 @@ export const renderRange = Effect.fn("composition.renderRange")(function* (
 export const exportComposition = Effect.fn("composition.export")(
   function* (item: Item, plan: ExportPlan, report: Report) {
     const ws = yield* Workspace;
-    const snapshot = yield* liveComposition(item);
+
+    const snapshot =
+      plan.download === undefined ? yield* liveComposition(item) : Option.some(plan.download);
 
     if (Option.isNone(snapshot) || snapshot.value.revision !== plan.revision)
       return yield* new Conflict({
@@ -290,7 +292,7 @@ export const exportComposition = Effect.fn("composition.export")(
       range,
       plan.focus ?? range.from,
       report,
-      plan.background === true ? "background" : whole ? "export" : "selection",
+      whole ? "export" : "selection",
     );
 
     const same =
@@ -306,14 +308,39 @@ export const exportComposition = Effect.fn("composition.export")(
     if (!whole) yield* ws.safeDirectory(`${item.dir}/review/ranges`);
     const track = whole && plan.record === true;
 
-    yield* withFilmLock(
+    const delivered = yield* withFilmLock(
       item,
       Effect.gen(function* () {
+        if (yield* ws.exists(stopPath(item.id))) return yield* new ExportStopped();
+
+        const result = Option.orElse(built, () =>
+          Option.map(before, ({ digest }) => ({ digest, file: dest })),
+        );
+
+        const copy = plan.download !== undefined && whole ? result : Option.none();
+
+        if (Option.isSome(copy)) {
+          const { file, digest } = copy.value;
+          const pinned = yield* retainMaster(item, file, digest);
+
+          if (
+            !Option.exists(
+              yield* currentRevision(item),
+              (current) => current.revision === doc.revision,
+            )
+          )
+            return Option.some({ digest, output: pinned });
+        }
+
         yield* checkRevision(item, doc, assets);
 
         if (yield* ws.exists(stopPath(item.id))) return yield* new ExportStopped();
 
-        if (!whole) return yield* ws.publish(Option.getOrThrow(built).file, dest);
+        if (!whole) {
+          yield* ws.publish(Option.getOrThrow(built).file, dest);
+
+          return Option.none<{ digest: string; output: string }>();
+        }
 
         if (!Option.makeEquivalence(sameStamp)(before, yield* assertOutput(item, film))) {
           return yield* new Conflict({
@@ -338,11 +365,14 @@ export const exportComposition = Effect.fn("composition.export")(
             ),
             Effect.uninterruptible,
           );
+
+        return Option.map(copy, ({ digest }) => ({ digest, output: expected }));
       }),
     );
+
     yield* report(`Encoded ${frames}/${frames}`);
 
-    return { frames, encoded, reused: frames - encoded, mixed, output: dest };
+    return { frames, encoded, reused: frames - encoded, mixed, output: dest, delivered };
   },
   Effect.scoped,
   Effect.mapError((error) =>

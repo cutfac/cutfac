@@ -24,7 +24,7 @@ export const renderEn = {
   assetError: "A source could not be loaded. Check the file and try again.",
   invalid: "Cannot update the preview. Check composition.json.",
   reviewRange: (range: string) => `Review changes at ${range}`,
-  makeMP4: "Render MP4",
+  exporting: "Exporting",
   stages: { preparing: "Prepare", frames: "Frames", encoding: "Encode" },
   frames: (done: number, total: number) => `${done}/${total} frames`,
   elapsed: (time: string) => `${time} elapsed`,

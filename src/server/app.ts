@@ -78,7 +78,9 @@ export const routes = (options: ServerOptions) => {
     agentRoutes(options.cli),
     itemRoutes,
     sampleRoutes,
-    Layer.mergeAll(editRoutes, compositionRoutes, historyRoutes).pipe(
+    editRoutes,
+    historyRoutes,
+    compositionRoutes.pipe(
       Layer.provide([Renders.layer, FootagePreview.layer, ScrubPreview.layer]),
     ),
     approvalRoutes,

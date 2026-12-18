@@ -157,11 +157,10 @@ export const liveComposition = Effect.fn("composition.live")(function* (item: Fi
       saved.digest,
     );
 
-  const changes = Option.getOrElse(review, () =>
-    published ? (saved.changes ?? []) : changedRanges(saved.film, film, replaced),
-  );
+  const sinceExport = published ? [] : changedRanges(saved.film, film, replaced);
+  const changes = Option.getOrElse(review, () => (published ? (saved.changes ?? []) : sinceExport));
 
-  return Option.some<LiveComposition>({ ...current, changes, published });
+  return Option.some<LiveComposition>({ ...current, changes, sinceExport, published });
 });
 
 const acquire = Effect.fnUntraced(function* (item: Pick<Item, "id">) {

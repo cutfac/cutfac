@@ -8,9 +8,9 @@ import { STATE_DIR } from "./workspaceRoot.ts";
 
 export const CACHE = `${STATE_DIR}/segments`;
 
-export type Priority = "selection" | "export" | "background";
+export type Priority = "selection" | "export";
 
-const rank = { selection: 0, export: 1, background: 2 };
+const rank = { selection: 0, export: 1 };
 
 const limits = { picture: 2, sound: 1 };
 

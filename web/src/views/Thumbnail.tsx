@@ -1,8 +1,13 @@
 import { ClapperboardIcon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
+import { LiveComposition } from "../../../src/core/composition.ts";
 import { fileUrl, type ItemSummary } from "../api.ts";
+import { q, request } from "../api/client.ts";
 import { desktop } from "../desktop.ts";
 import { href } from "../hooks.ts";
+import { CompositionPreview } from "../lib/composition-preview.ts";
+import { Player } from "../lib/player.ts";
 
 /** Where a video shows from while it isn't playing. */
 export const POSTER_TIME = 0.1;
@@ -22,16 +27,53 @@ export function Thumbnail({
   /** As wide as its place, as in the gallery, rather than a card's small one. */
   large?: boolean;
 }) {
-  const media =
-    item.media.find((m) => m.kind === "video") ?? item.media.find((m) => m.kind === "image");
+  const [preview, setPreview] = useState<{ key: string; doc: LiveComposition }>();
+  const card = useRef<HTMLDivElement>(null);
+  const key = item.id + ":" + item.updatedAt;
+  const { id, hasComposition } = item;
+
+  useEffect(() => {
+    if (!hasComposition || !card.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      void request(LiveComposition, "/api/item/composition" + q(id), { signal }).then(
+        (doc) => {
+          if (!signal.aborted) setPreview({ key, doc });
+        },
+        () => {},
+      );
+    });
+
+    observer.observe(card.current);
+
+    return () => {
+      controller.abort();
+      observer.disconnect();
+    };
+  }, [key, id, hasComposition]);
+
+  const doc = preview?.key === key ? preview.doc : undefined;
+
+  const media = hasComposition
+    ? doc?.published
+      ? item.media.find((m) => m.name === doc.film.output)
+      : undefined
+    : (item.media.find((m) => m.kind === "video") ?? item.media.find((m) => m.kind === "image"));
 
   const box = large
     ? "aspect-9/16 w-full overflow-hidden rounded-2xl bg-muted"
     : "aspect-9/16 w-16 shrink-0 overflow-hidden rounded-2xl bg-muted";
 
+  if (hasComposition && doc && !media)
+    return <DraftPoster key={doc.revision} doc={doc} item={item} box={box} />;
+
   if (media === undefined) {
     return (
-      <div className={`${box} flex items-center justify-center text-muted-foreground`}>
+      <div ref={card} className={`${box} flex items-center justify-center text-muted-foreground`}>
         <ClapperboardIcon className={large ? "size-8" : "size-5"} />
       </div>
     );
@@ -84,4 +126,28 @@ export function Thumbnail({
       {picture}
     </a>
   );
+}
+
+function DraftPoster({ doc, item, box }: { doc: LiveComposition; item: ItemSummary; box: string }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const { id, dir } = item;
+  useEffect(() => {
+    if (!canvas.current) return;
+    const player = new Player();
+    player.seekOnLoad(POSTER_TIME);
+    let engine: CompositionPreview | undefined;
+
+    function release() {
+      engine?.dispose();
+      engine = undefined;
+    }
+
+    const done = () => queueMicrotask(release);
+    engine = new CompositionPreview(canvas.current, player, done, 3 * 1024 * 1024, undefined, done);
+    engine.update({ ...doc, id, dir });
+
+    return release;
+  }, [doc, id, dir]);
+
+  return <canvas ref={canvas} className={`${box} block object-cover`} aria-hidden />;
 }

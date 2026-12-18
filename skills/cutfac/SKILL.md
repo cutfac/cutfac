@@ -176,14 +176,14 @@ and call `compose` with id alone to validate it and get the revision.
 - Preview a clip via `render` with the id, `composition` revision and global `range: {from, until}`.
   One frame is a one-frame range. Pass `output` from that call as `file` to `review_media`
   with clip-relative times (for one frame, `times: [0]` and `transitions: []`). The master stays intact.
-- For an MP4 deliverable call `render` with id and `composition` revision, optionally `focus` at the
+- Only when the user requests an MP4 deliverable, call `render` with id and `composition` revision, optionally `focus` at the
   changed frame. Omit command, output, cwd, range and scenes. Wait for done, then verify and review.
 - To change just the middle of an animated title, keep the original animation interval in
   `motion: {from, until}` on each piece and limit visibility with its own `from` and `until`.
   Give the pieces different IDs. For one title that crosses a scene cut, use matching text,
   the same ID and `linked: true` on adjoining scenes. Always keep unrelated layers intact.
 - Use `compose` then `save_variant` for each editable take. An MP4 is optional. The board
-  previews the saved films together and can prepare the chosen one in the background.
+  previews the saved films together. Choosing one saves the editable film. Export builds the MP4.
 
 ## Import a template from a link
 

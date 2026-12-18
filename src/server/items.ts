@@ -3,6 +3,7 @@ import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import { RunRegistry } from "../core/agentRun.ts";
 import type { Approval } from "../core/approval.ts";
+import { sourceFile } from "../core/compositionRevision.ts";
 import { awaitsDecision } from "../core/editVariants.ts";
 import { readHistory } from "../core/historyStore.ts";
 import { type Item, getItem, importMedia, listItems } from "../core/items.ts";
@@ -122,6 +123,7 @@ const itemSummary = Effect.fn("server.itemSummary")(function* (
     render: Option.getOrUndefined(
       Option.filter(render, ({ status }) => status === "running" || status === "failed"),
     ),
+    hasComposition: yield* (yield* Workspace).exists(sourceFile(item)),
     media: item.media,
     updatedAt: item.updatedAt,
   };

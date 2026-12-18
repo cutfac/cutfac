@@ -35,7 +35,7 @@ export const RenderState = Schema.Struct({
   first: Schema.optional(Schema.Boolean),
   scene: Schema.optional(SceneProgress),
   revision: Schema.optional(Schema.String),
-  background: Schema.optional(Schema.Boolean),
+  digest: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
   reuse: Schema.optional(Schema.Struct({ encoded: Schema.Int, reused: Schema.Int })),
   preview: Schema.optional(RenderPreview),
   progress: RenderProgress,

@@ -23,7 +23,6 @@ export const RenderState = Schema.Struct({
   status: Schema.Literals(["running", "done", "failed", "stopped"]),
   first: Schema.optionalKey(Schema.Boolean),
   revision: Schema.optionalKey(Schema.String),
-  background: Schema.optionalKey(Schema.Boolean),
   reuse: Schema.optionalKey(Schema.Struct({ encoded: Schema.Int, reused: Schema.Int })),
   scene: Schema.optionalKey(SceneProgress),
   preview: Schema.optionalKey(RenderPreview),

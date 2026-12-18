@@ -26,8 +26,7 @@ import { STATUSES, type ItemSummary, type Status } from "../api.ts";
 import { desktop } from "../desktop.ts";
 import { href } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
-import { downloadFile } from "../lib/download.ts";
-import { exportName } from "../lib/exportName.ts";
+import { useDownload } from "../lib/download.ts";
 import { revealItem } from "../lib/items.ts";
 
 /**
@@ -52,13 +51,7 @@ export function ItemMenu({
   // The video it shows, else its picture: what Export in the editor would save.
   const shown = single?.media.find((media) => media.kind === "video") ?? single?.media[0];
 
-  const download =
-    single && shown
-      ? {
-          path: `${single.dir}/${shown.name}`,
-          name: exportName(single.title, shown.name, single.media.length > 1),
-        }
-      : undefined;
+  const download = useDownload(single?.id);
 
   return (
     <ContextMenuContent>
@@ -98,12 +91,23 @@ export function ItemMenu({
           </ContextMenuRadioGroup>
         </ContextMenuSubContent>
       </ContextMenuSub>
-      {download === undefined ? null : (
-        <ContextMenuItem onClick={() => downloadFile(download.path, download.name)}>
+      {single && (single.hasComposition || shown) ? (
+        <ContextMenuItem
+          disabled={download.busy || (single.hasComposition && single.running)}
+          onClick={() => {
+            const source = single.hasComposition
+              ? ({ latest: true } as const)
+              : shown
+                ? { path: `${single.dir}/${shown.name}` }
+                : undefined;
+
+            if (source) download.start({ title: single.title, media: single.media, source });
+          }}
+        >
           <DownloadIcon />
-          {t.item.download}
+          {download.busy ? t.render.exporting : t.item.download}
         </ContextMenuItem>
-      )}
+      ) : null}
       {desktop && single ? (
         <ContextMenuItem onClick={() => void revealItem(single)}>
           <FolderOpenIcon />
