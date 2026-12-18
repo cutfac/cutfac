@@ -1,5 +1,7 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 
+import { rememberRevision } from "./compositionRevision.ts";
+import { liveComposition } from "./compositionStore.ts";
 import { saveCodeTo } from "./editCode.ts";
 import { isKeptFile, itemRel, variantCodeDir, variantsDir } from "./editFiles.ts";
 import { InvalidRequest } from "./errors.ts";
@@ -55,7 +57,12 @@ export const saveVariant = Effect.fn("edits.saveVariant")(function* (
   const ws = yield* Workspace;
   const item = yield* getItem(id);
   const f = yield* findFeedback(item, feedbackId);
-  const name = mediaName ?? variantMedia(item, f);
+  const film = Option.getOrUndefined(yield* liveComposition(item));
+
+  const name =
+    mediaName ?? f.variants?.media ?? f.media ?? film?.film.output ?? variantMedia(item, f);
+
+  const live = film?.film.output === name ? film : undefined;
   const fixed = f.variants?.media ?? f.media;
   const title = label.trim();
   const saved = f.variants?.saved ?? [];
@@ -75,7 +82,7 @@ export const saveVariant = Effect.fn("edits.saveVariant")(function* (
     return yield* new InvalidRequest({ message: `Versions of this request are of ${fixed}` });
   }
 
-  if (!item.media.some((m) => m.name === name)) {
+  if (live === undefined && !item.media.some((m) => m.name === name)) {
     return yield* new InvalidRequest({ message: `No media named ${name} on ${id}` });
   }
 
@@ -93,20 +100,25 @@ export const saveVariant = Effect.fn("edits.saveVariant")(function* (
   }
 
   const variantId = replaced?.id ?? (yield* shortId);
-  const file = `${variantsDir(item, f.id)}/${variantId}.${extension(name)}`;
-  yield* ws.copy(`${item.dir}/${name}`, file);
+  const revision = live?.revision;
+  const draft = live === undefined ? undefined : yield* rememberRevision(item, live);
+  let file = draft;
 
-  // The code that rendered this version, since the agent goes on to change it for the next one.
-  const code = variantCodeDir(item, f.id, variantId);
-  yield* ws.remove(code);
-  yield* saveCodeTo(item, code);
+  if (live === undefined || live.published) {
+    const copy = `${variantsDir(item, f.id)}/${variantId}.${extension(name)}`;
+    yield* ws.copy(`${item.dir}/${name}`, copy);
+    file = itemRel(item, copy);
+  }
 
-  const variant: Variant = {
-    id: variantId,
-    label: title,
-    file: itemRel(item, file),
-    at: yield* nowIso,
-  };
+  if (file === undefined) return yield* new InvalidRequest({ message: "No version to save." });
+
+  if (live === undefined) {
+    const code = variantCodeDir(item, f.id, variantId);
+    yield* ws.remove(code);
+    yield* saveCodeTo(item, code);
+  }
+
+  const variant: Variant = { id: variantId, label: title, file, revision, at: yield* nowIso };
 
   const next = yield* mutateItem(id, (doc) =>
     updateFeedback(doc, id, feedbackId, (entry) => {
@@ -131,6 +143,7 @@ export const markKept = Effect.fnUntraced(function* (
   feedbackId: string,
   picked: string,
   after: string,
+  afterRevision?: string,
 ) {
   const now = yield* nowIso;
 
@@ -139,7 +152,7 @@ export const markKept = Effect.fnUntraced(function* (
       withDecision(
         {
           ...entry,
-          context: { ...entry.context, after },
+          context: { ...entry.context, after, afterRevision },
           variants: { saved: [], ...entry.variants, picked },
         },
         "approved",
@@ -153,8 +166,16 @@ export const markKept = Effect.fnUntraced(function* (
  * The verdict on a request once undo or redo leaves its media holding `file`: back on a version the
  * user kept, that version is kept again.
  */
-export const verdictOn = (f: Feedback, decision: Decision, file: string, now: string) => {
-  const version = f.variants?.saved.find((v) => isKeptFile(file, f.id, v.id));
+export const verdictOn = (
+  f: Feedback,
+  decision: Decision,
+  file: string,
+  now: string,
+  label?: string,
+) => {
+  const version = f.variants?.saved.find((v) =>
+    label !== undefined ? v.label === label : isKeptFile(file, f.id, v.id),
+  );
 
   if (version === undefined || f.variants === undefined) return withDecision(f, decision, now);
 

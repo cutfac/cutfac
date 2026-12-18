@@ -1,5 +1,7 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 
+import { chooseRevision } from "./compositionEdits.ts";
+import { liveComposition, restoreComposition } from "./compositionStore.ts";
 import { newUuid } from "./crypto.ts";
 import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { buildContext } from "./editContext.ts";
@@ -34,17 +36,35 @@ export interface EditRequested {
 }
 
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
+  const current = yield* liveComposition(item);
+
+  if (
+    Option.isSome(current) &&
+    (input.media === undefined || input.media === current.value.film.output)
+  ) {
+    const live = current.value;
+
+    if (input.revision !== undefined && input.revision !== live.revision)
+      return yield* new Conflict({
+        message: "The selected film has changed. Review it before sending.",
+      });
+
+    return { name: live.film.output, kind: "video" as const, live };
+  }
+
+  if (input.revision !== undefined)
+    return yield* new Conflict({ message: "The selected film is no longer available." });
   const media = item.media.find((m) => m.name === input.media);
 
-  if (input.media !== undefined && media === undefined) {
+  if (media !== undefined) return { ...media, live: undefined };
+
+  if (input.media !== undefined)
     return yield* new InvalidRequest({ message: `No media named ${input.media} on ${item.id}` });
-  }
 
-  if (media === undefined && (input.timecode !== undefined || input.region !== undefined)) {
+  if (input.timecode !== undefined || input.region !== undefined)
     return yield* new InvalidRequest({ message: "A range or box needs the media file it is on" });
-  }
 
-  return media;
+  return undefined;
 });
 
 export const steerEdit = Effect.fn("edits.steerEdit")(function* (
@@ -61,13 +81,16 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
 
   const made =
     media !== undefined && selected
-      ? yield* buildContext(current, message, media.name, media.kind)
+      ? yield* buildContext(current, message, media.name, media.kind, media.live)
       : undefined;
 
   const followUp: FollowUp = {
     ...message,
-    media: selected || input.media !== original.media ? input.media : undefined,
-    context: made?.context,
+    media: selected || media?.name !== original.media ? media?.name : undefined,
+    context:
+      media?.live !== undefined
+        ? { ...made?.context, revision: media.live.revision }
+        : made?.context,
   };
 
   const text = yield* followUpPrompt(current, followUp, input.variants);
@@ -108,10 +131,12 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   const current = yield* getItem(id);
   const media = yield* editMedia(current, input);
 
-  const fresh = yield* addFeedback(id, input, waiting);
+  const fresh = yield* addFeedback(id, { ...input, media: media?.name }, waiting);
   const answered = yield* answerQuestions(fresh.item, fresh.feedback.id);
   const added = { item: answered, feedback: yield* findFeedback(answered, fresh.feedback.id) };
-  const before = waiting === undefined ? yield* saveBefore(added.item, added.feedback) : undefined;
+
+  const before =
+    waiting === undefined ? yield* saveBefore(added.item, added.feedback, media?.live) : undefined;
 
   if (media === undefined) {
     const result: EditRequested = { item: added.item, feedback: added.feedback, warnings: [] };
@@ -119,8 +144,16 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
     return result;
   }
 
-  const made = yield* buildContext(added.item, added.feedback, media.name, media.kind);
-  const context: EditContext = { ...made.context, before };
+  const made = yield* buildContext(
+    added.item,
+    added.feedback,
+    media.name,
+    media.kind,
+    media.live,
+    before !== undefined && "master" in before ? before.master : undefined,
+  );
+
+  const context: EditContext = { ...made.context, ...before, revision: media.live?.revision };
 
   const item = yield* mutateItem(id, (doc) =>
     updateFeedback(doc, id, added.feedback.id, (entry) => ({ ...entry, context })),
@@ -181,16 +214,20 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
   // Versions not picked from, or a pick undone, already left the media as it was.
   const asItWas = hasVersions(f) && f.decision !== "approved";
 
-  if (!asItWas) {
+  if (f.context?.beforeRevision !== undefined) {
+    if (!asItWas)
+      yield* chooseRevision(item, f.context.beforeRevision, { cause: "restore", feedbackId });
+  } else if (!asItWas) {
     if (f.media === undefined || before === undefined) {
       return yield* new InvalidRequest({ message: "This request has no saved before version" });
     }
 
     yield* ws.copy(`${item.dir}/${before}`, `${item.dir}/${f.media}`);
+    yield* restoreComposition(item, f.media);
     yield* recordMedia(item, [{ media: f.media, file: before }], { cause: "restore", feedbackId });
   }
 
-  yield* restoreCode(item, feedbackId);
+  if (f.context?.beforeRevision === undefined) yield* restoreCode(item, feedbackId);
   const now = yield* nowIso;
 
   return yield* mutateItem(id, (doc) =>
@@ -224,11 +261,32 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
   if (f.decision === "approved" && f.variants.picked === chosen.label) return item;
 
   const { media } = f.variants;
+
+  if (chosen.revision !== undefined) {
+    let master: string | undefined;
+
+    if (chosen.file.endsWith(".mp4")) {
+      const dest = keptFile(item, f.id, chosen.id, media);
+      yield* ws.copy(`${item.dir}/${chosen.file}`, dest);
+      master = itemRel(item, dest);
+    }
+
+    const { after, revision } = yield* chooseRevision(item, chosen.revision, {
+      cause: "edit",
+      feedbackId,
+      variant: chosen.label,
+      master,
+    });
+
+    return yield* markKept(item, feedbackId, chosen.label, after, revision);
+  }
+
   const kept = keptFile(item, f.id, chosen.id, media);
   yield* ws.copy(`${item.dir}/${chosen.file}`, kept);
   yield* ws.copy(kept, `${item.dir}/${media}`);
   const file = itemRel(item, kept);
   yield* restoreCodeFrom(item, variantCodeDir(item, f.id, chosen.id));
+  yield* restoreComposition(item, media);
   yield* recordMedia(item, [{ media, file, base: f.context?.before }], {
     cause: "edit",
     feedbackId,

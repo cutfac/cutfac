@@ -1,0 +1,275 @@
+import { availableParallelism } from "node:os";
+
+import { Effect } from "effect";
+
+import { captionPixels } from "./caption.ts";
+import {
+  captionKey,
+  type Caption,
+  type Composition,
+  type SceneFrame,
+  type Scene,
+  type Shot,
+  type Visual,
+  placement,
+  secondsAt,
+} from "./composition.ts";
+import { sha256 } from "./crypto.ts";
+import { CommandFailed } from "./errors.ts";
+import { ffmpeg } from "./media.ts";
+import { Workspace } from "./workspace.ts";
+
+export interface Source {
+  readonly path: string;
+  readonly digest: string;
+  readonly audio: boolean;
+  readonly duration: number;
+  readonly start: number;
+}
+
+export type Assets = ReadonlyMap<string, Source>;
+
+export interface Part {
+  readonly from: SceneFrame;
+  readonly until: SceneFrame;
+  readonly shot: Shot;
+}
+
+export const inputOptions = (threads: number) => [
+  "-protocol_whitelist",
+  "file",
+  "-format_whitelist",
+  "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe",
+  "-threads",
+  String(threads),
+];
+
+export const mediaOptions = inputOptions(2);
+
+export const filterThreads = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 3)));
+
+const tags = "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
+const outputColors = "out_color_matrix=bt709:out_range=tv";
+
+const paint = (color: string) => color.replace("#", "0x");
+
+const label = (i: number) => `[v${i}]`;
+
+function layerFilters(
+  layer: Visual,
+  scene: Scene,
+  index: number,
+  start: SceneFrame,
+  input: string,
+) {
+  const { from, until, steps, dx, dy, origin: motionStart } = placement(layer, scene.frames);
+
+  // FFmpeg's overlay expressions count frames from one, enable counts from zero.
+  const t = `((n-1+${start}-${motionStart})/${steps})`;
+
+  const phase = {
+    linear: t,
+    easeIn: `${t}*${t}`,
+    easeOut: `${t}*(2-${t})`,
+    easeInOut: `${t}*${t}*(3-2*${t})`,
+  }[layer.easing ?? "linear"];
+
+  const origin = (at: number, length: string, delta: number) =>
+    `floor(${at}-${length}/2+(${delta})*${phase}+0.5)`;
+
+  const x = origin(layer.x, "w", dx);
+  const y = origin(layer.y, "h", dy);
+  const alpha = layer.opacity ?? 1;
+  const size = layer.kind === "image" ? `scale=${layer.width}:${layer.height}:flags=bicubic,` : "";
+  const opacity = alpha === 1 ? "" : `colorchannelmixer=aa=${alpha},`;
+
+  return [
+    `${input}${size}format=rgba,${opacity}scale=iw:ih:${outputColors},format=yuva444p[l${index}]`,
+    `${label(index)}[l${index}]overlay=format=yuv444:x='${x}':y='${y}':enable='between(n,${from - start},${until - 1 - start})'${label(index + 1)}`,
+  ];
+}
+
+const raster = Effect.fnUntraced(function* (layer: Caption, width: number, dir: string) {
+  const ws = yield* Workspace;
+  const key = yield* sha256(captionKey(layer, width));
+  const file = `${dir}/${key}.png`;
+
+  return yield* ws.exclusive(
+    "raster:" + key.slice(0, 2),
+    Effect.gen(function* () {
+      if (!(yield* ws.exists(file))) yield* ws.writeBytes(file, yield* captionPixels(layer, width));
+
+      return yield* ws.abs(file);
+    }),
+  );
+});
+
+export const encodePart = Effect.fn("composition.encodePart")(function* (
+  film: Composition,
+  part: Part,
+  assets: Assets,
+  dir: string,
+  destination: string,
+) {
+  const ws = yield* Workspace;
+  const { scene } = part.shot;
+  const { num, den } = film.fps;
+  const rate = `${num}/${den}`;
+
+  const args = [
+    "-nostdin",
+    "-filter_complex_threads",
+    scene.video !== undefined ? String(filterThreads) : "2",
+  ];
+
+  const graph: string[] = [];
+  const size = `${film.width}x${film.height}`;
+  let inputs = 0;
+  const { video } = scene;
+
+  if (video === undefined) {
+    graph.push(
+      `color=c=${paint(scene.background)}:s=${size}:r=${rate},trim=end_frame=1,format=rgba,scale=iw:ih:${outputColors},format=yuv444p,tpad=stop_mode=clone:stop=${part.until - part.from - 1}${label(0)}`,
+    );
+  } else {
+    const source = assets.get(video.src);
+
+    if (source === undefined) return yield* new CommandFailed({ message: `Missing ${video.src}` });
+    const at = (video.offset ?? 0) + part.from;
+    const seek = Math.max(0, Math.min(at - 1, Math.floor(((source.duration - 1) * num) / den)));
+    const start = secondsAt(film.fps, seek);
+    // Preserve the source time base through fps. Rebasing at a cut changes half-frame ties.
+    args.push(
+      "-copyts",
+      "-start_at_zero",
+      ...mediaOptions,
+      "-noaccurate_seek",
+      "-ss",
+      String(start),
+      "-i",
+      source.path,
+    );
+    inputs++;
+    const head = seek === 0 || start <= source.start ? ":start_time=0" : "";
+    const count = part.until - part.from;
+    graph.push(
+      `[0:v:0]fps=${rate}${head}:round=near,tpad=stop_mode=clone:stop=${at - seek + count},trim=start_pts=${at}:end_pts=${at + count},setpts=PTS-STARTPTS,scale=${film.width}:${film.height}:force_original_aspect_ratio=increase:flags=bicubic:${outputColors},crop=${film.width}:${film.height},setsar=1${label(0)}`,
+    );
+  }
+
+  for (const [i, layer] of scene.layers.entries()) {
+    if (layer.kind === "box") {
+      graph.push(
+        ...layerFilters(
+          layer,
+          scene,
+          i,
+          part.from,
+          `color=c=${paint(layer.color)}:s=${layer.width}x${layer.height}:r=${rate},trim=end_frame=1,`,
+        ),
+      );
+      continue;
+    }
+
+    const image =
+      layer.kind === "text" ? yield* raster(layer, film.width, dir) : assets.get(layer.src)?.path;
+
+    if (image === undefined)
+      return yield* new CommandFailed({ message: `Missing image for ${layer.id}` });
+    args.push(...mediaOptions, "-i", image);
+    graph.push(...layerFilters(layer, scene, i, part.from, `[${inputs++}:v:0]`));
+  }
+
+  const start = scene.fadeIn ?? 0;
+  const end = scene.fadeOut ?? 0;
+
+  const fades = [
+    start > part.from ? `fade=in:st=0:d=${secondsAt(film.fps, start)},` : "",
+    end > 0 && part.until > scene.frames - end
+      ? `fade=out:st=${secondsAt(film.fps, scene.frames - end - 1)}:d=${secondsAt(film.fps, end)},`
+      : "",
+  ].join("");
+
+  const phase = fades !== "" ? `setpts=PTS+${part.from},${fades}setpts=PTS-STARTPTS,` : "";
+  graph.push(`${label(scene.layers.length)}${phase}format=yuv420p,${tags}[out]`);
+  yield* ffmpeg([
+    ...args,
+    "-filter_complex",
+    graph.join(";"),
+    "-map",
+    "[out]",
+    "-an",
+    "-frames:v",
+    String(part.until - part.from),
+    "-r",
+    rate,
+    "-video_track_timescale",
+    String(num),
+    "-c:v",
+    "libx264",
+    "-crf",
+    "18",
+    "-preset",
+    "veryfast",
+    "-threads",
+    "3",
+    "-bf",
+    "0",
+    "-pix_fmt",
+    "yuv420p",
+    "-color_range",
+    "tv",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    yield* ws.abs(destination),
+  ]);
+});
+
+export const assembleParts = Effect.fn("composition.assembleParts")(function* (
+  film: Composition,
+  revision: string,
+  audio: string,
+  files: readonly string[],
+  dir: string,
+) {
+  const ws = yield* Workspace;
+  const list = `${dir}/join.txt`;
+  const out = `${dir}/complete.mp4`;
+  yield* ws.writeText(list, files.map((file) => `file ${file}\n`).join(""));
+  const { num, den } = film.fps;
+  yield* ffmpeg([
+    "-nostdin",
+    "-f",
+    "concat",
+    "-safe",
+    "1",
+    "-i",
+    yield* ws.abs(list),
+    "-i",
+    yield* ws.abs(`${dir}/${audio}`),
+    "-map",
+    "0:v:0",
+    "-map",
+    "1:a:0",
+    "-metadata",
+    `comment=Cutfac ${revision}`,
+    "-movie_timescale",
+    "48000",
+    "-c",
+    "copy",
+    "-bsf:v",
+    `setts=pts=N*${den}:dts=N*${den}:duration=${den}:time_base=1/${num}`,
+    "-video_track_timescale",
+    String(num),
+    "-movflags",
+    "+faststart",
+    yield* ws.abs(out),
+  ]);
+
+  return out;
+});

@@ -19,6 +19,7 @@ import { WorkspaceError } from "./errors.ts";
 import { byteLength, MAX_FILE_NAME_BYTES } from "./fileName.ts";
 import { replaceFile } from "./replaceFile.ts";
 import { WorkspaceConfig } from "./schema.ts";
+import { canMemoize, workspaceFiles } from "./workspaceFiles.ts";
 import { CONFIG_FILE, fileFailure, findRoot, renameLegacyFiles } from "./workspaceRoot.ts";
 
 export { slugify } from "./fileName.ts";
@@ -67,11 +68,11 @@ export class Workspace extends Context.Service<
     ) => Effect.Effect<void, WorkspaceError>;
     readonly mkdir: (rel: string) => Effect.Effect<void, WorkspaceError>;
     /**
-     * Take `rel` for a new folder, or an empty file to fill, in one step if nothing has the name
+     * Take `rel` for a new folder or file in one step if nothing has the name
      * yet; false when something does. Two callers, even in two processes, can't both take it.
      */
     readonly claimFolder: (rel: string) => Effect.Effect<boolean, WorkspaceError>;
-    readonly claimFile: (rel: string) => Effect.Effect<boolean, WorkspaceError>;
+    readonly claimFile: (rel: string, contents?: string) => Effect.Effect<boolean, WorkspaceError>;
     readonly copy: (fromRel: string, toRel: string) => Effect.Effect<void, WorkspaceError>;
     /** Copy a folder and everything in it, keeping files already at the destination. */
     readonly copyTree: (fromRel: string, toRel: string) => Effect.Effect<void, WorkspaceError>;
@@ -102,10 +103,17 @@ export class Workspace extends Context.Service<
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
     /**
-     * Workspace-relative paths that changed on disk, debounced, without dot folders, `dist`, or
+     * Workspace-relative paths that changed on disk, without dot folders, `dist`, or
      * `node_modules`. The stream ends if the platform cannot watch the folder.
      */
     readonly changes: Stream.Stream<string>;
+    readonly fileChanges: (file: string) => Stream.Stream<void>;
+    readonly safeDirectory: (dir: string) => Effect.Effect<void, WorkspaceError>;
+    readonly regularFile: (rel: string) => Effect.Effect<string, WorkspaceError>;
+    readonly identity: (rel: string) => Effect.Effect<string, WorkspaceError>;
+    readonly fastIdentity: (rel: string) => Effect.Effect<Option.Option<string>, WorkspaceError>;
+    readonly digest: (rel: string) => Effect.Effect<string, WorkspaceError>;
+    readonly publish: (temp: string, dest: string) => Effect.Effect<void, WorkspaceError>;
   }
 >()("cutfac/Workspace") {
   /** Open the workspace whose cutfac.yaml is in `start` or the nearest parent. */
@@ -268,8 +276,8 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     claimed(relPath, (full) => fs.makeDirectory(full)),
   );
 
-  const claimFile = Effect.fn("Workspace.claimFile")((relPath: string) =>
-    claimed(relPath, (full) => fs.writeFile(full, new Uint8Array(), { flag: "wx" })),
+  const claimFile = Effect.fn("Workspace.claimFile")((relPath: string, contents = "") =>
+    claimed(relPath, (full) => fs.writeFileString(full, contents, { flag: "wx" })),
   );
 
   const copy = Effect.fn("Workspace.copy")(function* (fromRel: string, toRel: string) {
@@ -372,24 +380,47 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
       );
 
   const peekBytes = (full: string, maxBytes: number) =>
-    fs
-      .stream(full, { bytesToRead: maxBytes })
-      .pipe(
-        Stream.mkUint8Array,
-        Effect.mapError(fileFailure("read", full)),
-        Effect.withSpan("Workspace.peekBytes"),
-      );
+    full.startsWith("/$bunfs/") || full.includes("~BUN")
+      ? Effect.tryPromise({
+          try: () => Bun.file(full).slice(0, maxBytes).bytes(),
+          catch: () =>
+            new WorkspaceError({ message: `Cannot read the bundled asset ${path.basename(full)}` }),
+        })
+      : fs
+          .stream(full, { bytesToRead: maxBytes })
+          .pipe(
+            Stream.mkUint8Array,
+            Effect.mapError(fileFailure("read", full)),
+            Effect.withSpan("Workspace.peekBytes"),
+          );
 
-  const changes = fs.watch(root, { recursive: true }).pipe(
+  const events = yield* fs.watch(root, { recursive: true }).pipe(
     Stream.map((event) => event.path.split(path.sep).join("/")),
     Stream.filter((changed) => !ignoredChange(changed)),
-    Stream.debounce(Duration.millis(300)),
     Stream.catch((error) =>
       Stream.fromEffect(Effect.logWarning(`Not watching ${root}: ${error.message}`)).pipe(
         Stream.drain,
       ),
     ),
+    Stream.share({ capacity: 256, strategy: "sliding", idleTimeToLive: Duration.infinity }),
   );
+
+  const { stampOf, ...files } = yield* workspaceFiles({ root, abs, rel });
+
+  // Bun can retain a descriptor per file watch. Follow a burst of atomic saves between folder events.
+  const fileChanges = (file: string) =>
+    events.pipe(
+      Stream.filter((changed) => changed === file),
+      Stream.switchMap(() =>
+        Stream.tick("16 millis").pipe(
+          Stream.take(28),
+          Stream.mapEffect(() => stampOf(file).pipe(Effect.orElseSucceed(() => ""))),
+          Stream.takeUntil((stamp) => !canMemoize(stamp)),
+        ),
+      ),
+      Stream.changesWith((before, after) => canMemoize(before) && before === after),
+      Stream.as(undefined),
+    );
 
   const config = yield* readYaml(CONFIG_FILE, WorkspaceConfig);
   const locks = new Map<string, Semaphore.Semaphore>();
@@ -426,7 +457,13 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     peekText,
     peekBytes,
     exclusive,
-    changes,
+    changes: events,
+    fileChanges,
+    fastIdentity: (file) =>
+      stampOf(file).pipe(
+        Effect.map((stamp) => (canMemoize(stamp) ? Option.some(stamp) : Option.none<string>())),
+      ),
+    ...files,
   });
 });
 

@@ -9,6 +9,7 @@ import { pruneVersions } from "../core/editVariants.ts";
 import { cancelWaiting, rewordWaiting, waitingLine, waitingPick } from "../core/editWaiting.ts";
 import { InvalidRequest } from "../core/errors.ts";
 import { type Item, addFeedback, findFeedback, getItem } from "../core/items.ts";
+import { Renders } from "../core/render.ts";
 import { AgentChoice, AgentName, Delivery, FeedbackInput, ModelSettings } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { requireTrust } from "../core/workspaceTrust.ts";
@@ -156,79 +157,99 @@ const changeItem = <A, RD, E, R>(
     ),
   );
 
-export const editRoutes = HttpRouter.addAll([
-  json(
-    "POST",
-    "/api/item/feedback",
-    changeItem(FeedbackInput, (id, input) =>
-      Effect.map(addFeedback(id, input), (added) => added.item),
-    ),
-  ),
-  json(
-    "POST",
-    "/api/item/feedback/resolve",
-    changeItem(ResolveBody, (id, body) =>
-      resolveEdit(id, body.feedbackId, resolutionOf(body.resolution)),
-    ),
-  ),
-  json("POST", "/api/item/edit", editRoute),
-  json("POST", "/api/item/edit/run", runRoute),
-  json("POST", "/api/item/edit/continue", continueRoute),
-  json(
-    "POST",
-    "/api/item/edit/cancel",
-    changeItem(CancelBody, (id, body) => cancelWaiting(id, body.feedbackId)),
-  ),
-  json(
-    "POST",
-    "/api/item/edit/reword",
-    changeItem(RewordBody, (id, body) => rewordWaiting(id, body.feedbackId, body.body)),
-  ),
-  json(
-    "POST",
-    "/api/item/edit/stop",
-    withId((id) =>
-      Effect.map(
-        Effect.flatMap(RunRegistry, (runs) => runs.stop(id)),
-        (stopped) => ({ ok: true, stopped }),
-      ),
-    ),
-  ),
-  json(
-    "GET",
-    "/api/item/edit/prompt",
-    Effect.gen(function* () {
-      const query = yield* HttpServerRequest.schemaSearchParams(FeedbackQuery);
-      const item = yield* getItem(query.id);
-      const feedback = yield* findFeedback(item, query.feedbackId);
+export const editRoutes = HttpRouter.addAll(
+  Effect.gen(function* () {
+    const renders = yield* Renders;
 
-      return { prompt: yield* buildEditPrompt(item, feedback) };
-    }),
-  ),
-  json(
-    "POST",
-    "/api/item/edit/approve",
-    changeItem(FeedbackRef, (id, body) => approveEdit(id, body.feedbackId)),
-  ),
-  json(
-    "POST",
-    "/api/item/edit/pick",
-    changeItem(PickBody, (id, body) =>
-      pickVariant(id, body.feedbackId, body.variantId).pipe(
-        Effect.tap(() => trackUsage("take_kept")),
+    const prepare =
+      (feedbackId: string, restore = false) =>
+      (item: Item) => {
+        const context = item.doc.feedback.find((f) => f.id === feedbackId)?.context;
+        const revision = restore ? context?.beforeRevision : context?.afterRevision;
+
+        return revision === undefined ? Effect.void : renders.prepare(item.id, revision);
+      };
+
+    return [
+      json(
+        "POST",
+        "/api/item/feedback",
+        changeItem(FeedbackInput, (id, input) =>
+          Effect.map(addFeedback(id, input), (added) => added.item),
+        ),
       ),
-    ),
-  ),
-  json(
-    "POST",
-    "/api/item/edit/restore",
-    changeItem(FeedbackRef, (id, body) => restoreBefore(id, body.feedbackId)),
-  ),
-  // Exporting is the end of comparing, so the versions not kept go.
-  json(
-    "POST",
-    "/api/item/edit/prune",
-    withId((id) => Effect.flatMap(pruneVersions(id), itemDetail)),
-  ),
-  runStream("/api/item/run", RunRegistry, getItem),
-]);
+      json(
+        "POST",
+        "/api/item/feedback/resolve",
+        changeItem(ResolveBody, (id, body) =>
+          resolveEdit(id, body.feedbackId, resolutionOf(body.resolution)),
+        ),
+      ),
+      json("POST", "/api/item/edit", editRoute),
+      json("POST", "/api/item/edit/run", runRoute),
+      json("POST", "/api/item/edit/continue", continueRoute),
+      json(
+        "POST",
+        "/api/item/edit/cancel",
+        changeItem(CancelBody, (id, body) => cancelWaiting(id, body.feedbackId)),
+      ),
+      json(
+        "POST",
+        "/api/item/edit/reword",
+        changeItem(RewordBody, (id, body) => rewordWaiting(id, body.feedbackId, body.body)),
+      ),
+      json(
+        "POST",
+        "/api/item/edit/stop",
+        withId((id) =>
+          Effect.map(
+            Effect.flatMap(RunRegistry, (runs) => runs.stop(id)),
+            (stopped) => ({ ok: true, stopped }),
+          ),
+        ),
+      ),
+      json(
+        "GET",
+        "/api/item/edit/prompt",
+        Effect.gen(function* () {
+          const query = yield* HttpServerRequest.schemaSearchParams(FeedbackQuery);
+          const item = yield* getItem(query.id);
+          const feedback = yield* findFeedback(item, query.feedbackId);
+
+          return { prompt: yield* buildEditPrompt(item, feedback) };
+        }),
+      ),
+      json(
+        "POST",
+        "/api/item/edit/approve",
+        changeItem(FeedbackRef, (id, body) =>
+          approveEdit(id, body.feedbackId).pipe(Effect.tap(prepare(body.feedbackId))),
+        ),
+      ),
+      json(
+        "POST",
+        "/api/item/edit/pick",
+        changeItem(PickBody, (id, body) =>
+          pickVariant(id, body.feedbackId, body.variantId).pipe(
+            Effect.tap(() => trackUsage("take_kept")),
+            Effect.tap(prepare(body.feedbackId)),
+          ),
+        ),
+      ),
+      json(
+        "POST",
+        "/api/item/edit/restore",
+        changeItem(FeedbackRef, (id, body) =>
+          restoreBefore(id, body.feedbackId).pipe(Effect.tap(prepare(body.feedbackId, true))),
+        ),
+      ),
+      // Exporting is the end of comparing, so the versions not kept go.
+      json(
+        "POST",
+        "/api/item/edit/prune",
+        withId((id) => Effect.flatMap(pruneVersions(id), itemDetail)),
+      ),
+      runStream("/api/item/run", RunRegistry, getItem),
+    ];
+  }),
+);

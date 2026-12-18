@@ -51,7 +51,7 @@ const ResolveFeedback = tool("resolve_feedback", {
 const SaveVariant = tool("save_variant", {
   description:
     "Save the media file as it is now as one version of an edit request, for the user to compare side by side and pick from on the board. " +
-    "Use it when the request asks for versions (variants.wanted), or when the user should choose between takes: render each version over the same file name, " +
+    "For a live composition save each take with compose first and skip the MP4. For file-based edits render each version over the same file name, " +
     "then save it with a few words on how it differs. Saving under a label already used replaces that version. Call resolve_feedback once, after the last.",
   parameters: Schema.Struct({
     item: Id,

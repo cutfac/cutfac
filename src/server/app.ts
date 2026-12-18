@@ -10,10 +10,14 @@ import {
 
 import { RunRegistry } from "../core/agentRun.ts";
 import type { CliEntry } from "../core/agents.ts";
+import { FootagePreview } from "../core/compositionSource.ts";
 import { ImportRuns } from "../core/importRun.ts";
+import { Renders } from "../core/render.ts";
+import { ScrubPreview } from "../core/scrubPreview.ts";
 import { agentRoutes } from "./agents.ts";
 import { approvalRoutes } from "./approvals.ts";
 import { briefRoutes } from "./brief.ts";
+import { compositionRoutes } from "./composition.ts";
 import { editRoutes } from "./edits.ts";
 import { fileRoutes } from "./files.ts";
 import { requestGuard } from "./guard.ts";
@@ -74,8 +78,9 @@ export const routes = (options: ServerOptions) => {
     agentRoutes(options.cli),
     itemRoutes,
     sampleRoutes,
-    editRoutes,
-    historyRoutes,
+    Layer.mergeAll(editRoutes, compositionRoutes, historyRoutes).pipe(
+      Layer.provide([Renders.layer, FootagePreview.layer, ScrubPreview.layer]),
+    ),
     approvalRoutes,
     renderRoutes,
     importRoutes(options.cli),

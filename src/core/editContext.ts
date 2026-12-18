@@ -1,5 +1,16 @@
 import { Effect, Option } from "effect";
 
+import {
+  type LiveComposition,
+  frameAt,
+  frameUntil,
+  type TimelineFrame,
+  secondsAt,
+  totalFrames,
+  timeline,
+} from "./composition.ts";
+import { mediaOptions } from "./compositionEncode.ts";
+import { renderRange, verifyCompositionMedia } from "./compositionExport.ts";
 import { editDir, itemRel } from "./editFiles.ts";
 import type { Item } from "./items.ts";
 import { ffmpeg, type MediaKind } from "./media.ts";
@@ -15,7 +26,11 @@ export const buildContext = Effect.fnUntraced(function* (
   f: FollowUp,
   mediaName: string,
   kind: MediaKind,
+  live?: LiveComposition,
+  master?: string,
 ) {
+  if (live !== undefined) return yield* liveContext(item, f, live, master);
+
   const ws = yield* Workspace;
   const sourceAbs = yield* ws.abs(`${item.dir}/${mediaName}`);
   const dir = editDir(item, f.id);
@@ -38,12 +53,12 @@ export const buildContext = Effect.fnUntraced(function* (
       ? yield* attempt("clip", `${dir}/clip.mp4`, (out) => clipArgs(sourceAbs, out, start, f.end))
       : undefined;
 
-  const frameAt = f.region?.at ?? f.timecode;
+  const marked = f.region?.at ?? f.timecode;
 
   const frame =
-    kind === "image" || frameAt !== undefined
+    kind === "image" || marked !== undefined
       ? yield* attempt("frame", `${dir}/frame.png`, (out) =>
-          frameArgs(sourceAbs, out, kind === "video" ? frameAt : undefined, f.region),
+          frameArgs(sourceAbs, out, kind === "video" ? marked : undefined, f.region),
         )
       : undefined;
 
@@ -102,3 +117,156 @@ export function drawboxFilter(r: Region): string {
 
   return `drawbox=x=iw*${x}:y=ih*${y}:w=iw*${w}:h=ih*${h}:color=red@0.9:t=8`;
 }
+
+const publishedContext = Effect.fn("edits.publishedContext")(
+  function* (
+    item: Item,
+    live: LiveComposition,
+    master: string,
+    request: FollowUp,
+    from: TimelineFrame,
+    until: TimelineFrame,
+    at: TimelineFrame,
+    file: string,
+    clip: string,
+  ) {
+    const ws = yield* Workspace;
+    const source = `${item.dir}/${master}`;
+    const digest = yield* ws.digest(source);
+
+    if (master !== `history/compositions/${digest}.mp4`) return false;
+    const { film } = live;
+    const { fps } = film;
+    const count = until - from;
+
+    const args = [
+      "-nostdin",
+      "-filter_threads",
+      "1",
+      ...mediaOptions,
+      "-ss",
+      String(secondsAt(fps, from)),
+      "-i",
+      yield* ws.regularFile(source),
+    ];
+
+    if (request.timecode !== undefined) {
+      const boundary = timeline(film).some((shot) => shot.from === from);
+
+      const video = boundary
+        ? ["-c:v", "copy"]
+        : ["-c:v", "libx264", "-crf", "19", "-preset", "superfast", "-threads:v", "3", "-bf", "0"];
+
+      args.push(
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-t",
+        String(secondsAt(fps, count)),
+        ...video,
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-video_track_timescale",
+        String(fps.num),
+        "-movie_timescale",
+        "48000",
+        "-movflags",
+        "+faststart",
+        yield* ws.abs(clip),
+      );
+    }
+
+    const filters = [`select=eq(n\\,${at - from})`];
+
+    if (request.region !== undefined) filters.push(drawboxFilter(request.region));
+    yield* ffmpeg([
+      ...args,
+      "-map",
+      "0:v:0",
+      "-an",
+      "-vf",
+      filters.join(","),
+      "-frames:v",
+      "1",
+      "-threads:v",
+      "1",
+      "-compression_level",
+      "1",
+      yield* ws.abs(file),
+    ]);
+
+    if (request.timecode !== undefined) yield* verifyCompositionMedia(film, count, clip);
+
+    return (yield* ws.exists(file)) && (yield* ws.digest(source)) === digest;
+  },
+  Effect.orElseSucceed(() => false),
+);
+
+const liveContext = Effect.fn("edits.liveContext")(
+  function* (item: Item, f: FollowUp, live: LiveComposition, master?: string) {
+    const ws = yield* Workspace;
+    const { film, revision } = live;
+    const { fps } = film;
+    const time = f.region?.at ?? f.timecode;
+    const context: EditContext = { revision };
+
+    if (time === undefined) return { context, warnings: [] };
+    const dir = editDir(item, f.id);
+    yield* ws.safeDirectory(dir);
+    const frames = totalFrames(film);
+    const at = Math.min(frames - 1, frameAt(fps, time));
+    const from = Math.min(frames - 1, frameAt(fps, f.timecode ?? time));
+    const end = f.end ?? (f.timecode ?? time) + POINT_CLIP_SECONDS;
+
+    const until =
+      f.timecode === undefined
+        ? from + 1
+        : Math.min(
+            frames,
+            Math.max(from + 1, frameUntil(fps, end)),
+            from + Math.ceil((6 * fps.num) / fps.den),
+          );
+
+    const render = (start: TimelineFrame, stop: TimelineFrame) =>
+      renderRange(item, live, { from: start, until: stop }, at, () => Effect.void);
+
+    const file = `${dir}/frame.png`;
+    const clip = `${dir}/clip.mp4`;
+    const within = at >= from && at < until;
+
+    const reused =
+      within &&
+      live.published &&
+      master !== undefined &&
+      (yield* publishedContext(item, live, master, f, from, until, at, file, clip));
+
+    if (!reused) {
+      const made = yield* render(from, until);
+      const picture = within ? made : yield* render(at, at + 1);
+      yield* ffmpeg(
+        frameArgs(
+          yield* ws.regularFile(picture.file),
+          yield* ws.abs(file),
+          secondsAt(fps, within ? at - from : 0),
+          f.region,
+        ),
+      );
+
+      if (f.timecode !== undefined) yield* ws.publish(made.file, clip);
+    }
+
+    return {
+      context: {
+        ...context,
+        frame: itemRel(item, file),
+        clip: f.timecode === undefined ? undefined : itemRel(item, clip),
+      },
+      warnings: [],
+    };
+  },
+  Effect.scoped,
+  Effect.catch((error) => Effect.succeed({ context: {}, warnings: [error.message] })),
+);

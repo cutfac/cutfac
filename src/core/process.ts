@@ -159,3 +159,14 @@ export const runChecked = Effect.fn("process.runChecked")(function* (
 
   return result.stdout;
 });
+
+/** Whether process `pid` is still there. Signal 0 checks without sending anything. */
+export const processAlive = (pid: number) =>
+  Effect.try(() => process.kill(pid, 0)).pipe(
+    Effect.match({
+      onSuccess: () => true,
+      // Someone else's process is still a live one.
+      onFailure: ({ cause }) =>
+        cause instanceof Error && Predicate.hasProperty(cause, "code") && cause.code === "EPERM",
+    }),
+  );

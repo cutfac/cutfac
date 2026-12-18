@@ -1,0 +1,200 @@
+import { Effect, Option, Schema } from "effect";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+
+import { RunRegistry } from "../core/agentRun.ts";
+import { captionPixels } from "../core/caption.ts";
+import {
+  Caption,
+  Composition,
+  COMPOSITION_COMMAND,
+  FrameIndex,
+  textHeight,
+} from "../core/composition.ts";
+import { exportPlan } from "../core/compositionExport.ts";
+import { openRevision } from "../core/compositionRevision.ts";
+import { editableSource, FootagePreview } from "../core/compositionSource.ts";
+import { describeFilm, liveComposition, loadFilm, saveFilm } from "../core/compositionStore.ts";
+import { Conflict, NotFound } from "../core/errors.ts";
+import { getItem, requireItemDir } from "../core/items.ts";
+import { Renders } from "../core/render.ts";
+import { ScrubPreview } from "../core/scrubPreview.ts";
+import { ScrubRequest } from "../core/videoPreviewSchema.ts";
+import { workOn } from "../plan.ts";
+import { json, raw, withId } from "./respond.ts";
+
+const TextQuery = Schema.Struct({
+  id: Schema.NonEmptyString,
+  scene: Schema.NonEmptyString,
+  layer: Schema.NonEmptyString,
+  revision: Schema.String,
+});
+
+const Version = Schema.Struct({
+  revision: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
+});
+
+const Source = Schema.Struct({ media: Schema.NonEmptyString });
+
+const Edit = Schema.Struct({
+  revision: Schema.NonEmptyString,
+  film: Composition,
+  source: Schema.optionalKey(Schema.NonEmptyString),
+});
+
+const PreviewCaption = Schema.Struct({ caption: Caption, width: Composition.fields.width }).check(
+  Schema.makeFilter(
+    ({ caption, width }) => textHeight(caption) * width <= 9_000_000 || "Text surface too large",
+  ),
+);
+
+const Export = Schema.Struct({
+  revision: Schema.NonEmptyString,
+  focus: FrameIndex,
+});
+
+export const compositionRoutes = HttpRouter.addAll(
+  Effect.gen(function* () {
+    const renders = yield* Renders;
+    const previewSource = yield* FootagePreview;
+    const preview = yield* ScrubPreview;
+
+    return [
+      raw(
+        "POST",
+        "/api/item/composition/scrub",
+        withId((id) =>
+          Effect.gen(function* () {
+            const query = yield* HttpServerRequest.schemaBodyJson(ScrubRequest);
+            const jpeg = yield* preview(yield* getItem(id), query);
+
+            return HttpServerResponse.uint8Array(jpeg, {
+              contentType: "image/jpeg",
+              headers: { "cache-control": "no-store" },
+            });
+          }),
+        ),
+      ),
+      json(
+        "GET",
+        "/api/item/composition/source",
+        withId((id) =>
+          Effect.gen(function* () {
+            const { media } = yield* HttpServerRequest.schemaSearchParams(Source);
+
+            return yield* previewSource(yield* getItem(id), media);
+          }),
+        ),
+      ),
+      json(
+        "GET",
+        "/api/item/composition",
+        withId((id) =>
+          Effect.gen(function* () {
+            const item = { dir: yield* requireItemDir(id) };
+            const { revision } = yield* HttpServerRequest.schemaSearchParams(Version);
+
+            if (revision === undefined) return Option.getOrNull(yield* liveComposition(item));
+            const saved = yield* openRevision(item, revision);
+
+            return { ...saved, changes: [], published: false };
+          }),
+        ),
+      ),
+      json(
+        "POST",
+        "/api/item/composition",
+        withId((id) =>
+          Effect.gen(function* () {
+            const { film, revision, source } = yield* HttpServerRequest.schemaBodyJson(Edit);
+            const item = yield* getItem(id);
+            yield* workOn(id);
+
+            if (source === undefined) yield* saveFilm(item, film, revision, { cause: "edit" });
+            else {
+              const base = yield* editableSource(item, source);
+
+              if (base.revision !== revision || film.output !== base.film.output)
+                return yield* new Conflict({ message: "Open the latest video before editing it." });
+              yield* saveFilm(item, film, undefined, { cause: "edit", base });
+            }
+
+            const live = yield* liveComposition(item);
+
+            if (Option.isSome(live)) yield* renders.prepare(id, live.value.revision);
+
+            return Option.getOrNull(live);
+          }),
+        ),
+      ),
+      raw(
+        "POST",
+        "/api/item/caption",
+        Effect.gen(function* () {
+          const { caption, width } = yield* HttpServerRequest.schemaBodyJson(PreviewCaption);
+
+          return HttpServerResponse.uint8Array(yield* captionPixels(caption, width), {
+            contentType: "image/png",
+            headers: { "cache-control": "no-store" },
+          });
+        }),
+      ),
+      raw(
+        "GET",
+        "/api/item/caption",
+        Effect.gen(function* () {
+          const query = yield* HttpServerRequest.schemaSearchParams(TextQuery);
+          const item = yield* getItem(query.id);
+          const film = yield* loadFilm(item);
+          const current = yield* describeFilm(item, film);
+
+          if (current.revision !== query.revision)
+            return yield* new Conflict({ message: "This caption has changed." });
+
+          const layer = film.scenes
+            .find((s) => s.id === query.scene)
+            ?.layers.find((l) => l.id === query.layer);
+
+          if (layer?.kind !== "text") return yield* new NotFound({ message: "No such caption" });
+
+          return HttpServerResponse.uint8Array(yield* captionPixels(layer, film.width), {
+            contentType: "image/png",
+            headers: { "cache-control": "no-store" },
+          });
+        }),
+      ),
+      json(
+        "POST",
+        "/api/item/composition/export",
+        withId((id) =>
+          Effect.gen(function* () {
+            const body = yield* HttpServerRequest.schemaBodyJson(Export);
+            const runs = yield* RunRegistry;
+
+            if (yield* runs.isRunning(id))
+              return yield* new Conflict({
+                message: "Wait for the current edit before exporting.",
+              });
+            const item = yield* getItem(id);
+            const plan = yield* exportPlan(item, body.revision, undefined, body.focus);
+            yield* workOn(id);
+
+            const current = yield* renders.current(id);
+
+            if (
+              Option.isSome(current) &&
+              current.value.background === true &&
+              current.value.revision === plan.revision
+            )
+              return current.value;
+
+            return yield* renders.start({
+              item: id,
+              command: COMPOSITION_COMMAND,
+              composition: { ...plan, record: true },
+            });
+          }),
+        ),
+      ),
+    ];
+  }),
+);

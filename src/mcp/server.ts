@@ -19,6 +19,7 @@ export const MCP_VERSION = version;
 const INSTRUCTIONS =
   "Cutfac workspace tools. Start with workspace_overview and act on its notices first. Items, learned sources, and formats are folders on disk; " +
   "keep source material in the item's references/ folder. Use add_video_reference to download a linked video. Downloads, questions and analysis alone leave the current cut untouched. " +
+  "Use compose for live, editable films. To publish one, call render with composition set to its revision. " +
   "For requested edits, write output into the item's absDir with [9x16]-style filename prefixes, render through the render tool so the user sees progress, then call verify_item and review_media. " +
   "Read brief.md and about.md (their paths are in workspace_overview) before writing copy; when the user changes what the videos are for or where they go, save it with update_brief. Resolve each open feedback entry after addressing it. " +
   "Formats are templates: to turn a link into one, follow the cutfac skill's import steps, then call check_format until it is ready. " +

@@ -82,12 +82,21 @@ const FfprobeStream = Schema.Struct({
   duration: Schema.optionalKey(Schema.String),
   time_base: Schema.optionalKey(Schema.String),
   pix_fmt: Schema.optionalKey(Schema.String),
+  nb_frames: Schema.optionalKey(Schema.String),
+  side_data_list: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ rotation: Schema.optionalKey(Schema.Finite) })),
+  ),
 });
 
 /** The parts of `ffprobe -print_format json -show_streams -show_format` the checks read. */
 export const FfprobeOutput = Schema.Struct({
   streams: Schema.optionalKey(Schema.Array(FfprobeStream)),
-  format: Schema.optionalKey(Schema.Struct({ duration: Schema.optionalKey(Schema.String) })),
+  format: Schema.optionalKey(
+    Schema.Struct({
+      duration: Schema.optionalKey(Schema.String),
+      start_time: Schema.optionalKey(Schema.String),
+    }),
+  ),
 });
 
 export type FfprobeOutput = typeof FfprobeOutput.Type;
@@ -128,8 +137,12 @@ export function parseProbe(json: FfprobeOutput): MediaProbe {
 }
 
 /** Read duration, size, frame rate, and streams of a media file with ffprobe. */
-export const probeStreams = Effect.fn("media.probeStreams")(function* (absPath: string) {
+export const probeStreams = Effect.fn("media.probeStreams")(function* (
+  absPath: string,
+  options: readonly string[] = [],
+) {
   const out = yield* runChecked("ffprobe", [
+    ...options,
     "-v",
     "error",
     "-print_format",

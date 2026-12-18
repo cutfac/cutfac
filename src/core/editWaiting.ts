@@ -45,7 +45,7 @@ export const beginEdit = Effect.fn("edits.beginEdit")(function* (id: string, fee
       model: undefined,
       effort: undefined,
       baseline,
-      context: before === undefined ? entry.context : { ...entry.context, before },
+      context: before === undefined ? entry.context : { ...entry.context, ...before },
     })),
   );
 

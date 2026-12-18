@@ -126,6 +126,10 @@ export type Region = typeof Region.Type;
 
 /** Files generated for the agent, item-relative. */
 export const EditContext = Schema.Struct({
+  revision: Schema.optional(Schema.String),
+  beforeRevision: Schema.optional(Schema.String),
+  afterRevision: Schema.optional(Schema.String),
+  master: Schema.optional(Schema.String),
   clip: Schema.optional(
     Schema.String.annotate(describe("the selected range cut out of the media")),
   ),
@@ -148,6 +152,7 @@ export const MAX_VARIANTS = 4;
 /** One take on a request, saved to compare with the others. */
 export const Variant = Schema.Struct({
   id: Schema.String,
+  revision: Schema.optional(Schema.String),
   label: Schema.String.annotate(describe("how this version differs, in a few words")),
   file: Schema.String.annotate(describe("item-relative copy of the media as this version")),
   at: Schema.String,
@@ -285,6 +290,7 @@ export type Feedback = typeof Feedback.Type;
 /** A new comment or edit request as it arrives from the board, an agent, or a test. */
 export const FeedbackInput = Schema.Struct({
   body: Schema.String,
+  revision: Schema.optional(Schema.String),
   author: Schema.optional(Schema.String),
   ...targetFields,
   attachments,

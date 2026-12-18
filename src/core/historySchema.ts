@@ -29,6 +29,8 @@ export const MediaVersion = Schema.Struct({
   id: Schema.String,
   media: Schema.String.annotate(describe("media file name this is a version of")),
   file: Schema.String.annotate(describe("item-relative copy of the file")),
+  revision: Schema.optional(Schema.String),
+  master: Schema.optional(Schema.String),
   at: Schema.String,
   size: Count,
   cause: Schema.optional(Schema.Literals(VERSION_CAUSES)).annotate(

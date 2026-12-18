@@ -1,5 +1,6 @@
 import { Effect } from "effect";
 
+import { placeRevision, restoreComposition } from "./compositionStore.ts";
 import { NotFound } from "./errors.ts";
 import {
   type HistoryDoc,
@@ -97,6 +98,8 @@ export const capture = Effect.fnUntraced(function* (
   for (const { media, file, base, start: track } of captures) {
     const path = `${item.dir}/${media}`;
 
+    if (versionOf(doc, doc.heads[media]?.version)?.revision !== undefined) continue;
+
     if (!(yield* ws.exists(path))) continue;
     const { size, mtime } = yield* ws.stat(path);
     let head = doc.heads[media];
@@ -174,8 +177,21 @@ export const putVersion = Effect.fnUntraced(function* (
     return yield* new NotFound({ message: `Version ${versionId} not found on ${item.id}` });
   }
 
+  if (version.revision !== undefined) {
+    yield* placeRevision(item, version.revision, version.master);
+
+    return {
+      ...doc,
+      heads: {
+        ...doc.heads,
+        [version.media]: { version: version.id, size: version.size, mtime: -1 },
+      },
+    };
+  }
+
   const path = `${item.dir}/${version.media}`;
   yield* ws.copy(`${item.dir}/${version.file}`, path);
+  yield* restoreComposition(item, version.media);
   const { size, mtime } = yield* ws.stat(path);
 
   const next: HistoryDoc = {

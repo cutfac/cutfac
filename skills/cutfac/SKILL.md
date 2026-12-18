@@ -98,7 +98,8 @@ contact sheet) and adds a section to `about.md` marked `> Not read yet`. Then:
    15% from the right; Reels, Shorts, and TikTok cover the margins with captions and buttons.
 5. Show the user the brief and shot list in a few lines and wait for their okay before you render,
    unless they asked you to go ahead without checking.
-6. Build media with the format's `render` command or template. Run the render through the
+6. Use an editable film for live preview when it supports the cut. For a format with its own
+   renderer, build media with the format's `render` command or template. Run that render through the
    `render` tool rather than your shell, so the user sees its progress beside the preview; call it
    again with just the id while it says `running`. Name files with the aspect prefix:
    `[9x16] video.mp4`, `[9x16] cover.jpg`, `[3x4] 01-cover.jpg`. One message per slide or scene.
@@ -129,6 +130,60 @@ contact sheet) and adds a section to `about.md` marked `> Not read yet`. Then:
    what `about.md` says about the voice and the call to action. Product claims must be accurate.
 10. Set status to `review`. The user reviews on the board, where the brief and shot list show next
     to the media.
+
+## Editable films
+
+Call `compose` with just the item id to inspect its live film, revision and changed ranges.
+`selections` maps open edit requests to their frame ranges, scene IDs and optional boxes.
+Use the live film for a request on its output, including when the MP4 is still being made.
+Prefer it for new cuts with editable captions, graphics or footage. Keep using a template's
+own renderer for effects the live film cannot draw.
+
+For a change inside one selection, call `compose` with `id`, the current `revision` and
+`patch`. Pass the selection's `feedbackId` and global `range` in the patch. Include only
+the changed `scenes`, in full, with the same IDs and lengths. Keep layer times relative
+to their scene. The server checks for changes outside the requested frames and returns
+`updated.revision` and `updated.changes`. Read again on a conflict.
+
+For a new film or a structural edit send the complete `film` to `compose` with the latest
+revision (omit the revision on creation).
+The board previews it immediately. Skip rendering intermediate saves or preview-only edits.
+Agents can also write `composition.json` at the item root
+and call `compose` with id alone to validate it and get the revision.
+
+```json
+{
+  "version": 1, "output": "[9x16] cut.mp4", "width": 1080, "height": 1920,
+  "fps": { "num": 30, "den": 1 },
+  "scenes": [{
+    "id": "intro", "frames": 90, "background": "#112033",
+    "layers": [
+      { "kind": "text", "id": "title", "x": 540, "y": 880, "toY": 830,
+        "size": 74, "color": "#ffffff", "text": "First light" }
+    ]
+  }]
+}
+```
+
+- Use an unused output filename. Keep source files immutable in the item, e.g. `references/take.mp4`.
+  Never use the output as input. Baked-in titles require editing the footage or the original code.
+- Scenes follow one another. IDs stay stable. All offsets, fades and layer intervals count frames.
+  A scene can have `video` (center crop), `audio`, `fadeIn` and `fadeOut`. A film can have `music`.
+  Tracks take `src`, optional source `offset` and `volume` (0–1). Video sound plays by default.
+- Stack layers back to front. Centers x/y and dimensions are pixels. Optional `toX`/`toY` move
+  linearly or use `easing` of `easeIn`, `easeOut` or `easeInOut`. Opacity is 0–1. Use scene-local `from` inclusive and `until` exclusive. A `box` has width, height
+  and color. An `image` has width, height and src. Text uses the bundled bold face and explicit lines.
+- Preview a clip via `render` with the id, `composition` revision and global `range: {from, until}`.
+  One frame is a one-frame range. Pass `output` from that call as `file` to `review_media`
+  with clip-relative times (for one frame, `times: [0]` and `transitions: []`). The master stays intact.
+- For an MP4 deliverable call `render` with id and `composition` revision, optionally `focus` at the
+  changed frame. Omit command, output, cwd, range and scenes. Wait for done, then verify and review.
+- To change just the middle of an animated title, keep the original animation interval in
+  `motion: {from, until}` on each piece and limit visibility with its own `from` and `until`.
+  Give the pieces different IDs. For one title that crosses a scene cut, use matching text,
+  the same ID and `linked: true` on adjoining scenes. Always keep unrelated layers intact.
+- Use `compose` then `save_variant` for each editable take. An MP4 is optional. The board
+  previews the saved films together and can prepare the chosen one in the background.
 
 ## Import a template from a link
 
@@ -234,13 +289,13 @@ delete them. A logo or font meant for every video of a template belongs in that 
 into the format folder and add its path to the format's `references` with `save_format`, sending
 the rest of `format.yaml` unchanged.
 
-A request with `variants.wanted` asks for that many versions to compare side by side. Make clearly
-different takes, not small tweaks of one. For each, render it over the same media file name from the
-request (not from the last version) with `render` and a `label` such as `v2`, check it, then
-`save_variant` with a few words on how it differs; saving under a label already used replaces that
-version. Call `resolve_feedback` once, after the last. The board puts the media back as it was
-until the user picks a version or keeps none. You can also offer versions unasked when a request
-leaves a real choice of look or pacing.
+A request with `variants.wanted` asks for that many distinct versions to compare side by side.
+Start each take from the same original. For a live film, call `compose` with the latest revision
+and save the take directly. For a file-based renderer, use `render` with the same media filename
+and a different `label` per take. Check each result and call `save_variant` with a short label
+describing the difference. Reusing a label replaces that take. Call `resolve_feedback` once
+after the last take. The original stays in place until the user picks one. You can also offer
+versions when a request leaves a real choice of look or pacing.
 
 ## Rights
 

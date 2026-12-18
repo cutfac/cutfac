@@ -3,7 +3,8 @@ import { describe, expect } from "bun:test";
 import { dirname, join } from "node:path";
 
 import { BunServices } from "@effect/platform-bun";
-import { Deferred, Effect, FileSystem, Layer } from "effect";
+import { Data, Deferred, Effect, FileSystem, Layer, Ref, Stream, Fiber, Option } from "effect";
+import { TestClock } from "effect/testing";
 
 import { Workspace, type WorkspaceService } from "../src/core/workspace.ts";
 import { initWorkspace } from "../src/core/workspaceRoot.ts";
@@ -79,6 +80,51 @@ it.live("init leaves a workspace from before the rename as it is", () =>
     expect(created).toBe(false);
     expect(yield* exists("cutfac.yaml")).toBe(false);
   }),
+);
+
+it.effect(
+  "moving between editors keeps one workspace watch and still notifies each newly opened film",
+  () =>
+    Effect.gen(function* () {
+      const { root, write } = yield* folder;
+      yield* write("cutfac.yaml", "name: Editing\n");
+      const first = "items/one/composition.json";
+      const second = "items/two/composition.json";
+      yield* write(first, "{}");
+      yield* write(second, "{}");
+      const fs = yield* FileSystem.FileSystem;
+      const started = yield* Ref.make(0);
+
+      const { Update } = Data.taggedEnum<FileSystem.WatchEvent>();
+      const updates = Stream.make(Update({ path: first }), Update({ path: second }));
+      const watched = Stream.tick("10 millis").pipe(Stream.flatMap(() => updates));
+
+      const tracked = FileSystem.make({
+        ...fs,
+        watch: () =>
+          Stream.unwrap(
+            Effect.as(
+              Ref.update(started, (n) => n + 1),
+              watched,
+            ),
+          ),
+      });
+
+      yield* Effect.gen(function* () {
+        const ws = yield* Workspace;
+
+        for (const file of [first, second, first]) {
+          const changed = yield* Effect.forkChild(Stream.runHead(ws.fileChanges(file)));
+          yield* TestClock.adjust("100 millis");
+          expect(Option.isSome(yield* Fiber.join(changed))).toBeTrue();
+        }
+
+        expect(yield* Ref.get(started)).toBe(1);
+      }).pipe(
+        Effect.provide(Workspace.layer(root)),
+        Effect.provideService(FileSystem.FileSystem, tracked),
+      );
+    }),
 );
 
 describe("writing a file", () => {

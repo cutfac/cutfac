@@ -167,7 +167,8 @@ export const reviewMedia = Effect.fn("review.reviewMedia")(function* (
 ) {
   const ws = yield* Workspace;
   const item = yield* getItem(id);
-  const media = item.media.find((m) => m.name === file);
+  const range = /^review\/ranges\/[0-9a-f]{64}-\d{1,8}-\d{1,8}\.mp4$/.test(file);
+  const media = range ? { kind: "video" } : item.media.find((m) => m.name === file);
 
   if (media === undefined)
     return yield* new NotFound({ message: `No media named ${file} on ${id}` });
@@ -175,7 +176,8 @@ export const reviewMedia = Effect.fn("review.reviewMedia")(function* (
   if (media.kind !== "video")
     return yield* new InvalidRequest({ message: `${file} is not a video` });
 
-  const input = yield* ws.abs(`${item.dir}/${file}`);
+  const path = `${item.dir}/${file}`;
+  const input = range ? yield* ws.regularFile(path) : yield* ws.abs(path);
   const info = yield* probe(input);
   const limits = { duration: info.duration, last: lastFrame(info.duration, info.fps) };
   const notes: string[] = [];
@@ -203,7 +205,8 @@ export const reviewMedia = Effect.fn("review.reviewMedia")(function* (
       ? yield* detectedCuts(input, notes)
       : yield* checkTimes("transition", options.transitions, { ...limits, max: MAX_STRIPS });
 
-  const dir = `${item.dir}/${REVIEW_DIR}/${file.replace(/\.[^.]+$/, "")}`;
+  const base = range ? item.dir : `${item.dir}/${REVIEW_DIR}`;
+  const dir = `${base}/${file.replace(/\.[^.]+$/, "")}`;
   const abs = yield* ws.abs(dir);
   yield* ws.remove(dir);
   yield* ws.mkdir(`${dir}/frames`);

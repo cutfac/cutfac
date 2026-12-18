@@ -1,7 +1,8 @@
-import { Effect, Option, Schema, Stream } from "effect";
+import { type Crypto, Effect, Option, Schema, Stream } from "effect";
 import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import { RunRegistry } from "../core/agentRun.ts";
+import { liveComposition, sourceFile } from "../core/compositionStore.ts";
 import { formatStatuses } from "../core/formatSpec.ts";
 import { openFeedback, requireItemDir } from "../core/items.ts";
 import { getFormat, listFormats } from "../core/library.ts";
@@ -41,21 +42,54 @@ const changesRoute = Effect.gen(function* () {
 
   const { id } = yield* HttpServerRequest.schemaSearchParams(EventsQuery);
 
+  const root = ws.config.paths.items.normalize().replace(/\/+$/u, "") + "/";
+
+  const files = ws.changes.pipe(
+    Stream.groupedWithin(256, "300 millis"),
+    Stream.map((batch) => {
+      const paths = [...new Set(batch.map((path) => path.normalize()))];
+
+      if (!paths.every((path) => path.startsWith(root))) return sseEvent("change", "workspace");
+
+      return sseEvent(
+        "change",
+        JSON.stringify({ items: paths.map((path) => path.slice(root.length)) }),
+      );
+    }),
+  );
+
   const changes = Stream.mergeAll(
-    [
-      Stream.map(ws.changes, (path) => sseEvent("change", path)),
-      renders,
-      Stream.map(runs.asks, (key) => sseEvent("change", key)),
-    ],
+    [files, renders, Stream.map(runs.asks, (key) => sseEvent("change", key))],
     { concurrency: "unbounded" },
   );
 
-  if (id === undefined || Option.isNone(yield* Effect.option(requireItemDir(id)))) {
-    return eventStream(changes);
-  }
+  if (id === undefined) return eventStream(changes);
+  const folder = yield* Effect.option(requireItemDir(id));
+
+  if (Option.isNone(folder)) return eventStream(changes);
+  const dir = folder.value;
+  const file = sourceFile({ dir });
+  const context = yield* Effect.context<Workspace | Crypto.Crypto>();
+
+  const changed = liveComposition({ dir }).pipe(
+    Effect.map((current) => sseEvent("composition", JSON.stringify(Option.getOrNull(current)))),
+    Effect.orElseSucceed(() => sseEvent("composition", id)),
+    Effect.provideContext(context),
+  );
 
   return eventStream(
-    Stream.merge(changes, Stream.merge(runEvents(runs, id), renderEvents(ws, id))),
+    Stream.mergeAll(
+      [
+        changes,
+        runEvents(runs, id),
+        renderEvents(ws, id),
+        ws.fileChanges(file).pipe(
+          Stream.debounce("3 millis"),
+          Stream.mapEffect(() => changed),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    ),
   );
 });
 

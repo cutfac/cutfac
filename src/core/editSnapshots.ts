@@ -1,6 +1,11 @@
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 
-import { saveCode } from "./editCode.ts";
+import type { LiveComposition } from "./composition.ts";
+import { returnToSelection, saveSelection } from "./compositionEdits.ts";
+import { trackDraft } from "./compositionHistory.ts";
+import { rememberRevision } from "./compositionRevision.ts";
+import { liveComposition } from "./compositionStore.ts";
+import { saveCode, saveDraft, restoreDraft } from "./editCode.ts";
 import { afterFile, beforeFile, itemRel } from "./editFiles.ts";
 import { pendingVariants } from "./editVariants.ts";
 import { InvalidRequest } from "./errors.ts";
@@ -15,11 +20,19 @@ import { Workspace } from "./workspace.ts";
  * beside it, and the item's files in its history, so what the agent changes can be undone.
  * Returns the item-relative copy, if any.
  */
-export const saveBefore = Effect.fnUntraced(function* (item: Item, f: Feedback) {
+export const saveBefore = Effect.fnUntraced(function* (
+  item: Item,
+  f: Feedback,
+  shown?: LiveComposition,
+) {
   const ws = yield* Workspace;
   const mediaName = f.media;
+  const live = shown ?? Option.getOrUndefined(yield* liveComposition(item));
+
+  if (live !== undefined && mediaName === live.film.output) return yield* saveSelection(item, live);
 
   if (mediaName === undefined) {
+    yield* saveDraft(item, f.id);
     const captures = item.media.map((m) => ({ media: m.name, start: true }));
     yield* recordMedia(item, captures, { cause: "outside" });
 
@@ -36,7 +49,7 @@ export const saveBefore = Effect.fnUntraced(function* (item: Item, f: Feedback) 
   const file = itemRel(item, before);
   yield* recordMedia(item, [{ media: mediaName, file, start: true }], { cause: "outside" });
 
-  return file;
+  return { before: file };
 });
 
 /** When the request's changes start counting, in epoch milliseconds: when work on it began. */
@@ -57,9 +70,38 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
 
   if (f.decision !== undefined) return item;
 
+  const baseline = f.context?.beforeRevision;
+
+  if (
+    pendingVariants(f) &&
+    (baseline !== undefined ||
+      (f.media === undefined && f.variants.saved.every((v) => v.revision !== undefined)))
+  ) {
+    if (f.status === "open") yield* returnToSelection(item, f, baseline);
+
+    return yield* getItem(id);
+  }
+
+  if (baseline !== undefined) {
+    if (f.context?.afterRevision !== undefined) return item;
+    const live = yield* liveComposition(item);
+
+    if (Option.isNone(live) || live.value.revision === baseline) return item;
+    const after = yield* rememberRevision(item, live.value);
+    yield* trackDraft(item, live.value, { cause: "edit", feedbackId });
+
+    return yield* mutateItem(id, (doc) =>
+      updateFeedback(doc, id, feedbackId, (entry) => ({
+        ...entry,
+        context: { ...entry.context, after, afterRevision: live.value.revision },
+      })),
+    );
+  }
+
   // The media stays as it was until the user picks one of the versions.
   if (pendingVariants(f)) {
     yield* putBack(item, f.variants.media);
+    yield* restoreDraft(item, f.id);
 
     return yield* getItem(id);
   }

@@ -2,7 +2,15 @@ import { Effect, Option, Path } from "effect";
 
 import { ABOUT_FILE } from "./about.ts";
 import { BRIEF_FILE, briefLines, readBrief } from "./brief.ts";
+import { sourceFile } from "./compositionStore.ts";
 import { suggestionLines } from "./editReply.ts";
+import {
+  itemAbs,
+  describeTarget,
+  mediaLines,
+  mediaTargetLines,
+  versionsWanted,
+} from "./editTarget.ts";
 import { checkFormatDoc, itemFormat } from "./formatSpec.ts";
 import type { Item } from "./items.ts";
 import { languageName } from "./language.ts";
@@ -13,47 +21,10 @@ import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import { SCENE_HINT } from "./sceneRender.ts";
 import { sceneAddress } from "./sceneSchema.ts";
 import type { AgentName, Feedback, FollowUp } from "./schema.ts";
-import { isoMillis } from "./time.ts";
 import { isVideoLink } from "./videoLinks.ts";
 import { Workspace } from "./workspace.ts";
 
-const percent = (v: number) => `${Math.round(v * 100)}%`;
-
-const itemAbs = (item: Item, rel: string) =>
-  Effect.flatMap(Workspace, (ws) => ws.abs(`${item.dir}/${rel}`));
-
-const versionsWanted = (f: Feedback) => f.variants?.wanted ?? 1;
-
-/** `75.25` → `1:15.3`. */
-export function formatTimecode(seconds: number): string {
-  const tenths = Math.round(seconds * 10);
-  const minutes = Math.floor(tenths / 600);
-  const rest = ((tenths % 600) / 10).toFixed(1).padStart(4, "0");
-
-  return `${minutes}:${rest}`;
-}
-
-/** Human description of what a request points at, shared by the prompt and the UI copy. */
-export function describeTarget(f: FollowUp): string {
-  const parts: string[] = [];
-
-  if (f.timecode !== undefined) {
-    parts.push(
-      f.end === undefined
-        ? `at ${formatTimecode(f.timecode)} (${f.timecode}s)`
-        : `${formatTimecode(f.timecode)}–${formatTimecode(f.end)} (${f.timecode}s to ${f.end}s)`,
-    );
-  }
-
-  if (f.region !== undefined) {
-    const { x, y, w, h, at } = f.region;
-    parts.push(
-      `region x ${percent(x)}, y ${percent(y)}, ${percent(w)} wide, ${percent(h)} tall of the frame at ${at}s`,
-    );
-  }
-
-  return parts.length === 0 ? "the whole file" : parts.join("; ");
-}
+export { describeTarget, formatTimecode } from "./editTarget.ts";
 
 /** The item's inputs as the format names them, with the files to read for each choice. */
 const inputLines = Effect.fnUntraced(function* (item: Item, format: Format | undefined) {
@@ -231,49 +202,6 @@ const missingLines = (notes: FormatNotes | undefined) => {
   ];
 };
 
-const mediaLines = Effect.fnUntraced(function* (item: Item, f: FollowUp, media: string) {
-  const lines = [`- Media: ${yield* itemAbs(item, media)}`, `- Where: ${describeTarget(f)}`];
-  const { clip, frame } = f.context ?? {};
-
-  if (clip !== undefined) lines.push(`- Clip of the range: ${yield* itemAbs(item, clip)}`);
-
-  if (frame !== undefined) {
-    const marked = f.region === undefined ? "" : " (the red box marks the area)";
-    lines.push(`- Frame${marked}: ${yield* itemAbs(item, frame)} — open it`);
-  }
-
-  return lines;
-});
-
-const mediaTargetLines = Effect.fnUntraced(function* (item: Item, f: Feedback, media: string) {
-  const ws = yield* Workspace;
-  const lines = yield* mediaLines(item, f, media);
-  const { clip, frame, before } = f.context ?? {};
-
-  if (before !== undefined) {
-    lines.push(`- Saved copy of the media as it is now: ${yield* itemAbs(item, before)}`);
-  }
-
-  if (f.baseline !== undefined && (clip !== undefined || frame !== undefined)) {
-    const { mtime } = yield* ws.stat(`${item.dir}/${media}`);
-
-    if (mtime > isoMillis(f.at)) {
-      lines.push(
-        "- Earlier requests on this item changed the media after the user marked this spot. The clip and frame show it as the user saw it; find the same spot in the media as it is now.",
-      );
-    }
-  }
-
-  lines.push(
-    "",
-    versionsWanted(f) > 1
-      ? "Change only what the request asks for. The media as it was is already saved."
-      : "For a requested edit, change only what the user asked for and keep the media file name. The previous version is saved for comparison.",
-  );
-
-  return lines;
-});
-
 const wholeItemLines = Effect.fnUntraced(function* (item: Item) {
   const files = yield* Effect.forEach(item.media, (m) => itemAbs(item, m.name));
 
@@ -296,6 +224,7 @@ const newVideoLines = Effect.fnUntraced(function* (item: Item, format: Format | 
   return [
     `- The item has no video yet. If asked to make one, use ${folder}, with a name like \`[${aspect}] ${item.id.split("/").at(-1) ?? "video"}.mp4\` (the bracket is the aspect ratio).`,
     "",
+    "For editable scenes, titles, animation, video and audio, prefer compose for live preview. Use an existing template renderer when needed.",
     `For a new cut, follow the item brief. Render an ${video} that fits the request.`,
     `The board shows your work as you go. Save the shots in shotlist.md in the item folder, one short line per scene starting with its time (0:00). If you already have a draft still, save it as ${DRAFT_FRAME} there (JPEG up to 1 MiB).`,
     PREVIEW_HINT,
@@ -309,6 +238,20 @@ const targetLines = Effect.fnUntraced(function* (
   f: Feedback,
   format: Format | undefined,
 ) {
+  const live = yield* (yield* Workspace).exists(sourceFile(item));
+
+  if (live) {
+    const files =
+      f.media === undefined
+        ? [`- Live selection: ${describeTarget(f)}`]
+        : yield* mediaTargetLines(item, f, f.media);
+
+    return [
+      ...files,
+      "This item has composition.json. Call compose with id to read the live film. For edits on its output, use that film and stable layer IDs. The attached frame and up to six seconds of clip show the marked revision. If it differs from the current film, locate the same content in the latest version. For a focused change, call compose with id, the latest revision and patch { feedbackId, range, scenes } using the selection's global frame range. Include only changed scenes, in full, with their original IDs and lengths. Use updated.revision next. To change overall timing or structure, send the complete film with the current revision. For variants, save_variant captures the current draft directly. Only render a full MP4 for a requested deliverable. Keep assets immutable.",
+    ];
+  }
+
   if (f.media !== undefined) return yield* mediaTargetLines(item, f, f.media);
 
   if (item.media.length > 0) return yield* wholeItemLines(item);
@@ -321,14 +264,14 @@ const versionLines = (wanted: number, language: string) =>
     ? [
         "",
         `The user asked for ${wanted} versions to compare side by side and pick from. Make ${wanted} clearly different takes on the request, not small tweaks of one.`,
-        `For each: render it in full over the same file name with the render tool and the version as its label, built from the request rather than from the previous version; check it as below; then call save_variant with this feedback id and a few words in ${language} on how it differs. Saving under a label already used replaces that version.`,
+        `Start every take from the same original. For an editable film use compose for each take, otherwise render to the same media name. Check the result and call save_variant with this feedback id and a few words in ${language} on how it differs. Reusing a label replaces that take.`,
         "Call resolve_feedback once, after the last version. The board then puts the media back as it was until the user picks one.",
         "",
       ]
     : [];
 
 const closingLines = (language: string, onBoard: boolean) => [
-  "Only for requested media changes, run ffmpeg or the format's render command through the render tool. Call it again with just the id while it is running. Afterwards run verify_item. For a video, call review_media with `times` in and around the changed part and go through its checklist. For an image, open it at phone size.",
+  "For requested media deliverables, use the render tool with a composition revision, ffmpeg or the format's render command. Call it again with just the id while it is running. Afterwards run verify_item. For a video, call review_media with `times` in and around the changed part and go through its checklist. For an image, open it at phone size.",
   `When the request is complete, call resolve_feedback with this feedback id and one line on what changed, in ${language}. Do this before your final reply even when the result is just text, such as a caption that ends in a question mark. Leave it open if you still need the user's answer or could not finish.`,
   ...(onBoard ? suggestionLines(language) : []),
   `Write your reply and any question in ${language}. Respect the requested format, including copy alone. For edits, give a short, plain summary for someone who does not use video editors.`,

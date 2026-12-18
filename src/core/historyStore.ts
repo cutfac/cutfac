@@ -1,6 +1,7 @@
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
-import type { WorkspaceError } from "./errors.ts";
+import { fromYamlString } from "./configText.ts";
+import { WorkspaceError } from "./errors.ts";
 import { HistoryDoc, type HistoryEntry } from "./historySchema.ts";
 import type { Item } from "./items.ts";
 import { Workspace } from "./workspace.ts";
@@ -15,11 +16,25 @@ const EMPTY: HistoryDoc = { cursor: 0, entries: [], versions: [], heads: {} };
 
 const historyFile = (item: Item) => `${item.dir}/${HISTORY_DIR}/history.yaml`;
 
+const flow = Schema.fromJsonString(HistoryDoc, { space: 2 });
+
+const parseHistory = Schema.decodeEffect(
+  Schema.Union([flow, fromYamlString(Schema.NullOr(HistoryDoc))]),
+);
+
+const historyError = (file: string) => (error: Schema.SchemaError) =>
+  new WorkspaceError({ message: `${file}: ${error.message}` });
+
 export const readHistory = Effect.fn("history.readHistory")(function* (item: Item) {
   const ws = yield* Workspace;
   const file = historyFile(item);
 
-  return (yield* ws.exists(file)) ? yield* ws.readYaml(file, HistoryDoc) : EMPTY;
+  if (!(yield* ws.exists(file))) return EMPTY;
+
+  return (
+    (yield* parseHistory(yield* ws.readText(file)).pipe(Effect.mapError(historyError(file)))) ??
+    EMPTY
+  );
 });
 
 export type SaveHistory = (doc: HistoryDoc) => Effect.Effect<void, WorkspaceError>;
@@ -41,7 +56,18 @@ export const mutateHistory = Effect.fn("history.mutateHistory")(function* <A, E,
     Effect.gen(function* () {
       const doc = yield* readHistory(item);
 
-      return yield* change(doc, (next) => ws.writeYaml(historyFile(item), HistoryDoc, next));
+      const file = historyFile(item);
+
+      return yield* change(doc, (next) => {
+        if (!next.versions.some((v) => v.revision !== undefined))
+          return ws.writeYaml(file, HistoryDoc, next);
+
+        // JSON is valid YAML 1.2 and avoids rebuilding a YAML syntax tree for each frame edit.
+        return Schema.encodeEffect(flow)(next).pipe(
+          Effect.mapError(historyError(file)),
+          Effect.flatMap((text) => ws.writeText(file, text)),
+        );
+      });
     }),
   );
 });

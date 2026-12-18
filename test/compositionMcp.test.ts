@@ -1,0 +1,225 @@
+import { expect, test } from "bun:test";
+
+import { Effect, Layer, Schema } from "effect";
+
+import { LiveComposition, type Composition } from "../src/core/composition.ts";
+import { loadFilm } from "../src/core/compositionStore.ts";
+import { buildEditPrompt } from "../src/core/editPrompt.ts";
+import { requestEdit, pickVariant } from "../src/core/edits.ts";
+import { readHistory } from "../src/core/historyStore.ts";
+import { addFeedback, createItem, getItem } from "../src/core/items.ts";
+import { Workspace } from "../src/core/workspace.ts";
+import { testEffect } from "./effect.ts";
+import { mcpServer, upToDateAgents } from "./mcpClient.ts";
+import { fakeAgents, tempWorkspace } from "./support.ts";
+
+const it = testEffect(Layer.merge(tempWorkspace("compose"), fakeAgents));
+
+const live: typeof it.live =
+  Bun.which("ffmpeg") && Bun.which("ffprobe") ? it.live : (name) => test.skip(name, () => {});
+
+const Doc = Schema.Struct({ composition: LiveComposition });
+
+const Result = Schema.Struct({
+  status: Schema.String,
+  reuse: Schema.optional(Schema.Struct({ encoded: Schema.Int, reused: Schema.Int })),
+});
+
+const Choice = Schema.Struct({ variant: Schema.Struct({ id: Schema.String }) });
+
+function title(size: number) {
+  return {
+    version: 1,
+    output: "[9x16] Test.mp4",
+    width: 144,
+    height: 256,
+    fps: { num: 30, den: 1 },
+    scenes: [
+      { id: "opening", frames: 360, background: "#221122", layers: [] },
+      {
+        id: "middle",
+        frames: 90,
+        background: "#101010",
+        layers: [
+          { id: "title", kind: "text", text: "컷팩", color: "#ffffff", size, x: 72, y: 140 - size },
+        ],
+      },
+      { id: "close", frames: 450, background: "#221122", layers: [] },
+    ],
+  } satisfies Composition;
+}
+
+live(
+  "a request on an unpublished 12–15s selection can compare three takes and keep matching code",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Choices" });
+      const { id } = item;
+      yield* upToDateAgents;
+      const server = yield* mcpServer(ws.root);
+      const base = yield* server.call("compose", { id, film: title(18) }, Doc);
+      expect((yield* getItem(id)).media).toHaveLength(0);
+
+      const requested = yield* requestEdit(id, {
+        body: "여기 자막 크기를 키우고 조금 위로 올려줘",
+        timecode: 12,
+        end: 15,
+        variants: 3,
+      });
+
+      const prompt = yield* buildEditPrompt(requested.item, requested.feedback);
+      expect(prompt).toContain("compose");
+      expect(prompt).toContain("0:12");
+      const target = { item: id, feedbackId: requested.feedback.id };
+
+      const { selections } = yield* server.call(
+        "compose",
+        { id },
+        Schema.Struct({
+          selections: Schema.Array(
+            Schema.Struct({
+              feedbackId: Schema.String,
+              range: Schema.Struct({ from: Schema.Int, until: Schema.Int }),
+              scenes: Schema.Array(Schema.String),
+            }),
+          ),
+        }),
+      );
+
+      expect(selections).toEqual([
+        { feedbackId: target.feedbackId, range: { from: 360, until: 450 }, scenes: ["middle"] },
+      ]);
+
+      const clip = yield* server.call(
+        "render",
+        { id, composition: base.composition.revision, range: { from: 360, until: 361 } },
+        Schema.Struct({ status: Schema.String, output: Schema.String }),
+      );
+
+      expect(clip.status).toBe("done");
+
+      const review = yield* server.call(
+        "review_media",
+        { id, file: clip.output, times: [0], transitions: [] },
+        Schema.Struct({ frames: Schema.Array(Schema.Struct({ t: Schema.Finite })) }),
+      );
+
+      expect(review.frames).toEqual([{ t: 0 }]);
+      expect((yield* getItem(id)).media).toHaveLength(0);
+      let revision = base.composition.revision;
+      const options: string[] = [];
+
+      for (const size of [22, 27, 32]) {
+        const next = yield* server.call("compose", { id, film: title(size), revision }, Doc);
+
+        if (size === 22) expect(next.composition.changes).toEqual([{ from: 360, until: 450 }]);
+        revision = next.composition.revision;
+        const label = String(size);
+
+        const rendered = yield* server.call(
+          "render",
+          { id, composition: revision, focus: 360, label },
+          Result,
+        );
+
+        expect(rendered.status).toBe("done");
+
+        if (size !== 22) expect(rendered.reuse).toEqual({ encoded: 90, reused: 810 });
+        const saved = yield* server.call("save_variant", { ...target, label }, Choice);
+        options.push(saved.variant.id);
+      }
+
+      yield* server.call(
+        "resolve_feedback",
+        { ...target, resolution: "Choose a title." },
+        Schema.Unknown,
+      );
+      expect((yield* getItem(id)).media).toHaveLength(0);
+      expect(yield* loadFilm(item)).toEqual(title(18));
+      const selected = yield* pickVariant(id, target.feedbackId, options[1] ?? "");
+      expect(selected.media.map((m) => m.name)).toEqual([title(27).output]);
+      const restored = yield* server.call("compose", { id }, Doc);
+      expect(restored.composition.film).toEqual(title(27));
+      expect(restored.composition.published).toBe(true);
+    }),
+  30000,
+);
+
+it.live(
+  "an agent can replace a selected interval in place but cannot extend it or clobber a later edit",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Spot" });
+      const { id } = item;
+      yield* upToDateAgents;
+      const server = yield* mcpServer(ws.root);
+      const original = title(18);
+      const base = yield* server.call("compose", { id, film: original }, Doc);
+      const range = { from: 330, until: 390 };
+
+      const panel = {
+        kind: "box" as const,
+        id: "art",
+        x: 72,
+        y: 128,
+        width: 144,
+        height: 256,
+        color: "#108090",
+      };
+
+      const opening = { ...original.scenes[0]!, layers: [{ ...panel, from: 330 }] };
+
+      const middle = {
+        ...original.scenes[1]!,
+        layers: [...original.scenes[1]!.layers, { ...panel, until: 30 }],
+      };
+
+      const { feedback } = yield* addFeedback(id, { body: "Cover the cut", timecode: 11, end: 13 });
+      yield* addFeedback(id, { body: "Another change", timecode: 20, end: 21 });
+      const patch = { feedbackId: feedback.id, range, scenes: [middle, opening] };
+      const request = { id, revision: base.composition.revision, patch };
+
+      const result = yield* server.call(
+        "compose",
+        request,
+        Schema.Struct({
+          updated: Schema.Struct({ revision: Schema.String, changes: Schema.Array(Schema.Json) }),
+        }),
+      );
+
+      const revision = result.updated.revision;
+      expect((yield* readHistory(item)).versions.at(-1)?.feedbackId).toBe(feedback.id);
+      expect(result.updated.changes).toEqual([
+        { from: 330, until: 360 },
+        { from: 360, until: 390 },
+      ]);
+
+      const rejected = (value: Schema.JsonObject) =>
+        Effect.flip(server.call("compose", value, Schema.Struct({ updated: Schema.Unknown })));
+
+      expect((yield* rejected(request)).message).toContain("changed");
+      expect(
+        (yield* rejected({ id, revision, patch: { ...patch, range: { from: 329, until: 390 } } }))
+          .message,
+      ).toContain("selection");
+      expect(
+        (yield* rejected({
+          id,
+          revision,
+          patch: { range, scenes: [{ ...middle, background: "#000000" }] },
+        })).message,
+      ).toContain("outside");
+      expect(
+        (yield* rejected({ id, revision, patch: { range, scenes: [{ ...middle, id: "typo" }] } }))
+          .message,
+      ).toContain("typo");
+      expect((yield* loadFilm(item)).scenes).toEqual([
+        opening,
+        middle,
+        ...original.scenes.slice(2),
+      ]);
+    }),
+  15000,
+);

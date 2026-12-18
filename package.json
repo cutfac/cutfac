@@ -40,6 +40,7 @@
   },
   "dependencies": {
     "@effect/platform-bun": "4.0.3",
+    "@resvg/resvg-wasm": "2.6.2",
     "effect": "4.0.3",
     "yaml": "^2.9.1"
   },
@@ -66,6 +67,7 @@
     "electron-updater": "6.8.9",
     "eslint-plugin-react-hooks": "7.1.1",
     "lucide-react": "1.55.0",
+    "mediabunny": "1.66.8",
     "oxfmt": "^0.72.0",
     "oxlint": "1.87.0",
     "oxlint-tsgolint": "7.0.2003",

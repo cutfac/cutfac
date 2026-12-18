@@ -48,7 +48,11 @@ const ReviewMedia = tool("review_media", {
     "the video's last review.",
   parameters: Schema.Struct({
     id: Id,
-    file: Schema.String.annotate(describe("the video's file name in the item")),
+    file: Schema.String.annotate(
+      describe(
+        "the video file name or a review/ranges/ output from render. Times are relative to that clip.",
+      ),
+    ),
     times: Schema.optional(
       Seconds.annotate(
         describe(

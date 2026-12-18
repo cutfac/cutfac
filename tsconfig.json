@@ -160,6 +160,7 @@
     "src",
     "web/src",
     "test",
+    "tools/composition-*.ts",
     "electron",
     "vite.config.ts"
   ]

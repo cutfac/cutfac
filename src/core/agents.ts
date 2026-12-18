@@ -83,6 +83,7 @@ export const MCP_WRITE_TOOLS = [
   "update_item",
   "add_video_reference",
   "review_media",
+  "compose",
   "render",
   "resolve_feedback",
   "save_variant",

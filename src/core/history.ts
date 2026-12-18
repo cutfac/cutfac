@@ -1,5 +1,7 @@
-import { Effect, type Types } from "effect";
+import { Effect, Option, type Types } from "effect";
 
+import { captureDraft } from "./compositionHistory.ts";
+import { liveComposition, withFilmLock } from "./compositionStore.ts";
 import { pruneVersions, verdictOn } from "./editVariants.ts";
 import { InvalidRequest, NotFound } from "./errors.ts";
 import { capture, putVersion, versionOf } from "./historyMedia.ts";
@@ -118,17 +120,20 @@ const decide = Effect.fnUntraced(function* (
   media: string,
   decision: Decision,
   file = "",
+  variant?: string,
 ) {
   const now = yield* nowIso;
 
   // Only the request about this media file gets a verdict; a request about the whole item can
   // change several files.
-  const decided = (f: Feedback) => f.id === feedbackId && f.media === media;
+  const decided = (f: Feedback) => f.id === feedbackId && (f.media ?? f.variants?.media) === media;
 
   yield* mutateItem(item.id, (current) =>
     Effect.succeed({
       ...current,
-      feedback: current.feedback.map((f) => (decided(f) ? verdictOn(f, decision, file, now) : f)),
+      feedback: current.feedback.map((f) =>
+        decided(f) ? verdictOn(f, decision, file, now, variant) : f,
+      ),
     }),
   );
 });
@@ -158,7 +163,15 @@ const applyEntry = Effect.fnUntraced(function* (
   const decision = VERDICTS[direction][entry.cause];
 
   if (entry.feedbackId !== undefined && decision !== undefined) {
-    yield* decide(item, entry.feedbackId, entry.media, decision, versionOf(next, landing)?.file);
+    const landed = versionOf(next, landing);
+    yield* decide(
+      item,
+      entry.feedbackId,
+      entry.media,
+      decision,
+      landed?.file,
+      landed?.feedbackId === entry.feedbackId ? landed.variant : undefined,
+    );
   }
 
   return next;
@@ -195,15 +208,38 @@ const mutateSynced = Effect.fnUntraced(function* <E, R>(
 ) {
   const item = yield* getItem(id);
 
-  yield* mutateHistory(item, (doc, save) =>
-    Effect.gen(function* () {
-      const tracked = Object.keys(doc.heads).map((media) => ({ media }));
-      const next = yield* capture(item, doc, tracked, { cause: "outside" });
+  yield* withFilmLock(
+    item,
+    mutateHistory(item, (doc, save) =>
+      Effect.gen(function* () {
+        const tracked = Object.keys(doc.heads).map((media) => ({ media }));
 
-      if (next !== doc) yield* save(next);
+        const current = doc.versions.some((v) => v.revision !== undefined)
+          ? yield* liveComposition(item)
+          : Option.none();
 
-      return yield* change(item, next, save);
-    }),
+        const draft = Option.isSome(current) ? current.value : undefined;
+
+        const versions =
+          draft !== undefined &&
+          item.doc.feedback.some(
+            (f) =>
+              f.status === "open" &&
+              f.waiting === undefined &&
+              (f.variants?.wanted ?? 1) > 1 &&
+              (f.media ?? f.variants?.media ?? draft.film.output) === draft.film.output,
+          );
+
+        const synced =
+          draft !== undefined && !versions ? yield* captureDraft(item, doc, draft) : doc;
+
+        const next = yield* capture(item, synced, tracked, { cause: "outside" });
+
+        if (next !== doc) yield* save(next);
+
+        return yield* change(item, next, save);
+      }),
+    ),
   );
 
   return yield* getItem(id);
@@ -246,6 +282,8 @@ export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, v
         id: yield* shortId,
         media: picked.media,
         file: picked.file,
+        revision: picked.revision,
+        master: picked.master,
         at: yield* nowIso,
         size: picked.size,
         cause: "version",
@@ -276,7 +314,7 @@ export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, v
       const decision = made.cause === undefined ? undefined : VERDICTS.redo[made.cause];
 
       if (made.feedbackId !== undefined && decision !== undefined) {
-        yield* decide(item, made.feedbackId, made.media, decision, picked.file);
+        yield* decide(item, made.feedbackId, made.media, decision, picked.file, made.variant);
       }
     }),
   ),

@@ -1,5 +1,7 @@
 import { Effect } from "effect";
 
+import { COMPOSITION_FILE } from "./composition.ts";
+import { sourceFile } from "./compositionStore.ts";
 import { editDir } from "./editFiles.ts";
 import type { WorkspaceError } from "./errors.ts";
 import type { Item } from "./items.ts";
@@ -25,6 +27,28 @@ const CODE_TOTAL_BYTES = 20 * 1024 * 1024;
 
 /** Where a request keeps the item's code as it was when the request was made. */
 const codeDir = (item: Item, feedbackId: string) => `${editDir(item, feedbackId)}/code`;
+
+const draftFile = (item: Item, feedbackId: string) =>
+  `${codeDir(item, feedbackId)}/${COMPOSITION_FILE}`;
+
+export const saveDraft = Effect.fnUntraced(function* (item: Item, feedbackId: string) {
+  const ws = yield* Workspace;
+  const source = sourceFile(item);
+
+  if (yield* ws.exists(source)) {
+    yield* ws.regularFile(source);
+    yield* ws.copy(source, draftFile(item, feedbackId));
+  }
+});
+
+export const restoreDraft = Effect.fnUntraced(function* (item: Item, feedbackId: string) {
+  const ws = yield* Workspace;
+  const before = draftFile(item, feedbackId);
+
+  if (yield* ws.exists(before)) {
+    yield* ws.importFile(yield* ws.regularFile(before), sourceFile(item));
+  }
+});
 
 interface Found {
   readonly path: string;
