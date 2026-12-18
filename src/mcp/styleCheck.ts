@@ -57,6 +57,34 @@ const CheckStyleFrames = tool("check_style_frames", {
   idempotent: true,
 });
 
+const hasNote = (shot: ShotCheck) => shot.note !== undefined && shot.note.trim() !== "";
+
+const nextText = (shots: ReadonlyArray<ShotCheck>) => {
+  const changed = shots.filter((shot) => shot.state === "changed");
+  const differs = shots.filter((shot) => shot.state === "differs" && !hasNote(shot));
+  const noted = shots.filter((shot) => shot.state === "differs" && hasNote(shot));
+  const parts: string[] = [];
+
+  if (differs.length > 0)
+    parts.push(
+      "Open each pair image (style frame left, video right). Fix unintended differences — layers that share a box in the style frame must share it at this frame — with compose, render, then call check_style_frames again. For intended motion pass a note for that shot. Resolve the production only after this.",
+    );
+
+  if (changed.length > 0) {
+    const ids = changed.map((shot) => shot.shot).join(", ");
+
+    parts.push(
+      `Changed: ${ids}. A changed cut no longer plays as one continuous part of the film (for example split around another scene, reordered, or missing); restore the scene with that shot id as one continuous part, render, then call check_style_frames again before resolving.`,
+    );
+  }
+
+  if (parts.length > 0) return parts.join(" ");
+
+  return noted.length > 0
+    ? "Remaining differences are noted as intended. Open the pair images once to confirm the look, then resolve."
+    : "Every checked cut matches its style frame at its representative frame. Open the pair images once to confirm the look, then resolve.";
+};
+
 export const StyleCheckToolkit = Toolkit.make(CheckStyleFrames);
 
 export const styleCheckHandlers = StyleCheckToolkit.toLayer(
@@ -74,11 +102,7 @@ export const styleCheckHandlers = StyleCheckToolkit.toLayer(
               notes,
             });
 
-            const differs = doc.shots.some((shot) => shot.state !== "matches");
-
-            const result = differs
-              ? "Open each pair image (style frame left, video right). Fix unintended differences — layers that share a box in the style frame must share it at this frame — with compose, render, then call check_style_frames again. For intended motion pass a note for that shot. Resolve the production only after this."
-              : "Every checked cut matches its style frame at its representative frame. Open the pair images once to confirm the look, then resolve.";
+            const result = nextText(doc.shots);
 
             return {
               dir,

@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 
 import { defineVideo, type Composition, type Visual } from "../src/core/composition.ts";
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
@@ -12,7 +12,9 @@ import {
   styleCheckNeeded,
 } from "../src/core/styleCheckStore.ts";
 import type { StyleFrame } from "../src/core/styleFrame.ts";
+import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
+import { mcpServer, upToDateAgents } from "./mcpClient.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("style-check-gate"), fakeAgents));
@@ -90,6 +92,23 @@ const produce = Effect.fnUntraced(function* () {
   return { item, feedback };
 });
 
+const CheckResult = Schema.Struct({
+  shots: Schema.Array(
+    Schema.Struct({
+      shot: Schema.String,
+      state: Schema.String,
+      note: Schema.optional(Schema.String),
+      layers: Schema.Array(
+        Schema.Struct({
+          layer: Schema.String,
+          issues: Schema.Array(Schema.String),
+        }),
+      ),
+    }),
+  ),
+  next: Schema.String,
+});
+
 it.live("the resolve gate requires a style frame check even before any film is composed", () =>
   Effect.gen(function* () {
     const { item, feedback } = yield* produce();
@@ -161,4 +180,70 @@ it.live("the board's frame picker does not mark a stale check fresh", () =>
     expect(doc.shots[0]?.frame).toBe(10);
     expect(Option.isNone(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
   }),
+);
+
+it.live(
+  "noting an intended difference clears the fix instruction at the MCP boundary",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { item, feedback } = yield* produce();
+
+      yield* upToDateAgents;
+      const server = yield* mcpServer(ws.root);
+
+      yield* saveFilm(item, cut(140), undefined);
+
+      const result = yield* server.call(
+        "check_style_frames",
+        {
+          id: item.id,
+          feedbackId: feedback.id,
+          notes: [{ shot: "shot-5", note: "Orb pulses on purpose" }],
+        },
+        CheckResult,
+      );
+
+      const shot = result.shots[0];
+
+      expect(shot?.state).toBe("differs");
+      expect(shot?.note).toBe("Orb pulses on purpose");
+      expect(shot?.layers.find((layer) => layer.layer === "orb")?.issues).toContain("resized");
+      expect(result.next).toContain("noted as intended");
+      expect(result.next).not.toContain("Fix unintended differences");
+    }),
+  30_000,
+);
+
+it.live(
+  "a changed cut is explained and a note never accepts it",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { item, feedback } = yield* produce();
+
+      yield* upToDateAgents;
+      const server = yield* mcpServer(ws.root);
+
+      yield* saveFilm(item, cut(90, false), undefined);
+
+      const result = yield* server.call(
+        "check_style_frames",
+        {
+          id: item.id,
+          feedbackId: feedback.id,
+          notes: [{ shot: "shot-5", note: "Intended motion" }],
+        },
+        CheckResult,
+      );
+
+      const shot = result.shots[0];
+
+      expect(shot?.state).toBe("changed");
+      expect(shot?.note).toBe("Intended motion");
+      expect(result.next.toLowerCase()).toContain("one continuous part");
+      expect(result.next.toLowerCase()).toContain("restore the scene");
+      expect(result.next).not.toContain("noted as intended");
+    }),
+  30_000,
 );
