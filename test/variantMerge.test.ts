@@ -104,18 +104,19 @@ test("both changing the same title conflicts, honors theirs, and still takes the
     theirs: { from: 360, until: 450 },
     choice: "mine",
   });
-  expect(mineScene.id).toBe("scene-05-2");
+  expect(mineScene.id).toBe("scene-05");
   expect(textOf(mineScene, "title")).toBe("현재 제목");
   expect(layerOf(mineScene, "rule")).toEqual(layerOf(sceneById(variant, "scene-05"), "rule"));
   expect(mineMerge.taken).toBe(1);
   expect(mineMerge.outside).toBe(0);
+  expect(mineMerge.changes).toEqual([{ from: 360, until: 450 }]);
 
   const id = conflict?.id ?? "";
   const theirsMerge = merged({ ...input, choices: { [id]: "theirs" } });
 
   expect(theirsMerge.items[0]?.choice).toBe("theirs");
   expect(theirsMerge.taken).toBe(2);
-  expect(sceneById(theirsMerge.film, "scene-05")).toEqual(sceneById(variant, "scene-05"));
+  expect(theirsMerge.film).toEqual(variant);
 });
 
 test("variant edits outside the range are not taken and count as outside even when current also changed them", () => {

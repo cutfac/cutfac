@@ -387,3 +387,74 @@ test("coarse unit plus insertion keeps invariants when variant equals current an
   expect(baseIsCurrent.film).toEqual(variant);
   expect(baseIsCurrent.items).toEqual([]);
 });
+
+test("a variant replacement over a currently split scene keeps the current split scene ids", () => {
+  const base = filmOf([
+    defineScene({
+      id: "scene-04",
+      frames: 90,
+      background: "#101f3b",
+      layers: [
+        { id: "title", kind: "text", text: "four", size: 40, color: "#ffffff", x: 100, y: 100 },
+      ],
+    }),
+  ]);
+
+  const current = apply(base, { kind: "split", at: 46 });
+
+  const variant = apply(base, {
+    kind: "replace",
+    range: { from: 0, until: 90 },
+    src: "replacement.mp4",
+    offset: 150,
+  });
+
+  const range = { from: 0, until: 90 };
+  const result = merged({ base, current, variant, range });
+
+  const expected = apply(current, {
+    kind: "replace",
+    range,
+    src: "replacement.mp4",
+    offset: 150,
+  });
+
+  expect(result.film).toEqual(expected);
+  expect(result.film.scenes.map((scene) => scene.id)).toEqual(["scene-04", "scene-04-2"]);
+  expect(sceneAt(result.film, 0).video?.offset).toBe(150);
+  expect(sceneAt(result.film, 1).video?.offset).toBe(196);
+});
+
+test("coarse unit conflict mine keeps the current scene id when the variant has no matching clip span", () => {
+  const base = filmOf([titleScene("S", "one")]);
+  const current = apply(base, { kind: "speed", range: { from: 0, until: 90 }, rate: 1.1 });
+  const variant = apply(base, { kind: "delete", range: { from: 0, until: 30 } });
+  const result = merged({ base, current, variant, range: { from: 0, until: 82 } });
+
+  expect(result.film.scenes.map((scene) => scene.id)).toEqual(["S"]);
+  expect(sceneAt(result.film, 0).frames).toBe(82);
+  expect(result.items).toHaveLength(1);
+  expect(result.items[0]).toMatchObject({ kind: "conflict", part: "shot", choice: "mine" });
+});
+
+test("coarse unit conflict theirs keeps only the variant piece that starts at its scene 0 id", () => {
+  const base = filmOf([titleScene("S", "one")]);
+  let current = apply(base, { kind: "delete", range: { from: 0, until: 20 } });
+  current = apply(current, { kind: "speed", range: { from: 0, until: 70 }, rate: 1.1 });
+  const variant = apply(base, { kind: "split", at: 45 });
+  const input = { base, current, variant, range: { from: 0, until: 64 } };
+  const mineMerge = merged(input);
+
+  expect(mineMerge.film.scenes.map((scene) => scene.id)).toEqual(["S-2"]);
+  expect(mineMerge.items).toHaveLength(1);
+
+  const theirsMerge = merged({
+    ...input,
+    choices: { [mineMerge.items[0]?.id ?? ""]: "theirs" },
+  });
+
+  expect(theirsMerge.film.scenes.map((scene) => ({ id: scene.id, frames: scene.frames }))).toEqual([
+    { id: "S-3", frames: 25 },
+    { id: "S-2", frames: 45 },
+  ]);
+});

@@ -247,3 +247,45 @@ test("variant n/a joins follow current without counts, and both base and current
   expect(trimmed.taken).toBe(0);
   expect(trimmed.outside).toBe(0);
 });
+
+test("a variant scene id change replaces the current id inside the range and keeps it outside", () => {
+  const layers = [
+    {
+      id: "title",
+      kind: "text" as const,
+      text: "same",
+      size: 40,
+      color: "#ffffff",
+      x: 100,
+      y: 100,
+    },
+  ];
+
+  const baseScene = defineScene({
+    id: "s1",
+    frames: 90,
+    background: "#101f3b",
+    clip: { id: "s1", from: 0, until: 90 },
+    layers,
+  });
+
+  const variantScene = defineScene({
+    id: "v1",
+    frames: 90,
+    background: "#101f3b",
+    clip: { id: "s1", from: 0, until: 90 },
+    layers,
+  });
+
+  const base = filmOf([baseScene]);
+  const variant = filmOf([variantScene]);
+  const inside = merged({ base, current: base, variant, range: { from: 0, until: 90 } });
+
+  expect(inside.film).toEqual(variant);
+  expect(inside.film.scenes.map((scene) => scene.id)).toEqual(["v1"]);
+
+  const outside = merged({ base, current: base, variant, range: { from: 10, until: 20 } });
+
+  expect(outside.film).toEqual(base);
+  expect(outside.film.scenes.map((scene) => scene.id)).toEqual(["s1"]);
+});

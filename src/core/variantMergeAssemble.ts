@@ -1,5 +1,5 @@
 import { clipSpan, sliceClip } from "./clipSlice.ts";
-import type { Composition } from "./composition.ts";
+import type { Composition, FrameRange } from "./composition.ts";
 import type { Scene } from "./compositionScene.ts";
 import { currentEndOfResult, type ResolvedPiece } from "./variantMergeOrder.ts";
 import { sameSceneContent, type Doc, type Piece, type Unit } from "./variantMergePieces.ts";
@@ -84,6 +84,88 @@ function decideJoin(left: ResolvedPiece, right: ResolvedPiece, ctx: MergeContext
   }
 
   return current === "joined";
+}
+
+const SPAN_EPS = 1e-7;
+
+function sameClipSpan(left: Piece, right: Piece): boolean {
+  return (
+    left.clip.id === right.clip.id &&
+    Math.abs(left.clip.from - right.clip.from) < SPAN_EPS &&
+    Math.abs(left.clip.until - right.clip.until) < SPAN_EPS
+  );
+}
+
+function findSameSpan(pieces: readonly Piece[], reference: Piece): Piece | undefined {
+  let found: Piece | undefined;
+
+  for (const piece of pieces) {
+    if (!sameClipSpan(piece, reference)) continue;
+
+    if (found !== undefined) return undefined;
+    found = piece;
+  }
+
+  return found;
+}
+
+function sourceForDoc(piece: ResolvedPiece, doc: Doc): Piece | undefined {
+  const primary = piece.currentSource ?? piece.variantSource;
+
+  if (doc === "current") {
+    if (piece.currentSource !== undefined) return piece.currentSource;
+
+    return primary === undefined ? undefined : findSameSpan(piece.target.byDoc.current, primary);
+  }
+
+  if (doc === "variant") {
+    if (piece.variantSource !== undefined) return piece.variantSource;
+
+    return primary === undefined ? undefined : findSameSpan(piece.target.byDoc.variant, primary);
+  }
+
+  return primary === undefined ? undefined : findSameSpan(piece.target.byDoc.base, primary);
+}
+
+function startIdForDoc(piece: ResolvedPiece, doc: Doc): string | undefined {
+  const source = sourceForDoc(piece, doc);
+
+  return source !== undefined && source.sceneFrom === 0 ? source.originScene.id : undefined;
+}
+
+function currentStartPoint(piece: ResolvedPiece): number {
+  const source = sourceForDoc(piece, "current");
+
+  if (source !== undefined) return source.from;
+
+  return piece.insertionP ?? 0;
+}
+
+interface StartIdChoice {
+  readonly id: string | undefined;
+  readonly origin: "current" | "variant";
+}
+
+function mergedStartId(piece: ResolvedPiece, range: FrameRange): StartIdChoice {
+  const base = startIdForDoc(piece, "base");
+  const current = startIdForDoc(piece, "current");
+  const variant = startIdForDoc(piece, "variant");
+  const variantPresent = sourceForDoc(piece, "variant") !== undefined;
+
+  if (!variantPresent) return { id: current, origin: "current" };
+
+  if (variant === base) return { id: current, origin: "current" };
+
+  if (current === base) {
+    const point = currentStartPoint(piece);
+
+    if (range.from <= point && point <= range.until && variant !== undefined)
+      return { id: variant, origin: "variant" };
+
+    return { id: current, origin: "current" };
+  }
+
+  return { id: current, origin: "current" };
 }
 
 function variantIdSource(pieces: readonly ResolvedPiece[], content: Scene): Scene | undefined {
@@ -281,15 +363,36 @@ export function assembleScenes(
   const used = collectUsed(films);
   const claimed = new Set<string>();
   const ids = new Map<Bundle, string>();
+  const starts = new Map<Bundle, StartIdChoice>();
 
   for (const bundle of bundles) {
-    if (bundle.kind !== "current" || bundle.from !== 0) continue;
-    const id = bundle.source.id;
+    const first = bundle.pieces[0];
 
-    if (claimed.has(id)) continue;
+    if (first !== undefined) starts.set(bundle, mergedStartId(first, ctx.range));
+  }
+
+  const claim = (bundle: Bundle, id: string): boolean => {
+    if (claimed.has(id)) return false;
     claimed.add(id);
     used.add(id);
     ids.set(bundle, id);
+
+    return true;
+  };
+
+  for (const bundle of bundles) {
+    const start = starts.get(bundle);
+
+    if (start?.origin !== "current" || start.id === undefined) continue;
+    claim(bundle, start.id);
+  }
+
+  for (const bundle of bundles) {
+    if (ids.has(bundle)) continue;
+    const start = starts.get(bundle);
+
+    if (start?.origin !== "variant" || start.id === undefined) continue;
+    claim(bundle, start.id);
   }
 
   const fallbackId = (clipId: string): string => {
@@ -309,9 +412,7 @@ export function assembleScenes(
     const candidate = bundle.variantScene;
 
     if (candidate !== undefined && !claimed.has(candidate.id)) {
-      claimed.add(candidate.id);
-      used.add(candidate.id);
-      ids.set(bundle, candidate.id);
+      claim(bundle, candidate.id);
     } else {
       ids.set(bundle, fallbackId(bundle.clipId));
     }
