@@ -4,7 +4,7 @@ import { undoCanvasEdit } from "./canvasChange.ts";
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { newUuid } from "./crypto.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
-import { fileKey, slugify } from "./fileName.ts";
+import { fileKey } from "./fileName.ts";
 import { withItemLock } from "./itemLock.ts";
 import { findFeedback, getItem, type Item } from "./items.ts";
 import {
@@ -15,7 +15,14 @@ import {
   type PlanVersion,
   type PlanningChange,
 } from "./planning.ts";
-import { advanceRows, applyCanvasOps, canvasOf, placeRows, rowOf } from "./planningCanvas.ts";
+import {
+  advanceRows,
+  applyCanvasOps,
+  canvasOf,
+  derivedRows,
+  placeRows,
+  rowOf,
+} from "./planningCanvas.ts";
 import { planningDetail, readPlanning, writePlanning } from "./planningFile.ts";
 import {
   identifyShots,
@@ -305,13 +312,11 @@ const recordPlanning = (save: boolean) =>
       const newBoards =
         multi || (boards && (base === undefined || baseVersion?.value.kind !== "board"));
 
+      const placed = advanced ?? canvasOf(book);
+
       const canvas =
         newBoards && (book.canvas !== undefined || multi)
-          ? placeRows(
-              advanced ?? canvasOf(book),
-              versions.map((v) => ({ id: "row-" + slugify(v.id), version: v.id })),
-              (book.revision ?? 0) + 1,
-            )
+          ? placeRows(placed, derivedRows(placed, versions), (book.revision ?? 0) + 1)
           : advanced;
 
       return yield* write(item, {

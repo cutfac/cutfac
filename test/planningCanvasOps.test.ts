@@ -95,6 +95,20 @@ test("placeRows adds rows below the canvas and skips versions already on a row",
   ).toBe(placed);
 });
 
+test("placeRows skips a second row with the same id", () => {
+  const canvas: PlanningCanvas = { items: [canvasRow("main", "v1")] };
+
+  const placed = placeRows(canvas, [
+    { id: "row-long", version: "v2" },
+    { id: "row-long", version: "v3" },
+  ]);
+
+  expect(rowsOf(placed).map((item) => [item.id, item.version])).toEqual([
+    ["main", "v1"],
+    ["row-long", "v2"],
+  ]);
+});
+
 test("placeRows stops at the 400 item cap", () => {
   const near: PlanningCanvas = {
     items: [

@@ -3,7 +3,7 @@ import { expect } from "bun:test";
 import { Effect } from "effect";
 
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
-import { createItem, getItem } from "../src/core/items.ts";
+import { createItem, getItem, mutateItem } from "../src/core/items.ts";
 import { MAIN_ROW, ROW_STEP, rowsOf } from "../src/core/planningCanvas.ts";
 import { changePlanning, planningDetail, readPlanning } from "../src/core/planningStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -307,6 +307,35 @@ it.effect(
       expect(replay.revision).toBe(added.revision);
       expect(yield* ws.readText(file)).toBe(filled);
     }),
+);
+
+it.effect("concept rows get unique ids when a long request id makes their ids collide", () =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Long" });
+    const { feedback } = yield* requestEdit(item.id, { body: "/storyboard" });
+    const longId = "f".repeat(80);
+
+    yield* mutateItem(item.id, (doc) =>
+      Effect.succeed({
+        ...doc,
+        feedback: doc.feedback.map((entry) =>
+          entry.id === feedback.id ? { ...entry, id: longId } : entry,
+        ),
+      }),
+    );
+
+    const second = { ...concept, title: "Second", why: "Another angle" };
+
+    yield* resolveEdit(item.id, longId, "Two", undefined, { concepts: [concept, second] });
+
+    const book = yield* readPlanning(yield* getItem(item.id));
+    const boards = book.versions.filter((version) => version.value.kind === "board");
+    const rows = rowsOf(book.canvas!);
+
+    expect(rows).toHaveLength(boards.length);
+    expect(rows.map((row) => row.version)).toEqual(boards.map((version) => version.id));
+    expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+  }),
 );
 
 it.effect("the planning detail exposes the derived canvas without writing it", () =>

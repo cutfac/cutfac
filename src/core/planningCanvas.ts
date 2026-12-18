@@ -1,5 +1,6 @@
 import { Option, Result, Schema } from "effect";
 
+import { slugify } from "./fileName.ts";
 import { Shot } from "./storyboard.ts";
 
 export const CanvasId = Schema.NonEmptyString.check(Schema.isMaxLength(96));
@@ -243,6 +244,28 @@ export function advanceRows(canvas: PlanningCanvas, from: string, to: string): P
   };
 }
 
+export function derivedRows(
+  canvas: PlanningCanvas,
+  versions: ReadonlyArray<{ readonly id: string }>,
+): Array<{ readonly id: string; readonly version: string }> {
+  const taken = new Set(canvas.items.map((item) => item.id));
+
+  return versions.map(({ id: version }) => {
+    const base = `row-${slugify(version)}`;
+    let rowId = base;
+    let n = 2;
+
+    while (taken.has(rowId)) {
+      rowId = `${base}-${n}`;
+      n += 1;
+    }
+
+    taken.add(rowId);
+
+    return { id: rowId, version };
+  });
+}
+
 export function placeRows(
   canvas: PlanningCanvas,
   rows: ReadonlyArray<{ readonly id: string; readonly version: string }>,
@@ -251,8 +274,17 @@ export function placeRows(
   const shown = new Set(rowsOf(canvas).map((row) => row.version));
   const taken = new Set(canvas.items.map((item) => item.id));
   const room = Math.max(0, MAX_CANVAS_ITEMS - canvas.items.length);
+  const fresh: Array<{ readonly id: string; readonly version: string }> = [];
 
-  const fresh = rows.filter((row) => !shown.has(row.version) && !taken.has(row.id)).slice(0, room);
+  for (const row of rows) {
+    if (fresh.length >= room) break;
+
+    if (shown.has(row.version) || taken.has(row.id)) continue;
+
+    shown.add(row.version);
+    taken.add(row.id);
+    fresh.push(row);
+  }
 
   if (fresh.length === 0) return canvas;
   const lowest = canvas.items.reduce((y, item) => Math.max(y, item.y + ROW_STEP), 0);
