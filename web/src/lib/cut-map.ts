@@ -34,6 +34,33 @@ export interface Production {
   readonly plan: Concept;
 }
 
+function madeByVersion(
+  versions: ReadonlyArray<MediaVersion>,
+  version: MediaVersion,
+): MediaVersion | undefined {
+  const made = madeBy(versions, version);
+
+  return made.cause === "restore" ? undefined : made;
+}
+
+function revertedTo(
+  versions: ReadonlyArray<MediaVersion>,
+  media: string,
+  version: MediaVersion,
+): MediaVersion | undefined {
+  const index = versions.findIndex((candidate) => candidate.id === version.id);
+  const earlier = versions.slice(0, index < 0 ? 0 : index);
+
+  const matching = (key: "revision" | "file") =>
+    version[key] === undefined
+      ? undefined
+      : earlier.findLast(
+          (candidate) => candidate.media === media && candidate[key] === version[key],
+        );
+
+  return matching("revision") ?? matching("file");
+}
+
 function lineageProduction(
   history: HistoryDoc,
   media: string,
@@ -52,7 +79,7 @@ function lineageProduction(
 
   while (current !== undefined && !seen.has(current.id)) {
     const { id, source }: MediaVersion = current;
-    const made = madeBy(versions, current).feedbackId;
+    const made = madeByVersion(versions, current)?.feedbackId;
 
     if (made !== undefined && candidates.has(made)) return made;
     seen.add(id);
@@ -62,7 +89,11 @@ function lineageProduction(
         candidate.kind === "media" && candidate.media === media && candidate.to === id,
     );
 
-    current = versionOf(source) ?? versionOf(entry?.from);
+    const parent: MediaVersion | undefined =
+      versionOf(source) ??
+      (current.cause === "restore" ? revertedTo(versions, media, current) : versionOf(entry?.from));
+
+    current = parent;
   }
 
   return undefined;
@@ -71,10 +102,10 @@ function lineageProduction(
 /**
  * The production whose storyboard made this film. Among productions covering the most of the
  * film's cuts, prefers the head's production or the nearest candidate ancestor on its version
- * lineage (through edits, edit requests and restores, never undone versions), then the newest
- * that made a version of this media, then the newest. When none covers a cut, prefers the same
- * lineage, then the newest that made a version of it, whose cuts then show as missing on this
- * earlier film.
+ * lineage (through edits, edit requests and restores, past a restore-before's feedback and never
+ * undone versions), then the newest that made a version of this media, then the newest. When
+ * none covers a cut, prefers the same lineage, then the newest that made a version of it, whose
+ * cuts then show as missing on this earlier film.
  */
 export function productionFor(
   feedback: readonly Feedback[],
@@ -101,7 +132,8 @@ export function productionFor(
 
   const madeFilm = (id: string) =>
     versions.some(
-      (version) => version.media === film.output && madeBy(versions, version).feedbackId === id,
+      (version) =>
+        version.media === film.output && madeByVersion(versions, version)?.feedbackId === id,
     );
 
   const head = headOf(history, film.output);

@@ -78,11 +78,35 @@ const editedVersion = (id: string): MediaVersion => ({
   cause: "edit",
 });
 
+const revisionVersion = (
+  id: string,
+  cause: NonNullable<MediaVersion["cause"]>,
+  revision: string,
+  feedbackId?: string,
+): MediaVersion => {
+  const version: MediaVersion = {
+    id,
+    media: "Output.mp4",
+    file: `history/compositions/revisions/${revision}.json`,
+    revision,
+    at: "2026-01-01T00:00:00.000Z",
+    size: 1,
+    cause,
+  };
+
+  return feedbackId === undefined ? version : { ...version, feedbackId };
+};
+
+const restoredRevision = (id: string, revision: string, source: string): MediaVersion => ({
+  ...revisionVersion(id, "version", revision),
+  source,
+});
+
 const mediaChange = (
   id: string,
   from: string,
   to: string,
-  cause: "edit" | "version",
+  cause: MediaChange["cause"],
   feedbackId?: string,
 ): MediaChange => {
   const change: MediaChange = {
@@ -301,17 +325,24 @@ describe("cut map", () => {
     const film = video([scene("a", 30), scene("b", 30)]);
     const p1 = production("p1", ["a", "b"]);
     const p2 = production("p2", ["a", "b", "c"]);
-    const versions = [videoVersion("v1", "p1"), videoVersion("v2", "r1"), videoVersion("v3", "p2")];
+
+    const versions = [
+      revisionVersion("v0", "original", "r0"),
+      revisionVersion("v1", "edit", "r1", "p1"),
+      revisionVersion("v2", "edit", "r2", "r1"),
+      revisionVersion("v3", "edit", "r3", "p2"),
+    ];
 
     const edits = [
+      mediaChange("e0", "v0", "v1", "edit", "p1"),
       mediaChange("e1", "v1", "v2", "edit", "r1"),
       mediaChange("e2", "v2", "v3", "edit", "p2"),
     ];
 
-    const undone = historyDoc(versions, "v2", edits, 1);
+    const undone = historyDoc(versions, "v2", edits, 2);
 
     const restored = historyDoc(
-      [...versions, restoredVersion("v4", "v2")],
+      [...versions, restoredRevision("v4", "r2", "v2")],
       "v4",
       [...edits, mediaChange("e3", "v3", "v4", "version")],
       edits.length + 1,
@@ -321,6 +352,49 @@ describe("cut map", () => {
       undone: Option.getOrThrow(productionFor([p1, p2], undone, film)).feedback.id,
       restored: Option.getOrThrow(productionFor([p1, p2], restored, film)).feedback.id,
     }).toEqual({ undone: "p1", restored: "p1" });
+  });
+
+  test("productionFor follows the revision a restore-before reverted to", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const p1 = production("p1", ["a", "b"]);
+    const p2 = production("p2", ["a", "b", "c"]);
+    const base = revisionVersion("v0", "original", "r0");
+
+    const direct = historyDoc(
+      [
+        base,
+        revisionVersion("v1", "edit", "r1", "p1"),
+        revisionVersion("v2", "edit", "r2", "p2"),
+        revisionVersion("v3", "restore", "r1", "p2"),
+      ],
+      "v3",
+      [
+        mediaChange("e1", "v0", "v1", "edit", "p1"),
+        mediaChange("e2", "v1", "v2", "edit", "p2"),
+        mediaChange("e3", "v2", "v3", "restore", "p2"),
+      ],
+    );
+
+    const branch = historyDoc(
+      [
+        base,
+        revisionVersion("v1", "edit", "r1", "p1"),
+        revisionVersion("v2", "edit", "r2", "r1"),
+        revisionVersion("v3", "edit", "r3", "p2"),
+        revisionVersion("v4", "restore", "r1", "r1"),
+      ],
+      "v4",
+      [
+        mediaChange("e1", "v0", "v1", "edit", "p1"),
+        mediaChange("e2", "v1", "v3", "edit", "p2"),
+        mediaChange("e3", "v3", "v4", "restore", "r1"),
+      ],
+    );
+
+    expect({
+      direct: Option.getOrThrow(productionFor([p1, p2], direct, film)).feedback.id,
+      branch: Option.getOrThrow(productionFor([p1, p2], branch, film)).feedback.id,
+    }).toEqual({ direct: "p1", branch: "p1" });
   });
 
   test("productionFor prefers the production covering more of the film over a newer overlapping one", () => {
