@@ -2,12 +2,8 @@ import { expect, test } from "bun:test";
 
 import { Result, Schema } from "effect";
 
-import {
-  applyCanvasEdit,
-  undoCanvasEdit,
-  type CanvasEdit,
-  type CanvasRequest,
-} from "../src/core/canvasChange.ts";
+import { applyCanvasEdit, type CanvasEdit, type CanvasRequest } from "../src/core/canvasChange.ts";
+import { undoCanvasEdit } from "../src/core/canvasUndo.ts";
 import { CanvasId, type CanvasItem, type PlanningCanvas } from "../src/core/planningCanvas.ts";
 
 const request = (selected: string[], revision = 0): CanvasRequest => ({ selected, revision });

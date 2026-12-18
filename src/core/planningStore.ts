@@ -1,6 +1,6 @@
 import { Effect, Option, Result, Schema } from "effect";
 
-import { undoCanvasEdit } from "./canvasChange.ts";
+import { undoCanvasEdit } from "./canvasUndo.ts";
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { newUuid } from "./crypto.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";

@@ -228,7 +228,10 @@ export function applyCanvasOps(
   }
 
   if (items.length > MAX_CANVAS_ITEMS)
-    return Result.fail({ conflict: false, message: "A canvas holds at most 400 items." });
+    return Result.fail({
+      conflict: false,
+      message: `A canvas holds at most ${MAX_CANVAS_ITEMS} items.`,
+    });
 
   return Result.succeed(items === canvas.items ? canvas : { ...canvas, items });
 }

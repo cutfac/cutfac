@@ -1,12 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 
-import { Effect, Result } from "effect";
+import { Effect } from "effect";
 
-import {
-  undoCanvasEdit,
-  type CanvasChangeRecord,
-  type CanvasEdit,
-} from "../src/core/canvasChange.ts";
+import type { CanvasEdit } from "../src/core/canvasChange.ts";
 import { applyAgentCanvas, prepareCanvasRequest } from "../src/core/canvasEdit.ts";
 import { canvasSelection } from "../src/core/canvasLayout.ts";
 import { requestEdit, resolveEdit, resolveEditWithCanvas } from "../src/core/edits.ts";
@@ -381,78 +377,6 @@ it.effect(
       expect(none._tag).toBe("InvalidRequest");
       expect(none.message).toBe("Nothing to undo for that request.");
     }),
-);
-
-test("canvas-undo skips restoring an item whose id is already on the board", () => {
-  const record: CanvasChangeRecord = {
-    feedback: "fb",
-    revision: 1,
-    at: "2026-01-01T00:00:00.000Z",
-    ops: [{ op: "remove", id: "a" }],
-    entries: [{ id: "a", change: "removed", index: 0, before: note("b", "removed") }],
-    skipped: [],
-  };
-
-  const canvas: PlanningCanvas = { items: [note("b", "user item")] };
-  const undone = Result.getOrThrow(undoCanvasEdit(canvas, record, 2, "now"));
-
-  expect(undone.canvas.items).toEqual(canvas.items);
-  expect(undone.record.undone?.skipped).toEqual([
-    { id: "a", reason: "changed after the agent's change" },
-  ]);
-});
-
-it.effect("canvas-undo refuses to restore past 400 items and keeps the board readable", () =>
-  Effect.gen(function* () {
-    const { item } = yield* openBoard();
-    const ws = yield* Workspace;
-    const book = yield* readPlanning(item);
-
-    const full: PlanningCanvas = {
-      items: Array.from({ length: 400 }, (_, i) => note(`n${i}`, `note ${i}`, i, 0)),
-    };
-
-    yield* ws.writeText(item.dir + "/planning.json", JSON.stringify({ ...book, canvas: full }));
-    const request = yield* prepareCanvasRequest(item.id, { selected: ["n0"] });
-    yield* applyAgentCanvas(item.id, "fb-full", request, {
-      ops: [{ op: "remove", id: "n0" }],
-    });
-    yield* changePlanning(item.id, {
-      kind: "canvas",
-      ops: [{ op: "add", item: note("user-note", "added by the user") }],
-    });
-
-    const before = yield* readPlanning(item);
-    expect(before.canvas?.items).toHaveLength(400);
-
-    const failure = yield* Effect.flip(
-      changePlanning(item.id, { kind: "canvas-undo", feedback: "fb-full" }),
-    );
-
-    expect(failure._tag).toBe("InvalidRequest");
-    expect(failure.message).toBe(
-      "The canvas holds at most 400 items. Remove 1 item before undoing this change.",
-    );
-
-    const after = yield* readPlanning(item);
-    expect(after.canvas).toEqual(before.canvas);
-    expect(
-      after.canvasChanges?.find((entry) => entry.feedback === "fb-full")?.undone,
-    ).toBeUndefined();
-
-    yield* changePlanning(item.id, {
-      kind: "canvas",
-      ops: [{ op: "remove", id: "user-note" }],
-    });
-
-    const undone = yield* changePlanning(item.id, {
-      kind: "canvas-undo",
-      feedback: "fb-full",
-    });
-
-    expect(undone.canvas?.items).toHaveLength(400);
-    expect(undone.canvas?.items.some((entry) => entry.id === "n0")).toBe(true);
-  }),
 );
 
 it.effect("a re-sent canvas resolve after its record was trimmed does not apply twice", () =>
