@@ -127,7 +127,7 @@ function unfilmedChecks(
 
 interface EvaluatedShot {
   readonly check: ShotCheck;
-  readonly break?: ApartSite;
+  readonly break?: ApartFinding;
 }
 
 function evaluateShot(
@@ -138,8 +138,10 @@ function evaluateShot(
   by: ShotCheck["by"],
   context: ShotContext,
   findings: readonly ApartFinding[],
+  exact?: FramePlacement,
 ): EvaluatedShot {
-  const present = nearestPresentFrame(film, shot.id, frame);
+  const present =
+    exact === undefined ? nearestPresentFrame(film, shot.id, frame) : Option.some(frame);
 
   if (Option.isNone(present)) {
     const checks = unfilmedChecks(shot.frame, film);
@@ -157,7 +159,9 @@ function evaluateShot(
   }
 
   const checkedFrame = present.value;
-  const placed = frameInFilm(film, shot.id, checkedFrame);
+
+  const placed =
+    exact === undefined ? frameInFilm(film, shot.id, checkedFrame) : Option.some(exact);
 
   if (Option.isNone(placed)) {
     const checks = unfilmedChecks(shot.frame, film);
@@ -185,24 +189,24 @@ function evaluateShot(
   const issues: Issue[][] = verdicts.map((verdict) => [...verdict.issues]);
   const partners: Array<Set<number>> = shot.frame.layers.map(() => new Set<number>());
   const sites: Array<ApartSite | undefined> = shot.frame.layers.map(() => undefined);
-  let firstBreak: ApartSite | undefined;
+  let firstBreak: ApartFinding | undefined;
 
-  const markApart = (a: number, b: number, site: ApartSite) => {
-    for (const index of [a, b]) {
+  const markApart = (finding: ApartFinding) => {
+    for (const index of [finding.a, finding.b]) {
       const list = issues[index];
 
       if (list !== undefined && !list.includes("apart")) list.push("apart");
-      partners[index]?.add(index === a ? b : a);
+      partners[index]?.add(index === finding.a ? finding.b : finding.a);
 
       const current = sites[index];
 
-      if (current === undefined || site.timeline < current.timeline) sites[index] = site;
+      if (current === undefined || finding.timeline < current.timeline) sites[index] = finding;
     }
 
-    if (firstBreak === undefined || site.timeline < firstBreak.timeline) firstBreak = site;
+    if (firstBreak === undefined || finding.timeline < firstBreak.timeline) firstBreak = finding;
   };
 
-  for (const finding of findings) markApart(finding.a, finding.b, finding);
+  for (const finding of findings) markApart(finding);
 
   const layers: LayerCheck[] = shot.frame.layers.map((layer, index) => {
     const entry = resolved[index];
@@ -261,12 +265,20 @@ export function checkShot(
   const pairs = coincidingPairs(context.style);
   const findings = scanApart(film, context, shot.id, pairs);
   const first = evaluateShot(film, shot, number, frame, by, context, findings);
+  const at = first.break;
 
-  if (by !== "auto" || first.break === undefined) return first.check;
+  if (by !== "auto" || at === undefined) return first.check;
 
-  if (first.break.frame === first.check.frame) return first.check;
+  if (at.frame === first.check.frame && at.time === first.check.time) return first.check;
 
-  return evaluateShot(film, shot, number, first.break.frame, by, context, findings).check;
+  const exact: FramePlacement = {
+    scene: at.scene,
+    local: at.local,
+    timeline: at.timeline,
+    seconds: secondsAt(film.fps, at.timeline),
+  };
+
+  return evaluateShot(film, shot, number, at.frame, by, context, findings, exact).check;
 }
 
 const MAX_SCAN = 900;

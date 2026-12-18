@@ -43,6 +43,8 @@ export interface ApartSite {
 export interface ApartFinding extends ApartSite {
   readonly a: number;
   readonly b: number;
+  readonly scene: Scene;
+  readonly local: number;
   readonly timeline: number;
 }
 
@@ -83,9 +85,6 @@ export interface ShotContext {
 const ARTWORK = /^history\/compositions\/assets\/([a-f0-9]{64})\.[a-z0-9]+$/iu;
 
 export const artworkIdentity = (src: string) => ARTWORK.exec(src)?.[1]?.toLowerCase() ?? src;
-
-export const visibleAt = (layer: Visual, local: number, frames: number) =>
-  (layer.from ?? 0) <= local && local < (layer.until ?? frames) && (layer.opacity ?? 1) !== 0;
 
 export const scaledPlanned = (
   film: Pick<Composition, "width" | "height">,
@@ -343,18 +342,6 @@ const instancesApart = (
   return !matched(a, b) || !matched(b, a);
 };
 
-export function pairApart(
-  film: Pick<Composition, "width" | "height">,
-  a: ResolvedLayer,
-  b: ResolvedLayer,
-): boolean {
-  if (!coincidePlanned(a.planned, b.planned)) return false;
-
-  if (coversFrame(film, a.planned) || coversFrame(film, b.planned)) return false;
-
-  return instancesApart(film, a, b);
-}
-
 const plannedFrameAt = (from: number, until: number, frames: number, local: number) => {
   const minimum = Math.max(0, Math.ceil(from));
   const maximum = Math.max(minimum, Math.ceil(until) - 1);
@@ -366,6 +353,8 @@ interface ApartRun {
   readonly startFrame: number;
   readonly startTime: number;
   readonly startTimeline: number;
+  readonly startScene: Scene;
+  readonly startLocal: number;
   readonly lastTimeline: number;
   readonly length: number;
 }
@@ -443,6 +432,8 @@ export function scanApart(
                 startFrame: plannedFrameAt(clip.from, clip.until, shot.scene.frames, local),
                 startTime: secondsAt(film.fps, atFrame),
                 startTimeline: atFrame,
+                startScene: shot.scene,
+                startLocal: local,
                 lastTimeline: atFrame,
                 length: 1,
               };
@@ -456,6 +447,8 @@ export function scanApart(
             timeline: run.startTimeline,
             frame: run.startFrame,
             time: run.startTime,
+            scene: run.startScene,
+            local: run.startLocal,
           });
           remaining.splice(position, 1);
           continue;
