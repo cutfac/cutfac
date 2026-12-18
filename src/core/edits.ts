@@ -151,7 +151,9 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
   const media = yield* editMedia(current, input);
 
   const prepared =
-    input.storyboard?.base !== undefined || input.creative?.base !== undefined
+    input.storyboard?.base !== undefined ||
+    input.creative?.base !== undefined ||
+    (input.creative?.kind === "produce" && input.creative.row !== undefined)
       ? yield* preparePlanning(id, input)
       : input;
 

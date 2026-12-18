@@ -39,6 +39,7 @@ export const CreativeRequest = Schema.Struct({
   kind: Schema.Literals(["auto", "ideas", "outline", "board", "produce"]),
   parent: Schema.optionalKey(Schema.String),
   base: Schema.optionalKey(Schema.NonEmptyString),
+  row: Schema.optionalKey(Schema.NonEmptyString),
   placeholder: Schema.optionalKey(filled),
   conversation: Schema.optionalKey(Schema.Boolean),
   options: Schema.optionalKey(Schema.Array(Pitch)),
@@ -55,6 +56,10 @@ export const CreativeRequest = Schema.Struct({
       request.outline !== undefined ||
       (request.ideas?.length ?? 0) > 0 ||
       "Choose a concept before production",
+  ),
+  Schema.makeFilter(
+    (request) =>
+      request.row === undefined || request.kind === "produce" || "A row belongs to production",
   ),
 );
 

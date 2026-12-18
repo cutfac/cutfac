@@ -1,0 +1,262 @@
+import { Option, Result, Schema } from "effect";
+
+import { Shot } from "./storyboard.ts";
+
+const id = Schema.NonEmptyString.check(Schema.isMaxLength(96));
+
+const coordinate = Schema.Finite.check(
+  Schema.isBetween({ minimum: -1_000_000, maximum: 1_000_000 }),
+);
+
+const noteText = Schema.String.check(Schema.isMaxLength(4000));
+
+const MAX_CANVAS_ITEMS = 400;
+
+const place = { id, x: coordinate, y: coordinate };
+
+const isReferencePath = (path: string) => {
+  if (!path.startsWith("references/")) return false;
+
+  if (path.includes("\\") || /\p{Cc}/u.test(path)) return false;
+
+  return path
+    .slice("references/".length)
+    .split("/")
+    .every((segment) => segment !== "" && segment !== "." && segment !== "..");
+};
+
+export const CanvasNote = Schema.Struct({ ...place, kind: Schema.Literal("note"), text: noteText });
+
+export const CanvasCut = Schema.Struct({ ...place, kind: Schema.Literal("cut"), shot: Shot });
+
+export const CanvasReference = Schema.Struct({
+  ...place,
+  kind: Schema.Literal("reference"),
+  path: Schema.NonEmptyString.check(
+    Schema.isMaxLength(512),
+    Schema.makeFilter(
+      (path: string) => isReferencePath(path) || "Expected a path under references/",
+      { title: "reference path" },
+    ),
+  ),
+});
+
+export const CanvasRow = Schema.Struct({
+  ...place,
+  kind: Schema.Literal("row"),
+  version: Schema.NonEmptyString,
+});
+
+export const CanvasItem = Schema.Union([CanvasNote, CanvasCut, CanvasReference, CanvasRow]);
+
+export type CanvasItem = typeof CanvasItem.Type;
+
+export type CanvasRow = typeof CanvasRow.Type;
+
+export const PlanningCanvas = Schema.Struct({
+  items: Schema.Array(CanvasItem).check(
+    Schema.isMaxLength(MAX_CANVAS_ITEMS),
+    Schema.makeFilter(
+      (items) =>
+        new Set(items.map((item) => item.id)).size === items.length ||
+        "Give each canvas item a unique ID",
+    ),
+  ),
+});
+
+export type PlanningCanvas = typeof PlanningCanvas.Type;
+
+export const RowPlace = Schema.Struct(place);
+
+export const CanvasOp = Schema.Union([
+  Schema.Struct({ op: Schema.Literal("add"), item: CanvasItem }),
+  Schema.Struct({ op: Schema.Literal("move"), id, x: coordinate, y: coordinate }),
+  Schema.Struct({ op: Schema.Literal("write"), id, text: noteText }),
+  Schema.Struct({
+    op: Schema.Literal("show"),
+    id,
+    version: Schema.NonEmptyString,
+    expected: Schema.NonEmptyString,
+  }),
+  Schema.Struct({ op: Schema.Literal("remove"), id }),
+]);
+
+export type CanvasOp = typeof CanvasOp.Type;
+
+interface VersionLike {
+  readonly id: string;
+  readonly parent?: string | undefined;
+  readonly value: { readonly kind: string };
+}
+
+interface BookLike {
+  readonly canvas?: PlanningCanvas | undefined;
+  readonly current?: string | undefined;
+  readonly versions: ReadonlyArray<VersionLike>;
+}
+
+export const MAIN_ROW = "main";
+
+export const ROW_STEP = 440;
+
+export interface CanvasRefusal {
+  readonly conflict: boolean;
+  readonly message: string;
+}
+
+const isBoard = (versions: ReadonlyArray<VersionLike>, version: string) =>
+  versions.some((v) => v.id === version && v.value.kind === "board");
+
+export function canvasOf(book: BookLike): PlanningCanvas {
+  if (book.canvas !== undefined) return book.canvas;
+  const current = book.versions.find((v) => v.id === book.current && v.value.kind === "board");
+  const shown = current ?? book.versions.findLast((v) => v.value.kind === "board");
+
+  return {
+    items:
+      shown !== undefined ? [{ id: MAIN_ROW, kind: "row", x: 0, y: 0, version: shown.id }] : [],
+  };
+}
+
+export const rowsOf = (canvas: PlanningCanvas): CanvasRow[] =>
+  canvas.items.filter((item): item is CanvasRow => item.kind === "row");
+
+function applyOne(
+  items: ReadonlyArray<CanvasItem>,
+  op: CanvasOp,
+  versions: ReadonlyArray<VersionLike>,
+): Result.Result<ReadonlyArray<CanvasItem>, CanvasRefusal> {
+  const index = op.op === "add" ? -1 : items.findIndex((item) => item.id === op.id);
+  const target = items[index];
+
+  switch (op.op) {
+    case "add": {
+      if (items.some((item) => item.id === op.item.id)) return Result.succeed(items);
+
+      if (op.item.kind === "row" && !isBoard(versions, op.item.version))
+        return Result.fail({
+          conflict: true,
+          message: "That storyboard version is not available.",
+        });
+
+      return Result.succeed([...items, op.item]);
+    }
+
+    case "move":
+      return Result.succeed(
+        target === undefined || (target.x === op.x && target.y === op.y)
+          ? items
+          : items.with(index, { ...target, x: op.x, y: op.y }),
+      );
+    case "write":
+      return Result.succeed(
+        target?.kind !== "note" || target.text === op.text
+          ? items
+          : items.with(index, { ...target, text: op.text }),
+      );
+    case "show": {
+      if (target?.kind !== "row")
+        return Result.fail({ conflict: true, message: "That storyboard row was removed." });
+
+      if (target.version === op.version) return Result.succeed(items);
+
+      if (target.version !== op.expected)
+        return Result.fail({ conflict: true, message: "That row changed elsewhere." });
+
+      if (!isBoard(versions, op.version))
+        return Result.fail({
+          conflict: true,
+          message: "That storyboard version is not available.",
+        });
+
+      return Result.succeed(items.with(index, { ...target, version: op.version }));
+    }
+
+    case "remove":
+      return Result.succeed(target === undefined ? items : items.toSpliced(index, 1));
+  }
+}
+
+export function applyCanvasOps(
+  canvas: PlanningCanvas,
+  ops: ReadonlyArray<CanvasOp>,
+  versions: ReadonlyArray<VersionLike>,
+): Result.Result<PlanningCanvas, CanvasRefusal> {
+  let items: ReadonlyArray<CanvasItem> = canvas.items;
+
+  for (const op of ops) {
+    const next = applyOne(items, op, versions);
+
+    if (Result.isFailure(next)) return Result.fail(next.failure);
+    items = next.success;
+  }
+
+  if (items.length > MAX_CANVAS_ITEMS)
+    return Result.fail({ conflict: false, message: "A canvas holds at most 400 items." });
+
+  return Result.succeed(items === canvas.items ? canvas : { items });
+}
+
+export function advanceRows(canvas: PlanningCanvas, from: string, to: string): PlanningCanvas {
+  if (!canvas.items.some((item) => item.kind === "row" && item.version === from)) return canvas;
+
+  return {
+    items: canvas.items.map((item) =>
+      item.kind === "row" && item.version === from ? { ...item, version: to } : item,
+    ),
+  };
+}
+
+export function placeRows(
+  canvas: PlanningCanvas,
+  rows: ReadonlyArray<{ readonly id: string; readonly version: string }>,
+): PlanningCanvas {
+  const shown = new Set(rowsOf(canvas).map((row) => row.version));
+  const taken = new Set(canvas.items.map((item) => item.id));
+  const room = Math.max(0, MAX_CANVAS_ITEMS - canvas.items.length);
+
+  const fresh = rows.filter((row) => !shown.has(row.version) && !taken.has(row.id)).slice(0, room);
+
+  if (fresh.length === 0) return canvas;
+  const lowest = canvas.items.reduce((y, item) => Math.max(y, item.y + ROW_STEP), 0);
+
+  return {
+    items: [
+      ...canvas.items,
+      ...fresh.map((row, i) => ({
+        id: row.id,
+        kind: "row" as const,
+        x: 0,
+        y: lowest + i * ROW_STEP,
+        version: row.version,
+      })),
+    ],
+  };
+}
+
+function lineage(versions: ReadonlyArray<VersionLike>, leaf: string) {
+  const seen = new Set<string>();
+
+  for (let next: string | undefined = leaf; next !== undefined && !seen.has(next);) {
+    seen.add(next);
+    next = versions.find((v) => v.id === next)?.parent;
+  }
+
+  return seen;
+}
+
+export function rowOf(
+  canvas: PlanningCanvas,
+  versions: ReadonlyArray<VersionLike>,
+  request: { readonly row?: string | undefined; readonly base?: string | undefined },
+): Option.Option<CanvasRow> {
+  const rows = rowsOf(canvas);
+  const named = rows.find((row) => row.id === request.row);
+
+  if (named !== undefined || request.row !== undefined) return Option.fromUndefinedOr(named);
+  const base = request.base;
+
+  if (base === undefined) return Option.none();
+
+  return Option.fromUndefinedOr(rows.find((row) => lineage(versions, row.version).has(base)));
+}

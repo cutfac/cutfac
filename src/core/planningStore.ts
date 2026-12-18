@@ -1,9 +1,9 @@
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
 
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { newUuid } from "./crypto.ts";
 import { Conflict, InvalidRequest, WorkspaceError } from "./errors.ts";
-import { fileKey } from "./fileName.ts";
+import { fileKey, slugify } from "./fileName.ts";
 import { withItemLock } from "./itemLock.ts";
 import { findFeedback, getItem, type Item } from "./items.ts";
 import {
@@ -15,6 +15,7 @@ import {
   type PlanVersion,
   type PlanningChange,
 } from "./planning.ts";
+import { advanceRows, applyCanvasOps, canvasOf, placeRows, rowOf } from "./planningCanvas.ts";
 import {
   identifyShots,
   isPlanning,
@@ -71,7 +72,7 @@ export const readPlanning = Effect.fn("planning.read")(function* (item: Item) {
 export const planningDetail = Effect.fn("planning.detail")(function* (item: Item) {
   return yield* readPlanning(item).pipe(
     Effect.match({
-      onSuccess: (planning) => ({ planning }),
+      onSuccess: (planning) => ({ planning: { ...planning, canvas: canvasOf(planning) } }),
       onFailure: (error) => ({ planningError: error.message }),
     }),
   );
@@ -125,6 +126,9 @@ const checkpoint = Effect.fn("planning.checkpoint")(function* (
       current: next.id,
       versions: [...book.versions, next],
       drafts: book.drafts.filter((d) => d.base !== version.id),
+      ...(book.canvas !== undefined && {
+        canvas: advanceRows(book.canvas, version.id, next.id),
+      }),
     },
     version: next,
   };
@@ -134,6 +138,38 @@ export const changePlanning = Effect.fn("planning.change")(
   function* (id: string, change: PlanningChange) {
     const item = yield* getItem(id);
     const book = yield* readPlanning(item);
+
+    if (change.kind === "canvas") {
+      const canvas = canvasOf(book);
+      const next = applyCanvasOps(canvas, change.ops, book.versions);
+
+      if (Result.isFailure(next))
+        return yield* next.failure.conflict
+          ? new Conflict({ message: next.failure.message })
+          : invalid(next.failure.message);
+
+      if (next.success === canvas) return book;
+
+      return yield* write(item, { ...book, canvas: next.success });
+    }
+
+    const forkRow = change.kind === "fork" ? change.row : undefined;
+
+    if (change.kind === "fork" && forkRow !== undefined) {
+      const existing = canvasOf(book).items.find((entry) => entry.id === forkRow.id);
+
+      if (existing !== undefined) {
+        const parent =
+          existing.kind === "row"
+            ? book.versions.find((entry) => entry.id === existing.version)?.parent
+            : undefined;
+
+        if (parent === change.base) return book;
+
+        return yield* conflict();
+      }
+    }
+
     const version = yield* versionOf(book, change.base);
 
     const draft = book.drafts.find((d) => d.base === change.base);
@@ -146,6 +182,9 @@ export const changePlanning = Effect.fn("planning.change")(
     }
 
     if (change.kind === "fork" || change.kind === "select") {
+      if (forkRow !== undefined && version.value.kind !== "board")
+        return yield* invalid("Choose a storyboard version to fork into a row.");
+
       const source = change.kind === "fork" ? change.value : version.value;
 
       if (source.kind !== version.value.kind)
@@ -164,10 +203,29 @@ export const changePlanning = Effect.fn("planning.change")(
         value,
       };
 
+      if (change.kind === "fork" && forkRow !== undefined) {
+        const placed = applyCanvasOps(
+          canvasOf(book),
+          [{ op: "add", item: { kind: "row", ...forkRow, version: copy.id } }],
+          [...book.versions, copy],
+        );
+
+        if (Result.isFailure(placed))
+          return yield* invalid("A canvas holds at most 400 items. Remove some first.");
+
+        return yield* write(item, {
+          ...book,
+          versions: [...book.versions, copy],
+          canvas: placed.success,
+        });
+      }
+
       return yield* write(item, {
         ...book,
         versions: [...book.versions, copy],
         ...(change.kind === "select" && { current: key }),
+        ...(change.kind === "select" &&
+          book.canvas !== undefined && { canvas: advanceRows(book.canvas, version.id, key) }),
       });
     }
 
@@ -254,15 +312,34 @@ const recordPlanning = Effect.fn("planning.record")(
       return book;
     }
 
-    const advance =
-      book.current === undefined ||
-      (book.current === base &&
-        !book.drafts.some((d) => d.base === base && d.value.kind !== "ideas"));
+    const boards = versions.length > 0 && versions.every((v) => v.value.kind === "board");
+    const multi = versions.length > 1 && boards;
+    const pending = book.drafts.some((d) => d.base === base && d.value.kind !== "ideas");
+    const advance = book.current === undefined || (book.current === base && !pending);
+
+    const advanced =
+      base !== undefined && !pending && !multi && book.canvas !== undefined
+        ? advanceRows(book.canvas, base, versions[0]!.id)
+        : book.canvas;
+
+    const baseVersion = base === undefined ? undefined : book.versions.find((v) => v.id === base);
+
+    const newBoards =
+      multi || (boards && (base === undefined || baseVersion?.value.kind !== "board"));
+
+    const canvas =
+      newBoards && (book.canvas !== undefined || multi)
+        ? placeRows(
+            advanced ?? canvasOf(book),
+            versions.map((v) => ({ id: "row-" + slugify(v.id), version: v.id })),
+          )
+        : advanced;
 
     return yield* write(item, {
       ...book,
       versions: [...book.versions, ...versions],
       ...(advance && { current: versions[0]!.id }),
+      ...(canvas !== undefined && { canvas }),
     });
   },
   (effect, id) => withItemLock("planning", { id }, effect),
@@ -308,8 +385,22 @@ export const preparePlanning = Effect.fn("planning.prepare")(
   function* (id: string, input: FeedbackInput) {
     const target = input.storyboard ?? input.creative;
     const base = target?.base;
+    const row = input.creative?.kind === "produce" ? input.creative.row : undefined;
 
-    if (target === undefined || base === undefined) return input;
+    if (target === undefined || base === undefined) {
+      if (row !== undefined) {
+        const item = yield* getItem(id);
+        const original = yield* readPlanning(item);
+
+        if (Option.isNone(rowOf(canvasOf(original), original.versions, { row })))
+          return yield* invalid(
+            "That storyboard row was removed. Pick a row to make the video from.",
+          );
+      }
+
+      return input;
+    }
+
     const item = yield* getItem(id);
     const original = yield* readPlanning(item);
     const from = yield* versionOf(original, base);
@@ -348,6 +439,9 @@ export const preparePlanning = Effect.fn("planning.prepare")(
       return yield* conflict();
 
     if (input.storyboard !== undefined && current.plan === undefined) return yield* conflict();
+
+    if (row !== undefined && Option.isNone(rowOf(canvasOf(book), book.versions, { row })))
+      return yield* invalid("That storyboard row was removed. Pick a row to make the video from.");
 
     if (request?.kind === "produce" && current.plan !== undefined)
       yield* checkArtwork(item, current.plan);

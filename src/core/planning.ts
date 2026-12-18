@@ -1,6 +1,7 @@
 import { Option, Schema } from "effect";
 
 import { Outline, type CreativeRequest } from "./creative.ts";
+import { CanvasOp, PlanningCanvas, RowPlace } from "./planningCanvas.ts";
 import { identifyShots, PlanValue, replyPlans } from "./planningResult.ts";
 import type { Feedback } from "./schema.ts";
 import { Concept, Shot } from "./storyboard.ts";
@@ -58,6 +59,7 @@ export const Planning = Schema.Struct({
   current: Schema.optionalKey(id),
   versions: Schema.Array(PlanVersion),
   drafts: Schema.Array(PlanDraft),
+  canvas: Schema.optionalKey(PlanningCanvas),
 });
 
 export type Planning = typeof Planning.Type;
@@ -66,10 +68,19 @@ const target = { base: id, expected: Schema.NullOr(id) };
 
 export const PlanningChange = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("draft"), ...target, value: DraftValue }),
-  Schema.Struct({ kind: Schema.Literal("fork"), base: id, value: PlanValue }),
+  Schema.Struct({
+    kind: Schema.Literal("fork"),
+    base: id,
+    value: PlanValue,
+    row: Schema.optionalKey(RowPlace),
+  }),
   Schema.Struct({ kind: Schema.Literal("discard"), ...target }),
   Schema.Struct({ kind: Schema.Literal("checkpoint"), ...target }),
   Schema.Struct({ kind: Schema.Literal("select"), base: id, expected: Schema.NullOr(id) }),
+  Schema.Struct({
+    kind: Schema.Literal("canvas"),
+    ops: Schema.NonEmptyArray(CanvasOp).check(Schema.isMaxLength(64)),
+  }),
 ]);
 
 export type PlanningChange = typeof PlanningChange.Type;

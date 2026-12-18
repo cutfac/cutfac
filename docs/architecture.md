@@ -56,9 +56,19 @@ versions of that item's plan. Choosing another version keeps the alternatives av
 | --- | --- |
 | `src/core/planning.ts` and `planningStore.ts` | Keep the version tree, current choice, draft tokens and production snapshots. Serialize writes per item across board and MCP processes. |
 | `src/core/planningResult.ts` | Decode the agent's result, match it to the request, and apply a complete set of changes to the selected shots. |
+| `src/core/planningCanvas.ts` | Place canvas notes, loose cuts, references and storyboard rows, and advance rows when their version changes. |
 | `RunRegistry` and feedback | Schedule agent work, stream progress and keep the request and its immutable input in `item.yaml`. |
 | `PlanningProvider` | Save any pending edits before dispatch. Send the same selection, references and version through the canvas or chat. Preserve the user's location when a reply arrives late. |
 | `storyMachine` and React Flow | XState owns selection, editing, playback and submission. React Flow draws the current version. The canvas mounts in the active window. Its controller and state machine stay in the main window so selection and prompts survive a window change. |
+
+The canvas lives in `planning.json` under `canvas.items`: notes, loose cuts, references and
+storyboard rows placed anywhere. A row shows one board version with its cuts in order. Without a
+saved canvas the board derives one `main` row on the current version and writes it only when the
+user edits the canvas. Canvas edits are granular ops on `POST /api/item/planning` (kind `canvas`),
+so two writers merge. A row advances when its version gets a checkpoint or an agent revision. New
+multi-concept storyboards are placed as rows below the canvas. A production request names its
+`row`, and its video stays attached to that row. Agents see the canvas, derived when never edited,
+and rows in `get_item` → `planning`.
 
 The board saves partial edits with `POST /api/item/planning`. Each draft names its base
 version and the token the writer saw. Another writer changing that token causes a conflict.
