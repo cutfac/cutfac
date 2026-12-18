@@ -5,7 +5,7 @@ import { Effect } from "effect";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
 import { resolveEdit, resolveEditWithCanvas, requestEdit } from "../src/core/edits.ts";
 import { InvalidRequest } from "../src/core/errors.ts";
-import { createItem, getItem } from "../src/core/items.ts";
+import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { MAIN_ROW } from "../src/core/planningCanvas.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { testEffect } from "./effect.ts";
@@ -253,6 +253,27 @@ describe("canvas requests", () => {
 
       expect(refusedSlash).toBeInstanceOf(InvalidRequest);
       expect(refusedSlash.message).toContain("Include the planning result");
+    }),
+  );
+
+  it.effect("two concurrent addFeedback calls with the same requestKey create one request", () =>
+    Effect.gen(function* () {
+      const item = yield* createItem({ title: "Race" });
+
+      const results = yield* Effect.all(
+        [
+          addFeedback(item.id, { body: "First", requestKey: "race-key" }),
+          addFeedback(item.id, { body: "Second", requestKey: "race-key" }),
+        ],
+        { concurrency: 2 },
+      );
+
+      expect(results[0].feedback.id).toBe(results[1].feedback.id);
+
+      const stored = yield* getItem(item.id);
+
+      expect(stored.doc.feedback).toHaveLength(1);
+      expect(stored.doc.feedback[0]?.requestKey).toBe("race-key");
     }),
   );
 });

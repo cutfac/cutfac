@@ -86,7 +86,7 @@ const editRoute = Effect.gen(function* () {
     Effect.gen(function* () {
       const { requested, dispatched } = yield* sendEdit(id, input, via, settings, delivery);
 
-      if (dispatched.steered !== true)
+      if (dispatched.steered !== true && dispatched.duplicate !== true)
         yield* trackUsage("edit_requested", { versions: input.variants ?? 1 });
 
       return {

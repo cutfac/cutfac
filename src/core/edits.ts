@@ -31,6 +31,7 @@ import {
 } from "./items.ts";
 import { isPlanning, type PlanningResult } from "./planningResult.ts";
 import { preparePlanning, freezeProduction, finishPlanning } from "./planningStore.ts";
+import { feedbackForKey } from "./requestKey.ts";
 import type { Steer } from "./runRegistry.ts";
 import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
 import { planningRequest } from "./storyboard.ts";
@@ -50,6 +51,8 @@ export interface EditAccepted {
   readonly warnings: ReadonlyArray<string>;
   /** The film the request was made on, so material does not open it again. */
   readonly live: LiveComposition | undefined;
+  /** The board already sent this request: its stored entry, made and prepared before. */
+  readonly duplicate?: true;
 }
 
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
@@ -104,6 +107,7 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
 
   const followUp: FollowUp = {
     ...message,
+    requestKey: input.requestKey,
     media: selected || media?.name !== original.media ? media?.name : undefined,
     context:
       media?.live !== undefined
@@ -151,6 +155,17 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
   waiting?: AgentPick,
 ) {
   const current = yield* getItem(id);
+  const existing = feedbackForKey(current, input.requestKey);
+
+  if (Option.isSome(existing))
+    return {
+      item: current,
+      feedback: existing.value,
+      warnings: [],
+      live: undefined,
+      duplicate: true,
+    } satisfies EditAccepted;
+
   const media = yield* editMedia(current, input);
 
   const prepared =
@@ -188,13 +203,16 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
   const canvas =
     input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas);
 
-  const fresh = yield* addFeedback(
-    id,
-    { ...prepared, media: media?.name },
-    waiting,
-    fixed,
-    canvas,
-  );
+  const fresh = yield* addFeedback(id, { ...prepared, media: media?.name }, waiting, fixed, canvas);
+
+  if ("duplicate" in fresh && fresh.duplicate === true)
+    return {
+      item: fresh.item,
+      feedback: fresh.feedback,
+      warnings: [],
+      live: undefined,
+      duplicate: true,
+    } satisfies EditAccepted;
 
   const warnings = yield* freezeProduction(fresh.item, fresh.feedback).pipe(
     Effect.match({
@@ -245,6 +263,9 @@ export const requestEdit = Effect.fn("edits.requestEdit")(function* (
   waiting?: AgentPick,
 ) {
   const accepted = yield* acceptEdit(id, input, waiting);
+
+  if (accepted.duplicate === true) return accepted;
+
   const material = yield* prepareMaterial(id, accepted.feedback.id, accepted.live);
   const item = yield* getItem(id);
 

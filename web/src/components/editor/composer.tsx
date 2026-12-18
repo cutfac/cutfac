@@ -34,7 +34,14 @@ import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
 import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
-import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
+import {
+  releaseRequestKey,
+  requestFingerprint,
+  requestKeyFor,
+  selectionChip,
+  selectionCounts,
+  selectionItems,
+} from "./canvas-data.ts";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { useSelectedCanvas } from "./story-selection.ts";
@@ -95,6 +102,8 @@ export function editInput(
  */
 export type SentTo = "item" | "team" | "kept";
 
+const requestKeys = new Map<string, string>();
+
 /**
  * Ask for an edit, or pass a `/feedback` message on to the Cutfac team. The item comes back with
  * the request on it, sent or lined up behind the item's run; when it went to no agent, its prompt
@@ -114,13 +123,21 @@ export async function sendRequest(
     return (await sendSlashFeedback(feedback.value, input.agent)) ? "team" : "kept";
   }
 
-  onRun((run) => sendingRun(run, item, input));
+  const fingerprint = requestFingerprint(item.id, input);
+  const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
+
+  onRun((run) => sendingRun(run, item, { ...input, requestKey }));
 
   try {
     const selected = input.timecode !== undefined || input.region !== undefined;
-    const request = prepare && selected ? { ...input, ...(await prepare()) } : input;
+    const prepared = prepare && selected ? await prepare() : undefined;
+
+    const request: EditInput = prepared
+      ? { ...input, ...prepared, requestKey }
+      : { ...input, requestKey };
 
     const receipt = await postRequest(item, request);
+    releaseRequestKey(requestKeys, fingerprint);
     onItem(receipt.item, receipt.feedbackId);
     onRun((run) => sentRun(run, receipt, request));
 

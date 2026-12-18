@@ -11,6 +11,9 @@ import {
   filterCanvasIds,
   leadsPage,
   pageFeedback,
+  releaseRequestKey,
+  requestFingerprint,
+  requestKeyFor,
   selectionChip,
   selectionCounts,
 } from "../web/src/components/editor/canvas-data.ts";
@@ -115,6 +118,31 @@ test("a selection chip includes cuts selected in the active row", () => {
   expect(selectionChip(counts, canvasEn.selection)).toBe("1 note · 2 cuts");
 });
 
+test("request keys are reused for an identical in-flight or failed send and replaced after release", () => {
+  const keys = new Map<string, string>();
+  const first = requestFingerprint("item-1", { body: "hi", agent: "claude" });
+
+  const reordered = requestFingerprint("item-1", {
+    agent: "claude",
+    body: "hi",
+    requestKey: "old",
+  });
+
+  expect(reordered).toBe(first);
+  expect(requestFingerprint("item-2", { body: "hi", agent: "claude" })).not.toBe(first);
+  expect(requestFingerprint("item-1", { body: "bye", agent: "claude" })).not.toBe(first);
+
+  let created = 0;
+  const make = () => `key-${++created}`;
+
+  expect(requestKeyFor(keys, first, make)).toBe("key-1");
+  expect(requestKeyFor(keys, first, make)).toBe("key-1");
+  expect(requestKeyFor(keys, reordered, make)).toBe("key-1");
+
+  releaseRequestKey(keys, first);
+  expect(requestKeyFor(keys, first, make)).toBe("key-2");
+});
+
 test("a canvas-carrying request leads the page only once it has a plan version", () => {
   const board = { id: "board", canvas: undefined, storyboard: undefined };
 
@@ -184,4 +212,16 @@ test("canvas ids are filtered against the items still on the canvas", () => {
 
   expect(filterCanvasIds(items, ["note-1", "gone", "note-2"])).toEqual(["note-1", "note-2"]);
   expect(filterCanvasIds(items, ["gone"])).toEqual([]);
+});
+
+test("the request key store keeps at most twenty entries and evicts the oldest", () => {
+  const keys = new Map<string, string>();
+
+  for (let i = 0; i < 25; i++) requestKeyFor(keys, `fp-${i}`, () => `key-${i}`);
+
+  expect(keys.size).toBe(20);
+  expect(keys.has("fp-0")).toBe(false);
+  expect(keys.get("fp-24")).toBe("key-24");
+  expect(requestKeyFor(keys, "fp-24", () => "other")).toBe("key-24");
+  expect(keys.size).toBe(20);
 });

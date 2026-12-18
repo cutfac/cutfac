@@ -7,7 +7,7 @@ import {
   type CanvasItem,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
-import type { Feedback } from "../../api/items.ts";
+import type { EditInput, Feedback } from "../../api/items.ts";
 import type { Concept, StoryPick, StoryboardEdit } from "../../lib/storyboard.ts";
 import type { RowPlace } from "./canvas-board.ts";
 
@@ -163,4 +163,55 @@ export function filterCanvasIds(
   const ids = new Set(items.map((item) => item.id));
 
   return selected.filter((id) => ids.has(id));
+}
+
+export function requestFingerprint(itemId: string, input: EditInput): string {
+  return JSON.stringify([
+    itemId,
+    input.body,
+    input.agent,
+    input.delivery,
+    input.model,
+    input.effort,
+    input.revision,
+    input.media,
+    input.timecode,
+    input.end,
+    input.region,
+    input.shot,
+    input.attachments,
+    input.variants,
+    input.locale,
+    input.storyboard,
+    input.creative,
+    input.canvas,
+  ]);
+}
+
+const MAX_REQUEST_KEYS = 20;
+
+export function requestKeyFor(
+  keys: Map<string, string>,
+  fingerprint: string,
+  create: () => string,
+): string {
+  const existing = keys.get(fingerprint);
+
+  if (existing !== undefined) return existing;
+
+  const created = create();
+
+  if (keys.size >= MAX_REQUEST_KEYS) {
+    const oldest = keys.keys().next().value;
+
+    if (oldest !== undefined) keys.delete(oldest);
+  }
+
+  keys.set(fingerprint, created);
+
+  return created;
+}
+
+export function releaseRequestKey(keys: Map<string, string>, fingerprint: string) {
+  keys.delete(fingerprint);
 }

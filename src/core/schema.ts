@@ -252,8 +252,15 @@ const messageFields = {
   context: Schema.optional(EditContext),
 };
 
+const requestKey = Schema.optional(
+  Schema.NonEmptyString.check(Schema.isMaxLength(96)).annotate(
+    describe("the board's idempotency key; a repeated POST with it returns the first request"),
+  ),
+);
+
 const FollowUp = Schema.Struct({
   ...messageFields,
+  requestKey,
   question: Schema.optional(Schema.String),
 });
 
@@ -261,6 +268,7 @@ export type FollowUp = typeof FollowUp.Type;
 
 export const Feedback = Schema.Struct({
   ...messageFields,
+  requestKey,
   canvas: Schema.optional(
     CanvasRequest.annotate(
       describe(
@@ -312,6 +320,7 @@ export const FeedbackInput = Schema.Struct({
   author: Schema.optional(Schema.String),
   shot: Schema.optional(ShotRef),
   canvas: Schema.optional(CanvasTarget),
+  requestKey,
   ...targetFields,
   attachments,
   locale,

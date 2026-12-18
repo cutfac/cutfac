@@ -140,6 +140,7 @@ export interface EditInput extends ModelSettings {
   storyboard?: NonNullable<Feedback["storyboard"]>;
   creative?: NonNullable<Feedback["creative"]>;
   canvas?: CanvasTarget;
+  requestKey?: string;
   revision?: string;
   delivery?: Delivery;
   body: string;
