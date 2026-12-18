@@ -169,6 +169,12 @@ alternatives, and a row's videos stay attached to it.
   its row leaves it on the canvas; dropping a loose cut on the active row puts it back in the plan.
 - Marquee and region selection apply only to the cuts of the active row. Inactive rows ignore
   selection drags and open with a click, so looking at another row never starts a selection.
+- An agent's canvas change lands at once, without a comparison. The items it added or changed get
+  an outline in the selection color for about two seconds, and a pill at the bottom of the canvas
+  says how many places changed, how many it skipped because the user changed them in the
+  meantime, and offers 되돌리기 (Undo) and dismiss. Undo puts the canvas back as it was before the
+  change and briefly says so. The request in chat shows the same summary with its own Undo. Under
+  reduced motion the outlines appear and disappear without fading.
 - Notes are text fields: their text selects and edits normally, also while a request runs.
 - New notes and references land in free space near the view, clear of rows and other items. A
   duplicated row lands below its source, and the view moves to it and highlights it briefly.

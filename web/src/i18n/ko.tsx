@@ -1,5 +1,6 @@
 import { approvalKo } from "./approval-ko.tsx";
 import { boardKo } from "./board-ko.tsx";
+import { canvasChangeKo } from "./canvas-change-ko.ts";
 import { canvasKo } from "./canvas-ko.ts";
 import { chatKo } from "./chat-ko.tsx";
 import { composerKo } from "./composer-ko.tsx";
@@ -30,6 +31,7 @@ export const ko: Messages = {
   ...chatKo,
   creative: creativeKo,
   canvas: canvasKo,
+  canvasChange: canvasChangeKo,
   strip: stripKo,
   ...composerKo,
   onboarding: onboardingKo,

@@ -6,22 +6,25 @@ import { SentMessage, type ReuseMessage } from "@/components/sent-message";
 import { Button } from "@/components/ui/button";
 import { ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { Message, MessageContent, MessageFooter, MessageHeader } from "@/components/ui/message";
+import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { sendOnEnter } from "@/lib/utils";
 
 import type { Composition } from "../../../../src/core/composition.ts";
-import type {
-  AgentName,
-  AgentStatus,
-  Feedback,
-  FollowUp,
-  ItemDetail,
-  MediaVersion,
-  Variant,
+import {
+  api,
+  type AgentName,
+  type AgentStatus,
+  type Feedback,
+  type FollowUp,
+  type ItemDetail,
+  type MediaVersion,
+  type Variant,
 } from "../../api.ts";
 import { agentInstalled, href } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
-import { isPlanning } from "../../lib/creative.ts";
+import { canvasChangeCounts, canvasChangeSkipped } from "../../lib/canvas-change.ts";
+import { isPlanning, newestPlanning } from "../../lib/creative.ts";
 import { AGENTS, agentTitle, answerer } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
@@ -36,6 +39,7 @@ import { describeRequestTarget, isEmptyTarget, targetOf, type Target } from "../
 import { clockTime } from "../../lib/time.ts";
 import type { OnAnswer } from "./approval-card.tsx";
 import { SentAttachments } from "./attachments.tsx";
+import { usePlanning } from "./planning-context.ts";
 import { ProductionPlan } from "./production-plan.tsx";
 import { namedFile, Outcome, Result } from "./request-outcome.tsx";
 import { RunReport } from "./run-report.tsx";
@@ -66,6 +70,8 @@ export interface RequestActions {
   /** Change a waiting request; resolves once the change is saved. */
   reword: (feedback: Feedback, body: string) => Promise<void>;
   cancel: (feedback: Feedback) => void;
+  /** Replace the item the chat is showing, merging a newer planning book. */
+  onItem: (item: ItemDetail) => void;
 }
 
 interface RequestProps {
@@ -95,6 +101,14 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
   const planned = versions.length > 0;
   const replied = planned || Option.isSome(closingReply(state.steps, state.reply).reply);
   const asks = asksUser(item, feedback, state);
+
+  const planReply =
+    planned ||
+    (!asks &&
+      feedback.canvas === undefined &&
+      isPlanning(feedback) &&
+      Option.contains(state.status, "done"));
+
   const t = useMessages();
   const positions = Option.getOrUndefined(live)?.followUpAt;
   const edit = () => setRewording(true);
@@ -128,8 +142,7 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
               <RunReport
                 run={state}
                 renderReply={
-                  planned ||
-                  (!asks && isPlanning(feedback) && Option.contains(state.status, "done"))
+                  planReply
                     ? (text) => (
                         <Storyboard
                           latest={feedback.id === item.doc.feedback.at(-1)?.id}
@@ -163,6 +176,9 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
                 onAnswer={actions.answer}
                 onReply={asks ? (body) => actions.reply(feedback, body) : undefined}
               />
+              {feedback.canvas === undefined ? null : (
+                <CanvasChangeLine item={item} feedback={feedback} onItem={actions.onItem} />
+              )}
               {Option.contains(offer, "send") ? (
                 <p className="text-sm text-muted-foreground">{t.chat.notSent}</p>
               ) : null}
@@ -211,7 +227,7 @@ function UserMessage({
   children,
 }: {
   item: ItemDetail;
-  feedback: FollowUp & Pick<Feedback, "creative" | "shot" | "storyboard">;
+  feedback: FollowUp & Pick<Feedback, "canvas" | "creative" | "shot" | "storyboard">;
   number?: number;
   actions: RequestActions;
   waiting?: { edit: () => void; cancel: () => void } | undefined;
@@ -231,9 +247,11 @@ function UserMessage({
         ? Option.some(t.creative[feedback.creative.kind])
         : isPlanning(feedback)
           ? Option.some(t.story.board)
-          : number === undefined
-            ? Option.none<string>()
-            : Option.some(t.chat.newMedia);
+          : feedback.canvas !== undefined
+            ? Option.some(t.canvasChange.request)
+            : number === undefined
+              ? Option.none<string>()
+              : Option.some(t.chat.newMedia);
 
   return (
     <Message align="end">
@@ -428,6 +446,63 @@ function Reword({
           {t.chat.save}
         </Button>
       </div>
+    </div>
+  );
+}
+
+/** What the agent changed on the canvas for this request, with a one-step undo. */
+function CanvasChangeLine({
+  item,
+  feedback,
+  onItem,
+}: {
+  item: ItemDetail;
+  feedback: Feedback;
+  onItem: (item: ItemDetail) => void;
+}) {
+  const t = useMessages().canvasChange;
+  const planning = usePlanning();
+  const [undoing, setUndoing] = useState(false);
+  const record = item.planning?.canvasChanges?.findLast((entry) => entry.feedback === feedback.id);
+
+  if (record === undefined) return null;
+
+  const counts = canvasChangeCounts(record);
+  const total = counts.added + counts.changed + counts.removed;
+  const skipped = canvasChangeSkipped(record);
+  const undone = record.undone !== undefined;
+
+  async function undo() {
+    if (undoing || undone) return;
+    setUndoing(true);
+
+    try {
+      const result = await api.changePlanning(item.id, {
+        kind: "canvas-undo",
+        feedback: feedback.id,
+      });
+
+      if (planning !== undefined) planning.writer.update(result);
+      else onItem({ ...item, planning: newestPlanning(item.planning, result) });
+    } catch (error) {
+      sendFailed(error);
+    } finally {
+      setUndoing(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+      <span className="tabular-nums">{t.requestChanged(total)}</span>
+      {skipped > 0 ? <span className="tabular-nums">{t.skippedCount(skipped)}</span> : null}
+      {undone ? (
+        <span>{t.undoneShort}</span>
+      ) : (
+        <Button variant="ghost" pill size="xs" disabled={undoing} onClick={() => void undo()}>
+          {undoing ? <Spinner data-icon="inline-start" /> : null}
+          {t.undo}
+        </Button>
+      )}
     </div>
   );
 }

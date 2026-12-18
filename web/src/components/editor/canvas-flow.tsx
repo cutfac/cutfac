@@ -6,6 +6,7 @@ import { rowsOf } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
+import { CanvasAgentChange } from "./canvas-agent-change.tsx";
 import type { CanvasCut } from "./canvas-board.ts";
 import {
   CUT_HEIGHT,
@@ -283,6 +284,7 @@ export function CanvasFlow({
       onNodeDragStop={onNodeDragStop}
     >
       <Background gap={22} size={1.2} color="var(--muted-foreground)" className="opacity-35" />
+      <CanvasAgentChange />
     </ReactFlow>
   );
 }

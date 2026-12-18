@@ -1,0 +1,20 @@
+export const canvasChangeEn = {
+  request: "Canvas",
+  changed: (count: number) =>
+    count === 1 ? "The agent changed 1 canvas item" : `The agent changed ${count} canvas items`,
+  skipped: (count: number) =>
+    count === 1
+      ? "1 changed in the meantime, so it was skipped"
+      : `${count} changed in the meantime, so they were skipped`,
+  undone: "Undone",
+  undoSkipped: (count: number) =>
+    count === 1
+      ? "1 changed in the meantime, so it was left as it was"
+      : `${count} changed in the meantime, so they were left as they were`,
+  undo: "Undo",
+  dismiss: "Dismiss",
+  requestChanged: (count: number) =>
+    count === 1 ? "Changed 1 on canvas" : `Changed ${count} on canvas`,
+  skippedCount: (count: number) => `${count} skipped`,
+  undoneShort: "Undone",
+};

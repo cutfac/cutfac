@@ -110,6 +110,7 @@ export function Chat({
 
   const actions: RequestActions = {
     film,
+    onItem,
     show: onShow,
     reuse,
     point,

@@ -1,5 +1,6 @@
 import { approvalEn } from "./approval-en.tsx";
 import { boardEn } from "./board-en.tsx";
+import { canvasChangeEn } from "./canvas-change-en.ts";
 import { canvasEn } from "./canvas-en.ts";
 import { chatEn } from "./chat-en.tsx";
 import { composerEn } from "./composer-en.tsx";
@@ -32,6 +33,7 @@ export const en = {
   ...chatEn,
   creative: creativeEn,
   canvas: canvasEn,
+  canvasChange: canvasChangeEn,
   strip: stripEn,
   ...composerEn,
   onboarding: onboardingEn,
