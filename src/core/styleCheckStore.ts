@@ -1,6 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 
-import type { Composition } from "./composition.ts";
+import type { Composition, LiveComposition } from "./composition.ts";
 import { liveComposition } from "./compositionStore.ts";
 import { InvalidRequest } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
@@ -35,6 +35,22 @@ const fileOf = (item: Pick<Item, "dir">, production: string) =>
 
 const folderOf = (item: Pick<Item, "dir">, production: string) =>
   `${item.dir}/${styleCheckFolder(production)}`;
+
+const stampOf = (doc: Pick<StyleCheckDoc, "revision" | "media">) => ({
+  ...(doc.revision !== undefined && { revision: doc.revision }),
+  ...(doc.media !== undefined && { media: doc.media }),
+});
+
+const liveStamp = (live: Option.Option<LiveComposition>) =>
+  Option.match(live, {
+    onNone: () => ({}),
+    onSome: (doc) => ({ revision: doc.revision, media: doc.film.output }),
+  });
+
+const describesLive = (doc: StyleCheckDoc, live: LiveComposition | undefined) =>
+  live === undefined
+    ? doc.revision === undefined && doc.media === undefined
+    : doc.revision === live.revision && doc.media === live.film.output;
 
 interface PlanFramedShot {
   readonly id: string;
@@ -226,10 +242,7 @@ export const chooseStyleFrame = Effect.fn("styleCheck.chooseFrame")(
       version: 1,
       production: choice.production,
       at: yield* nowIso,
-      ...(Option.isSome(live) && {
-        revision: live.value.revision,
-        media: live.value.film.output,
-      }),
+      ...(previous === null ? liveStamp(live) : stampOf(previous)),
       shots,
       notes: previous?.notes ?? [],
     };
@@ -410,13 +423,15 @@ export const styleCheckNeeded = Effect.fn("styleCheck.needed")(function* (
 
   if (framed.length === 0) return Option.none<string>();
 
-  const live = yield* liveComposition(item);
+  const live = Option.getOrUndefined(yield* liveComposition(item));
+  const saved = yield* readStyleCheck(item, feedbackId);
 
-  if (Option.isNone(live)) return Option.none<string>();
+  if (Option.exists(saved, (doc) => describesLive(doc, live))) return Option.none<string>();
 
-  const ws = yield* Workspace;
-
-  if (yield* ws.exists(fileOf(item, feedbackId))) return Option.none<string>();
+  if (Option.isSome(saved))
+    return Option.some(
+      `The film changed since the last style frame check. Call check_style_frames with feedbackId ${feedbackId} again before resolving.`,
+    );
 
   return Option.some(
     `Call check_style_frames with feedbackId ${feedbackId} before resolving to compare the film with its style frames and fix unintended differences.`,
