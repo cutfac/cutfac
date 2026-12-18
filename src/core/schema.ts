@@ -179,6 +179,13 @@ export const Variants = Schema.Struct({
   picked: Schema.optional(
     Schema.String.annotate(describe("label of the version the user kept, or last kept if undone")),
   ),
+  combined: Schema.optional(
+    Schema.String.annotate(
+      describe(
+        "revision of a film that took only part of the picked version, while that is the result",
+      ),
+    ),
+  ),
 });
 
 export type Variants = typeof Variants.Type;

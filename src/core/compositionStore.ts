@@ -239,7 +239,11 @@ export const saveFilm = (
   film: Composition,
   expected: string | undefined,
   edit?: RevisionEdit,
-) => withFilmLock(item, Effect.asVoid(writeFilm(item, film, expected, edit)));
+) =>
+  withFilmLock(
+    item,
+    writeFilm(item, film, expected, edit).pipe(Effect.map((saved) => saved.revision)),
+  );
 
 export const saveProduction = Effect.fn("composition.saveProduction")(
   function* (id: string, film: Composition, expected: string | undefined, feedbackId: string) {

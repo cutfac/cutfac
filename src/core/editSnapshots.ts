@@ -58,6 +58,13 @@ export const saveBefore = Effect.fnUntraced(function* (
 /** When the request's changes start counting, in epoch milliseconds: when work on it began. */
 export const baselineMillis = (f: Feedback) => isoMillis(f.baseline ?? f.at);
 
+/** While the user hasn't picked one of a request's saved takes, the film is shown as it was. */
+export const showsBaseline = (f: Feedback) =>
+  !isPlanning(f) &&
+  pendingVariants(f) &&
+  (f.context?.beforeRevision !== undefined ||
+    (f.media === undefined && f.variants.saved.every((v) => v.revision !== undefined)));
+
 /**
  * Save the media as it is now as the "after" side, if it changed since the request.
  * Agents edit the media file in place, so a later request would otherwise lose this result.
@@ -75,11 +82,7 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
 
   const baseline = f.context?.beforeRevision;
 
-  if (
-    pendingVariants(f) &&
-    (baseline !== undefined ||
-      (f.media === undefined && f.variants.saved.every((v) => v.revision !== undefined)))
-  ) {
+  if (showsBaseline(f)) {
     if (f.status === "open") yield* returnToSelection(item, f, baseline);
 
     return yield* getItem(id);

@@ -14,6 +14,7 @@ import { RenderToolkit, renderHandlers } from "./render.ts";
 import { ReviewToolkit, reviewHandlers } from "./review.ts";
 import { SkillSync, SkillToolkit, skillHandlers } from "./skill.ts";
 import { StyleCheckToolkit, styleCheckHandlers } from "./styleCheck.ts";
+import { VariantsToolkit, variantsHandlers } from "./variants.ts";
 
 export const MCP_VERSION = version;
 
@@ -42,6 +43,7 @@ export const CutfacToolkit = Toolkit.merge(
   BriefToolkit,
   RenderToolkit,
   StyleCheckToolkit,
+  VariantsToolkit,
 );
 
 /**
@@ -62,6 +64,7 @@ export const mcpLayer = Layer.mergeAll(McpServer.toolkit(CutfacToolkit), Feedbac
       briefHandlers,
       renderHandlers,
       styleCheckHandlers,
+      variantsHandlers,
     ),
   ),
   Layer.provide(

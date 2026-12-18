@@ -409,7 +409,12 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
   const now = yield* nowIso;
 
   return yield* mutateItem(id, (doc) =>
-    updateFeedback(doc, id, feedbackId, (entry) => withDecision(entry, "restored", now)),
+    updateFeedback(doc, id, feedbackId, (entry) => {
+      if (entry.variants === undefined) return withDecision(entry, "restored", now);
+      const { combined: _, ...variants } = entry.variants;
+
+      return withDecision({ ...entry, variants }, "restored", now);
+    }),
   );
 });
 
@@ -436,7 +441,12 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
     return yield* new InvalidRequest({ message: `No version ${variantId} on ${feedbackId}` });
   }
 
-  if (f.decision === "approved" && f.variants.picked === chosen.label) return item;
+  if (
+    f.decision === "approved" &&
+    f.variants.picked === chosen.label &&
+    f.variants.combined === undefined
+  )
+    return item;
 
   const { media } = f.variants;
 

@@ -12,6 +12,11 @@ import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { type Item, addFeedback, findFeedback, getItem } from "../core/items.ts";
 import { runIsLive } from "../core/runOwnership.ts";
 import { AgentChoice, AgentName, Delivery, FeedbackInput, ModelSettings } from "../core/schema.ts";
+import {
+  type VariantMergeOptions,
+  applyVariantMerge,
+  previewVariantMerge,
+} from "../core/variantApply.ts";
 import { Workspace } from "../core/workspace.ts";
 import { requireTrust } from "../core/workspaceTrust.ts";
 import { workOn } from "../plan.ts";
@@ -32,6 +37,33 @@ const FeedbackRef = Schema.Struct({ feedbackId: Schema.NonEmptyString });
 const PickBody = Schema.Struct({
   feedbackId: Schema.NonEmptyString,
   variantId: Schema.NonEmptyString,
+});
+
+const MergeSide = Schema.Literals(["mine", "theirs"]);
+
+const MergeRange = Schema.Struct({ from: Schema.Finite, until: Schema.Finite });
+
+const MergePreviewBody = Schema.Struct({
+  feedbackId: Schema.NonEmptyString,
+  variantId: Schema.NonEmptyString,
+  range: Schema.optional(MergeRange),
+  choices: Schema.optional(Schema.Record(Schema.String, MergeSide)),
+});
+
+const MergeApplyBody = Schema.Struct({
+  feedbackId: Schema.NonEmptyString,
+  variantId: Schema.NonEmptyString,
+  revision: Schema.NonEmptyString,
+  range: Schema.optional(MergeRange),
+  choices: Schema.optional(Schema.Record(Schema.String, MergeSide)),
+});
+
+const mergeOptions = (body: {
+  readonly range?: { readonly from: number; readonly until: number } | undefined;
+  readonly choices?: Readonly<Record<string, "mine" | "theirs">> | undefined;
+}): VariantMergeOptions => ({
+  ...(body.range !== undefined && { range: body.range }),
+  ...(body.choices !== undefined && { choices: body.choices }),
 });
 
 const ResolveBody = Schema.Struct({
@@ -225,6 +257,25 @@ export const editRoutes = HttpRouter.addAll([
       pickVariant(id, body.feedbackId, body.variantId).pipe(
         Effect.tap(() => trackUsage("take_kept")),
       ),
+    ),
+  ),
+  json(
+    "POST",
+    "/api/item/edit/merge/preview",
+    withId((id) =>
+      Effect.flatMap(HttpServerRequest.schemaBodyJson(MergePreviewBody), (body) =>
+        previewVariantMerge(id, body.feedbackId, body.variantId, mergeOptions(body)),
+      ),
+    ),
+  ),
+  json(
+    "POST",
+    "/api/item/edit/merge",
+    changeItem(MergeApplyBody, (id, body) =>
+      applyVariantMerge(id, body.feedbackId, body.variantId, {
+        ...mergeOptions(body),
+        revision: body.revision,
+      }).pipe(Effect.map((result) => result.item)),
     ),
   ),
   json(

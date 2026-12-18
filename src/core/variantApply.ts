@@ -1,0 +1,233 @@
+import { Effect, Option, Result } from "effect";
+
+import {
+  type Composition,
+  type FrameRange,
+  type LiveComposition,
+  totalFrames,
+} from "./composition.ts";
+import { describeFilm, openRevision, revisionFile } from "./compositionRevision.ts";
+import { requestSelection } from "./compositionSelection.ts";
+import { liveComposition, saveFilm } from "./compositionStore.ts";
+import { showsBaseline, snapshotAfter } from "./editSnapshots.ts";
+import { markKept } from "./editVariants.ts";
+import { Conflict, InvalidRequest } from "./errors.ts";
+import { findFeedback, getItem } from "./items.ts";
+import { type MergeBlock, type MergeItem, type MergeSide, mergeVariant } from "./variantMerge.ts";
+
+export interface VariantMergeOptions {
+  readonly range?: FrameRange;
+  readonly choices?: Readonly<Record<string, MergeSide>>;
+}
+
+export type VariantMergeBlock = MergeBlock | "file" | "base" | "range" | "media";
+
+export type VariantMergePreview =
+  | {
+      readonly status: "ready";
+      readonly revision: string;
+      readonly base: string;
+      readonly baseFrom: "variant" | "before" | "request";
+      readonly range: FrameRange;
+      readonly rangeFrom: "request" | "given";
+      readonly items: readonly MergeItem[];
+      readonly taken: number;
+      readonly outside: number;
+      readonly changes: readonly FrameRange[];
+      readonly film: LiveComposition;
+    }
+  | {
+      readonly status: "unavailable";
+      readonly reason: VariantMergeBlock;
+      readonly message: string;
+    };
+
+const unavailable = (reason: VariantMergeBlock, message: string): VariantMergePreview => ({
+  status: "unavailable",
+  reason,
+  message,
+});
+
+const FILE_VERSION = "This version was saved as a file, so only the whole version can be picked.";
+
+const OTHER_VIDEO = "This version is of another video.";
+
+const NO_BASE =
+  "Cutfac can't tell what this version was made from, so only the whole version can be picked.";
+
+const LOST_RANGE =
+  "Cutfac can't find this request's range in the video now. Select the range to take.";
+
+export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")(function* (
+  id: string,
+  feedbackId: string,
+  variantId: string,
+  options?: VariantMergeOptions,
+) {
+  const item = yield* getItem(id);
+  const f = yield* findFeedback(item, feedbackId);
+  const variants = f.variants;
+  const chosen = variants?.saved.find((variant) => variant.id === variantId);
+
+  if (chosen === undefined) {
+    return yield* new InvalidRequest({ message: `No version ${variantId} on ${feedbackId}` });
+  }
+
+  const variantRevision = chosen.revision;
+
+  if (variantRevision === undefined) return unavailable("file", FILE_VERSION);
+
+  const baseline = f.context?.beforeRevision;
+
+  const returnsToSelection = f.status === "open" && showsBaseline(f);
+
+  const liveNow = Option.getOrUndefined(yield* liveComposition(item));
+  let current: { readonly film: Composition; readonly revision: string } | undefined = liveNow;
+
+  if (returnsToSelection && liveNow !== undefined && liveNow.revision !== baseline) {
+    if (f.variants?.saved.some((v) => v.revision === liveNow.revision) !== true)
+      return yield* new Conflict({
+        message: "A different edit is open. Save it as a version before comparing.",
+      });
+
+    current = baseline === undefined ? undefined : yield* openRevision(item, baseline);
+  }
+
+  if (current === undefined || current.film.output !== variants?.media)
+    return unavailable("media", OTHER_VIDEO);
+
+  const candidates = [
+    { from: "variant", revision: chosen.base },
+    { from: "before", revision: baseline },
+    { from: "request", revision: f.context?.revision },
+  ] as const;
+
+  let base:
+    | {
+        readonly revision: string;
+        readonly film: Composition;
+        readonly from: "variant" | "before" | "request";
+      }
+    | undefined;
+
+  for (const candidate of candidates) {
+    if (candidate.revision === undefined) continue;
+
+    const opened = yield* openRevision(item, candidate.revision).pipe(
+      Effect.map((doc) => ({ status: "opened" as const, doc })),
+      Effect.catchTag("NotFound", () => Effect.succeed({ status: "missing" as const })),
+      Effect.orElseSucceed(() => ({ status: "blocked" as const })),
+    );
+
+    if (opened.status === "opened") {
+      base = { revision: candidate.revision, film: opened.doc.film, from: candidate.from };
+      break;
+    }
+
+    if (opened.status === "blocked") return unavailable("base", NO_BASE);
+  }
+
+  if (base === undefined) return unavailable("base", NO_BASE);
+
+  const variantDoc = yield* openRevision(item, variantRevision);
+  const frames: number = totalFrames(current.film);
+
+  let range: FrameRange;
+  let rangeFrom: "request" | "given";
+
+  if (options?.range !== undefined) {
+    const given = options.range;
+
+    if (
+      !Number.isInteger(given.from) ||
+      !Number.isInteger(given.until) ||
+      given.from < 0 ||
+      given.until <= given.from ||
+      given.until > frames
+    )
+      return yield* new InvalidRequest({ message: "Select a range inside the film." });
+
+    range = given;
+    rangeFrom = "given";
+  } else {
+    const selection = requestSelection(f, current.film, current.revision);
+
+    if (selection.status === "otherMedia") return unavailable("media", OTHER_VIDEO);
+
+    if (selection.status === "unresolved") return unavailable("range", LOST_RANGE);
+
+    range = selection.status === "resolved" ? selection.range : { from: 0, until: frames };
+    rangeFrom = "request";
+  }
+
+  const merged = mergeVariant({
+    base: base.film,
+    current: current.film,
+    variant: variantDoc.film,
+    range,
+    ...(options?.choices !== undefined && { choices: options.choices }),
+  });
+
+  if (Result.isFailure(merged)) return unavailable(merged.failure.reason, merged.failure.message);
+
+  const merge = merged.success;
+  const described = yield* describeFilm(item, merge.film);
+  const film: LiveComposition = { ...described, changes: merge.changes, published: false };
+
+  return {
+    status: "ready" as const,
+    revision: current.revision,
+    base: base.revision,
+    baseFrom: base.from,
+    range,
+    rangeFrom,
+    items: merge.items,
+    taken: merge.taken,
+    outside: merge.outside,
+    changes: merge.changes,
+    film,
+  };
+});
+
+export const applyVariantMerge = Effect.fn("variantApply.applyVariantMerge")(function* (
+  id: string,
+  feedbackId: string,
+  variantId: string,
+  options: VariantMergeOptions & { readonly revision: string },
+) {
+  const item = yield* snapshotAfter(id, feedbackId);
+  const f = yield* findFeedback(item, feedbackId);
+  const preview = yield* previewVariantMerge(id, feedbackId, variantId, options);
+
+  if (preview.status !== "ready") return yield* new InvalidRequest({ message: preview.message });
+
+  if (preview.revision !== options.revision)
+    return yield* new Conflict({
+      message: "The video changed since the preview. Check the preview again.",
+    });
+
+  const ids = new Set(preview.items.map((entry) => entry.id));
+  const stale = Object.keys(options.choices ?? {}).find((key) => !ids.has(key));
+
+  if (stale !== undefined)
+    return yield* new InvalidRequest({
+      message: `Check the preview again: ${stale} is no longer a choice.`,
+    });
+
+  if (preview.taken === 0) return { item, revision: undefined, taken: 0 };
+
+  const chosen = f.variants?.saved.find((variant) => variant.id === variantId);
+
+  if (chosen === undefined)
+    return yield* new InvalidRequest({ message: `No version ${variantId} on ${feedbackId}` });
+
+  const saved = yield* saveFilm(item, preview.film.film, options.revision, {
+    cause: "edit",
+    feedbackId,
+    variant: chosen.label,
+  });
+
+  const kept = yield* markKept(item, feedbackId, chosen.label, revisionFile(saved), saved, saved);
+
+  return { item: kept, revision: saved, taken: preview.taken };
+});

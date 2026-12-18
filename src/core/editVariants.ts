@@ -169,23 +169,33 @@ export const markKept = Effect.fnUntraced(function* (
   picked: string,
   after: string,
   afterRevision?: string,
+  combined?: string,
 ) {
   const now = yield* nowIso;
 
   return yield* mutateItem(item.id, (doc) =>
-    updateFeedback(doc, item.id, feedbackId, (entry) =>
-      withDecision(
+    updateFeedback(doc, item.id, feedbackId, (entry) => {
+      const { combined: _, ...rest } = { saved: [], ...entry.variants };
+      const variants: Variants = combined === undefined ? rest : { ...rest, combined };
+
+      return withDecision(
         {
           ...entry,
           context: { ...entry.context, after, afterRevision },
-          variants: { saved: [], ...entry.variants, picked },
+          variants: { ...variants, picked },
         },
         "approved",
         now,
-      ),
-    ),
+      );
+    }),
   );
 });
+
+const noCombined = (variants: Variants): Variants => {
+  const { combined: _, ...rest } = variants;
+
+  return rest;
+};
 
 /**
  * The verdict on a request once undo or redo leaves its media holding `file`: back on a version the
@@ -197,20 +207,37 @@ export const verdictOn = (
   file: string,
   now: string,
   label?: string,
+  revision?: string,
 ) => {
   const version = f.variants?.saved.find((v) =>
     label !== undefined ? v.label === label : isKeptFile(file, f.id, v.id),
   );
 
-  if (version === undefined || f.variants === undefined) return withDecision(f, decision, now);
+  if (version === undefined || f.variants === undefined) {
+    const cleared =
+      decision !== "approved" && f.variants !== undefined
+        ? { ...f, variants: noCombined(f.variants) }
+        : f;
+
+    return withDecision(cleared, decision, now);
+  }
+
+  const afterRevision = revision ?? version.revision;
+  const combined = revision !== undefined && revision !== version.revision ? revision : undefined;
+
+  const variants: Variants = {
+    ...noCombined(f.variants),
+    picked: version.label,
+    ...(combined !== undefined && { combined }),
+  };
 
   return withDecision(
     {
       ...f,
-      ...(version.revision !== undefined && {
-        context: { ...f.context, after: file, afterRevision: version.revision },
+      ...(afterRevision !== undefined && {
+        context: { ...f.context, after: file, afterRevision },
       }),
-      variants: { ...f.variants, picked: version.label },
+      variants,
     },
     "approved",
     now,

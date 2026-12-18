@@ -121,6 +121,7 @@ const decide = Effect.fnUntraced(function* (
   decision: Decision,
   file = "",
   variant?: string,
+  revision?: string,
 ) {
   const now = yield* nowIso;
 
@@ -132,7 +133,7 @@ const decide = Effect.fnUntraced(function* (
     Effect.succeed({
       ...current,
       feedback: current.feedback.map((f) =>
-        decided(f) ? verdictOn(f, decision, file, now, variant) : f,
+        decided(f) ? verdictOn(f, decision, file, now, variant, revision) : f,
       ),
     }),
   );
@@ -171,6 +172,7 @@ const applyEntry = Effect.fnUntraced(function* (
       decision,
       landed?.file,
       landed?.feedbackId === entry.feedbackId ? landed.variant : undefined,
+      landed?.revision,
     );
   }
 
@@ -314,7 +316,15 @@ export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, v
       const decision = made.cause === undefined ? undefined : VERDICTS.redo[made.cause];
 
       if (made.feedbackId !== undefined && decision !== undefined) {
-        yield* decide(item, made.feedbackId, made.media, decision, picked.file, made.variant);
+        yield* decide(
+          item,
+          made.feedbackId,
+          made.media,
+          decision,
+          picked.file,
+          made.variant,
+          version.revision,
+        );
       }
     }),
   ),
