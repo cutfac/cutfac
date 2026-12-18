@@ -3,6 +3,7 @@ import {
   ArrowRightIcon,
   CheckIcon,
   ExpandIcon,
+  GripVerticalIcon,
   PencilIcon,
   PlusIcon,
   Trash2Icon,
@@ -16,15 +17,16 @@ import { cn } from "@/lib/utils";
 import { useMessages } from "../../i18n/index.ts";
 import type { Box } from "../../lib/box.ts";
 import type { Shot } from "../../lib/storyboard.ts";
+import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
 import { AreaMark } from "./stage-marks.tsx";
 import { StyleArtwork } from "./style-artwork.tsx";
 
 const symbols = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-export const WIDTH = 266;
+export const WIDTH = CUT_WIDTH;
 
-export const HEIGHT = 312;
+export const HEIGHT = CUT_HEIGHT;
 
 export type ShotNode = Node<
   {
@@ -37,6 +39,7 @@ export type ShotNode = Node<
     changed: boolean;
     editing: boolean;
     locked: boolean;
+    canDrag: boolean;
     only: boolean;
     region: Box | undefined;
     choose: () => void;
@@ -73,10 +76,11 @@ export function StoryDrawing({ shot }: { shot: Shot }) {
 
 function ShotCard({ data }: NodeProps<ShotNode>) {
   const t = useMessages().story;
+  const canvas = useMessages().canvas;
   const compact = useViewportStore((s) => s.transform[2] < 0.65);
   const small = useViewportStore((s) => s.transform[2] < 0.43);
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
-  const { number, shot, start, end, active, editing, locked } = data;
+  const { number, shot, start, end, active, editing, locked, canDrag } = data;
   const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
   const portrait = !!shot.frame && shot.frame.width < shot.frame.height;
   const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
@@ -91,6 +95,18 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
       )}
     >
       <header className="mb-2 flex items-center gap-2 text-xs tabular-nums">
+        <span
+          data-canvas-grip
+          title={canDrag ? canvas.drag : undefined}
+          className={cn(
+            "shrink-0",
+            canDrag
+              ? "cursor-grab text-muted-foreground active:cursor-grabbing"
+              : "cursor-default text-muted-foreground/35",
+          )}
+        >
+          <GripVerticalIcon className="size-4" />
+        </span>
         <span
           className={cn(
             "rounded-lg px-2 py-1 font-semibold",

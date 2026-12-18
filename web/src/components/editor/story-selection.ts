@@ -8,7 +8,7 @@ import { clampUnit } from "../../lib/target.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
 
-export function useStoryControls(fit: { padding: number; maxZoom: number }) {
+export function useStoryControls(fit?: { padding: number; maxZoom: number }) {
   const { state, dispatch } = useStoryInteraction();
   const view = useCanvasWindow();
   const flow = useReactFlow();
@@ -16,6 +16,8 @@ export function useStoryControls(fit: { padding: number; maxZoom: number }) {
   const height = useViewportStore((s) => s.height);
 
   const resize = useEffectEvent(() => {
+    if (fit === undefined) return;
+
     if (
       state.matches({ ready: "asking" }) ||
       state.matches({ ready: "editing" }) ||
@@ -26,11 +28,11 @@ export function useStoryControls(fit: { padding: number; maxZoom: number }) {
   });
 
   useEffect(() => {
-    if (!width || !height) return;
+    if (!fit || !width || !height) return;
     const raf = view.requestAnimationFrame(() => resize());
 
     return () => view.cancelAnimationFrame(raf);
-  }, [width, height, view]);
+  }, [fit, width, height, view]);
 
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
@@ -109,6 +111,8 @@ export function useStorySelection(
 
     if (!(event.target instanceof Element) && !(view && event.target instanceof view.Element))
       return;
+
+    if (event.target.closest("[data-canvas-grip], [data-free]")) return;
     const frame = event.target.closest<HTMLElement>("[data-story-frame]");
 
     if (!frame && event.target.closest("input, textarea, button, a, [data-direct]")) return;
@@ -154,12 +158,14 @@ export function useStorySelection(
     const from = flow.screenToFlowPosition(drag.from);
     const area = boxBetween(from, flow.screenToFlowPosition(to));
 
-    const nodes = flow.getIntersectingNodes({
-      x: area.x,
-      y: area.y,
-      width: Math.max(1, area.w),
-      height: Math.max(1, area.h),
-    });
+    const nodes = flow
+      .getIntersectingNodes({
+        x: area.x,
+        y: area.y,
+        width: Math.max(1, area.w),
+        height: Math.max(1, area.h),
+      })
+      .filter((node) => node.type === "shot");
 
     const numbers =
       click && drag.number

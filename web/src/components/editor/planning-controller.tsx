@@ -1,7 +1,21 @@
-import { Option } from "effect";
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Option, Result } from "effect";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 
 import type { DraftValue, PlanVersion } from "../../../../src/core/planning.ts";
+import {
+  applyCanvasOps,
+  canvasOf,
+  rowsOf,
+  type CanvasRow,
+} from "../../../../src/core/planningCanvas.ts";
 import { api, type AgentChoice, type ItemDetail, type ModelSettings } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { actionFor, chatAction, newestPlanning, type CreativeRequest } from "../../lib/creative.ts";
@@ -9,8 +23,11 @@ import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
 import type { OnRun } from "../../lib/run.ts";
-import { followShots, type StoryboardEdit, type StoryTarget } from "../../lib/storyboard.ts";
+import { followShots, type Concept, type StoryTarget } from "../../lib/storyboard.ts";
 import { attachedReferences } from "./attachments.tsx";
+import { temporaryRowPlace, type RowPlace } from "./canvas-board.ts";
+import { rowPlaceIn, rowPlan, type Payload } from "./canvas-data.ts";
+import { useCanvasOps } from "./canvas-ops.ts";
 import { sendRequest } from "./composer.tsx";
 import type { CreativePage } from "./creative-page.ts";
 import { PlanningContext } from "./planning-context.ts";
@@ -24,8 +41,6 @@ export interface PlanningProps {
   settings: ModelSettings;
   busy: boolean;
 }
-
-type Payload = { creative: CreativeRequest } | { storyboard: StoryboardEdit };
 
 export function usePlanningController({
   page,
@@ -48,6 +63,157 @@ export function usePlanningController({
   const save = useSyncExternalStore(writer.subscribe, writer.read);
   const disabled = busy || sending || page.pending || uploading > 0;
   const [initial] = useState(page.saved);
+  const latestBookRef = useRef(page.book);
+
+  const { pendingOps, sendOps, waitForOps } = useCanvasOps(
+    item.id,
+    (next) => {
+      const merged = newestPlanning(latestBookRef.current, next);
+
+      latestBookRef.current = merged;
+      writer.update(merged);
+    },
+    async () => {
+      await reloadFromServer();
+    },
+  );
+
+  const pageRef = useRef(page);
+
+  const latestPlanRef = useRef<{ key: string; plan: Concept | undefined }>({
+    key: page.key,
+    plan: page.kind === "board" ? page.plan : undefined,
+  });
+
+  const [forking, setForking] = useState(false);
+  const forkingRef = useRef(false);
+  const makingRef = useRef(false);
+  const retryForks = useRef(new Map<string, string>());
+  const [recentRowId, setRecentRowId] = useState<string | undefined>(undefined);
+  const recentTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const canvas = useMemo(() => {
+    const base = canvasOf(page.book);
+    const applied = applyCanvasOps(base, pendingOps, page.book.versions);
+
+    return Result.isSuccess(applied) ? applied.success : base;
+  }, [page.book, pendingOps]);
+
+  const activeRow = rowsOf(canvas).find((row) => row.version === page.key);
+  const activeRowId = activeRow?.id;
+
+  async function reloadFromServer() {
+    try {
+      const latest = await api.item(item.id);
+
+      const book =
+        latest.planning === undefined
+          ? undefined
+          : newestPlanning(
+              latestBookRef.current,
+              newestPlanning(session.item?.planning, latest.planning),
+            );
+
+      const merged = book === undefined ? latest : { ...latest, planning: book };
+
+      if (book !== undefined) latestBookRef.current = book;
+      onItem(merged);
+
+      return merged;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function markRecent(id: string) {
+    setRecentRowId(id);
+    clearTimeout(recentTimer.current);
+    recentTimer.current = setTimeout(() => setRecentRowId(undefined), 1600);
+  }
+
+  async function forkRow(row: CanvasRow, place: RowPlace): Promise<RowPlace | undefined> {
+    if (forkingRef.current || session.get("sending")) return undefined;
+    forkingRef.current = true;
+    setForking(true);
+    const retryId = retryForks.current.get(row.id);
+    const effective: RowPlace = retryId === undefined ? place : { ...place, id: retryId };
+
+    if (retryId === undefined) retryForks.current.set(row.id, place.id);
+
+    try {
+      await waitForOps();
+      await writer.flush();
+
+      const currentPage = pageRef.current;
+
+      const sourcePlan =
+        currentPage.kind === "board" &&
+        row.version === currentPage.key &&
+        latestPlanRef.current.key === currentPage.key
+          ? (latestPlanRef.current.plan ?? currentPage.plan)
+          : rowPlan(latestBookRef.current, row.version);
+
+      if (sourcePlan === undefined) {
+        retryForks.current.delete(row.id);
+
+        return undefined;
+      }
+
+      const copy = await api.changePlanning(item.id, {
+        kind: "fork",
+        base: row.version,
+        value: { kind: "board", plan: sourcePlan },
+        row: effective,
+      });
+
+      const merged = newestPlanning(latestBookRef.current, copy);
+
+      latestBookRef.current = merged;
+      writer.update(merged);
+      retryForks.current.delete(row.id);
+      markRecent(effective.id);
+
+      return rowPlaceIn(merged, effective.id) ?? effective;
+    } catch (error) {
+      sendFailed(error);
+      const latest = await reloadFromServer();
+
+      const placed =
+        latest?.planning === undefined ? undefined : rowPlaceIn(latest.planning, effective.id);
+
+      if (placed !== undefined) {
+        retryForks.current.delete(row.id);
+        markRecent(effective.id);
+
+        return placed;
+      }
+
+      if (latest !== undefined) retryForks.current.delete(row.id);
+
+      return undefined;
+    } finally {
+      forkingRef.current = false;
+      setForking(false);
+    }
+  }
+
+  useLayoutEffect(() => {
+    pageRef.current = page;
+
+    if (page.kind === "board") latestPlanRef.current = { key: page.key, plan: page.plan };
+  }, [page]);
+
+  useEffect(() => {
+    latestBookRef.current = page.book;
+  }, [page.book]);
+
+  useEffect(
+    () => () => {
+      clearTimeout(recentTimer.current);
+    },
+    [],
+  );
+
   useEffect(() => {
     writer.resume(initial);
 
@@ -64,6 +230,9 @@ export function usePlanningController({
   }, [writer, initial]);
 
   function change(value: DraftValue) {
+    if (value.kind === "board" && page.kind === "board")
+      latestPlanRef.current = { key: page.key, plan: value.plan };
+
     writer.queue(value);
 
     if (value.kind === "ideas")
@@ -125,15 +294,27 @@ export function usePlanningController({
     });
   }
 
-  function act(kind: CreativeRequest["kind"], body: string) {
+  function act(kind: CreativeRequest["kind"], body: string, row?: string) {
+    const current = pageRef.current;
+
     const avoid =
       kind === "ideas"
-        ? page.book.versions.flatMap((v) =>
+        ? current.book.versions.flatMap((v) =>
             v.value.kind === "ideas" ? v.value.ideas.map((i) => i.title) : [],
           )
         : [];
 
-    const creative = actionFor(page.creative, kind, avoid);
+    const base = actionFor(current.creative, kind, avoid);
+
+    const planned =
+      kind === "produce" &&
+      current.kind === "board" &&
+      latestPlanRef.current.key === current.key &&
+      latestPlanRef.current.plan !== undefined
+        ? { ...base, plan: latestPlanRef.current.plan }
+        : base;
+
+    const creative = kind === "produce" && row !== undefined ? { ...planned, row } : planned;
 
     return submit(body, { creative });
   }
@@ -190,8 +371,49 @@ export function usePlanningController({
   const chat = (body: string) => submit(body, { creative: chatAction(page.creative, body) });
   const retry = () => submit(page.feedback.body, { creative: page.creative });
 
-  const make = (instruction?: string) =>
-    act("produce", instruction?.trim() ? c.makeBody + "\n" + instruction.trim() : c.makeBody);
+  async function placeActiveRow() {
+    let row = activeRowId;
+
+    if (row === undefined && page.kind === "board" && page.version !== undefined) {
+      row = crypto.randomUUID();
+      const place = temporaryRowPlace(canvas.items);
+
+      const placed: CanvasRow = {
+        id: row,
+        kind: "row",
+        x: place.x,
+        y: place.y,
+        version: page.version.id,
+      };
+
+      if (!(await sendOps([{ op: "add", item: placed }]))) return false;
+    } else if (row !== undefined && rowPlaceIn(latestBookRef.current, row) === undefined) {
+      await waitForOps();
+
+      if (rowPlaceIn(latestBookRef.current, row) === undefined) return false;
+    }
+
+    return { row };
+  }
+
+  const make = async (instruction?: string) => {
+    if (makingRef.current || session.get("sending")) return false;
+    makingRef.current = true;
+
+    try {
+      const placed = await placeActiveRow();
+
+      if (placed === false) return false;
+
+      return await act(
+        "produce",
+        instruction?.trim() ? c.makeBody + "\n" + instruction.trim() : c.makeBody,
+        placed.row,
+      );
+    } finally {
+      makingRef.current = false;
+    }
+  };
 
   const close = () => pick(null);
 
@@ -211,6 +433,15 @@ export function usePlanningController({
     attachments,
     save,
     writer,
+    item,
+    references: item.references,
+    canvas,
+    sendOps,
+    forkRow,
+    forking,
+    recentRowId,
+    reload: reloadFromServer,
+    activeRowId,
   };
 }
 

@@ -157,6 +157,25 @@ stands open.
 An empty page has no box around it: its icon, words and the one way to start stand in the open, and
 the title bar doesn't repeat that way. A dashed edge marks only a place to drop files.
 
+## Canvas
+
+The storyboard canvas is a freeform board. A storyboard row holds its cuts in one line, left to
+right; notes, references and loose cuts sit anywhere. Rows sit side by side to compare
+alternatives, and a row's videos stay attached to it.
+
+- Rows, free items and cuts move by their grip, which uses the grab cursor while it waits and the
+  grabbing cursor while it moves. While nothing can move (the hand tool, a running request, a
+  comparison or an open cut editor) the grips dim and keep the arrow cursor. Dropping a cut outside
+  its row leaves it on the canvas; dropping a loose cut on the active row puts it back in the plan.
+- Marquee and region selection apply only to the cuts of the active row. Inactive rows ignore
+  selection drags and open with a click, so looking at another row never starts a selection.
+- Notes are text fields: their text selects and edits normally, also while a request runs.
+- New notes and references land in free space near the view, clear of rows and other items. A
+  duplicated row lands below its source, and the view moves to it and highlights it briefly.
+- Removing a row from the canvas keeps its versions in planning history. A version that is not on
+  any row, such as one opened from history or a pending edit, waits in a temporary row above the
+  canvas until it is placed.
+
 ## Storyboard strip
 
 The editor's video plays as before. Above the timeline, a thin strip shows the cuts of the

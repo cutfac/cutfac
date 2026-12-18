@@ -1,30 +1,19 @@
 import "@xyflow/react/dist/base.css";
-import { Background, ReactFlow, ReactFlowProvider, useReactFlow } from "@xyflow/react";
-import {
-  PaletteIcon,
-  PauseIcon,
-  PlayIcon,
-  SquareIcon,
-  Columns2Icon,
-  MessageSquarePlusIcon,
-} from "lucide-react";
+import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
+import { PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
+import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
 import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { SubmitStory } from "../../lib/story-machine.ts";
-import {
-  timeline,
-  validPlan,
-  type Concept,
-  type Shot,
-  type StoryTarget,
-} from "../../lib/storyboard.ts";
-import { CanvasExit } from "./canvas-window.tsx";
+import { timeline, validPlan, type Concept, type StoryTarget } from "../../lib/storyboard.ts";
+import { CanvasFlow } from "./canvas-flow.tsx";
+import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
+import { CanvasToolbar } from "./canvas-toolbar.tsx";
 import type { BoardPage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
@@ -34,7 +23,6 @@ import { StoryPlayer } from "./story-player.tsx";
 import { StoryPrompt } from "./story-prompt.tsx";
 import { StoryScript } from "./story-script.tsx";
 import { useStoryControls, useStorySelection } from "./story-selection.ts";
-import { HEIGHT, WIDTH, shotTypes, type ShotNode } from "./story-shot.tsx";
 import { overview as fit, useStoryViewport } from "./story-viewport.ts";
 import { StoryVoice } from "./story-voice.tsx";
 
@@ -59,30 +47,6 @@ export default function StoryCanvas(props: Props) {
   );
 }
 
-const GAP = 36;
-
-function columnsFor(count: number, width: number, height: number) {
-  let columns = 1;
-  let best = 0;
-
-  for (let n = 1; n <= count; n++) {
-    const rows = Math.ceil(count / n);
-
-    const zoom = Math.min(
-      (width - 2 * fit.padding) / (n * (WIDTH + GAP) - GAP),
-      (height - 2 * fit.padding) / (rows * (HEIGHT + GAP) - GAP),
-      fit.maxZoom,
-    );
-
-    if (zoom > best) {
-      best = zoom;
-      columns = n;
-    }
-  }
-
-  return columns;
-}
-
 function Canvas({
   plan,
   page,
@@ -96,10 +60,11 @@ function Canvas({
   attachments,
 }: Props) {
   const t = useMessages().story;
-  const { creative: c, composer } = useMessages();
-  const { show } = usePlanning()!;
-  const flow = useReactFlow<ShotNode>();
-  const { state, dispatch, width, height, panButtons } = useStoryControls(fit);
+  const { creative: c } = useMessages();
+  const { show, item, canvas, reload } = usePlanning()!;
+  const flow = useReactFlow<CanvasFlowNode>();
+  const { state, dispatch, width, height, panButtons } = useStoryControls();
+  const [, setRevision] = useState(0);
   const { index } = state.context;
   const submitting = state.matches("submitting");
   const asking = state.matches({ ready: "asking" });
@@ -113,12 +78,16 @@ function Canvas({
   const { edit, updated } = page;
   const shown = comparing && edit ? edit.plan : plan;
   const beats = timeline(shown.shots);
-  const total = beats.at(-1)!.end;
-  const columns = columnsFor(beats.length, width, height);
+  const total = beats.at(-1)?.end ?? 0;
   const valid = validPlan(plan);
   const blocked = busy || page.pending || page.queued || submitting || comparing;
   const locked = blocked || previewing || !page.version;
   const cancel = () => dispatch({ type: "cancel" });
+
+  const refresh = () => {
+    setRevision((n) => n + 1);
+    void reload();
+  };
 
   function choose(target: StoryTarget | undefined) {
     if (!target) {
@@ -139,76 +108,28 @@ function Canvas({
     marking,
   );
 
-  function direct(i: number) {
-    dispatch({ type: "edit", index: i });
-  }
-
-  function insert(i: number) {
-    const blank: Shot = {
-      id: crypto.randomUUID(),
-      seconds: 2,
-      sketch: "",
-      visual: "",
-      line: "",
-      purpose: "",
-    };
-
-    change({ ...plan, shots: plan.shots.toSpliced(i + 1, 0, blank) });
-    dispatch({ type: "edit", index: i + 1 });
-  }
-
-  const nodes: ShotNode[] = beats.map(({ start, end, shot }, i) => {
-    const number = i + 1;
-
-    const changed =
-      shot.id && edit?.shotIds
-        ? edit.shotIds.includes(shot.id)
-        : edit?.plan.shots.length === shown.shots.length && edit.selected.includes(number);
-
-    const active = previewing
-      ? index === i
-      : selection
-        ? selection.selected.includes(number)
-        : changed && (!updated || comparing);
-
-    return {
-      id: shot.id ?? String(number),
-      type: "shot",
-      position: { x: (i % columns) * (WIDTH + GAP), y: Math.floor(i / columns) * (HEIGHT + GAP) },
-      width: WIDTH,
-      height: HEIGHT,
-      data: {
-        number,
-        shot,
-        start,
-        end,
-        active,
-        changed: changed && updated && !comparing,
-        editing: editing && index === i,
-        locked,
-        only: beats.length === 1,
-        next: number < beats.length && number % columns !== 0,
-        region: active && !previewing ? (selection ? selection.region : edit?.region) : undefined,
-        choose: () => {
-          if (!blocked) choose({ selected: [number] });
-        },
-        inspect: () => dispatch({ type: "inspect", index: i, ends: beats.map((b) => b.end) }),
-        forget: () => {
-          const { frame: _, ...sketch } = shot;
-          change({ ...plan, shots: plan.shots.with(i, sketch) });
-          cancel();
-        },
-        edit: () => (editing && index === i ? cancel() : direct(i)),
-        update: (patch: Partial<Shot>) =>
-          change({ ...plan, shots: plan.shots.with(i, { ...shot, ...patch }) }),
-        insert: () => insert(i),
-        remove: () => {
-          change({ ...plan, shots: plan.shots.toSpliced(i, 1) });
-          cancel();
-          void flow.fitView(fit);
-        },
-      },
-    };
+  const { nodes, shots } = buildCanvasNodes({
+    canvas,
+    book: page.book,
+    pageKey: page.key,
+    plan,
+    shown,
+    beats,
+    editing,
+    locked,
+    blocked,
+    pan,
+    comparing,
+    previewing,
+    updated,
+    index,
+    selection,
+    edit,
+    choose,
+    cancel,
+    dispatch,
+    change,
+    refit: () => void flow.fitView(fit),
   });
 
   const painted = plan.shots.filter((s) => s.frame).length;
@@ -223,7 +144,7 @@ function Canvas({
     });
   }
 
-  const bounds = useStoryViewport(nodes, width, height, attachments.length > 0);
+  const bounds = useStoryViewport(shots, width, height, attachments.length > 0);
 
   const prompt = (asking || submitting) && selection && (
     <StoryPrompt
@@ -239,62 +160,26 @@ function Canvas({
 
   return (
     <section aria-label={t.board} className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <Input
-          className="min-w-24 flex-1"
-          aria-label={t.name}
-          value={shown.title}
-          title={shown.why}
-          disabled={locked}
-          onChange={(e) => change({ ...plan, title: e.target.value })}
-        />
-        <span className="px-1 text-xs text-muted-foreground tabular-nums">
-          {total}
-          {t.seconds} · {beats.length}
-          {t.shots}
-        </span>
-        <Button
-          size="sm"
-          variant={selection?.styleFrames ? "secondary" : "outline"}
-          disabled={locked || !valid}
-          title={t.colorHint}
-          onClick={styleFrames}
-        >
-          <PaletteIcon />
-          {t.color}
-          {painted > 0 && (
-            <span className="text-xs tabular-nums">
-              {painted}/{beats.length}
-            </span>
-          )}
-        </Button>
-        {updated && (
-          <Button
-            size="sm"
-            variant={comparing ? "secondary" : "ghost"}
-            aria-pressed={comparing}
-            disabled={submitting || previewing}
-            onClick={() => (comparing ? cancel() : dispatch({ type: "compare" }))}
-          >
-            <Columns2Icon />
-            {comparing ? t.after : t.compare}
-          </Button>
-        )}
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          disabled={locked || !valid}
-          aria-label={t.handoff}
-          title={t.handoff}
-          onClick={handoff}
-        >
-          <MessageSquarePlusIcon />
-        </Button>
-        <Button size="sm" disabled={locked || !valid} title={c.handoff} onClick={make}>
-          {agent === "queue" ? composer.queue : painted ? t.colorMake : c.make}
-        </Button>
-        <CanvasExit close={close} />
-      </div>
+      <CanvasToolbar
+        shown={shown}
+        total={total}
+        count={beats.length}
+        painted={painted}
+        valid={valid}
+        locked={locked}
+        styleFrames={selection?.styleFrames === true}
+        comparing={comparing}
+        updated={updated}
+        submitting={submitting}
+        previewing={previewing}
+        agent={agent}
+        onTitle={(title) => change({ ...plan, title })}
+        onStyleFrames={styleFrames}
+        onToggleCompare={() => (comparing ? cancel() : dispatch({ type: "compare" }))}
+        handoff={handoff}
+        make={make}
+        close={close}
+      />
       <div className="relative min-h-0 flex-1 overflow-hidden rounded-3xl border bg-muted/35">
         <div
           className={cn(
@@ -308,31 +193,20 @@ function Canvas({
           aria-hidden={previewing}
           {...events}
         >
-          <ReactFlow<ShotNode>
+          <CanvasFlow
+            key={item.id}
+            itemId={item.id}
             nodes={nodes}
-            nodeTypes={shotTypes}
-            noWheelClassName="overflow-y-auto"
-            nodesDraggable={false}
-            nodesConnectable={false}
-            nodesFocusable={false}
-            elementsSelectable={false}
-            deleteKeyCode={null}
-            selectionKeyCode={null}
-            panActivationKeyCode={null}
-            panOnDrag={pan || panButtons}
-            zoomOnDoubleClick={false}
-            fitView
-            fitViewOptions={fit}
-            minZoom={0.12}
-            maxZoom={2.5}
-          >
-            <Background
-              gap={22}
-              size={1.2}
-              color="var(--muted-foreground)"
-              className="opacity-35"
-            />
-          </ReactFlow>
+            plan={plan}
+            pan={pan}
+            panButtons={panButtons}
+            locked={locked}
+            editing={editing}
+            comparing={comparing}
+            previewing={previewing}
+            change={change}
+            refresh={refresh}
+          />
           {outline && <AreaMark box={outline} look="draft" />}
         </div>
         {previewing ? (

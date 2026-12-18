@@ -1,4 +1,4 @@
-import { getNodesBounds, getViewportForBounds, useReactFlow, type Viewport } from "@xyflow/react";
+import { getViewportForBounds, useReactFlow, type Viewport } from "@xyflow/react";
 import { useEffect, useRef } from "react";
 
 import { useCanvasWindow } from "./canvas-window.tsx";
@@ -6,6 +6,14 @@ import { useStoryInteraction } from "./story-interaction.tsx";
 import type { ShotNode } from "./story-shot.tsx";
 
 export const overview = { padding: 24, maxZoom: 1.2 };
+
+const viewports = new Map<string, Viewport>();
+
+export const savedViewport = (itemId: string) => viewports.get(itemId);
+
+export const rememberViewport = (itemId: string, viewport: Viewport) => {
+  viewports.set(itemId, viewport);
+};
 
 export function useStoryViewport(
   nodes: ShotNode[],
@@ -37,9 +45,10 @@ export function useStoryViewport(
     asking && selection ? nodes.filter((n) => selection.selected.includes(n.data.number)) : [];
 
   const focused = editing ? nodes[index] : undefined;
-  const bounds = getNodesBounds(focused ? [focused] : selected);
+  const bounds = flow.getNodesBounds(focused ? [focused] : selected);
   const { x, y, width: w, height: h } = bounds;
   const count = nodes.length;
+  const nodeIds = nodes.map((node) => node.id).join("\u0000");
 
   useEffect(() => {
     if (!width || !height) return;
@@ -80,7 +89,14 @@ export function useStoryViewport(
 
       if (width === before.width && height === before.height && count === before.count)
         void flow.setViewport(before.viewport);
-      else void flow.fitView(overview);
+      else {
+        const ids = nodeIds
+          .split("\u0000")
+          .filter((id) => id !== "")
+          .map((id) => ({ id }));
+
+        void flow.fitView({ ...overview, ...(ids.length > 0 && { nodes: ids }) });
+      }
     });
 
     return () => view.cancelAnimationFrame(tick);
@@ -99,6 +115,7 @@ export function useStoryViewport(
     count,
     attached,
     selection?.styleFrames,
+    nodeIds,
   ]);
 
   useEffect(() => {
