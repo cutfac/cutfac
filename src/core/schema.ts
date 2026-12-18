@@ -1,6 +1,8 @@
 import { Schema, SchemaTransformation } from "effect";
 
-import { Count, Url, describe, withDefault } from "./schemaFields.ts";
+import { CreativeRequest, planningOnly } from "./creative.ts";
+import { Count, Url, describe, withDefault, FrameBox, insideFrame } from "./schemaFields.ts";
+import { StoryboardEdit } from "./storyboard.ts";
 
 /**
  * An agent works on an item while it is drafting and hands it over in review; the user decides
@@ -102,25 +104,11 @@ export type WorkspaceConfig = typeof WorkspaceConfig.Type;
 
 const Seconds = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 
-const Fraction = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
-
-const Extent = Schema.Finite.check(
-  Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: true }),
-);
-
 /** A box drawn on one frame. Coordinates are fractions (0–1) of the frame size. */
 export const Region = Schema.Struct({
-  x: Fraction,
-  y: Fraction,
-  w: Extent,
-  h: Extent,
+  ...FrameBox.fields,
   at: Seconds.annotate(describe("seconds into the media of the frame the box is on")),
-}).check(
-  Schema.makeFilter(
-    (r) => (r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001) || "Region leaves the frame",
-    { title: "inside the frame" },
-  ),
-);
+}).check(insideFrame);
 
 export type Region = typeof Region.Type;
 
@@ -255,6 +243,8 @@ export type FollowUp = typeof FollowUp.Type;
 
 export const Feedback = Schema.Struct({
   ...messageFields,
+  creative: Schema.optional(CreativeRequest),
+  storyboard: Schema.optional(StoryboardEdit),
   author: Schema.String.pipe(withDefault("you")),
   locale,
   followUps: Schema.optional(Schema.Array(FollowUp.check(rangeIsOrdered))),
@@ -289,6 +279,8 @@ export type Feedback = typeof Feedback.Type;
 
 /** A new comment or edit request as it arrives from the board, an agent, or a test. */
 export const FeedbackInput = Schema.Struct({
+  creative: Schema.optional(CreativeRequest),
+  storyboard: Schema.optional(StoryboardEdit),
   body: Schema.String,
   revision: Schema.optional(Schema.String),
   author: Schema.optional(Schema.String),
@@ -302,7 +294,20 @@ export const FeedbackInput = Schema.Struct({
       Schema.isLessThanOrEqualTo(MAX_VARIANTS),
     ).annotate(describe("how many versions to make and compare; 1 is a single edit")),
   ),
-}).check(rangeIsOrdered);
+}).check(
+  rangeIsOrdered,
+  Schema.makeFilter(
+    (input) =>
+      (input.storyboard === undefined && !planningOnly(input.creative)) ||
+      ((input.creative === undefined || input.storyboard === undefined) &&
+        input.media === undefined &&
+        input.revision === undefined &&
+        input.region === undefined &&
+        input.timecode === undefined &&
+        (input.variants ?? 1) === 1) ||
+      "A storyboard selection cannot include a media target or render variants",
+  ),
+);
 
 export type FeedbackInput = typeof FeedbackInput.Type;
 

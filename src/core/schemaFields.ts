@@ -11,3 +11,22 @@ export const Count = Schema.Finite.check(Schema.isInt(), Schema.isGreaterThanOrE
 export const Url = Schema.String.check(
   Schema.makeFilter((s: string) => URL.canParse(s) || "Expected a URL", { title: "url" }),
 );
+
+const Fraction = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
+
+const Extent = Schema.Finite.check(
+  Schema.isBetween({ minimum: 0, maximum: 1, exclusiveMinimum: true }),
+);
+
+export const FrameBox = Schema.Struct({
+  x: Fraction,
+  y: Fraction,
+  w: Extent,
+  h: Extent,
+});
+
+export const insideFrame = Schema.makeFilter(
+  (r: typeof FrameBox.Type) =>
+    (r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001) || "Region leaves the frame",
+  { title: "inside the frame" },
+);

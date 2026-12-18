@@ -67,6 +67,8 @@ export const sendEdit = Effect.fnUntraced(function* (
   const active = yield* runs.active(id);
 
   if (
+    input.creative === undefined &&
+    input.storyboard === undefined &&
     delivery === "steer" &&
     via !== "opencode" &&
     Option.isSome(active) &&

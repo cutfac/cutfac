@@ -2,6 +2,7 @@ import { Effect, Option } from "effect";
 
 import { chooseRevision } from "./compositionEdits.ts";
 import { liveComposition, restoreComposition } from "./compositionStore.ts";
+import { planningOnly } from "./creative.ts";
 import { newUuid } from "./crypto.ts";
 import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { buildContext } from "./editContext.ts";
@@ -36,6 +37,7 @@ export interface EditRequested {
 }
 
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
+  if (planningOnly(input.creative) || input.storyboard !== undefined) return undefined;
   const current = yield* liveComposition(item);
 
   if (

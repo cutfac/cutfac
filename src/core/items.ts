@@ -326,6 +326,8 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   const entry: Feedback = {
     ...(yield* feedbackMessage(id, input, yield* shortId)),
     author: input.author ?? "you",
+    storyboard: input.storyboard,
+    creative: input.creative,
     locale: input.locale,
     variants:
       input.variants === undefined || input.variants < 2
@@ -340,6 +342,13 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   const item = yield* mutateItem(id, (doc) =>
     Effect.succeed({
       ...doc,
+      title:
+        doc.feedback[0]?.creative?.placeholder === doc.title
+          ? (input.creative?.plan?.title ??
+            input.creative?.outline?.title ??
+            (input.creative?.ideas?.length === 1 ? input.creative.ideas[0]?.title : undefined) ??
+            doc.title)
+          : doc.title,
       feedback: [...doc.feedback, entry],
       status: doc.status === "done" ? "review" : doc.status,
     }),
