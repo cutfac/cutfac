@@ -436,6 +436,7 @@ export function undoCanvasEdit(
   let items: ReadonlyArray<CanvasItem> = canvas.items;
   const skipped: CanvasSkip[] = [];
   const restore: Array<{ index: number; item: CanvasItem }> = [];
+  const taken = new Set(canvas.items.map((item) => item.id));
 
   for (const entry of record.entries) {
     const index = items.findIndex((item) => item.id === entry.id);
@@ -445,6 +446,7 @@ export function undoCanvasEdit(
 
       if (item !== undefined && item.rev === record.revision) {
         items = items.toSpliced(index, 1);
+        taken.delete(entry.id);
       } else {
         skipped.push({ id: entry.id, reason: undoSkipReason });
       }
@@ -455,7 +457,11 @@ export function undoCanvasEdit(
     if (entry.change === "changed") {
       const item = items[index];
 
-      if (item === undefined || item.rev !== record.revision || entry.before === undefined) {
+      if (
+        item?.rev !== record.revision ||
+        entry.before === undefined ||
+        entry.before.id !== entry.id
+      ) {
         skipped.push({ id: entry.id, reason: undoSkipReason });
         continue;
       }
@@ -464,13 +470,21 @@ export function undoCanvasEdit(
       continue;
     }
 
-    if (index !== -1 || entry.before === undefined) {
+    if (index !== -1 || entry.before?.id !== entry.id || taken.has(entry.before.id)) {
       skipped.push({ id: entry.id, reason: undoSkipReason });
       continue;
     }
 
+    taken.add(entry.before.id);
     restore.push({ index: entry.index, item: { ...entry.before, rev: stamp } });
   }
+
+  const overflow = items.length + restore.length - MAX_CANVAS_ITEMS;
+
+  if (overflow > 0)
+    return refuse(
+      `The canvas holds at most 400 items. Remove ${overflow} ${overflow === 1 ? "item" : "items"} before undoing this change.`,
+    );
 
   for (const { index, item } of restore.toSorted((a, b) => a.index - b.index)) {
     items = items.toSpliced(Math.min(index, items.length), 0, item);
