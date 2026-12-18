@@ -20,6 +20,7 @@ import { type Feedback, FeedbackInput, MAX_VARIANTS } from "../src/core/schema.t
 import { nowIso } from "../src/core/time.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
+import { boardServer } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(tempWorkspace());
@@ -220,24 +221,32 @@ describe("versions to compare", () => {
     }),
   );
 
-  it.live("a done item drops the versions not kept, and keeps those still to pick from", () =>
-    Effect.gen(function* () {
-      const { id, feedbackId: decided } = yield* requestVersions();
-      const { variant: chosen } = yield* render(id, decided, "Big captions");
-      const { variant: other } = yield* render(id, decided, "Fast cuts");
-      yield* pickVariant(id, decided, chosen.id);
+  it.live(
+    "a legacy export keeps all takes until Done, which only removes settled alternatives",
+    () =>
+      Effect.gen(function* () {
+        const { id, feedbackId: decided } = yield* requestVersions();
+        const { variant: chosen } = yield* render(id, decided, "Big captions");
+        const { variant: other } = yield* render(id, decided, "Fast cuts");
+        yield* pickVariant(id, decided, chosen.id);
 
-      const calmer = yield* requestEdit(id, { body: "Calmer", media: VIDEO, variants: 2 });
-      const pending = calmer.feedback.id;
-      const { variant: waiting } = yield* render(id, pending, "Slow");
+        const { sendJson } = yield* boardServer();
+        yield* sendJson("POST", "/api/item/edit/prune?id=" + id, {});
+        yield* pickVariant(id, decided, other.id);
+        expect(yield* read(id, VIDEO)).toBe("Fast cuts");
+        yield* pickVariant(id, decided, chosen.id);
 
-      const done = yield* updateDetails(id, { status: "done" });
+        const calmer = yield* requestEdit(id, { body: "Calmer", media: VIDEO, variants: 2 });
+        const pending = calmer.feedback.id;
+        const { variant: waiting } = yield* render(id, pending, "Slow");
 
-      expect(feedbackOf(done, decided)?.variants?.saved).toEqual([]);
-      expect(yield* exists(id, other.file)).toBe(false);
-      expect(feedbackOf(done, pending)?.variants?.saved).toHaveLength(1);
-      expect(yield* exists(id, waiting.file)).toBe(true);
-    }),
+        const done = yield* updateDetails(id, { status: "done" });
+
+        expect(feedbackOf(done, decided)?.variants?.saved).toEqual([]);
+        expect(yield* exists(id, other.file)).toBe(false);
+        expect(feedbackOf(done, pending)?.variants?.saved).toHaveLength(1);
+        expect(yield* exists(id, waiting.file)).toBe(true);
+      }),
   );
 
   it.live("choosing the original over the versions leaves the media as it was", () =>

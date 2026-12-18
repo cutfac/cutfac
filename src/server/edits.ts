@@ -224,7 +224,7 @@ export const editRoutes = HttpRouter.addAll([
     "/api/item/edit/restore",
     changeItem(FeedbackRef, (id, body) => restoreBefore(id, body.feedbackId)),
   ),
-  // Exporting is the end of comparing, so the versions not kept go.
+  // Older boards call this on export. Only a completed item can drop alternatives.
   json(
     "POST",
     "/api/item/edit/prune",

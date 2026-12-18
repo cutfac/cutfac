@@ -157,7 +157,7 @@ export const Variants = Schema.Struct({
   saved: Schema.Array(Variant)
     .annotate(
       describe(
-        "versions saved so far; they stay after the user keeps one, to switch to, until the item is done or exported",
+        "versions saved so far; they stay after the user keeps one, to switch to, until the item is done",
       ),
     )
     .pipe(withDefault([])),

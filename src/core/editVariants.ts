@@ -25,7 +25,7 @@ export type WithVersions = Feedback & {
   readonly variants: Variants & { readonly media: string };
 };
 
-/** Versions stay after one is kept, to switch to, until the item is done or exported. */
+/** Versions stay after one is kept, to switch to, until the item is done. */
 export const hasVersions = (f: Feedback): f is WithVersions =>
   f.variants?.media !== undefined && f.variants.saved.length > 0;
 
@@ -187,12 +187,14 @@ export const verdictOn = (
 };
 
 /**
- * Delete the versions the user didn't keep once the item is done or exported. Requests still
+ * Delete the versions the user didn't keep once the item is done. Requests still
  * waiting for a pick keep theirs; the kept copies stay for undo.
  */
 export const pruneVersions = Effect.fn("edits.pruneVersions")(function* (id: string) {
   const ws = yield* Workspace;
   const item = yield* getItem(id);
+
+  if (item.doc.status !== "done") return item;
 
   const settled = new Set(
     item.doc.feedback.filter((f) => f.decision !== undefined && hasVersions(f)).map((f) => f.id),

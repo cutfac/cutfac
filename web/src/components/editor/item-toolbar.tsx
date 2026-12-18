@@ -82,7 +82,6 @@ export function Toolbar({
   const source = live ? { doc: live } : media ? { path: media } : undefined;
 
   function afterSave(path: string) {
-    api.pruneVersions(item.id).then(onItem, sendFailed);
     api.verify(item.id).then((reports) => {
       const failed = reports
         .find((report) => path === report.file || path.endsWith(`/${report.file}`))

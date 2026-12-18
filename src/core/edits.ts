@@ -202,7 +202,7 @@ export const approveEdit = Effect.fn("edits.approveEdit")(function* (
 
 /**
  * The user rolls the media, and the agent's code with it, back to how they were when the request was
- * made. A request's versions stay to switch to, until the item is done or exported.
+ * made. A request's versions stay to switch to, until the item is done.
  */
 export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
   id: string,
@@ -239,7 +239,7 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
 
 /**
  * The user keeps one of the versions: it becomes the request's result. The others stay, so the
- * user can switch to one, until the item is done or exported.
+ * user can switch to one, until the item is done.
  */
 export const pickVariant = Effect.fn("edits.pickVariant")(function* (
   id: string,
