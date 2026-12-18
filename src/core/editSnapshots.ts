@@ -79,7 +79,7 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
   const item = yield* getItem(id);
   const f = yield* findFeedback(item, feedbackId);
 
-  if (isPlanning(f) || f.decision !== undefined) return item;
+  if (isPlanning(f) || f.canvas !== undefined || f.decision !== undefined) return item;
 
   const baseline = f.context?.beforeRevision;
 

@@ -327,7 +327,7 @@ export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(fu
     }
   }
 
-  if (entry.canvas === undefined) yield* snapshotAfter(id, feedbackId);
+  yield* snapshotAfter(id, feedbackId);
 
   const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
 
