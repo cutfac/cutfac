@@ -174,7 +174,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
     );
   }
 
-  const pins = preview === undefined ? pinsOn(item, media?.name, run) : [];
+  const pins = preview === undefined ? pinsOn(item, media?.name, run, film) : [];
   const fallback = preferredAgent(workspace.config.agent.default, statuses);
   const latest = run.agent === undefined ? item.active : run;
   const { agent, picks } = chatSelection(chosen, fallback, defaults, latest, item.doc.feedback);
@@ -432,7 +432,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                         onRun={setRun}
                         onShow={show}
                         onRetarget={(feedback: Feedback) =>
-                          retarget(targetOf(feedback), feedback.media)
+                          retarget(targetOf(feedback, film), feedback.media)
                         }
                         onCompare={() => player.pause()}
                         onApplied={applied}
@@ -453,7 +453,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
               )}
               <ChatComposer
                 creative={page?.creative}
-                blocked={editing || preview !== undefined}
+                blocked={editing || preview !== undefined || !!target.lost}
                 reuse={reuse}
                 item={item}
                 media={preview ? rendered : media}

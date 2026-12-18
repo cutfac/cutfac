@@ -223,3 +223,82 @@ it.live(
     }),
   15000,
 );
+
+live(
+  "a queued request follows its shot and box through an insertion and cannot edit a substitute",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { id } = yield* createItem({ title: "Anchor" });
+      yield* upToDateAgents;
+      const server = yield* mcpServer(ws.root);
+      const initial = title(18);
+      const first = yield* server.call("compose", { id, film: initial }, Doc);
+      const region = { at: 12.1, x: 0.25, y: 0.25, w: 0.5, h: 0.5 };
+
+      const { feedback } = yield* requestEdit(
+        id,
+        { body: "Replace the highlighted shot", timecode: 12, end: 13, region },
+        { agent: "codex" },
+      );
+
+      const intro = { id: "intro", frames: 90, background: "#101010", layers: [] };
+      const inserted = { ...initial, scenes: [intro, ...initial.scenes] };
+
+      const selection = Schema.Struct({
+        composition: LiveComposition,
+        selections: Schema.Array(
+          Schema.Struct({
+            scenes: Schema.Array(Schema.String),
+            range: Schema.Struct({ from: Schema.Int, until: Schema.Int }),
+            region: Schema.Struct({ at: Schema.Finite }),
+          }),
+        ),
+      });
+
+      const moved = yield* server.call(
+        "compose",
+        { id, film: inserted, revision: first.composition.revision },
+        selection,
+      );
+
+      expect(moved.selections).toEqual([
+        { scenes: ["middle"], range: { from: 450, until: 480 }, region: { at: 15.1 } },
+      ]);
+      const substitute = { ...initial.scenes[1]!, id: "other" };
+
+      const changed = yield* server.call(
+        "compose",
+        {
+          id,
+          revision: moved.composition.revision,
+          film: {
+            ...inserted,
+            scenes: inserted.scenes.map((s) => (s.id === "middle" ? substitute : s)),
+          },
+        },
+        selection,
+      );
+
+      expect(changed.selections).toEqual([]);
+
+      const conflict = yield* Effect.flip(
+        server.call(
+          "compose",
+          {
+            id,
+            revision: changed.composition.revision,
+            patch: {
+              feedbackId: feedback.id,
+              range: { from: 360, until: 390 },
+              scenes: [initial.scenes[0]!],
+            },
+          },
+          Schema.Struct({ updated: Schema.Unknown }),
+        ),
+      );
+
+      expect(conflict.message).toContain("selection");
+    }),
+  15000,
+);

@@ -10,7 +10,8 @@ import {
 } from "../core/composition.ts";
 import { exportPlan } from "../core/compositionExport.ts";
 import { ScenePatch } from "../core/compositionPatch.ts";
-import { editSelections, liveComposition, saveFilm, savePatch } from "../core/compositionStore.ts";
+import { editSelections } from "../core/compositionSelection.ts";
+import { liveComposition, saveFilm, savePatch } from "../core/compositionStore.ts";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { getItem } from "../core/items.ts";
 import { RENDER_STATUSES, Renders, type RenderState } from "../core/render.ts";
@@ -44,12 +45,16 @@ const Compose = tool("compose", {
     updated: Schema.optional(
       Schema.Struct({ revision: Schema.String, changes: Schema.Array(FrameRange) }),
     ),
+    unavailableSelections: Schema.optionalKey(Schema.Array(Schema.String)),
     selections: Schema.Array(
       Schema.Struct({
         feedbackId: Schema.String,
         revision: Schema.optional(Schema.String),
         range: FrameRange,
         scenes: Schema.Array(Schema.String),
+        layers: Schema.optionalKey(
+          Schema.Array(Schema.Struct({ scene: Schema.String, layer: Schema.String })),
+        ),
         region: Schema.optional(Region),
       }),
     ),
@@ -186,12 +191,19 @@ export const renderHandlers = RenderToolkit.toLayer(
 
             const current = yield* liveComposition(item);
 
+            const targets = Option.isSome(current)
+              ? editSelections(item, current.value)
+              : { selections: [], unavailableSelections: [] };
+
             return {
               composition: Option.getOrUndefined(current),
-              selections: Option.isSome(current) ? editSelections(item, current.value.film) : [],
-              next: Option.isSome(current)
-                ? "Use this revision for edits. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
-                : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.",
+              ...targets,
+              next:
+                targets.unavailableSelections.length > 0
+                  ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times."
+                  : Option.isSome(current)
+                    ? "Use this revision for edits. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
+                    : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.",
             };
           }),
         ),

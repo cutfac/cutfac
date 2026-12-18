@@ -370,3 +370,35 @@ test("undoing an agent rewrite after restart applies a pending title to the orig
   expect(saved.scenes[1]).toEqual(original.film.scenes[1]);
   expect(captionsAt(saved, 0)[0]?.caption.text).toBe("Draft");
 });
+
+test("an unsent range follows the same shot across a restart and refuses a deleted target", async () => {
+  let saved = "";
+
+  const first = new EditorSessions("/work", null, (json) => {
+    saved = json;
+  });
+
+  const active = first.open("news");
+  const original = film(caption);
+  active.rememberItem(episode("news"));
+  active.rememberComposition(original);
+  active.set("target", { start: 3.003, end: 4.004 });
+  active.set("message", "Replace the ending");
+  await Promise.resolve();
+  const reopened = new EditorSessions("/work", saved).open("news");
+  reopened.rememberItem(episode("news"));
+  const [opening, closing] = original.film.scenes;
+  reopened.rememberComposition({
+    ...original,
+    revision: "earlier",
+    film: { ...original.film, scenes: [closing!, opening!] },
+  });
+  expect(reopened.get("target")).toEqual({ start: 0, end: 1.001 });
+  reopened.rememberComposition({
+    ...original,
+    revision: "removed",
+    film: { ...original.film, scenes: [opening!] },
+  });
+  expect(reopened.get("target")).toEqual({ lost: true });
+  expect(reopened.get("message")).toBe("Replace the ending");
+});

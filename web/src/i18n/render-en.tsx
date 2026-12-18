@@ -1,5 +1,7 @@
 /** The render card beside the preview, and the chat's line while a render runs. */
 export const renderEn = {
+  lostSelection: "The selected shot changed. Select the range again.",
+  clearSelection: "Clear selection",
   live: "Live preview",
   captions: "Captions",
   draftCut: "Draft",

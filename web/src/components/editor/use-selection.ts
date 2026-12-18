@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 
 import type { Composition } from "../../../../src/core/composition.ts";
 import type { Feedback, FollowUp, Media } from "../../api.ts";
+import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import type { Player } from "../../lib/player.ts";
 import { anchorOf, NO_TARGET, targetOf, withoutRegion, type Target } from "../../lib/target.ts";
@@ -12,6 +14,7 @@ export function useSelection(
   media: Media | undefined,
   film: Composition | undefined,
 ) {
+  const t = useMessages().render;
   const [target, setTarget] = useSessionField("target");
   const [ghost, setGhost] = useState<Target | undefined>(undefined);
   const [loop, setLoop] = useSessionField("loop");
@@ -53,7 +56,13 @@ export function useSelection(
 
   /** Show where a past request pointed: its media, its moment, its outline. */
   function show(feedback: FollowUp) {
-    const shown = targetOf(feedback);
+    const shown = targetOf(feedback, film);
+
+    if (shown.lost) {
+      toast.warning(t.lostSelection);
+
+      return;
+    }
 
     goTo(feedback.media, anchorOf(shown));
     setGhost(shown);
@@ -78,7 +87,9 @@ export function useSelection(
 
   function applied(feedback: Feedback) {
     goTo(feedback.media, undefined);
-    const selected = targetOf(feedback);
+    const selected = targetOf(feedback, film);
+
+    if (selected.lost) return clear();
 
     if (!film || media?.name !== film.output || !feedback.context?.beforeRevision) {
       player.seekOnLoad(anchorOf(selected) ?? 0, true);

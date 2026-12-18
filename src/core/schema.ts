@@ -1,5 +1,6 @@
 import { Schema, SchemaTransformation } from "effect";
 
+import { SelectionAnchor } from "./compositionTime.ts";
 import { CreativeRequest, planningOnly } from "./creative.ts";
 import { Count, Url, describe, withDefault, FrameBox, insideFrame } from "./schemaFields.ts";
 import { StoryboardEdit } from "./storyboard.ts";
@@ -114,6 +115,7 @@ export type Region = typeof Region.Type;
 
 /** Files generated for the agent, item-relative. */
 export const EditContext = Schema.Struct({
+  anchor: Schema.optionalKey(SelectionAnchor),
   revision: Schema.optional(Schema.String),
   beforeRevision: Schema.optional(Schema.String),
   afterRevision: Schema.optional(Schema.String),

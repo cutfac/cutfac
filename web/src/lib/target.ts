@@ -1,10 +1,14 @@
 import { Option, Schema } from "effect";
 
+import { resolveAnchor } from "../../../src/core/clipSelection.ts";
+import { secondsAt, type Composition } from "../../../src/core/composition.ts";
+import type { SelectionAnchor } from "../../../src/core/compositionTime.ts";
 import type { FollowUp, Region } from "../api.ts";
 import { formatEdge } from "./time.ts";
 
 /** What an edit request points at: a range (or a point) and optionally a box on one frame. */
 export interface Target {
+  readonly lost?: true;
   readonly start?: number;
   readonly end?: number;
   readonly region?: Region;
@@ -133,8 +137,29 @@ export const withoutRegion = (target: Target): Target =>
   targetFrom(target.start, target.end, undefined);
 
 /** Where a past request pointed. */
-export const targetOf = (feedback: FollowUp): Target =>
-  targetFrom(feedback.timecode, feedback.end, feedback.region);
+export function targetOf(feedback: FollowUp, film?: Composition): Target {
+  const target = targetFrom(feedback.timecode, feedback.end, feedback.region);
+  const anchor = feedback.context?.anchor;
+
+  return anchor && film && (!feedback.media || feedback.media === film.output)
+    ? projectTarget(target, film, anchor)
+    : target;
+}
+
+export function projectTarget(target: Target, film: Composition, anchor: SelectionAnchor): Target {
+  const result = resolveAnchor(film, anchor);
+
+  if (Option.isNone(result)) return { lost: true };
+  const { range, mark } = result.value;
+
+  return targetFrom(
+    target.start === undefined ? undefined : secondsAt(film.fps, range.from),
+    target.end === undefined ? undefined : secondsAt(film.fps, range.until),
+    target.region && mark !== undefined
+      ? { ...target.region, at: secondsAt(film.fps, mark) }
+      : undefined,
+  );
+}
 
 /** Where to put the playhead to look at a target: its box's frame, else its start. */
 export const anchorOf = (target: Target): number | undefined => target.region?.at ?? target.start;

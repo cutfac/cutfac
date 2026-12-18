@@ -2,6 +2,7 @@ import { Option, Schema } from "effect";
 
 import {
   afterFrames,
+  ClipSpan,
   FrameRange,
   FrameRate,
   measure,
@@ -121,6 +122,7 @@ export type Track = typeof audio.Type;
 
 export const Scene = Schema.Struct({
   id: name,
+  clip: Schema.optionalKey(ClipSpan),
   frames: measure<FrameCount>(1, 432000),
   background: color,
   video: Schema.optionalKey(footage),

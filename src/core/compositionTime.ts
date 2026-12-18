@@ -56,3 +56,22 @@ export const frameUntil = (fps: FrameRate, seconds: TimeSeconds): TimelineFrame 
 
 export const afterFrames = (start: TimelineFrame, length: FrameCount): TimelineFrame =>
   start + length;
+
+const position = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 10_368_000 }));
+
+/** Coordinates on the original shot, before a split, trim or speed change. */
+export const ClipSpan = Schema.Struct({
+  id: Schema.NonEmptyString.check(Schema.isMaxLength(96)),
+  from: position,
+  until: position,
+}).check(Schema.makeFilter((span) => span.until > span.from || "Empty clip"));
+
+export type ClipSpan = typeof ClipSpan.Type;
+
+export const SelectionAnchor = Schema.Struct({
+  fps: FrameRate,
+  spans: Schema.NonEmptyArray(ClipSpan).check(Schema.isMaxLength(256)),
+  mark: Schema.optionalKey(ClipSpan),
+});
+
+export type SelectionAnchor = typeof SelectionAnchor.Type;

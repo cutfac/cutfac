@@ -1,9 +1,11 @@
 import { Option } from "effect";
 
+import type { Composition } from "../../../src/core/composition.ts";
 import { suggestedPrompt } from "../../../src/core/editReply.ts";
 import type { Feedback, ItemDetail, Variant } from "../api.ts";
 import { replyBlocks } from "./replyBlocks.ts";
 import { liveFor, runView, type LiveRun, type RunView } from "./run.ts";
+import { targetOf } from "./target.ts";
 
 /** The item's requests in the order they were made, which is how the chat numbers them. */
 export const inOrder = (item: ItemDetail) =>
@@ -223,12 +225,29 @@ function pinState(item: ItemDetail, feedback: Feedback, live: LiveRun): Option.O
 }
 
 /** The requests on `media` still in play: working, waiting, halted, or waiting for a decision. */
-export function pinsOn(item: ItemDetail, media: string | undefined, live: LiveRun): Pin[] {
+export function pinsOn(
+  item: ItemDetail,
+  media: string | undefined,
+  live: LiveRun,
+  film?: Composition,
+): Pin[] {
   return inOrder(item).flatMap((feedback, index) => {
     const state = feedback.media === media ? pinState(item, feedback, live) : Option.none();
 
-    return Option.toArray(
-      Option.map(state, (pin) => ({ feedback, number: index + 1, state: pin })),
-    );
+    if (Option.isNone(state)) return [];
+    const target = targetOf(feedback, film);
+
+    if (target.lost) return [];
+
+    return [
+      {
+        feedback:
+          film && feedback.context?.anchor
+            ? { ...feedback, timecode: target.start, end: target.end, region: target.region }
+            : feedback,
+        number: index + 1,
+        state: state.value,
+      },
+    ];
   });
 }

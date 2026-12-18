@@ -1,5 +1,6 @@
 import { Effect, Option } from "effect";
 
+import { anchorSelection } from "./clipSelection.ts";
 import {
   type LiveComposition,
   frameAt,
@@ -29,7 +30,14 @@ export const buildContext = Effect.fnUntraced(function* (
   live?: LiveComposition,
   master?: string,
 ) {
-  if (live !== undefined) return yield* liveContext(item, f, live, master);
+  if (live !== undefined) {
+    const result = yield* liveContext(item, f, live, master);
+    const anchor = anchorSelection(live.film, { start: f.timecode, end: f.end, region: f.region });
+
+    return Option.isSome(anchor)
+      ? { ...result, context: { ...result.context, anchor: anchor.value } }
+      : result;
+  }
 
   const ws = yield* Workspace;
   const sourceAbs = yield* ws.abs(`${item.dir}/${mediaName}`);

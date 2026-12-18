@@ -5,10 +5,6 @@ import {
   FrameRange,
   MAX_COMPOSITION_BYTES,
   changedRanges,
-  frameAt,
-  frameUntil,
-  totalFrames,
-  timeline,
   type LiveComposition,
 } from "./composition.ts";
 import { commitRevision, type RevisionEdit } from "./compositionHistory.ts";
@@ -25,6 +21,7 @@ import {
   matchesRevision,
   openRevision,
 } from "./compositionRevision.ts";
+import { matchesSelection } from "./compositionSelection.ts";
 
 export { describeFilm, encodeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
 
@@ -55,43 +52,6 @@ type Snapshot = typeof Snapshot.Type;
 const latest = (item: FilmFolder) => `${directory(item)}/latest.json`;
 
 const firstDraft = (item: FilmFolder) => `${directory(item)}/first.json`;
-
-export function editSelections(item: Item, film: Composition) {
-  const shots = timeline(film);
-  const frames = totalFrames(film);
-
-  return item.doc.feedback.flatMap((request) => {
-    if (request.status !== "open") return [];
-    const messages = [request, ...(request.followUps ?? [])];
-    const target = messages.findLast((m) => m.timecode !== undefined || m.region !== undefined);
-
-    if (target === undefined || (target.media ?? request.media ?? film.output) !== film.output)
-      return [];
-    const at = target.timecode ?? target.region?.at;
-
-    if (at === undefined) return [];
-    const from = frameAt(film.fps, at);
-
-    if (from >= frames) return [];
-
-    const until =
-      target.end === undefined
-        ? from + 1
-        : Math.min(frames, Math.max(from + 1, frameUntil(film.fps, target.end)));
-
-    const scenes = shots.filter((s) => from < s.until && until > s.from).map((s) => s.scene.id);
-
-    return [
-      {
-        feedbackId: request.id,
-        revision: target.context?.revision,
-        range: { from, until },
-        scenes,
-        region: target.region,
-      },
-    ];
-  });
-}
 
 const readSnapshot = Effect.fnUntraced(function* (file: string) {
   const ws = yield* Workspace;
@@ -230,12 +190,7 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
 
     if (
       patch.feedbackId !== undefined &&
-      !editSelections(item, current.value.film).some(
-        (s) =>
-          s.feedbackId === patch.feedbackId &&
-          s.range.from === patch.range.from &&
-          s.range.until === patch.range.until,
-      )
+      !matchesSelection(item, current.value, patch.feedbackId, patch.range)
     )
       return yield* new Conflict({
         message: "The selection changed. Call compose with the item id and check its selections.",

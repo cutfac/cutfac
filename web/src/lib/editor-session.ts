@@ -1,4 +1,4 @@
-import { Predicate } from "effect";
+import { Option, Predicate } from "effect";
 import {
   useContext,
   useCallback,
@@ -22,6 +22,7 @@ import {
   type EditorSnapshot,
 } from "./editor-snapshot.ts";
 import { Player } from "./player.ts";
+import { followTarget, rememberTarget } from "./selection-memory.ts";
 import type { Concept, StoryPick } from "./storyboard.ts";
 import { NO_TARGET, type Target } from "./target.ts";
 import type { TimelineWindow } from "./timeline-window.ts";
@@ -82,6 +83,7 @@ export class EditorSession {
   composition: LiveComposition | null | undefined;
 
   #saved: EditorSnapshot | undefined;
+  #selection: EditorSnapshot["selection"];
   #restoring: CaptionDraft | undefined;
   #owner: Pick<EditorSnapshot, "id" | "created"> | undefined;
 
@@ -143,6 +145,7 @@ export class EditorSession {
       ...(this.#fields.outlineDrafts.size > 0 && {
         outlineDrafts: [...this.#fields.outlineDrafts],
       }),
+      selection: this.#selection,
       time: this.player.position,
       muted: this.player.getState().muted,
       target,
@@ -175,6 +178,7 @@ export class EditorSession {
     if (replaced) {
       this.#fields = initialFields();
       this.#restoring = undefined;
+      this.#selection = undefined;
       this.#previous = NO_TARGET;
       this.composition = undefined;
       this.player.restore(0, false);
@@ -218,15 +222,29 @@ export class EditorSession {
         attachments: attachments.filter((path) => references.has(path)),
         boxAttachments: boxAttachments.filter((path) => references.has(path)),
       });
+      this.#selection = saved.selection;
       this.#restoring = saved.caption;
       this.player.restore(saved.time, saved.muted);
       this.#resumeCaption();
+      this.#followSelection();
     }
 
     if (saved || replaced) for (const listener of this.#listeners) listener();
   }
+  #followSelection() {
+    const doc = this.composition;
+    const { target, media, previewId, caption } = this.#fields;
+
+    if (!doc || previewId || caption || this.#restoring || (media && media !== doc.film.output))
+      return;
+
+    if (this.#selection)
+      this.set("target", followTarget(this.player, target, this.#selection, doc));
+    else this.#selection = Option.getOrUndefined(rememberTarget(doc, media, target));
+  }
   rememberComposition(value: LiveComposition | null) {
     this.composition = value;
+    this.#followSelection();
     this.#resumeCaption();
     const edit = this.#fields.caption;
 
@@ -319,6 +337,11 @@ export class EditorSession {
 
     if (Object.is(old, value)) return;
     this.#fields[key] = value;
+
+    if (key === "target" || key === "media")
+      this.#selection = Option.getOrUndefined(
+        rememberTarget(this.composition, this.#fields.media, this.#fields.target),
+      );
 
     if (key === "media" && old !== undefined) this.#fields.zoom = undefined;
 

@@ -2,6 +2,8 @@ import type { RenderMessages } from "./render-en.tsx";
 
 /** 프리뷰 옆 렌더링 카드와, 렌더링 중 채팅에 뜨는 줄. 해요체. */
 export const renderKo: RenderMessages = {
+  lostSelection: "선택한 장면이 바뀌었어요. 구간을 다시 선택해 주세요.",
+  clearSelection: "선택 해제",
   live: "실시간 미리보기",
   captions: "자막",
   draftCut: "편집본",

@@ -134,6 +134,7 @@ interface BarProps {
 export function CompositionBar({ doc, error, player, busy, onSelect, onFilm, file }: BarProps) {
   const t = useMessages().render;
   const [edit] = useSessionField("caption");
+  const [target, setTarget] = useSessionField("target");
 
   if (error)
     return (
@@ -143,6 +144,16 @@ export function CompositionBar({ doc, error, player, busy, onSelect, onFilm, fil
           {t.invalid} {error}
         </p>
       </SelectionArea>
+    );
+
+  if (target.lost && !edit)
+    return (
+      <div className="flex items-center gap-2 text-xs">
+        <span role="alert">{t.lostSelection}</span>
+        <Button size="xs" variant="soft" onClick={() => setTarget({})}>
+          {t.clearSelection}
+        </Button>
+      </div>
     );
 
   if (!doc) return file && !busy ? <AddOverlay file={file} player={player} /> : null;

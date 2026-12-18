@@ -34,6 +34,7 @@ import {
 import { approvalsApi } from "../../approvalsApi.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
+import { useEditorSession } from "../../lib/editor-session.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { chatPrompt, inOrder, linePaused, savedVersions, waitingLine } from "../../lib/requests.ts";
@@ -86,6 +87,7 @@ export function Chat({
 }: ChatProps) {
   const t = useMessages();
 
+  const session = useEditorSession();
   const requests = inOrder(item);
   const line = waitingLine(requests);
   const running = item.running || run.status === "running";
@@ -120,10 +122,20 @@ export function Chat({
       approvalsApi.answer(item.id, approval.id, answer).then(() => undefined),
     reply: (feedback, body) => {
       const file = item.media.find((entry) => entry.name === feedback.media);
+      const doc = session.composition;
+      const target = targetOf(feedback, doc?.film);
+
+      if (target.lost) {
+        toast.warning(t.render.lostSelection);
+
+        return Promise.resolve();
+      }
+
+      const revision = doc && doc.film.output === feedback.media ? doc.revision : undefined;
 
       return sendRequest(
         item,
-        editInput(body, agent, picks[agent], file, targetOf(feedback)),
+        editInput(body, agent, picks[agent], file, target, 1, [], "steer", revision),
         onItem,
         onRun,
       )
