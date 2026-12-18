@@ -226,7 +226,7 @@ export function Composer({
     scope === "whole" && item.sequence !== undefined && item.id !== item.sequence.parent;
 
   function creativeHint(request: CreativeRequest) {
-    if (shots) return t.story.ask;
+    if (shots) return shots.selection.styleFrames ? t.story.colorAsk : t.story.ask;
 
     if (request.plan) return t.creative.boardPlaceholder;
 
@@ -318,7 +318,9 @@ export function Composer({
       target={target}
       selectionLabel={
         shots
-          ? t.story.selection(shotNumbers(shots.selection.selected)) +
+          ? (shots.selection.styleFrames
+              ? t.story.colorResult(shotNumbers(shots.selection.selected))
+              : t.story.selection(shotNumbers(shots.selection.selected))) +
             (shots.selection.region ? " · " + t.story.region : "")
           : undefined
       }

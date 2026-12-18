@@ -2,6 +2,7 @@ import { useReactFlow, useViewportStore, type Node } from "@xyflow/react";
 import { useEffect, useEffectEvent, useState, type PointerEvent } from "react";
 
 import { MIN_BOX, boxBetween, type Box, type Point } from "../../lib/box.ts";
+import { layersInRegion } from "../../lib/frame-layers.ts";
 import type { StoryTarget } from "../../lib/storyboard.ts";
 import { clampUnit } from "../../lib/target.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
@@ -65,19 +66,21 @@ function marked(frame: HTMLElement, from: Point, to: Point) {
 
   if (region.w < MIN_BOX || region.h < MIN_BOX) return {};
 
-  const subjects = Array.from(frame.querySelectorAll("[data-subject]"))
-    .filter((element) => {
-      const rect = element.getBoundingClientRect();
+  const subjects = frame.querySelector("[data-style-frame]")
+    ? layersInRegion(frame, region)
+    : Array.from(frame.querySelectorAll("[data-subject]"))
+        .filter((element) => {
+          const rect = element.getBoundingClientRect();
 
-      return (
-        rect.right > Math.min(from.x, to.x) &&
-        rect.left < Math.max(from.x, to.x) &&
-        rect.bottom > Math.min(from.y, to.y) &&
-        rect.top < Math.max(from.y, to.y)
-      );
-    })
-    .map((element) => element.textContent)
-    .join(" ");
+          return (
+            rect.right > Math.min(from.x, to.x) &&
+            rect.left < Math.max(from.x, to.x) &&
+            rect.bottom > Math.min(from.y, to.y) &&
+            rect.top < Math.max(from.y, to.y)
+          );
+        })
+        .map((element) => element.textContent)
+        .join(" ");
 
   return { region, ...(subjects && { subjects }) };
 }

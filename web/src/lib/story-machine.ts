@@ -13,6 +13,7 @@ interface Context {
   ends: readonly number[];
   origin: number;
   position: number;
+  layer: string | undefined;
 }
 
 type StoryEvent =
@@ -23,7 +24,9 @@ type StoryEvent =
   | { type: "submit"; send: SubmitStory }
   | { type: "edit"; index: number }
   | { type: "play"; ends: readonly number[] }
+  | { type: "inspect"; index: number; ends: readonly number[] }
   | { type: "seek"; index: number }
+  | { type: "isolate"; layer: string }
   | { type: "pause" }
   | { type: "resume" }
   | { type: "pan" }
@@ -43,7 +46,12 @@ interface StoryTypes {
 }
 
 function draftKey(target: StoryTarget) {
-  return JSON.stringify([target.shotIds ?? target.selected, target.region]);
+  return JSON.stringify([
+    target.shotIds ?? target.selected,
+    target.region,
+    target.subjects,
+    target.styleFrames,
+  ]);
 }
 
 function draftsAfter({ selection, text, drafts }: Context) {
@@ -93,7 +101,12 @@ export const storyMachine = setup({
       assertEvent(event, "seek");
       const position = (context.ends[event.index - 1] ?? 0) * 1000;
 
-      return { index: event.index, position, origin: performance.now() - position };
+      return {
+        index: event.index,
+        position,
+        layer: undefined,
+        origin: performance.now() - position,
+      };
     }),
   },
   delays: {
@@ -112,6 +125,7 @@ export const storyMachine = setup({
     ends: [],
     origin: 0,
     position: 0,
+    layer: undefined,
   },
   states: {
     ready: {
@@ -124,6 +138,15 @@ export const storyMachine = setup({
         pan: ".panning",
         compare: ".comparing",
         script: ".script",
+        inspect: {
+          target: ".paused",
+          guard: ({ event }) => event.ends[event.index] !== undefined,
+          actions: assign(({ event }) => ({
+            index: event.index,
+            ends: event.ends,
+            position: (event.ends[event.index - 1] ?? 0) * 1000,
+          })),
+        },
         play: {
           target: ".playing",
           guard: ({ event }) => event.ends.length > 0,
@@ -139,9 +162,9 @@ export const storyMachine = setup({
         },
       },
       states: {
-        idle: { entry: ["release", assign({ ends: [] })] },
+        idle: { entry: ["release", assign({ ends: [], layer: undefined })] },
         marking: {},
-        lost: { entry: assign({ selection: undefined, ends: [] }) },
+        lost: { entry: assign({ selection: undefined, ends: [], layer: undefined }) },
         panning: {},
         comparing: {},
         script: {},
@@ -149,9 +172,18 @@ export const storyMachine = setup({
         paused: {
           entry: "release",
           on: {
+            isolate: {
+              actions: assign({
+                layer: ({ event, context }) =>
+                  context.layer === event.layer ? undefined : event.layer,
+              }),
+            },
             resume: {
               target: "playing",
-              actions: assign({ origin: ({ context }) => performance.now() - context.position }),
+              actions: assign({
+                layer: undefined,
+                origin: ({ context }) => performance.now() - context.position,
+              }),
             },
             seek: { guard: "available", actions: "seek" },
           },
@@ -179,7 +211,11 @@ export const storyMachine = setup({
             cancel: { target: "paused", guard: ({ context }) => context.ends.length > 0 },
             lost: { target: "lost" },
             write: { actions: assign({ text: ({ event }) => event.text, error: undefined }) },
-            submit: { target: "#story.submitting", guard: ({ context }) => !!context.text.trim() },
+            submit: {
+              target: "#story.submitting",
+              guard: ({ context }) =>
+                context.selection?.styleFrames === true || !!context.text.trim(),
+            },
           },
         },
       },

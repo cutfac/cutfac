@@ -5,9 +5,11 @@ import { cn } from "@/lib/utils";
 
 import { planTitle } from "../../../../src/core/planning.ts";
 import type { PlanValue } from "../../../../src/core/planningResult.ts";
+import type { StoryboardEdit } from "../../../../src/core/storyboard.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { compareShots, timeline, type Beat, type Concept } from "../../lib/storyboard.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
+import { StyleArtwork } from "./style-artwork.tsx";
 
 const style = (changed: boolean) =>
   cn(
@@ -19,7 +21,9 @@ function ShotCard({
   beat,
   edited,
   action,
+  region,
 }: {
+  region?: StoryboardEdit["region"];
   beat: Beat | undefined;
   edited: boolean;
   action?: ReactNode;
@@ -43,8 +47,15 @@ function ShotCard({
           {story.seconds}
         </span>
       </div>
-      <div className="grid h-24 grid-rows-1 place-items-center overflow-hidden text-4xl">
-        {validDrawing(shot.drawing) ? (
+      <div
+        className={cn(
+          "grid grid-rows-1 place-items-center overflow-hidden text-4xl",
+          shot.frame ? "@container-size my-2 h-56" : "h-24",
+        )}
+      >
+        {shot.frame ? (
+          <StyleArtwork frame={shot.frame} title={shot.visual} region={region} />
+        ) : validDrawing(shot.drawing) ? (
           <Sketch className="size-full" path={shot.drawing} title={shot.visual} />
         ) : (
           shot.sketch
@@ -58,13 +69,28 @@ function ShotCard({
   );
 }
 
-export function CompareBoards({ left, right }: { left: Concept; right: Concept }) {
+export function CompareBoards({
+  left,
+  right,
+  edit,
+}: {
+  left: Concept;
+  right: Concept;
+  edit: StoryboardEdit | undefined;
+}) {
   const { creative: t } = useMessages();
   const [all, setAll] = useState(false);
+  const [focus, zoom] = useState(true);
   const rows = compareShots(left.shots, right.shots);
   const changed = rows.filter((row) => row.changed);
   const canFilter = changed.length > 0 && changed.length < rows.length;
   const shown = canFilter && !all ? changed : rows;
+  const number = edit?.selected[0];
+
+  const crop =
+    number && edit?.styleFrames && left.shots[number - 1]?.frame && right.shots[number - 1]?.frame
+      ? edit.region
+      : undefined;
 
   return (
     <>
@@ -90,10 +116,38 @@ export function CompareBoards({ left, right }: { left: Concept; right: Concept }
           </Button>
         </div>
       )}
+      {crop && (
+        <div className="col-span-full flex gap-1">
+          <Button
+            size="xs"
+            variant={focus ? "secondary" : "quiet"}
+            aria-pressed={focus}
+            onClick={() => zoom(true)}
+          >
+            {t.closeUp}
+          </Button>
+          <Button
+            size="xs"
+            variant={!focus ? "secondary" : "quiet"}
+            aria-pressed={!focus}
+            onClick={() => zoom(false)}
+          >
+            {t.fullFrame}
+          </Button>
+        </div>
+      )}
       {shown.map((row) => (
         <Fragment key={row.id}>
-          <ShotCard beat={row.left} edited={row.changed} />
-          <ShotCard beat={row.right} edited={row.changed} />
+          <ShotCard
+            beat={row.left}
+            edited={row.changed}
+            region={focus && row.left?.number === number ? crop : undefined}
+          />
+          <ShotCard
+            beat={row.right}
+            edited={row.changed}
+            region={focus && row.right?.number === number ? crop : undefined}
+          />
         </Fragment>
       ))}
     </>

@@ -10,6 +10,7 @@ import { AreaMark } from "./stage-marks.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
 import { useStorySelection } from "./story-selection.ts";
 import { StoryDrawing } from "./story-shot.tsx";
+import { StyleArtwork, StyleLayers } from "./style-artwork.tsx";
 
 function Playhead({ beats }: { beats: readonly Beat[] }) {
   const t = useMessages().story;
@@ -99,10 +100,17 @@ export function StoryPlayer({
   const beat = beats[state.context.index];
   const paused = state.matches({ ready: "paused" }) || state.matches({ ready: "asking" });
 
+  const isolate = state.context.layer;
+
+  function mark(target: StoryTarget | undefined) {
+    if (!isolate || !target) return choose(target);
+    choose({ ...target, subjects: isolate, region: target.region ?? { x: 0, y: 0, w: 1, h: 1 } });
+  }
+
   const { events, outline } = useStorySelection(
     blocked,
     undefined,
-    choose,
+    mark,
     () => dispatch({ type: "pause" }),
     paused,
     true,
@@ -110,14 +118,23 @@ export function StoryPlayer({
 
   if (!beat) return null;
   const { shot, number, start, end } = beat;
+  const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
 
   return (
     <div className="@container/player absolute inset-0 grid grid-rows-[minmax(0,1fr)_auto] gap-3 bg-card p-4">
-      <div className="mx-auto grid w-full max-w-6xl items-center gap-4 overflow-y-auto @3xl:grid-cols-[minmax(0,2fr)_minmax(15rem,1fr)] @3xl:grid-rows-1 @3xl:gap-8">
+      <div
+        className={cn(
+          "mx-auto grid w-full items-center gap-4 overflow-y-auto @3xl:grid-rows-1 @3xl:gap-8",
+          ratio < 1
+            ? "max-w-4xl @3xl:grid-cols-2"
+            : "max-w-6xl @3xl:grid-cols-[minmax(0,2fr)_minmax(15rem,1fr)]",
+        )}
+      >
         <div className="flex min-h-0 items-center @3xl:@container-size @3xl:h-full">
           <div
             data-story-shot={number}
-            className="relative mx-auto aspect-[15/8] w-full touch-none overflow-hidden rounded-3xl @3xl/player:w-[min(100cqw,100cqh*15/8)]"
+            style={{ "--ratio": ratio }}
+            className="relative mx-auto aspect-(--ratio) w-[min(100%,55dvh*var(--ratio))] touch-none overflow-hidden rounded-3xl @3xl/player:w-[min(100cqw,100cqh*var(--ratio))]"
             {...events}
           >
             <button
@@ -128,10 +145,14 @@ export function StoryPlayer({
               aria-pressed
               className="relative flex size-full cursor-crosshair items-center justify-evenly overflow-hidden rounded-3xl bg-muted text-7xl leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection focus-visible:ring-inset"
               onClick={(event) => {
-                if (event.detail === 0) choose({ selected: [number] });
+                if (event.detail === 0) mark({ selected: [number] });
               }}
             >
-              <StoryDrawing shot={shot} />
+              {shot.frame && isolate ? (
+                <StyleArtwork frame={shot.frame} title={isolate} isolate={isolate} />
+              ) : (
+                <StoryDrawing key={shot.id ?? number} shot={shot} />
+              )}
             </button>
             {outline ? (
               <AreaMark box={outline} look="draft" />
@@ -153,11 +174,15 @@ export function StoryPlayer({
               </span>
               {start}–{end}
               {t.seconds}
+              {shot.frame && (
+                <span className="ml-auto text-xs">{t.layerCount(shot.frame.layers.length)}</span>
+              )}
             </p>
             {shot.line && <p className="text-xl font-semibold whitespace-pre-wrap">{shot.line}</p>}
             <p className="text-base whitespace-pre-wrap">{shot.visual}</p>
             {shot.purpose && <p className="text-muted-foreground">{shot.purpose}</p>}
           </SelectionArea>
+          {shot.frame && state.matches({ ready: "paused" }) && <StyleLayers frame={shot.frame} />}
           {children}
         </div>
       </div>

@@ -126,7 +126,11 @@ export function Storyboard({
     <div className="grid min-w-0 gap-2">
       <h3 className="flex items-center gap-2 font-medium">
         <PanelsTopLeftIcon className="size-4" />
-        {edit ? t.updated(shotNumbers(edit.selected)) : c[first.value.kind]}
+        {edit
+          ? edit.styleFrames
+            ? t.colorResult(shotNumbers(edit.selected))
+            : t.updated(shotNumbers(edit.selected))
+          : c[first.value.kind]}
       </h3>
       {comment && <Reply text={comment} />}
       {versions.map((v) => (

@@ -36,7 +36,7 @@ export function usePlanningController({
   settings,
   busy,
 }: PlanningProps) {
-  const c = useMessages().creative;
+  const { creative: c, story } = useMessages();
   const session = useEditorSession();
   const [, pick] = useSessionField("storyPick");
   const [, setTab] = useSessionField("tab");
@@ -115,7 +115,7 @@ export function usePlanningController({
 
     if (Option.isNone(matched)) return Promise.reject(new Error(c.lost));
 
-    return submit(body, {
+    return submit(body.trim() || story.colorBody, {
       storyboard: {
         parent: page.creative.parent ?? page.feedback.id,
         ...(page.creative.base && { base: page.creative.base }),

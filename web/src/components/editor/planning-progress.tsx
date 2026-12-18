@@ -23,15 +23,30 @@ function material({ ideas, outline, plan }: CreativeRequest): PlanValue | undefi
   if (first) return { kind: "ideas", ideas: [first, ...rest] };
 }
 
+export function PlanningElapsed() {
+  const {
+    page: { feedback },
+  } = usePlanning()!;
+
+  const { render } = useMessages();
+  const start = isoMillis(feedback.run?.startedAt ?? feedback.at);
+  const now = useNow(start > 0);
+
+  if (start <= 0) return null;
+
+  return (
+    <span className="text-sm text-muted-foreground tabular-nums">
+      {render.elapsed(spanTime(Math.max(0, now - start)))}
+    </span>
+  );
+}
+
 export function PlanningProgress() {
-  const { creative: t, render } = useMessages();
+  const { creative: t } = useMessages();
   const { page, disabled, close, show, retry } = usePlanning()!;
   const { creative, feedback, pending, queued, parent, question } = page;
   const source = material(creative);
   const retryable = !pending && !queued && !question;
-
-  const start = isoMillis(feedback.run?.startedAt ?? feedback.at);
-  const now = useNow(pending && start > 0);
 
   const hint =
     creative.kind === "auto" || creative.kind === "produce" ? undefined : t.guidance[creative.kind];
@@ -83,11 +98,7 @@ export function PlanningProgress() {
                 )}
                 {status}
               </output>
-              {pending && start > 0 && (
-                <span className="text-sm text-muted-foreground tabular-nums">
-                  {render.elapsed(spanTime(Math.max(0, now - start)))}
-                </span>
-              )}
+              {pending && <PlanningElapsed />}
             </div>
             {pending && !page.approval && hint && (
               <p className="text-sm text-muted-foreground">{hint}</p>

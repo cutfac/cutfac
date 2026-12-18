@@ -1,6 +1,6 @@
 import { useViewportStore, type Rect } from "@xyflow/react";
 import { Option } from "effect";
-import { ArrowUpIcon, ScanIcon, XIcon } from "lucide-react";
+import { ArrowUpIcon, PaletteIcon, ScanIcon, XIcon } from "lucide-react";
 import { useEffect, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -21,6 +21,7 @@ import { errorText } from "../../lib/notify.ts";
 import type { StorySend, StoryState, SubmitStory } from "../../lib/story-machine.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import { usePlanning } from "./planning-context.ts";
 
 export function StoryPrompt({
   state,
@@ -43,6 +44,19 @@ export function StoryPrompt({
   const view = useCanvasWindow();
   const input = useRef<HTMLTextAreaElement>(null);
   const { selection, text, error } = state.context;
+  const { page } = usePlanning()!;
+  const color = selection?.styleFrames === true;
+  const shots = page.kind === "board" ? page.plan.shots : [];
+  const missing = shots.flatMap((s, i) => (s.frame ? [] : [i + 1]));
+  const rest = missing.length > 0 && missing.length < shots.length;
+  const [first, ...others] = rest ? missing : shots.map((_, i) => i + 1);
+
+  const scope =
+    first !== undefined &&
+    !selection?.region &&
+    !state.context.ends.length &&
+    selection?.selected.length !== others.length + 1;
+
   const sending = state.matches("submitting");
 
   const {
@@ -54,9 +68,12 @@ export function StoryPrompt({
   const center = x + (bounds.x + bounds.width / 2) * zoom;
   const below = y + (bounds.y + bounds.height) * zoom + 10;
   const above = y + bounds.y * zoom - 10;
-  const flip = below > height - 125 && above > 125;
+  const room = color ? 208 : 164;
+  const flip = below > height - room && above > room;
   const offset = Math.max(0, (flip ? height - above : below) - 8);
-  const ready = !blocked && !sending && !!text.trim() && Option.isNone(feedbackCommand(text));
+
+  const ready =
+    !blocked && !sending && (color || !!text.trim()) && Option.isNone(feedbackCommand(text));
 
   const send = () => {
     if (ready) dispatch({ type: "submit", send: submit });
@@ -73,14 +90,26 @@ export function StoryPrompt({
 
   if (!selection) return null;
 
+  const layers =
+    shots[selection.selected[0] - 1]?.frame && selection.subjects
+      ? selection.subjects.split(" ").filter(Boolean)
+      : [];
+
+  const subjects = layers.length > 1 ? t.story.layerCount(layers.length) : selection.subjects;
+
+  const colorLabel =
+    text.trim() && selection.selected.every((n) => shots[n - 1]?.frame)
+      ? t.story.colorRevise
+      : t.story.colorSend;
+
   const form = (
     <div className="pointer-events-auto max-h-full shrink-0 overflow-y-auto rounded-3xl bg-popover shadow-xl ring-1 ring-foreground/10">
       <InputGroup variant="floating">
         <InputGroupAddon align="block-start">
           <ScanIcon />
-          <span className="truncate font-medium text-foreground">
+          <span title={selection.subjects} className="truncate font-medium text-foreground">
             {t.story.selection(shotNumbers(selection.selected))}
-            {selection.region && ` · ${t.story.region} ${selection.subjects ?? ""}`}
+            {selection.region && ` · ${t.story.region} ${subjects ?? ""}`}
           </span>
           <Button
             className="ml-auto"
@@ -92,6 +121,45 @@ export function StoryPrompt({
           >
             <XIcon />
           </Button>
+        </InputGroupAddon>
+        <InputGroupAddon align="block-start">
+          <InputGroupButton
+            variant={color ? "ghost" : "secondary"}
+            aria-pressed={!color}
+            disabled={sending}
+            onClick={() => {
+              const { styleFrames: _, ...target } = selection;
+              dispatch({ type: "select", target, text });
+            }}
+          >
+            {t.story.notes}
+          </InputGroupButton>
+          <InputGroupButton
+            variant={color ? "secondary" : "ghost"}
+            aria-pressed={color}
+            disabled={sending}
+            onClick={() =>
+              dispatch({ type: "select", target: { ...selection, styleFrames: true }, text })
+            }
+          >
+            <PaletteIcon />
+            {t.story.color}
+          </InputGroupButton>
+          {color && scope && first !== undefined && (
+            <InputGroupButton
+              className="ml-auto"
+              disabled={sending}
+              onClick={() =>
+                dispatch({
+                  type: "select",
+                  target: { selected: [first, ...others], styleFrames: true },
+                  text,
+                })
+              }
+            >
+              {rest ? t.story.colorRest(missing.length) : t.story.colorScope(shots.length)}
+            </InputGroupButton>
+          )}
         </InputGroupAddon>
         {!!attachments.length && (
           <InputGroupAddon align="block-start">
@@ -105,7 +173,7 @@ export function StoryPrompt({
           rows={1}
           className="max-h-24"
           aria-label={t.story.ask}
-          placeholder={t.story.ask}
+          placeholder={color ? t.story.colorAsk : t.story.ask}
           value={text}
           readOnly={sending}
           onChange={(e) => dispatch({ type: "write", text: e.target.value })}
@@ -124,15 +192,17 @@ export function StoryPrompt({
           <InputGroupButton
             variant="default"
             className="ml-auto"
-            size="icon-sm"
-            aria-label={agent === "queue" ? t.composer.queue : t.story.send}
+            size={color ? "sm" : "icon-sm"}
+            aria-label={agent === "queue" ? t.composer.queue : color ? colorLabel : t.story.send}
             disabled={!ready}
             onClick={send}
           >
+            {color && agent !== "queue" && colorLabel}
             {sending ? <Spinner /> : <ArrowUpIcon />}
           </InputGroupButton>
         </InputGroupAddon>
       </InputGroup>
+      {color && <p className="px-3 pb-3 text-xs text-muted-foreground">{t.story.colorHint}</p>}
       {error !== undefined && (
         <p
           role="alert"

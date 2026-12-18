@@ -6,6 +6,7 @@ import { SelectionArea } from "@/components/selection-area";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 
+import { clipSpan } from "../../../../src/core/clipSlice.ts";
 import type { CreativeRequest } from "../../../../src/core/creative.ts";
 import type { Feedback, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -51,20 +52,36 @@ export function ProductionPlan({
 
     if (Option.isNone(target)) return null;
 
+    const used = shot.frame?.layers.filter((source) =>
+      film.scenes.some(
+        (scene) =>
+          clipSpan(scene).id === shot.id &&
+          scene.layers.some(
+            (l) => l.kind === "image" && l.src === source.src && (l.originId ?? l.id) === source.id,
+          ),
+      ),
+    ).length;
+
     return (
-      <Button
-        className="mt-2"
-        size="xs"
-        variant="outline"
-        aria-label={t.jumpToShot(number)}
-        onClick={() => {
-          setOpen(false);
-          actions.point(target.value, film.output);
-        }}
-      >
-        <ScanIcon />
-        {t.selectInVideo}
-      </Button>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <Button
+          size="xs"
+          variant="outline"
+          aria-label={t.jumpToShot(number)}
+          onClick={() => {
+            setOpen(false);
+            actions.point(target.value, film.output);
+          }}
+        >
+          <ScanIcon />
+          {t.selectInVideo}
+        </Button>
+        {shot.frame && used !== undefined && (
+          <span className="text-xs text-muted-foreground">
+            {t.usedLayers(used, shot.frame.layers.length)}
+          </span>
+        )}
+      </div>
     );
   }
 

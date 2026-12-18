@@ -1,5 +1,12 @@
 import { useViewportStore, type Node, type NodeProps } from "@xyflow/react";
-import { ArrowRightIcon, CheckIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import {
+  ArrowRightIcon,
+  CheckIcon,
+  ExpandIcon,
+  PencilIcon,
+  PlusIcon,
+  Trash2Icon,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,6 +18,7 @@ import type { Box } from "../../lib/box.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
 import { AreaMark } from "./stage-marks.tsx";
+import { StyleArtwork } from "./style-artwork.tsx";
 
 const symbols = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -33,6 +41,8 @@ export type ShotNode = Node<
     region: Box | undefined;
     choose: () => void;
     edit: () => void;
+    inspect: () => void;
+    forget: () => void;
     update: (patch: Partial<Shot>) => void;
     insert: () => void;
     remove: () => void;
@@ -41,6 +51,8 @@ export type ShotNode = Node<
 >;
 
 export function StoryDrawing({ shot }: { shot: Shot }) {
+  if (shot.frame) return <StyleArtwork frame={shot.frame} title={shot.visual} />;
+
   return (
     <>
       {validDrawing(shot.drawing) ? (
@@ -66,6 +78,8 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked } = data;
   const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
+  const portrait = !!shot.frame && shot.frame.width < shot.frame.height;
+  const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
 
   return (
     <article
@@ -102,6 +116,18 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         </span>
         {data.changed && (
           <CheckIcon className="size-4 text-selection" aria-label={t.updated(String(number))} />
+        )}
+        {!editing && !tiny && (
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            disabled={locked}
+            aria-label={t.expand(number)}
+            title={t.expand(number)}
+            onClick={data.inspect}
+          >
+            <ExpandIcon />
+          </Button>
         )}
         {editing ? (
           <Button variant="secondary" size="xs" onClick={data.edit}>
@@ -162,6 +188,11 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
               <Trash2Icon />
             </Button>
           </div>
+          {shot.frame && (
+            <Button variant="outline" size="xs" onClick={data.forget}>
+              {t.colorOriginal}
+            </Button>
+          )}
           {(["line", "visual", "purpose"] as const).map((field) => (
             <label key={field}>
               {t[field]}
@@ -175,28 +206,38 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
           ))}
         </div>
       ) : (
-        <>
-          <button
-            type="button"
-            data-story-frame
-            aria-label={t.pick(number)}
-            aria-pressed={active}
-            onClick={(event) => {
-              if (event.detail === 0) data.choose();
-            }}
-            title={small ? [shot.line, shot.visual].filter(Boolean).join("\n") : shot.purpose}
-            className={cn(
-              "relative mb-2 flex h-32 shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
-              compact ? "text-6xl" : "text-5xl",
-              tiny && "mb-0 h-auto flex-1 text-8xl",
-            )}
-          >
-            <StoryDrawing shot={shot} />
-            {data.region && <AreaMark box={data.region} look="set" />}
-          </button>
+        <div className={cn("flex min-h-0 flex-1 gap-2", !portrait && "flex-col")}>
           <div
             className={cn(
-              "grid min-h-0 content-start gap-1 wrap-anywhere break-keep",
+              "@container-size flex shrink-0 items-center justify-center",
+              portrait ? "h-full w-1/2" : "h-32 w-full",
+              tiny && "size-full",
+            )}
+          >
+            <button
+              style={{ "--ratio": ratio }}
+              type="button"
+              data-story-frame
+              aria-label={t.pick(number)}
+              aria-pressed={active}
+              onClick={(event) => {
+                if (event.detail === 0) data.choose();
+              }}
+              title={small ? [shot.line, shot.visual].filter(Boolean).join("\n") : shot.purpose}
+              className={cn(
+                "relative flex aspect-(--ratio) w-[min(100cqw,100cqh*var(--ratio))] shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
+                compact ? "text-6xl" : "text-5xl",
+                tiny && "text-8xl",
+              )}
+            >
+              <StoryDrawing shot={shot} />
+              {data.region && <AreaMark box={data.region} look="set" />}
+            </button>
+          </div>
+          <div
+            className={cn(
+              "grid min-h-0 min-w-0 content-start gap-1 wrap-anywhere break-keep",
+              portrait && "self-center",
               tiny && "sr-only",
             )}
           >
@@ -211,12 +252,18 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
               {heading}
             </p>
             {!compact && heading !== shot.visual && (
-              <p className="line-clamp-4 text-sm text-muted-foreground" title={shot.visual}>
+              <p
+                className={cn(
+                  "text-sm text-muted-foreground",
+                  portrait ? "line-clamp-7" : "line-clamp-4",
+                )}
+                title={shot.visual}
+              >
                 {shot.visual}
               </p>
             )}
           </div>
-        </>
+        </div>
       )}
       {data.next && (
         <ArrowRightIcon

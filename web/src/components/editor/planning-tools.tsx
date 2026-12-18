@@ -321,7 +321,15 @@ function CompareVersions({
         </div>
         <SelectionArea key={other.id} className="grid min-h-0 grid-cols-2 gap-3 overflow-y-auto">
           {other.value.kind === "board" && right.value.kind === "board" ? (
-            <CompareBoards left={other.value.plan} right={right.value.plan} />
+            <CompareBoards
+              left={other.value.plan}
+              right={right.value.plan}
+              edit={
+                page.kind === "board" && version.parent === other.id && right === version
+                  ? page.edit
+                  : undefined
+              }
+            />
           ) : (
             pair.map((v, i) => (
               <PlanPreview key={i} value={v.value} previous={pair[1 - i]!.value} />

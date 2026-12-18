@@ -87,6 +87,13 @@ one-to-one shot and scene, keep the shot ID as the scene ID. The production plan
 to its current frame range, including adjacent pieces after a split. A missing or
 discontinuous match has no jump action.
 
+A style frame is optional artwork on a numbered shot. A `storyboard.styleFrames` request
+returns `planning.frames`. The studio validates the new item-local image layers, pins their
+contents alongside composition assets, and versions the result without creating a film.
+On production, `compose` with the request ID inserts omitted stacks and accepts motion on
+the original layers. The response identifies resized artwork for review. The color preview
+uses the same canvas dimensions, center coordinates and layer order as the timeline.
+
 ## Opening a video
 
 For an [editable film](compositions.md), the board can play the composition before there is an

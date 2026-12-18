@@ -1,19 +1,9 @@
 import "@xyflow/react/dist/base.css";
+import { Background, ReactFlow, ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import {
-  Background,
-  ReactFlow,
-  ReactFlowProvider,
-  useReactFlow,
-  useViewportStore,
-} from "@xyflow/react";
-import {
-  HandIcon,
-  MaximizeIcon,
-  MinusIcon,
-  MousePointer2Icon,
+  PaletteIcon,
   PauseIcon,
   PlayIcon,
-  PlusIcon,
   SquareIcon,
   Columns2Icon,
   MessageSquarePlusIcon,
@@ -37,7 +27,9 @@ import {
 import { CanvasExit } from "./canvas-window.tsx";
 import type { BoardPage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
+import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
+import { StoryNavigation } from "./story-navigation.tsx";
 import { StoryPlayer } from "./story-player.tsx";
 import { StoryPrompt } from "./story-prompt.tsx";
 import { StoryScript } from "./story-script.tsx";
@@ -135,7 +127,8 @@ function Canvas({
       return;
     }
 
-    dispatch({ type: "select", target });
+    const paint = target.selected.every((n) => !!plan.shots[n - 1]?.frame);
+    dispatch({ type: "select", target: paint ? { ...target, styleFrames: true } : target });
   }
 
   const { events, outline } = useStorySelection(
@@ -199,6 +192,12 @@ function Canvas({
         choose: () => {
           if (!blocked) choose({ selected: [number] });
         },
+        inspect: () => dispatch({ type: "inspect", index: i, ends: beats.map((b) => b.end) }),
+        forget: () => {
+          const { frame: _, ...sketch } = shot;
+          change({ ...plan, shots: plan.shots.with(i, sketch) });
+          cancel();
+        },
         edit: () => (editing && index === i ? cancel() : direct(i)),
         update: (patch: Partial<Shot>) =>
           change({ ...plan, shots: plan.shots.with(i, { ...shot, ...patch }) }),
@@ -211,6 +210,18 @@ function Canvas({
       },
     };
   });
+
+  const painted = plan.shots.filter((s) => s.frame).length;
+
+  function styleFrames() {
+    const next = plan.shots.findIndex((s) => !s.frame);
+    const target = selection ?? { selected: [Math.max(0, next) + 1] as const };
+    dispatch({
+      type: "select",
+      target: { ...target, styleFrames: true },
+      ...(selection && { text: state.context.text }),
+    });
+  }
 
   const bounds = useStoryViewport(nodes, width, height, attachments.length > 0);
 
@@ -242,6 +253,21 @@ function Canvas({
           {t.seconds} · {beats.length}
           {t.shots}
         </span>
+        <Button
+          size="sm"
+          variant={selection?.styleFrames ? "secondary" : "outline"}
+          disabled={locked || !valid}
+          title={t.colorHint}
+          onClick={styleFrames}
+        >
+          <PaletteIcon />
+          {t.color}
+          {painted > 0 && (
+            <span className="text-xs tabular-nums">
+              {painted}/{beats.length}
+            </span>
+          )}
+        </Button>
         {updated && (
           <Button
             size="sm"
@@ -265,7 +291,7 @@ function Canvas({
           <MessageSquarePlusIcon />
         </Button>
         <Button size="sm" disabled={locked || !valid} title={c.handoff} onClick={make}>
-          {agent === "queue" ? composer.queue : c.make}
+          {agent === "queue" ? composer.queue : painted ? t.colorMake : c.make}
         </Button>
         <CanvasExit close={close} />
       </div>
@@ -319,7 +345,8 @@ function Canvas({
         {page.pending && edit && (
           <output className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover px-3 py-2 text-sm whitespace-nowrap shadow">
             <Spinner />
-            {t.revising}
+            {page.approval ? c.approval : edit.styleFrames ? t.colorCreating : t.revising}
+            {page.feedback.run?.status === "running" && <PlanningElapsed />}
             {page.parent && (
               <Button size="xs" variant="quiet" onClick={() => show(page.parent!)}>
                 {c.turnBack}
@@ -350,6 +377,7 @@ function Canvas({
                   type: "select",
                   target: {
                     selected: edit.selected,
+                    ...(edit.styleFrames && { styleFrames: true }),
                     ...(edit.region && { region: edit.region }),
                     ...(edit.subjects && { subjects: edit.subjects }),
                   },
@@ -374,58 +402,7 @@ function Canvas({
             {playing ? t.pause : t.resume}
           </Button>
         ) : (
-          <div className="flex items-center gap-1">
-            <Button
-              size="icon-sm"
-              variant={!pan ? "secondary" : "ghost"}
-              aria-pressed={!pan}
-              aria-label={t.select}
-              title={t.select}
-              disabled={submitting}
-              onClick={cancel}
-            >
-              <MousePointer2Icon />
-            </Button>
-            <Button
-              size="icon-sm"
-              variant={pan ? "secondary" : "ghost"}
-              aria-pressed={pan}
-              aria-label={t.pan}
-              title={t.pan}
-              disabled={submitting}
-              onClick={() => (pan ? cancel() : dispatch({ type: "pan" }))}
-            >
-              <HandIcon />
-            </Button>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label={t.zoomOut}
-              title={t.zoomOut}
-              onClick={() => void flow.zoomOut()}
-            >
-              <MinusIcon />
-            </Button>
-            <Zoom />
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label={t.zoomIn}
-              title={t.zoomIn}
-              onClick={() => void flow.zoomIn()}
-            >
-              <PlusIcon />
-            </Button>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label={t.fit}
-              title={t.fit}
-              onClick={() => void flow.fitView(fit)}
-            >
-              <MaximizeIcon />
-            </Button>
-          </div>
+          <StoryNavigation />
         )}
         <div className="flex items-center gap-1">
           <StoryVoice shot={playing ? beats[index]?.shot : undefined} index={index} />
@@ -456,10 +433,4 @@ function Canvas({
       </p>
     </section>
   );
-}
-
-function Zoom() {
-  const zoom = useViewportStore((s) => s.transform[2]);
-
-  return <span className="w-11 text-center text-xs tabular-nums">{Math.round(zoom * 100)}%</span>;
 }

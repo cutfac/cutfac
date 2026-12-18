@@ -48,7 +48,7 @@ export function useStoryViewport(
       if (w && h) {
         const rect = { x, y, width: w, height: h };
         const viewport = flow.getViewport();
-        const room = attached ? 176 : 148;
+        const room = (attached ? 208 : 178) + (selection?.styleFrames ? 36 : 0);
         const above = viewport.y + rect.y * viewport.zoom;
         const below = height - above - rect.height * viewport.zoom;
         const left = viewport.x + rect.x * viewport.zoom;
@@ -84,7 +84,22 @@ export function useStoryViewport(
     });
 
     return () => view.cancelAnimationFrame(tick);
-  }, [width, height, view, flow, x, y, w, h, asking, selected.length, idle, count, attached]);
+  }, [
+    width,
+    height,
+    view,
+    flow,
+    x,
+    y,
+    w,
+    h,
+    asking,
+    selected.length,
+    idle,
+    count,
+    attached,
+    selection?.styleFrames,
+  ]);
 
   useEffect(() => {
     if (!playing) return;

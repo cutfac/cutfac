@@ -17,6 +17,7 @@ import { useNow, type RenderView } from "./render-card.tsx";
 import { RenderImage } from "./render-image.tsx";
 import { SceneThumbnail } from "./scene-strip.tsx";
 import { Sketch, validDrawing } from "./sketch.tsx";
+import { StyleArtwork } from "./style-artwork.tsx";
 
 interface FirstCutProps {
   item: ItemDetail;
@@ -146,6 +147,8 @@ function ScenePlan({
                     <SceneThumbnail
                       src={fileUrl(root + scene.id + "/" + SCENE_FILE, scene.version)}
                     />
+                  ) : shot.frame ? (
+                    <StyleArtwork frame={shot.frame} title={shot.visual} />
                   ) : validDrawing(shot.drawing) ? (
                     <Sketch path={shot.drawing} title={shot.visual} className="size-full" />
                   ) : (
