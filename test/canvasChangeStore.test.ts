@@ -2,7 +2,7 @@ import { expect } from "bun:test";
 
 import { Effect } from "effect";
 
-import type { CanvasEdit } from "../src/core/canvasChange.ts";
+import { MAX_CANVAS_CHANGES, type CanvasEdit } from "../src/core/canvasChange.ts";
 import { applyAgentCanvas, prepareCanvasRequest } from "../src/core/canvasEdit.ts";
 import { canvasSelection } from "../src/core/canvasLayout.ts";
 import { requestEdit, resolveEdit, resolveEditWithCanvas } from "../src/core/edits.ts";
@@ -94,18 +94,22 @@ it.effect("a refused agent canvas edit leaves planning.json untouched", () =>
       kind: "canvas",
       ops: [{ op: "add", item: note("n1") }],
     });
+
+    const { feedback } = yield* requestEdit(item.id, {
+      body: "Move the note",
+      canvas: { selected: ["n1"] },
+    });
+
     const before = yield* ws.readText(file);
 
     const unknown = yield* Effect.flip(
-      applyAgentCanvas(
-        item.id,
-        "fb-1",
-        { selected: ["n1"], revision: 2 },
-        { ops: [{ op: "move", id: "ghost", x: 1, y: 1 }] },
-      ),
+      applyAgentCanvas(item.id, feedback.id, feedback.canvas!, {
+        ops: [{ op: "move", id: "ghost", x: 1, y: 1 }],
+      }),
     );
 
     expect(unknown._tag).toBe("InvalidRequest");
+    expect(unknown.message).toContain("ghost");
     expect(yield* ws.readText(file)).toBe(before);
   }),
 );
@@ -123,7 +127,13 @@ it.effect(
           { op: "add", item: note("n2", "B", 10, 10) },
         ],
       });
-      const request = yield* prepareCanvasRequest(item.id, { selected: ["n1", "n2"] });
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Tidy the notes",
+        canvas: { selected: ["n1", "n2"] },
+      });
+
+      const request = feedback.canvas!;
 
       expect(request.revision).toBe(2);
 
@@ -142,7 +152,7 @@ it.effect(
       });
       expect(canvasSelection(moved, request).changedSinceRequest).toEqual(["n1"]);
 
-      const applied = yield* applyAgentCanvas(item.id, "fb-1", request, {
+      const applied = yield* applyAgentCanvas(item.id, feedback.id, request, {
         ops: [
           { op: "move", id: "n1", x: 999, y: 999 },
           { op: "write", id: "n2", text: "B edited" },
@@ -152,7 +162,7 @@ it.effect(
 
       expect(applied).toEqual({
         changed: ["n2"],
-        added: ["fb-1-note-1"],
+        added: [`${feedback.id}-note-1`],
         removed: [],
         skipped: [{ id: "n1", reason: "changed on the board after the request" }],
         replay: false,
@@ -182,14 +192,20 @@ it.effect(
         kind: "canvas",
         ops: [{ op: "add", item: note("n1", "A", 0, 0) }],
       });
-      const request = yield* prepareCanvasRequest(item.id, { selected: ["n1"] });
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Move the note",
+        canvas: { selected: ["n1"] },
+      });
+
+      const request = feedback.canvas!;
 
       yield* changePlanning(item.id, {
         kind: "canvas",
         ops: [{ op: "move", id: "n1", x: 50, y: 60 }],
       });
 
-      const applied = yield* applyAgentCanvas(item.id, "fb-skipped", request, {
+      const applied = yield* applyAgentCanvas(item.id, feedback.id, request, {
         ops: [{ op: "move", id: "n1", x: 999, y: 999 }],
       });
 
@@ -206,7 +222,7 @@ it.effect(
       expect(after.revision).toBe(4);
       expect(after.canvasChanges).toHaveLength(1);
       expect(after.canvasChanges?.[0]).toMatchObject({
-        feedback: "fb-skipped",
+        feedback: feedback.id,
         revision: 4,
         entries: [],
         skipped: [{ id: "n1", reason: "changed on the board after the request" }],
@@ -222,9 +238,13 @@ it.effect(
 it.effect("undo skips a row the user switches to another version after the agent moved it", () =>
   Effect.gen(function* () {
     const { item, base, plan } = yield* openBoard();
-    const request = yield* prepareCanvasRequest(item.id, { selected: ["main"] });
 
-    const applied = yield* applyAgentCanvas(item.id, "fb-move-row", request, {
+    const { feedback } = yield* requestEdit(item.id, {
+      body: "Move the row",
+      canvas: { selected: ["main"] },
+    });
+
+    const applied = yield* applyAgentCanvas(item.id, feedback.id, feedback.canvas!, {
       ops: [{ op: "move", id: "main", x: 50, y: 80 }],
     });
 
@@ -250,7 +270,7 @@ it.effect("undo skips a row the user switches to another version after the agent
 
     const undone = yield* changePlanning(item.id, {
       kind: "canvas-undo",
-      feedback: "fb-move-row",
+      feedback: feedback.id,
     });
 
     expect(undone.canvas?.items.find((entry) => entry.id === "main")).toMatchObject({
@@ -275,18 +295,24 @@ it.effect("replaying the same canvas edit writes nothing, while different ops ar
       kind: "canvas",
       ops: [{ op: "add", item: note("n1", "A", 0, 0) }],
     });
-    const request = yield* prepareCanvasRequest(item.id, { selected: ["n1"] });
+
+    const { feedback } = yield* requestEdit(item.id, {
+      body: "Tidy the note",
+      canvas: { selected: ["n1"] },
+    });
+
+    const request = feedback.canvas!;
 
     const ops: CanvasEdit["ops"] = [
       { op: "move", id: "n1", x: 20, y: 30 },
       { op: "add", note: { x: 0, y: 100, text: "new note" } },
     ];
 
-    const first = yield* applyAgentCanvas(item.id, "fb-replay", request, { ops });
+    const first = yield* applyAgentCanvas(item.id, feedback.id, request, { ops });
 
     expect(first).toEqual({
       changed: ["n1"],
-      added: ["fb-replay-note-1"],
+      added: [`${feedback.id}-note-1`],
       removed: [],
       skipped: [],
       replay: false,
@@ -294,13 +320,13 @@ it.effect("replaying the same canvas edit writes nothing, while different ops ar
 
     const saved = yield* ws.readText(file);
 
-    const second = yield* applyAgentCanvas(item.id, "fb-replay", request, { ops });
+    const second = yield* applyAgentCanvas(item.id, feedback.id, request, { ops });
 
     expect(second).toEqual({ ...first, replay: true });
     expect(yield* ws.readText(file)).toBe(saved);
 
     const failure = yield* Effect.flip(
-      applyAgentCanvas(item.id, "fb-replay", request, {
+      applyAgentCanvas(item.id, feedback.id, request, {
         ops: [{ op: "move", id: "n1", x: 60, y: 70 }],
       }),
     );
@@ -333,11 +359,12 @@ it.effect(
 
       const beforeBook = yield* readPlanning(item);
 
-      const request = yield* prepareCanvasRequest(item.id, {
-        selected: ["n1", "n2", "ref"],
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Clean up the notes",
+        canvas: { selected: ["n1", "n2", "ref"] },
       });
 
-      const applied = yield* applyAgentCanvas(item.id, "fb-undo", request, {
+      const applied = yield* applyAgentCanvas(item.id, feedback.id, feedback.canvas!, {
         ops: [
           { op: "remove", id: "n1" },
           { op: "move", id: "n2", x: 90, y: 80 },
@@ -347,14 +374,14 @@ it.effect(
 
       expect(applied.removed).toEqual(["n1"]);
       expect(applied.changed).toEqual(["n2"]);
-      expect(applied.added).toEqual(["fb-undo-note-1"]);
+      expect(applied.added).toEqual([`${feedback.id}-note-1`]);
 
       const changedBook = yield* readPlanning(item);
       expect(changedBook.canvasChanges).toHaveLength(1);
 
       const undone = yield* changePlanning(item.id, {
         kind: "canvas-undo",
-        feedback: "fb-undo",
+        feedback: feedback.id,
       });
 
       expect(stripRev(undone.canvas)).toEqual(stripRev(beforeBook.canvas));
@@ -364,7 +391,7 @@ it.effect(
 
       const second = yield* changePlanning(item.id, {
         kind: "canvas-undo",
-        feedback: "fb-undo",
+        feedback: feedback.id,
       });
 
       expect(second.revision).toBe(revisionAfter);
@@ -396,13 +423,16 @@ it.effect("a re-sent canvas resolve after its record was trimmed does not apply 
 
     yield* resolveEditWithCanvas(item.id, feedback.id, "Added a note", undefined, undefined, edit);
 
-    for (let i = 0; i < 10; i += 1)
-      yield* applyAgentCanvas(
-        item.id,
-        `other-${i}`,
-        { selected: [], revision: 0 },
-        { ops: [{ op: "add", note: { x: 0, y: 0, text: `other ${i}` } }] },
-      );
+    for (let i = 0; i < MAX_CANVAS_CHANGES; i += 1) {
+      const other = yield* requestEdit(item.id, {
+        body: `Tidy again ${i}`,
+        canvas: { selected: [] },
+      });
+
+      yield* applyAgentCanvas(item.id, other.feedback.id, other.feedback.canvas!, {
+        ops: [{ op: "add", note: { x: 0, y: 0, text: `other ${i}` } }],
+      });
+    }
 
     const before = yield* readPlanning(item);
     const text = yield* ws.readText(file);
@@ -413,6 +443,9 @@ it.effect("a re-sent canvas resolve after its record was trimmed does not apply 
     );
 
     expect(failure).toBeInstanceOf(InvalidRequest);
+    expect(failure.message).toBe(
+      "This request is already resolved. Ask for more in a new request.",
+    );
     expect(yield* ws.readText(file)).toBe(text);
     expect(yield* readPlanning(item)).toEqual(before);
   }),
