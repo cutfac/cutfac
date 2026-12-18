@@ -16,6 +16,7 @@ import {
   type Region,
 } from "../../../src/core/schema.ts";
 import type { ShotRef } from "../../../src/core/shotRef.ts";
+import { PartPreview } from "../../../src/core/variantMergeSchema.ts";
 import { VideoPreview } from "../../../src/core/videoPreviewSchema.ts";
 import { RenderState } from "../lib/render.ts";
 import { Ok, q, request, send, uploadForm, type Upload } from "./client.ts";
@@ -169,6 +170,13 @@ export interface NewItem {
   inputs?: Record<string, string>;
 }
 
+interface MergeBody {
+  readonly feedbackId: string;
+  readonly variantId: string;
+  readonly choices?: Readonly<Record<string, "mine" | "theirs">>;
+  readonly split?: boolean;
+}
+
 const Prompt = Schema.Struct({ prompt: Schema.String });
 
 const Added = Schema.Struct({ item: ItemDetail, added: Schema.Array(Schema.String) });
@@ -229,6 +237,10 @@ export const itemApi = {
     send(ItemDetail, "POST", `/api/item/edit/approve${q(id)}`, { feedbackId }),
   pickVariant: (id: string, feedbackId: string, variantId: string) =>
     send(ItemDetail, "POST", `/api/item/edit/pick${q(id)}`, { feedbackId, variantId }),
+  previewMerge: (id: string, body: MergeBody) =>
+    send(PartPreview, "POST", `/api/item/edit/merge/preview${q(id)}`, body),
+  applyMerge: (id: string, body: MergeBody & { readonly revision: string }) =>
+    send(ItemDetail, "POST", `/api/item/edit/merge${q(id)}`, body),
   restoreEdit: (id: string, feedbackId: string) =>
     send(ItemDetail, "POST", `/api/item/edit/restore${q(id)}`, { feedbackId }),
   undo: (id: string) => send(ItemDetail, "POST", `/api/item/history/undo${q(id)}`, {}),

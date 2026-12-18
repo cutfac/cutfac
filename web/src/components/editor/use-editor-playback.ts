@@ -27,6 +27,7 @@ export function useEditorPlayback(
   reload: () => void,
 ) {
   const [mediaName, setMediaName] = useSessionField("media");
+  const [mergeFilm] = useSessionField("mergeFilm");
   const versionView = useVersionPreview(item, player, setMediaName);
   const { preview } = versionView;
   const composition = useComposition(id, preview?.revision);
@@ -34,13 +35,18 @@ export function useEditorPlayback(
   const imported = useSyncExternalStore(session.subscribe, session.imported);
   const source = composition.data === null ? (imported ?? null) : composition.data;
 
+  const merged =
+    mergeFilm && (!mediaName || mediaName === mergeFilm.film.output) ? mergeFilm : undefined;
+
   const base =
-    source &&
-    item &&
-    (!preview || preview.revision) &&
-    (!mediaName || mediaName === source.film.output)
-      ? { ...source, id, dir: item.dir }
-      : undefined;
+    merged && item
+      ? { ...merged, id, dir: item.dir, editing: true, published: false }
+      : source &&
+          item &&
+          (!preview || preview.revision) &&
+          (!mediaName || mediaName === source.film.output)
+        ? { ...source, id, dir: item.dir }
+        : undefined;
 
   const selected = item === undefined ? undefined : shownMedia(item, preview?.media ?? mediaName);
 
@@ -114,7 +120,12 @@ export function useEditorPlayback(
     item,
     base,
     file,
-    !!preview || !!composition.error || !!item?.running || run.status === "running" || !!imported,
+    !!preview ||
+      !!composition.error ||
+      !!item?.running ||
+      run.status === "running" ||
+      !!imported ||
+      !!merged,
     onFilm,
   );
 
@@ -132,7 +143,7 @@ export function useEditorPlayback(
       ? [master ?? virtual, ...item.media.filter((m) => m.name !== output)]
       : (item?.media ?? []);
 
-  const draft = (live ?? source)?.published === false ? output : undefined;
+  const draft = (merged ? source : (live ?? source))?.published === false ? output : undefined;
 
   const media =
     source === undefined && !composition.error
@@ -187,7 +198,7 @@ export function useEditorPlayback(
   const ratio = (video ? playback.ratio : undefined) ?? aspectRatio(media?.aspect);
 
   const download =
-    preview || live || composition.error || source === undefined ? undefined : rendered;
+    merged || preview || live || composition.error || source === undefined ? undefined : rendered;
 
   return {
     versionView,
@@ -195,6 +206,7 @@ export function useEditorPlayback(
     draft,
     film: source?.film,
     preview,
+    merging: merged !== undefined,
     media,
     rendered,
     download,

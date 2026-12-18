@@ -94,6 +94,8 @@ interface StageProps {
   onPin: (feedback: Feedback) => void;
   /** A box can be drawn; off while the frame shows something other than the file. */
   drawable: boolean;
+  /** A merge preview is showing; caption edits wait until it ends. */
+  merging: boolean;
 }
 
 /**
@@ -119,6 +121,7 @@ export function Stage({
   pins,
   onPin,
   drawable,
+  merging,
 }: StageProps) {
   const firstClick = useRef(0);
   const pendingPlay = useRef<number | undefined>(undefined);
@@ -303,6 +306,8 @@ export function Stage({
 
               return;
             }
+
+            if (merging) return;
 
             session.beginCaption(
               editCaption(live, target, hit.shot, hit.caption),

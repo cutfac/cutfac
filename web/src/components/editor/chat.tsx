@@ -44,7 +44,8 @@ import { liveFor, type LiveRun, type OnRun } from "../../lib/run.ts";
 import { targetOf, type Target } from "../../lib/target.ts";
 import { Composer, type ComposerProps, editInput, sendRequest } from "./composer.tsx";
 import { SectionGrip } from "./dock-grip.tsx";
-import { Request, type RequestActions } from "./request.tsx";
+import type { RequestActions } from "./request-actions.ts";
+import { Request } from "./request.tsx";
 
 interface ChatProps {
   film: Composition | undefined;
@@ -177,6 +178,25 @@ export function Chat({
             onApplied(feedback);
           })
           .catch(sendFailed),
+      ),
+    previewPart: (feedback, variant, options) =>
+      api.previewMerge(item.id, {
+        feedbackId: feedback.id,
+        variantId: variant.id,
+        ...options,
+      }),
+    applyPart: (feedback, variant, options) =>
+      trackLocalSave(
+        api
+          .applyMerge(item.id, {
+            feedbackId: feedback.id,
+            variantId: variant.id,
+            ...options,
+          })
+          .then((next) => {
+            onItem(next);
+            onApplied(feedback);
+          }),
       ),
     backTo: (feedback, version) =>
       trackLocalSave(

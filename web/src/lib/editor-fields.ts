@@ -1,3 +1,4 @@
+import type { LiveComposition } from "../../../src/core/composition.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import type { Outline } from "./creative.ts";
 import type { StoryRequest } from "./editor-snapshot.ts";
@@ -19,6 +20,8 @@ export interface SessionFields {
   tab: string;
   history: boolean;
   previewId: string | undefined;
+  /** The film taking part of a version would make, shown in the player while the user decides. */
+  mergeFilm: LiveComposition | undefined;
   message: string;
   versions: number;
   boxMessage: string;
@@ -46,6 +49,7 @@ export const initialFields = (): SessionFields => ({
   tab: "chat",
   history: false,
   previewId: undefined,
+  mergeFilm: undefined,
   message: "",
   versions: 1,
   boxMessage: "",

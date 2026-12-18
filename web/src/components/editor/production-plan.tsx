@@ -15,7 +15,7 @@ import { useMessages, type Messages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { sceneTarget, type Beat } from "../../lib/storyboard.ts";
 import { PlanPreview } from "./plan-preview.tsx";
-import type { RequestActions } from "./request.tsx";
+import type { RequestActions } from "./request-actions.ts";
 
 function productionStatus(
   check: StyleCheckView | null | undefined,

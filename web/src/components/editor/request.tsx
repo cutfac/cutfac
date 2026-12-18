@@ -2,7 +2,7 @@ import { Option } from "effect";
 import { ClipboardCopyIcon, CrosshairIcon, HourglassIcon, PencilIcon, XIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
-import { SentMessage, type ReuseMessage } from "@/components/sent-message";
+import { SentMessage } from "@/components/sent-message";
 import { Button } from "@/components/ui/button";
 import { ContextMenuItem, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { Message, MessageContent, MessageFooter, MessageHeader } from "@/components/ui/message";
@@ -10,17 +10,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { sendOnEnter } from "@/lib/utils";
 
-import type { Composition } from "../../../../src/core/composition.ts";
-import {
-  api,
-  type AgentName,
-  type AgentStatus,
-  type Feedback,
-  type FollowUp,
-  type ItemDetail,
-  type MediaVersion,
-  type Variant,
-} from "../../api.ts";
+import { api, type AgentStatus, type Feedback, type FollowUp, type ItemDetail } from "../../api.ts";
 import { agentInstalled, href } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import { canvasChangeCounts, canvasChangeSkipped } from "../../lib/canvas-change.ts";
@@ -35,44 +25,15 @@ import {
   type MaterialState,
 } from "../../lib/requests.ts";
 import { closingReply, runView, type LiveRun } from "../../lib/run.ts";
-import { describeRequestTarget, isEmptyTarget, targetOf, type Target } from "../../lib/target.ts";
+import { describeRequestTarget, isEmptyTarget, targetOf } from "../../lib/target.ts";
 import { clockTime } from "../../lib/time.ts";
-import type { OnAnswer } from "./approval-card.tsx";
 import { SentAttachments } from "./attachments.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { ProductionPlan } from "./production-plan.tsx";
+import type { RequestActions } from "./request-actions.ts";
 import { namedFile, Outcome, Result } from "./request-outcome.tsx";
 import { RunReport } from "./run-report.tsx";
 import { Storyboard } from "./storyboard.tsx";
-
-/** What the chat can do with a request; one object so each message takes one prop for it. */
-export interface RequestActions {
-  film: Composition | undefined;
-  reuse: ReuseMessage;
-  show: (feedback: FollowUp) => void;
-  retarget: (feedback: Feedback) => void;
-  point: (target: Target, name?: string) => void;
-  compare: () => void;
-  run: (feedback: Feedback, agent: AgentName) => void;
-  copy: (feedback: Feedback) => void;
-  stop: () => void;
-  /** Answer what the agent asks before using a tool; resolves once the answer was sent. */
-  answer: OnAnswer;
-  /** Send the user's answer to the question the agent ended its run with, as the next request. */
-  reply: (feedback: Feedback, body: string) => Promise<void>;
-  approve: (feedback: Feedback) => void;
-  /** Roll the media back to before the request; resolves once it is back. */
-  restore: (feedback: Feedback) => Promise<void>;
-  /** Put one of the versions the agent saved in the media; resolves once it is there. */
-  pick: (feedback: Feedback, variant: Variant) => Promise<void>;
-  /** Put back the version a kept request left the media in; resolves once it is there. */
-  backTo: (feedback: Feedback, version: MediaVersion) => Promise<void>;
-  /** Change a waiting request; resolves once the change is saved. */
-  reword: (feedback: Feedback, body: string) => Promise<void>;
-  cancel: (feedback: Feedback) => void;
-  /** Replace the item the chat is showing, merging a newer planning book. */
-  onItem: (item: ItemDetail) => void;
-}
 
 interface RequestProps {
   item: ItemDetail;

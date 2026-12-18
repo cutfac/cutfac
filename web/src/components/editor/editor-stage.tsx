@@ -60,6 +60,7 @@ interface EditorStageProps {
   setMediaName: (name: string) => void;
   reload: () => void;
   editing: boolean;
+  merging: boolean;
   focusComposer: () => void;
   ask: BoxAsk;
   onAttach: (files: ReadonlyArray<DroppedFile>) => void;
@@ -98,6 +99,7 @@ export function EditorStage({
   setMediaName,
   reload,
   editing,
+  merging,
   focusComposer,
   ask,
   onAttach,
@@ -141,7 +143,7 @@ export function EditorStage({
   return (
     <>
       <CompositionBar
-        doc={preview ? undefined : live}
+        doc={preview || merging ? undefined : live}
         clips={clips}
         error={filmError}
         onFilm={onFilm}
@@ -219,6 +221,7 @@ export function EditorStage({
                   pins={pins}
                   onPin={onPin}
                   drawable={preview === undefined}
+                  merging={merging}
                 />
               </RenderFrame>
             </div>

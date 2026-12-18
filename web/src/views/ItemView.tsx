@@ -76,6 +76,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
     draft,
     film,
     preview,
+    merging,
     media,
     rendered,
     download,
@@ -139,7 +140,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
       : undefined;
 
   function edit(command: EditCommand) {
-    if (item === undefined || running || editing || preview || page) return;
+    if (item === undefined || running || editing || preview || merging || page) return;
 
     const entry = command === "undo" ? undoable(item.history) : redoable(item.history);
 
@@ -209,7 +210,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
           versions,
           attachments,
           delivery,
-          live?.revision,
+          merging ? undefined : live?.revision,
         ),
         setData,
         setRun,
@@ -234,7 +235,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
         <Toolbar
           live={filmError ? undefined : live}
           item={item}
-          editing={inEditor || preview !== undefined}
+          editing={inEditor || preview !== undefined || merging}
           planning={!!page}
           media={inEditor || !download ? undefined : `${item.dir}/${download.name}`}
           running={running}
@@ -297,6 +298,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
               setMediaName={setMediaName}
               reload={reload}
               editing={editing}
+              merging={merging}
               focusComposer={focusComposer}
               ask={ask}
               onAttach={attachToChat}
@@ -384,7 +386,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 reuse={reuse}
                 item={item}
                 media={preview ? rendered : media}
-                revision={preview ? undefined : live?.revision}
+                revision={preview || merging ? undefined : live?.revision}
                 prepare={clips.prepare}
                 hasContent={media !== undefined}
                 target={page ? NO_TARGET : target}

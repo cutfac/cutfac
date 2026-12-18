@@ -70,44 +70,28 @@ export class EditorSession {
 
   snapshot(): EditorSnapshot | undefined {
     if (!this.#owner) return this.#saved;
-
-    const {
-      caption,
-      target,
-      loop,
-      zoom,
-      media,
-      tab,
-      history,
-      previewId,
-      message,
-      versions,
-      boxMessage,
-      boxVersions,
-      attachments,
-      boxAttachments,
-    } = this.#fields;
+    const f = this.#fields;
 
     return {
       ...this.#owner,
-      ...planningSnapshot(this.#fields),
+      ...planningSnapshot(f),
       selection: this.#selection,
       time: this.player.position,
       muted: this.player.getState().muted,
-      target,
-      loop,
-      zoom,
-      media,
-      tab,
-      history,
-      previewId,
-      message,
-      versions,
-      boxMessage,
-      boxVersions,
-      attachments,
-      boxAttachments,
-      caption: caption ? saveCaption(caption, this.#previous) : this.#restoring,
+      target: f.target,
+      loop: f.loop,
+      zoom: f.zoom,
+      media: f.media,
+      tab: f.tab,
+      history: f.history,
+      previewId: f.previewId,
+      message: f.message,
+      versions: f.versions,
+      boxMessage: f.boxMessage,
+      boxVersions: f.boxVersions,
+      attachments: f.attachments,
+      boxAttachments: f.boxAttachments,
+      caption: f.caption ? saveCaption(f.caption, this.#previous) : this.#restoring,
     };
   }
 
@@ -180,9 +164,16 @@ export class EditorSession {
     if (saved || replaced) for (const listener of this.#listeners) listener();
   }
   #followSelection(doc = this.composition) {
-    const { target, media, previewId, caption } = this.#fields;
+    const { target, media, previewId, caption, mergeFilm } = this.#fields;
 
-    if (!doc || previewId || caption || this.#restoring || (media && media !== doc.film.output))
+    if (
+      !doc ||
+      previewId ||
+      mergeFilm ||
+      caption ||
+      this.#restoring ||
+      (media && media !== doc.film.output)
+    )
       return;
 
     const saved = this.#selection;
@@ -193,7 +184,17 @@ export class EditorSession {
     } else this.#selection = Option.getOrUndefined(rememberTarget(doc, this.#fields));
   }
   rememberComposition(value: LiveComposition | null) {
+    const previous = this.composition?.revision;
+    const mergeFilm = this.#fields.mergeFilm;
+
     this.composition = value;
+
+    if (
+      mergeFilm !== undefined &&
+      (value === null || (value.revision !== previous && value.revision !== mergeFilm.revision))
+    )
+      this.set("mergeFilm", undefined);
+
     this.#followSelection();
     this.#resumeCaption();
     const edit = this.#fields.caption;
@@ -301,14 +302,39 @@ export class EditorSession {
     const value = Predicate.isFunction(change) ? change(old) : change;
 
     if (Object.is(old, value)) return;
+
+    const previousMedia = this.#fields.media;
     this.#fields[key] = value;
 
-    if (key === "target" || key === "media")
+    if (key === "mergeFilm" && this.#fields.mergeFilm !== undefined) {
+      if (previousMedia !== undefined && previousMedia !== this.#fields.mergeFilm.film.output)
+        this.#fields.media = this.#fields.mergeFilm.film.output;
+
+      this.#fields.previewId = undefined;
+    }
+
+    if (
+      key === "media" &&
+      this.#fields.mergeFilm !== undefined &&
+      this.#fields.media !== this.#fields.mergeFilm.film.output
+    )
+      this.#fields.mergeFilm = undefined;
+
+    if (
+      key === "previewId" &&
+      this.#fields.mergeFilm !== undefined &&
+      this.#fields.previewId !== undefined
+    )
+      this.#fields.mergeFilm = undefined;
+
+    const mediaChanged = this.#fields.media !== previousMedia;
+
+    if (key === "target" || mediaChanged)
       this.#selection = Option.getOrUndefined(rememberTarget(this.composition, this.#fields));
 
-    if (key === "media" && old !== undefined) this.#fields.zoom = undefined;
+    if (mediaChanged && previousMedia !== undefined) this.#fields.zoom = undefined;
 
-    if (key === "media" && this.#fields.caption && this.editing()) {
+    if (mediaChanged && this.#fields.caption && this.editing()) {
       const selected = captionTarget(this.#fields.caption, this.#previous);
       this.#fields.target = selected;
       this.player.seekOnLoad(selected.start);

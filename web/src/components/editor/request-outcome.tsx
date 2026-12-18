@@ -12,7 +12,7 @@ import { pointOf } from "../../lib/history.ts";
 import { ORIGINAL, savedVersions, versionsMedia, versionsOf } from "../../lib/requests.ts";
 import { Reply } from "./agent-question.tsx";
 import { CompareDialog } from "./compare-dialog.tsx";
-import type { RequestActions } from "./request.tsx";
+import type { RequestActions } from "./request-actions.ts";
 import { type ChooseVersion, VersionSwitcher } from "./version-switcher.tsx";
 
 /** The file a request was about, named only when the item has others to tell it from. */
@@ -47,6 +47,7 @@ export function Result({
         <VersionSwitcher
           item={item}
           feedback={feedback}
+          actions={actions}
           onOpen={actions.compare}
           onChoose={chooser(feedback, actions)}
         >
@@ -150,6 +151,7 @@ export function Outcome({
       <VersionSwitcher
         item={item}
         feedback={feedback}
+        actions={actions}
         onOpen={actions.compare}
         onChoose={chooser(feedback, actions)}
       >
