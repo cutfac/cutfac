@@ -9,6 +9,7 @@ import type { Concept, Shot } from "../../lib/storyboard.ts";
 import { CanvasAgentChange } from "./canvas-agent-change.tsx";
 import type { CanvasCut } from "./canvas-board.ts";
 import {
+  canvasMoves,
   CUT_HEIGHT,
   CUT_WIDTH,
   insertIndex,
@@ -121,12 +122,13 @@ export function CanvasFlow({
     return active !== undefined ? { x: active.x, y: active.y } : temporaryRowPlace(canvas.items);
   }
 
+  const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
+
   const onNodeDragStop: OnNodeDrag<CanvasFlowNode> = (event, node) => {
     setDrag(undefined);
 
-    if (locked || comparing || editing) return;
-
     if (node.type === "row") {
+      if (moves.layoutLocked) return;
       const row = node.data.row;
 
       if (row === undefined) return;
@@ -138,9 +140,10 @@ export function CanvasFlow({
     }
 
     if (node.type === "free") {
+      if (moves.layoutLocked) return;
       const item = node.data.item;
 
-      if (item.kind !== "cut") {
+      if (item.kind !== "cut" || !moves.cut) {
         void sendOps([
           {
             op: "move",
@@ -191,6 +194,8 @@ export function CanvasFlow({
 
       return;
     }
+
+    if (!moves.cut) return;
 
     const origin = rowOrigin();
 
@@ -265,7 +270,6 @@ export function CanvasFlow({
       nodes={flowNodes}
       nodeTypes={nodeTypes}
       noWheelClassName="overflow-y-auto"
-      nodesDraggable={!pan && !locked && !comparing && !editing && !previewing}
       nodesConnectable={false}
       nodesFocusable={false}
       elementsSelectable={false}

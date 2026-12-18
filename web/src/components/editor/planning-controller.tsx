@@ -1,4 +1,4 @@
-import { Option, Result } from "effect";
+import { Result } from "effect";
 import {
   useEffect,
   useLayoutEffect,
@@ -18,19 +18,19 @@ import {
 } from "../../../../src/core/planningCanvas.ts";
 import { api, type AgentChoice, type ItemDetail, type ModelSettings } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { actionFor, chatAction, newestPlanning, type CreativeRequest } from "../../lib/creative.ts";
+import { actionFor, newestPlanning, type CreativeRequest } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
 import type { OnRun } from "../../lib/run.ts";
-import { followShots, type Concept, type StoryTarget } from "../../lib/storyboard.ts";
+import type { Concept } from "../../lib/storyboard.ts";
 import { attachedReferences } from "./attachments.tsx";
 import { temporaryRowPlace, type RowPlace } from "./canvas-board.ts";
-import { rowPlaceIn, rowPlan, type Payload } from "./canvas-data.ts";
+import { rowPlaceIn, rowPlan } from "./canvas-data.ts";
 import { useCanvasOps } from "./canvas-ops.ts";
-import { sendRequest } from "./composer.tsx";
 import type { CreativePage } from "./creative-page.ts";
 import { PlanningContext } from "./planning-context.ts";
+import { planningRequests } from "./planning-request.ts";
 
 export interface PlanningProps {
   page: CreativePage;
@@ -54,9 +54,8 @@ export function usePlanningController({
   const { creative: c, story } = useMessages();
   const session = useEditorSession();
   const [, pick] = useSessionField("storyPick");
-  const [, setTab] = useSessionField("tab");
   const [sending, setSending] = useSessionField("sending");
-  const [paths, setPaths] = useSessionField("attachments");
+  const [paths] = useSessionField("attachments");
   const [uploading] = useSessionField("uploading");
   const attachments = attachedReferences(item, paths).map((ref) => ref.path);
   const [writer] = useState(() => draftWriter(session, item, page.key, onItem));
@@ -101,6 +100,23 @@ export function usePlanningController({
 
   const activeRow = rowsOf(canvas).find((row) => row.version === page.key);
   const activeRowId = activeRow?.id;
+
+  const { submit, ask, revise, chat } = planningRequests({
+    page,
+    item,
+    agent,
+    settings,
+    attachments,
+    disabled,
+    session,
+    writer,
+    story,
+    lost: c.lost,
+    waitForOps,
+    canvas,
+    onItem,
+    onRun,
+  });
 
   async function reloadFromServer() {
     try {
@@ -240,60 +256,6 @@ export function usePlanningController({
     else if (page.version && !session.get("storyPick")?.version) show(page.version);
   }
 
-  async function submit(body: string, payload: Payload) {
-    if (disabled || session.get("sending")) return false;
-    const current = session.get("storyPick");
-    setSending(true);
-
-    try {
-      await writer.flush();
-
-      const sent = await sendRequest(
-        item,
-        { body, agent, ...settings, delivery: "queue", ...payload, attachments },
-        (next, id) => {
-          if ("storyboard" in payload) session.rememberRequest(page.key);
-          onItem(
-            next.planning
-              ? { ...next, planning: newestPlanning(session.item?.planning, next.planning) }
-              : next,
-          );
-
-          if (attachments.length)
-            setPaths((existing) => existing.filter((path) => !attachments.includes(path)));
-
-          if (session.get("storyPick") !== current) return;
-          pick(
-            "creative" in payload && payload.creative.kind === "produce" ? null : { id, index: 0 },
-          );
-          setTab("chat");
-        },
-        onRun,
-      );
-
-      return sent === "item";
-    } finally {
-      setSending(false);
-    }
-  }
-
-  function revise(body: string, target: StoryTarget) {
-    if (page.kind !== "board") return Promise.resolve(false);
-    const { plan } = page;
-    const matched = followShots(plan.shots, target);
-
-    if (Option.isNone(matched)) return Promise.reject(new Error(c.lost));
-
-    return submit(body.trim() || story.colorBody, {
-      storyboard: {
-        parent: page.creative.parent ?? page.feedback.id,
-        ...(page.creative.base && { base: page.creative.base }),
-        plan,
-        ...matched.value,
-      },
-    });
-  }
-
   function act(kind: CreativeRequest["kind"], body: string, row?: string) {
     const current = pageRef.current;
 
@@ -368,7 +330,6 @@ export function usePlanningController({
     }
   }
 
-  const chat = (body: string) => submit(body, { creative: chatAction(page.creative, body) });
   const retry = () => submit(page.feedback.body, { creative: page.creative });
 
   async function placeActiveRow() {
@@ -423,6 +384,7 @@ export function usePlanningController({
     disabled,
     change,
     revise,
+    ask,
     act,
     make,
     close,

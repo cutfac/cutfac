@@ -2,10 +2,20 @@ import { assign, assertEvent, fromPromise, setup, type SnapshotFrom } from "xsta
 
 import type { StoryTarget } from "./storyboard.ts";
 
-export type SubmitStory = (body: string, target: StoryTarget) => Promise<boolean>;
+export type SubmitStory = (
+  body: string,
+  target: StoryTarget | undefined,
+  items?: readonly string[],
+) => Promise<boolean>;
+
+export interface StorySelection {
+  readonly target: StoryTarget | undefined;
+  readonly items: readonly string[];
+}
 
 interface Context {
   selection: StoryTarget | undefined;
+  items: readonly string[];
   text: string;
   drafts: ReadonlyMap<string, string>;
   error: unknown;
@@ -19,7 +29,7 @@ interface Context {
 type StoryEvent =
   | { type: "mark" }
   | { type: "lost" }
-  | { type: "select"; target: StoryTarget; text?: string }
+  | { type: "select"; target?: StoryTarget | undefined; items?: readonly string[]; text?: string }
   | { type: "write"; text: string }
   | { type: "submit"; send: SubmitStory }
   | { type: "edit"; index: number }
@@ -37,7 +47,8 @@ type StoryEvent =
 interface Submission {
   send: SubmitStory;
   text: string;
-  target: StoryTarget;
+  target: StoryTarget | undefined;
+  items: readonly string[];
 }
 
 interface StoryTypes {
@@ -45,19 +56,27 @@ interface StoryTypes {
   events: StoryEvent;
 }
 
-function draftKey(target: StoryTarget) {
-  return JSON.stringify([
+function draftKey(target: StoryTarget, items: readonly string[] = []) {
+  const key = JSON.stringify([
     target.shotIds ?? target.selected,
     target.region,
     target.subjects,
     target.styleFrames,
   ]);
+
+  return items.length === 0 ? key : JSON.stringify([key, items.toSorted()]);
 }
 
-function draftsAfter({ selection, text, drafts }: Context) {
-  if (!selection) return drafts;
+function selectionDraftKey(selection: StoryTarget | undefined, items: readonly string[]) {
+  return selection === undefined
+    ? JSON.stringify(["items", items.toSorted()])
+    : draftKey(selection, items);
+}
+
+function draftsAfter({ selection, items, text, drafts }: Context) {
+  if (!selection && items.length === 0) return drafts;
   const next = new Map(drafts);
-  const key = draftKey(selection);
+  const key = selectionDraftKey(selection, items);
 
   if (text.trim()) next.set(key, text);
   else next.delete(key);
@@ -69,7 +88,9 @@ export const storyMachine = setup({
   // SAFETY: XState reads only the type of this declaration. All runtime values enter through context and events.
   types: {} as StoryTypes,
   actors: {
-    submit: fromPromise(({ input }: { input: Submission }) => input.send(input.text, input.target)),
+    submit: fromPromise(({ input }: { input: Submission }) =>
+      input.send(input.text, input.target, input.items),
+    ),
   },
   guards: {
     available: ({ context, event }) =>
@@ -85,17 +106,21 @@ export const storyMachine = setup({
     release: assign(({ context }) => ({
       drafts: draftsAfter(context),
       selection: undefined,
+      items: [],
       text: "",
       error: undefined,
     })),
     select: assign(({ event, context }) => {
       assertEvent(event, "select");
 
+      const items = event.items ?? context.items;
       const drafts = draftsAfter(context);
-      const unassigned = !context.selection && context.text;
-      const text = event.text ?? (unassigned || drafts.get(draftKey(event.target)) || "");
+      const unassigned = !context.selection && context.items.length === 0 && context.text;
 
-      return { selection: event.target, drafts, text, error: undefined };
+      const text =
+        event.text ?? (unassigned || drafts.get(selectionDraftKey(event.target, items)) || "");
+
+      return { selection: event.target, items, drafts, text, error: undefined };
     }),
     seek: assign(({ context, event }) => {
       assertEvent(event, "seek");
@@ -118,6 +143,7 @@ export const storyMachine = setup({
   initial: "ready",
   context: {
     selection: undefined,
+    items: [],
     text: "",
     drafts: new Map(),
     error: undefined,
@@ -164,7 +190,7 @@ export const storyMachine = setup({
       states: {
         idle: { entry: ["release", assign({ ends: [], layer: undefined })] },
         marking: {},
-        lost: { entry: assign({ selection: undefined, ends: [], layer: undefined }) },
+        lost: { entry: assign({ selection: undefined, items: [], ends: [], layer: undefined }) },
         panning: {},
         comparing: {},
         script: {},
@@ -226,7 +252,12 @@ export const storyMachine = setup({
         input: ({ context, event }) => {
           assertEvent(event, "submit");
 
-          return { send: event.send, text: context.text.trim(), target: context.selection! };
+          return {
+            send: event.send,
+            text: context.text.trim(),
+            target: context.selection,
+            items: context.items,
+          };
         },
         onDone: [
           {

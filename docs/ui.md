@@ -164,11 +164,26 @@ right; notes, references and loose cuts sit anywhere. Rows sit side by side to c
 alternatives, and a row's videos stay attached to it.
 
 - Rows, free items and cuts move by their grip, which uses the grab cursor while it waits and the
-  grabbing cursor while it moves. While nothing can move (the hand tool, a running request, a
-  comparison or an open cut editor) the grips dim and keep the arrow cursor. Dropping a cut outside
-  its row leaves it on the canvas; dropping a loose cut on the active row puts it back in the plan.
-- Marquee and region selection apply only to the cuts of the active row. Inactive rows ignore
-  selection drags and open with a click, so looking at another row never starts a selection.
+  grabbing cursor while it moves. Rows and free items stay movable while a request runs, and notes
+  and references can still be added or removed; only cuts, which change the plan, wait for it. A
+  grip that can't move (any grip with the hand tool, a comparison, an open cut editor or a preview;
+  a cut's grip while a request runs) dims and keeps the arrow cursor. Dropping a cut outside its
+  row leaves it on the canvas; dropping a loose cut on the active row puts it back in the plan, or
+  just moves it while a request runs.
+- A selection is what the next request is about. A marquee from empty canvas takes notes,
+  references and loose cuts whose center it covers and rows it fully covers. Over the active row it
+  takes the cuts it touches, or the row itself once it covers the whole row. Shift adds to the
+  selection, clicking a free item's frame selects it (Shift toggles), and Esc clears. Selected
+  items and rows wear the same brand ring as selected cuts. Region selection inside a drawing and
+  selections of cuts alone behave as before. Inactive rows ignore drags that start on them and
+  open with a click, so looking at another row never starts a selection.
+- With canvas items selected, the floating prompt and the chat composer show a count chip
+  ("메모 3개 · 참고 자료 1개 · 컷 2개 · 줄 1개"). Sending waits for pending canvas edits, then asks
+  the agent about exactly those items; selected cuts of the active row go along as a cut revision.
+  Chat on the canvas page with nothing selected lets the agent change any item. A chat or canvas
+  request keeps the canvas on screen, still showing the version you were looking at, while it
+  runs and only switches the page when the agent returns a new plan version; a request that only
+  changed the canvas shows the agent's reply in the chat.
 - An agent's canvas change lands at once, without a comparison. The items it added or changed get
   an outline in the selection color for about two seconds, and a pill at the bottom of the canvas
   says how many places changed, how many it skipped because the user changed them in the

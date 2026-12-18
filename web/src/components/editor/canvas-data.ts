@@ -1,10 +1,20 @@
+import type { CanvasTarget } from "../../../../src/core/canvasChange.ts";
 import type { CreativeRequest } from "../../../../src/core/creative.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
-import { canvasOf, rowsOf } from "../../../../src/core/planningCanvas.ts";
-import type { Concept, StoryboardEdit } from "../../lib/storyboard.ts";
+import {
+  canvasOf,
+  rowsOf,
+  type CanvasItem,
+  type PlanningCanvas,
+} from "../../../../src/core/planningCanvas.ts";
+import type { Feedback } from "../../api/items.ts";
+import type { Concept, StoryPick, StoryboardEdit } from "../../lib/storyboard.ts";
 import type { RowPlace } from "./canvas-board.ts";
 
-export type Payload = { creative: CreativeRequest } | { storyboard: StoryboardEdit };
+export type Payload =
+  | { creative: CreativeRequest; canvas?: CanvasTarget }
+  | { storyboard: StoryboardEdit; canvas?: CanvasTarget }
+  | { canvas: CanvasTarget };
 
 export function rowPlaceIn(book: Planning, id: string): RowPlace | undefined {
   const row = rowsOf(canvasOf(book)).find((entry) => entry.id === id);
@@ -19,4 +29,138 @@ export function rowPlan(book: Planning, version: string): Concept | undefined {
   const saved = book.versions.find((v) => v.id === version);
 
   return saved?.value.kind === "board" ? saved.value.plan : undefined;
+}
+
+export type SelectionItemKind = "note" | "reference" | "cut" | "row";
+
+export interface SelectionItemCount {
+  readonly id: string;
+  readonly kind: SelectionItemKind;
+  readonly cuts?: number;
+}
+
+export interface SelectionCounts {
+  readonly notes: number;
+  readonly references: number;
+  readonly cuts: number;
+  readonly rows: number;
+}
+
+export interface SelectionChipLabels {
+  notes: (count: number) => string;
+  references: (count: number) => string;
+  cuts: (count: number) => string;
+  rows: (count: number) => string;
+}
+
+export function selectionCounts(
+  items: ReadonlyArray<SelectionItemCount>,
+  selected: readonly string[],
+  storyCuts: number,
+): SelectionCounts {
+  const ids = new Set(selected);
+  let notes = 0;
+  let references = 0;
+  let cuts = storyCuts;
+  let rows = 0;
+
+  for (const item of items) {
+    if (!ids.has(item.id)) continue;
+
+    switch (item.kind) {
+      case "note":
+        notes += 1;
+        break;
+      case "reference":
+        references += 1;
+        break;
+      case "cut":
+        cuts += 1;
+        break;
+      case "row":
+        rows += 1;
+        cuts += item.cuts ?? 0;
+        break;
+    }
+  }
+
+  return { notes, references, cuts, rows };
+}
+
+export function selectionChip(counts: SelectionCounts, labels: SelectionChipLabels): string {
+  const parts: string[] = [];
+
+  if (counts.notes > 0) parts.push(labels.notes(counts.notes));
+
+  if (counts.references > 0) parts.push(labels.references(counts.references));
+
+  if (counts.cuts > 0) parts.push(labels.cuts(counts.cuts));
+
+  if (counts.rows > 0) parts.push(labels.rows(counts.rows));
+
+  return parts.join(" · ");
+}
+
+export function selectionItems(
+  canvas: PlanningCanvas,
+  book: Planning,
+  activeKey: string,
+  activeCuts: number,
+): SelectionItemCount[] {
+  return canvas.items.map((item): SelectionItemCount => {
+    if (item.kind !== "row") return { id: item.id, kind: item.kind };
+
+    const cuts =
+      item.version === activeKey ? activeCuts : (rowPlan(book, item.version)?.shots.length ?? 0);
+
+    return { id: item.id, kind: "row", cuts };
+  });
+}
+
+type PageFeedbackEntry = Pick<Feedback, "id" | "canvas" | "storyboard">;
+
+export function leadsPage(
+  entry: Pick<Feedback, "id" | "canvas" | "storyboard">,
+  versioned: (feedbackId: string) => boolean,
+): boolean {
+  if (entry.canvas === undefined || entry.storyboard !== undefined) return true;
+
+  return versioned(entry.id);
+}
+
+export function pageFeedback<F extends PageFeedbackEntry>(
+  feedback: readonly F[],
+  pick: StoryPick | null | undefined,
+  versions: ReadonlyArray<{ readonly feedbackId: string }>,
+) {
+  const ids = new Set(versions.map((version) => version.feedbackId));
+  const versioned = (feedbackId: string) => ids.has(feedbackId);
+  const selected = pick ? feedback.find((entry) => entry.id === pick.id) : undefined;
+  let activePick: StoryPick | null | undefined = pick;
+
+  if (selected !== undefined && !leadsPage(selected, versioned)) {
+    const back = pick?.back;
+
+    const backEntry =
+      back === undefined ? undefined : feedback.find((entry) => entry.id === back.id);
+
+    activePick =
+      back !== undefined && backEntry !== undefined && leadsPage(backEntry, versioned)
+        ? back
+        : undefined;
+  }
+
+  return {
+    pick: activePick,
+    last: feedback.findLast((entry) => leadsPage(entry, versioned)),
+  };
+}
+
+export function filterCanvasIds(
+  items: ReadonlyArray<Pick<CanvasItem, "id">>,
+  selected: readonly string[],
+): string[] {
+  const ids = new Set(items.map((item) => item.id));
+
+  return selected.filter((id) => ids.has(id));
 }

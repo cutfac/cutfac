@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 
+import type { CanvasTarget } from "../../../src/core/canvasChange.ts";
 import { HistoryDoc } from "../../../src/core/historySchema.ts";
 import { Planning, type PlanningChange } from "../../../src/core/planning.ts";
 import { SceneTrack } from "../../../src/core/sceneSchema.ts";
@@ -138,6 +139,7 @@ export type MediaReport = typeof MediaReport.Type;
 export interface EditInput extends ModelSettings {
   storyboard?: NonNullable<Feedback["storyboard"]>;
   creative?: NonNullable<Feedback["creative"]>;
+  canvas?: CanvasTarget;
   revision?: string;
   delivery?: Delivery;
   body: string;

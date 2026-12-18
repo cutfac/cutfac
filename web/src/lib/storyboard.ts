@@ -90,6 +90,8 @@ export interface StoryPick {
   index: number;
   selected?: readonly number[];
   version?: string;
+  /** The page shown until this request leads the page. */
+  back?: { id: string; index: number; version?: string };
 }
 
 export const validPlan = Schema.is(Concept);

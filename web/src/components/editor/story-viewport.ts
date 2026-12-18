@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
 import type { ShotNode } from "./story-shot.tsx";
+import { viewportSelection } from "./viewport-selection.ts";
 
 export const overview = { padding: 24, maxZoom: 1.2 };
 
@@ -16,13 +17,14 @@ export const rememberViewport = (itemId: string, viewport: Viewport) => {
 };
 
 export function useStoryViewport(
-  nodes: ShotNode[],
+  shots: ShotNode[],
+  canvasNodeIds: readonly string[],
   width: number,
   height: number,
   attached: boolean,
 ) {
   const { state, dispatch } = useStoryInteraction();
-  const { selection, index } = state.context;
+  const { selection, items, index } = state.context;
   const playing = state.matches({ ready: "playing" });
   const editing = state.matches({ ready: "editing" });
 
@@ -41,14 +43,21 @@ export function useStoryViewport(
     count: number;
   } | null>(null);
 
-  const selected =
-    asking && selection ? nodes.filter((n) => selection.selected.includes(n.data.number)) : [];
+  const picked = asking
+    ? viewportSelection(
+        shots.map((shot) => ({ id: shot.id, number: shot.data.number })),
+        selection,
+        items,
+        canvasNodeIds,
+      )
+    : { cuts: [], anchor: [] };
 
-  const focused = editing ? nodes[index] : undefined;
-  const bounds = flow.getNodesBounds(focused ? [focused] : selected);
-  const { x, y, width: w, height: h } = bounds;
-  const count = nodes.length;
-  const nodeIds = nodes.map((node) => node.id).join("\u0000");
+  const focused = editing ? shots[index] : undefined;
+  const fit = flow.getNodesBounds(focused ? [focused.id] : [...picked.cuts]);
+  const bounds = flow.getNodesBounds(focused ? [focused.id] : [...picked.anchor]);
+  const { x, y, width: w, height: h } = fit;
+  const count = shots.length;
+  const nodeIds = shots.map((node) => node.id).join("\u0000");
 
   useEffect(() => {
     if (!width || !height) return;
@@ -64,7 +73,12 @@ export function useStoryViewport(
         const right = width - left - rect.width * viewport.zoom;
         const fits = Math.min(left, right, above, below) >= 0 && Math.max(above, below) >= room;
 
-        if (asking && fits && (selected.length > 1 || viewport.zoom >= 0.65) && !previous.current)
+        if (
+          asking &&
+          fits &&
+          (picked.cuts.length > 1 || viewport.zoom >= 0.65) &&
+          !previous.current
+        )
           return;
 
         previous.current ??= { viewport, width, height, count };
@@ -110,7 +124,7 @@ export function useStoryViewport(
     w,
     h,
     asking,
-    selected.length,
+    picked.cuts.length,
     idle,
     count,
     attached,

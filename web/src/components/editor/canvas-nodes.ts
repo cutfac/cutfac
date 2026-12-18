@@ -6,7 +6,15 @@ import {
 } from "../../../../src/core/planningCanvas.ts";
 import type { StorySend } from "../../lib/story-machine.ts";
 import type { Beat, Concept, Shot, StoryboardEdit, StoryTarget } from "../../lib/storyboard.ts";
-import { cutPosition, itemSize, rowSize, temporaryRowPlace } from "./canvas-board.ts";
+import {
+  canvasMoves,
+  cutPosition,
+  itemSize,
+  rowSize,
+  temporaryRowPlace,
+  type ActiveRowSelection,
+  type CanvasBox,
+} from "./canvas-board.ts";
 import { rowPlan } from "./canvas-data.ts";
 import type { FreeFlowNode } from "./canvas-free.tsx";
 import type { RowFlowNode } from "./canvas-row.tsx";
@@ -38,6 +46,8 @@ export interface CanvasNodesInput {
   updated: boolean;
   index: number;
   selection: StoryTarget | undefined;
+  selectedItems: readonly string[];
+  selectItem: (id: string, shift: boolean) => void;
   edit: StoryboardEdit | undefined;
   choose: (target: StoryTarget | undefined) => void;
   cancel: () => void;
@@ -63,6 +73,8 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
     updated,
     index,
     selection,
+    selectedItems,
+    selectItem,
     edit,
     choose,
     cancel,
@@ -74,13 +86,17 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
   const rows = rowsOf(canvas);
   const activeRow: CanvasRow | undefined = rows.find((row) => row.version === pageKey);
   const parentId = activeRow === undefined ? TEMP_ROW_NODE_ID : rowNodeId(activeRow.id);
-  const canDrag = !pan && !locked && !comparing && !editing;
+  const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
   const disabled = locked || comparing;
+  const tempPlace = activeRow === undefined ? temporaryRowPlace(canvas.items) : undefined;
+  const boxes: CanvasBox[] = [];
 
   const rowNodes: RowFlowNode[] = rows.map((row) => {
     const active = row.id === activeRow?.id;
     const rowShown = active ? shown : rowPlan(book, row.version);
     const size = rowSize(rowShown?.shots.length ?? 0);
+
+    boxes.push({ id: row.id, kind: "row", x: row.x, y: row.y, ...size });
 
     return {
       id: rowNodeId(row.id),
@@ -89,7 +105,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       width: size.width,
       height: size.height,
       measured: { width: size.width, height: size.height },
-      draggable: canDrag,
+      draggable: moves.row,
       dragHandle: "[data-canvas-grip]",
       zIndex: 0,
       data: {
@@ -97,27 +113,41 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         row,
         plan: rowShown,
         locked: disabled,
-        canDrag,
+        canDrag: moves.row,
+        selected: selectedItems.includes(row.id),
       },
     };
   });
 
-  if (activeRow === undefined) {
-    const place = temporaryRowPlace(canvas.items);
+  if (tempPlace !== undefined) {
     const size = rowSize(beats.length);
 
     rowNodes.push({
       id: TEMP_ROW_NODE_ID,
       type: "row",
-      position: place,
+      position: tempPlace,
       width: size.width,
       height: size.height,
       measured: { width: size.width, height: size.height },
       draggable: false,
       zIndex: 0,
-      data: { kind: "temp", row: undefined, plan: shown, locked: disabled, canDrag: false },
+      data: {
+        kind: "temp",
+        row: undefined,
+        plan: shown,
+        locked: disabled,
+        canDrag: false,
+        selected: false,
+      },
     });
   }
+
+  const activeRowBox: ActiveRowSelection = {
+    id: activeRow?.id,
+    x: activeRow?.x ?? tempPlace?.x ?? 0,
+    y: activeRow?.y ?? tempPlace?.y ?? 0,
+    count: beats.length,
+  };
 
   const shots: ShotNode[] = beats.map(({ start, end, shot }, i) => {
     const number = i + 1;
@@ -141,7 +171,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       width: WIDTH,
       height: HEIGHT,
       measured: { width: WIDTH, height: HEIGHT },
-      draggable: canDrag,
+      draggable: moves.cut,
       dragHandle: "[data-canvas-grip]",
       zIndex: 1,
       data: {
@@ -153,7 +183,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         changed: changed && updated && !comparing,
         editing: editing && index === i,
         locked,
-        canDrag,
+        canDrag: moves.cut,
         only: beats.length === 1,
         next: number < beats.length,
         region: active && !previewing ? (selection ? selection.region : edit?.region) : undefined,
@@ -194,7 +224,9 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
 
   const freeNodes: FreeFlowNode[] = canvas.items.flatMap((item) => {
     if (item.kind === "row") return [];
-    const size = itemSize(item.kind);
+    const size = itemSize(item);
+
+    boxes.push({ id: item.id, kind: item.kind, x: item.x, y: item.y, ...size });
 
     return [
       {
@@ -204,13 +236,21 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         width: size.width,
         height: size.height,
         measured: { width: size.width, height: size.height },
-        draggable: canDrag,
+        draggable: moves.free,
         dragHandle: "[data-canvas-grip]",
         zIndex: 1,
-        data: { item, locked: disabled, canDrag },
+        data: {
+          item,
+          locked: moves.layoutLocked,
+          canDrag: moves.free,
+          selected: selectedItems.includes(item.id),
+          select: (shift: boolean) => {
+            if (!blocked && !pan) selectItem(item.id, shift);
+          },
+        },
       },
     ];
   });
 
-  return { nodes: [...rowNodes, ...shots, ...freeNodes], shots };
+  return { nodes: [...rowNodes, ...shots, ...freeNodes], shots, boxes, active: activeRowBox };
 }

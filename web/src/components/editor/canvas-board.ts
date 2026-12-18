@@ -1,4 +1,34 @@
+import {
+  CUT_GAP,
+  CUT_HEIGHT,
+  CUT_WIDTH,
+  cutPosition,
+  freeItemSize,
+  NOTE_HEIGHT,
+  NOTE_WIDTH,
+  REFERENCE_HEIGHT,
+  REFERENCE_WIDTH,
+  ROW_HEADER,
+  ROW_PAD,
+  rowSize,
+  type Size,
+} from "../../../../src/core/canvasLayout.ts";
 import { ROW_STEP, type CanvasItem } from "../../../../src/core/planningCanvas.ts";
+
+export {
+  CUT_GAP,
+  CUT_HEIGHT,
+  CUT_WIDTH,
+  cutPosition,
+  NOTE_HEIGHT,
+  NOTE_WIDTH,
+  REFERENCE_HEIGHT,
+  REFERENCE_WIDTH,
+  ROW_HEADER,
+  ROW_PAD,
+  rowSize,
+  type Size,
+};
 
 export type CanvasNote = Extract<CanvasItem, { kind: "note" }>;
 
@@ -13,11 +43,6 @@ export interface Place {
   readonly y: number;
 }
 
-export interface Size {
-  readonly width: number;
-  readonly height: number;
-}
-
 export interface Rect extends Place {
   readonly width: number;
   readonly height: number;
@@ -25,27 +50,9 @@ export interface Rect extends Place {
 
 export type RowPlace = Place & { readonly id: string };
 
-export const CUT_WIDTH = 266;
-
-export const CUT_HEIGHT = 312;
-
-export const CUT_GAP = 36;
-
-export const ROW_PAD = 16;
-
-export const ROW_HEADER = 64;
-
-export const NOTE_WIDTH = 240;
-
-export const NOTE_HEIGHT = 176;
-
-export const REFERENCE_WIDTH = 220;
-
-export const REFERENCE_HEIGHT = 176;
-
 export type FreeKind = "note" | "cut" | "reference";
 
-export function itemSize(kind: FreeKind): Size {
+export function defaultItemSize(kind: FreeKind): Size {
   switch (kind) {
     case "note":
       return { width: NOTE_WIDTH, height: NOTE_HEIGHT };
@@ -56,17 +63,92 @@ export function itemSize(kind: FreeKind): Size {
   }
 }
 
-export function rowSize(count: number): Size {
-  const slots = Math.max(1, count);
+export function itemSize(item: CanvasFreeItem): Size {
+  return freeItemSize(item);
+}
+
+export interface CanvasMoveInput {
+  readonly pan: boolean;
+  readonly comparing: boolean;
+  readonly editing: boolean;
+  readonly previewing: boolean;
+  readonly planLocked: boolean;
+}
+
+export interface CanvasMoves {
+  readonly layoutLocked: boolean;
+  readonly row: boolean;
+  readonly free: boolean;
+  readonly cut: boolean;
+}
+
+export function canvasMoves({
+  pan,
+  comparing,
+  editing,
+  previewing,
+  planLocked,
+}: CanvasMoveInput): CanvasMoves {
+  const layoutLocked = pan || comparing || editing || previewing;
 
   return {
-    width: ROW_PAD * 2 + slots * CUT_WIDTH + Math.max(0, slots - 1) * CUT_GAP,
-    height: ROW_HEADER + CUT_HEIGHT + ROW_PAD,
+    layoutLocked,
+    row: !layoutLocked,
+    free: !layoutLocked,
+    cut: !layoutLocked && !planLocked,
   };
 }
 
-export function cutPosition(index: number): Place {
-  return { x: ROW_PAD + index * (CUT_WIDTH + CUT_GAP), y: ROW_HEADER };
+export interface CanvasBox extends Rect {
+  readonly id: string;
+  readonly kind: FreeKind | "row";
+}
+
+export interface ActiveRowSelection {
+  readonly id: string | undefined;
+  readonly x: number;
+  readonly y: number;
+  readonly count: number;
+}
+
+export interface MarqueeResult {
+  readonly items: readonly string[];
+  readonly fullRow: boolean;
+}
+
+const contains = (outer: Rect, inner: Rect) =>
+  inner.x >= outer.x &&
+  inner.y >= outer.y &&
+  inner.x + inner.width <= outer.x + outer.width &&
+  inner.y + inner.height <= outer.y + outer.height;
+
+const centerInside = (area: Rect, box: Rect) => {
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+
+  return x >= area.x && x <= area.x + area.width && y >= area.y && y <= area.y + area.height;
+};
+
+export function marqueeSelection(
+  area: Rect,
+  boxes: readonly CanvasBox[],
+  active: ActiveRowSelection | undefined,
+): MarqueeResult {
+  let fullRow = false;
+
+  if (active?.id !== undefined) {
+    const size = rowSize(active.count);
+
+    fullRow = contains(area, { x: active.x, y: active.y, ...size });
+  }
+
+  const items = boxes.flatMap((box) => {
+    if (box.kind === "row") return contains(area, box) ? [box.id] : [];
+
+    return centerInside(area, box) ? [box.id] : [];
+  });
+
+  return { items, fullRow };
 }
 
 export function insideRow(origin: Place, count: number, point: Place): boolean {

@@ -19,6 +19,7 @@ export type RowData = {
   readonly plan: Concept | undefined;
   readonly locked: boolean;
   readonly canDrag: boolean;
+  readonly selected: boolean;
 };
 
 export type RowFlowNode = Node<RowData, "row">;
@@ -30,7 +31,7 @@ function RowNode({ data }: NodeProps<RowFlowNode>) {
   const cr = messages.creative;
   const { canvas, page, show, forkRow, sendOps, forking, recentRowId } = usePlanning()!;
   const flow = useReactFlow();
-  const { kind, row, plan, locked, canDrag } = data;
+  const { kind, row, plan, locked, canDrag, selected } = data;
   const shots = plan?.shots ?? [];
   const beats = timeline(shots);
   const total = beats.at(-1)?.end ?? 0;
@@ -99,9 +100,12 @@ function RowNode({ data }: NodeProps<RowFlowNode>) {
       className={cn(
         "relative flex size-full flex-col overflow-hidden rounded-3xl border bg-muted/40 transition-colors outline-none",
         kind === "inactive" &&
+          !selected &&
           "hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:ring-2 focus-visible:ring-selection",
-        active && "border-brand/50 ring-2 ring-brand/25",
-        recent && "border-selection ring-2 ring-selection/60",
+        selected
+          ? "border-brand ring-2 ring-brand/40"
+          : active && "border-brand/50 ring-2 ring-brand/25",
+        recent && !selected && "border-selection ring-2 ring-selection/60",
       )}
     >
       <header className="flex h-16 shrink-0 items-center gap-1.5 overflow-hidden px-3 text-xs text-muted-foreground">

@@ -1,9 +1,10 @@
 import type { Node, NodeProps } from "@xyflow/react";
 import { GripVerticalIcon, Trash2Icon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 
 import type { CanvasOp } from "../../../../src/core/planningCanvas.ts";
 import { fileUrl, type Reference } from "../../api.ts";
@@ -13,7 +14,13 @@ import { ReadOnlyCut } from "./canvas-cut.tsx";
 import { usePlanning } from "./planning-context.ts";
 
 export type FreeFlowNode = Node<
-  { item: CanvasFreeItem; locked: boolean; canDrag: boolean },
+  {
+    item: CanvasFreeItem;
+    locked: boolean;
+    canDrag: boolean;
+    selected: boolean;
+    select: (shift: boolean) => void;
+  },
   "free"
 >;
 
@@ -169,15 +176,33 @@ function freeLabel(item: CanvasFreeItem, t: ReturnType<typeof useMessages>["canv
 function FreeNode({ data }: NodeProps<FreeFlowNode>) {
   const t = useMessages().canvas;
   const { sendOps, references, item: detail } = usePlanning()!;
-  const { item, locked, canDrag } = data;
+  const { item, locked, canDrag, selected } = data;
 
   const reference =
     item.kind === "reference" ? references.find((r) => r.path === item.path) : undefined;
 
+  function select(event: PointerEvent<HTMLElement>) {
+    if (event.button !== 0 || !event.isPrimary) return;
+    const view = event.currentTarget.ownerDocument.defaultView;
+
+    if (!(event.target instanceof Element) && !(view && event.target instanceof view.Element))
+      return;
+
+    if (event.target.closest("textarea, input, button, a, [data-canvas-grip], [data-direct]"))
+      return;
+
+    event.stopPropagation();
+    data.select(event.shiftKey);
+  }
+
   return (
     <article
       data-free
-      className="flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card text-card-foreground shadow-sm"
+      onPointerDown={select}
+      className={cn(
+        "flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card text-card-foreground shadow-sm",
+        selected && "border-brand ring-2 ring-brand/40",
+      )}
     >
       <header className="flex shrink-0 items-center gap-1 px-2 py-1 text-xs text-muted-foreground">
         <span

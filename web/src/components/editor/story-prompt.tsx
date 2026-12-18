@@ -20,6 +20,7 @@ import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
 import type { StorySend, StoryState, SubmitStory } from "../../lib/story-machine.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
+import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
 
@@ -43,10 +44,26 @@ export function StoryPrompt({
   const t = useMessages();
   const view = useCanvasWindow();
   const input = useRef<HTMLTextAreaElement>(null);
-  const { selection, text, error } = state.context;
-  const { page } = usePlanning()!;
+  const { selection, items, text, error } = state.context;
+  const { page, canvas } = usePlanning()!;
+  const present = selection !== undefined || items.length > 0;
   const color = selection?.styleFrames === true;
   const shots = page.kind === "board" ? page.plan.shots : [];
+
+  const chip =
+    items.length > 0 && page.kind === "board"
+      ? selectionChip(
+          selectionCounts(
+            selectionItems(canvas, page.book, page.key, shots.length),
+            items,
+            selection?.selected.length ?? 0,
+          ),
+          t.canvas.selection,
+        )
+      : selection
+        ? t.story.selection(shotNumbers(selection.selected))
+        : "";
+
   const missing = shots.flatMap((s, i) => (s.frame ? [] : [i + 1]));
   const rest = missing.length > 0 && missing.length < shots.length;
   const [first, ...others] = rest ? missing : shots.map((_, i) => i + 1);
@@ -82,23 +99,23 @@ export function StoryPrompt({
   const close = () => dispatch({ type: "cancel" });
 
   useEffect(() => {
-    if (!selection || sending) return;
+    if ((selection === undefined && items.length === 0) || sending) return;
     const frame = view.requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
 
     return () => view.cancelAnimationFrame(frame);
-  }, [selection, sending, view]);
+  }, [selection, items, sending, view]);
 
-  if (!selection) return null;
+  if (!present) return null;
 
   const layers =
-    shots[selection.selected[0] - 1]?.frame && selection.subjects
+    selection && shots[selection.selected[0] - 1]?.frame && selection.subjects
       ? selection.subjects.split(" ").filter(Boolean)
       : [];
 
-  const subjects = layers.length > 1 ? t.story.layerCount(layers.length) : selection.subjects;
+  const subjects = layers.length > 1 ? t.story.layerCount(layers.length) : selection?.subjects;
 
   const colorLabel =
-    text.trim() && selection.selected.every((n) => shots[n - 1]?.frame)
+    text.trim() && selection?.selected.every((n) => shots[n - 1]?.frame)
       ? t.story.colorRevise
       : t.story.colorSend;
 
@@ -107,9 +124,9 @@ export function StoryPrompt({
       <InputGroup variant="floating">
         <InputGroupAddon align="block-start">
           <ScanIcon />
-          <span title={selection.subjects} className="truncate font-medium text-foreground">
-            {t.story.selection(shotNumbers(selection.selected))}
-            {selection.region && ` · ${t.story.region} ${subjects ?? ""}`}
+          <span title={selection?.subjects} className="truncate font-medium text-foreground">
+            {chip}
+            {selection?.region && ` · ${t.story.region} ${subjects ?? ""}`}
           </span>
           <Button
             className="ml-auto"
@@ -122,45 +139,47 @@ export function StoryPrompt({
             <XIcon />
           </Button>
         </InputGroupAddon>
-        <InputGroupAddon align="block-start">
-          <InputGroupButton
-            variant={color ? "ghost" : "secondary"}
-            aria-pressed={!color}
-            disabled={sending}
-            onClick={() => {
-              const { styleFrames: _, ...target } = selection;
-              dispatch({ type: "select", target, text });
-            }}
-          >
-            {t.story.notes}
-          </InputGroupButton>
-          <InputGroupButton
-            variant={color ? "secondary" : "ghost"}
-            aria-pressed={color}
-            disabled={sending}
-            onClick={() =>
-              dispatch({ type: "select", target: { ...selection, styleFrames: true }, text })
-            }
-          >
-            <PaletteIcon />
-            {t.story.color}
-          </InputGroupButton>
-          {color && scope && first !== undefined && (
+        {selection && (
+          <InputGroupAddon align="block-start">
             <InputGroupButton
-              className="ml-auto"
+              variant={color ? "ghost" : "secondary"}
+              aria-pressed={!color}
+              disabled={sending}
+              onClick={() => {
+                const { styleFrames: _, ...target } = selection;
+                dispatch({ type: "select", target, text });
+              }}
+            >
+              {t.story.notes}
+            </InputGroupButton>
+            <InputGroupButton
+              variant={color ? "secondary" : "ghost"}
+              aria-pressed={color}
               disabled={sending}
               onClick={() =>
-                dispatch({
-                  type: "select",
-                  target: { selected: [first, ...others], styleFrames: true },
-                  text,
-                })
+                dispatch({ type: "select", target: { ...selection, styleFrames: true }, text })
               }
             >
-              {rest ? t.story.colorRest(missing.length) : t.story.colorScope(shots.length)}
+              <PaletteIcon />
+              {t.story.color}
             </InputGroupButton>
-          )}
-        </InputGroupAddon>
+            {color && scope && first !== undefined && (
+              <InputGroupButton
+                className="ml-auto"
+                disabled={sending}
+                onClick={() =>
+                  dispatch({
+                    type: "select",
+                    target: { selected: [first, ...others], styleFrames: true },
+                    text,
+                  })
+                }
+              >
+                {rest ? t.story.colorRest(missing.length) : t.story.colorScope(shots.length)}
+              </InputGroupButton>
+            )}
+          </InputGroupAddon>
+        )}
         {!!attachments.length && (
           <InputGroupAddon align="block-start">
             <span className="truncate">

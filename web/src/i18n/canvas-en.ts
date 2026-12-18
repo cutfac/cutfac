@@ -18,4 +18,10 @@ export const canvasEn = {
   openVideo: "Open video",
   onlyCut: "You can take a cut out only when the row has more than one.",
   noReferences: "No reference files yet",
+  selection: {
+    notes: (n: number) => (n === 1 ? "1 note" : `${n} notes`),
+    references: (n: number) => (n === 1 ? "1 reference" : `${n} references`),
+    cuts: (n: number) => (n === 1 ? "1 cut" : `${n} cuts`),
+    rows: (n: number) => (n === 1 ? "1 row" : `${n} rows`),
+  },
 };

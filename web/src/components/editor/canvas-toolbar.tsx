@@ -23,7 +23,13 @@ import { rowsOf } from "../../../../src/core/planningCanvas.ts";
 import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { Concept } from "../../lib/storyboard.ts";
-import { itemSize, placeFreeItem, rowSize, temporaryRowPlace } from "./canvas-board.ts";
+import {
+  defaultItemSize,
+  itemSize,
+  placeFreeItem,
+  rowSize,
+  temporaryRowPlace,
+} from "./canvas-board.ts";
 import { rowPlan } from "./canvas-data.ts";
 import { CanvasExit } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
@@ -35,6 +41,7 @@ interface Props {
   painted: number;
   valid: boolean;
   locked: boolean;
+  layoutLocked: boolean;
   styleFrames: boolean;
   comparing: boolean;
   updated: boolean;
@@ -56,6 +63,7 @@ export function CanvasToolbar({
   painted,
   valid,
   locked,
+  layoutLocked,
   styleFrames,
   comparing,
   updated,
@@ -95,7 +103,7 @@ export function CanvasToolbar({
         return { x: item.x, y: item.y, width: size.width, height: size.height };
       }
 
-      const size = itemSize(item.kind);
+      const size = itemSize(item);
 
       return { x: item.x, y: item.y, width: size.width, height: size.height };
     });
@@ -114,7 +122,7 @@ export function CanvasToolbar({
     const at = placeFreeItem(
       flow.getViewport(),
       { width, height },
-      itemSize(kind),
+      defaultItemSize(kind),
       occupiedRects(),
     );
 
@@ -161,7 +169,7 @@ export function CanvasToolbar({
       <Button
         size="sm"
         variant="outline"
-        disabled={locked}
+        disabled={layoutLocked}
         title={labels.note}
         aria-label={labels.note}
         onClick={addNote}
@@ -171,7 +179,7 @@ export function CanvasToolbar({
       </Button>
       <DropdownMenu>
         <DropdownMenuTrigger
-          disabled={locked}
+          disabled={layoutLocked}
           title={labels.references}
           aria-label={labels.references}
           render={<Button size="sm" variant="outline" />}

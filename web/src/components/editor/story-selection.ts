@@ -3,8 +3,10 @@ import { useEffect, useEffectEvent, useState, type PointerEvent } from "react";
 
 import { MIN_BOX, boxBetween, type Box, type Point } from "../../lib/box.ts";
 import { layersInRegion } from "../../lib/frame-layers.ts";
+import type { StorySelection } from "../../lib/story-machine.ts";
 import type { StoryTarget } from "../../lib/storyboard.ts";
 import { clampUnit } from "../../lib/target.ts";
+import { marqueeSelection, type ActiveRowSelection, type CanvasBox } from "./canvas-board.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
 
@@ -87,6 +89,26 @@ function marked(frame: HTMLElement, from: Point, to: Point) {
   return { region, ...(subjects && { subjects }) };
 }
 
+export interface CanvasSelectionOptions {
+  readonly boxes: readonly CanvasBox[];
+  readonly active: ActiveRowSelection | undefined;
+  readonly selected: readonly string[];
+  readonly choose: (selection: StorySelection | undefined) => void;
+}
+
+export function useSelectedCanvas() {
+  const interaction = useStoryInteraction();
+
+  if (!interaction) return undefined;
+  const { state, dispatch } = interaction;
+  const { selection, items, text } = state.context;
+  const active = state.matches({ ready: "asking" }) || state.matches("submitting");
+
+  if (!active || (!selection && items.length === 0)) return undefined;
+
+  return { selection, items, text, dispatch, pending: state.matches("submitting") };
+}
+
 export function useStorySelection(
   disabled: boolean,
   selection: StoryTarget | undefined,
@@ -94,6 +116,7 @@ export function useStorySelection(
   mark: () => void,
   marking: boolean,
   singleFrame = false,
+  canvas?: CanvasSelectionOptions,
 ) {
   const flow = useReactFlow<Node<{ number: number }>>();
   const [drag, setDrag] = useState<Drag>();
@@ -156,42 +179,94 @@ export function useStorySelection(
     }
 
     const from = flow.screenToFlowPosition(drag.from);
-    const area = boxBetween(from, flow.screenToFlowPosition(to));
+    const selectedBox = boxBetween(from, flow.screenToFlowPosition(to));
 
-    const nodes = flow
-      .getIntersectingNodes({
-        x: area.x,
-        y: area.y,
-        width: Math.max(1, area.w),
-        height: Math.max(1, area.h),
-      })
-      .filter((node) => node.type === "shot");
+    const area = {
+      x: selectedBox.x,
+      y: selectedBox.y,
+      width: Math.max(1, selectedBox.w),
+      height: Math.max(1, selectedBox.h),
+    };
+
+    const nodes = flow.getIntersectingNodes(area).filter((node) => node.type === "shot");
 
     const numbers =
       click && drag.number
         ? [drag.number]
         : nodes.map((node) => node.data.number).toSorted((a, b) => a - b);
 
-    const [first, ...rest] = numbers;
+    if (!canvas) {
+      const [first, ...rest] = numbers;
 
-    if (first === undefined) {
-      choose(undefined);
+      if (first === undefined) {
+        choose(undefined);
+
+        return;
+      }
+
+      if (event.shiftKey && selection) {
+        const low = Math.min(first, selection.selected[0]);
+        const high = Math.max(numbers.at(-1)!, selection.selected.at(-1)!);
+
+        choose({
+          selected: [low, ...Array.from({ length: high - low }, (_, i) => i + low + 1)],
+        });
+
+        return;
+      }
+
+      choose({
+        selected: [first, ...rest],
+        ...(!click && drag.frame && !rest.length && marked(drag.frame, drag.from, to)),
+      });
 
       return;
     }
 
-    if (event.shiftKey && selection) {
-      const low = Math.min(first, selection.selected[0]);
-      const high = Math.max(numbers.at(-1)!, selection.selected.at(-1)!);
-      choose({ selected: [low, ...Array.from({ length: high - low }, (_, i) => i + low + 1)] });
+    const result = click ? undefined : marqueeSelection(area, canvas.boxes, canvas.active);
+    const cuts = result?.fullRow ? [] : numbers;
+    const nextItems = result?.items ?? [];
+
+    if (cuts.length === 0 && nextItems.length === 0) {
+      if (!event.shiftKey || (selection === undefined && canvas.selected.length === 0))
+        canvas.choose(undefined);
 
       return;
     }
 
-    choose({
-      selected: [first, ...rest],
-      ...(!click && drag.frame && !rest.length && marked(drag.frame, drag.from, to)),
-    });
+    const [first, ...rest] = cuts;
+
+    const nextTarget: StoryTarget | undefined =
+      first === undefined
+        ? undefined
+        : {
+            selected: [first, ...rest],
+            ...(!click && drag.frame && !rest.length && marked(drag.frame, drag.from, to)),
+          };
+
+    if (event.shiftKey && (selection !== undefined || canvas.selected.length > 0)) {
+      const items = [...new Set([...canvas.selected, ...nextItems])];
+
+      if (nextTarget !== undefined && selection !== undefined) {
+        const low = Math.min(nextTarget.selected[0]!, selection.selected[0]!);
+        const high = Math.max(nextTarget.selected.at(-1)!, selection.selected.at(-1)!);
+
+        canvas.choose({
+          target: {
+            selected: [low, ...Array.from({ length: high - low }, (_, i) => i + low + 1)],
+          },
+          items,
+        });
+
+        return;
+      }
+
+      canvas.choose({ target: nextTarget ?? selection, items });
+
+      return;
+    }
+
+    canvas.choose({ target: nextTarget, items: nextItems });
   }
 
   return {

@@ -34,9 +34,10 @@ import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
 import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
+import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
 import { usePlanning } from "./planning-context.ts";
-import { useSelectedShots } from "./story-interaction.tsx";
+import { useSelectedCanvas } from "./story-selection.ts";
 
 /** The agent to send to: the workspace default if it is installed, else one that is. */
 export function preferredAgent(
@@ -118,6 +119,7 @@ export async function sendRequest(
   try {
     const selected = input.timecode !== undefined || input.region !== undefined;
     const request = prepare && selected ? { ...input, ...(await prepare()) } : input;
+
     const receipt = await postRequest(item, request);
     onItem(receipt.item, receipt.feedbackId);
     onRun((run) => sentRun(run, receipt, request));
@@ -220,9 +222,14 @@ export function Composer({
   const [draft, setBody] = useMessageDraft(reuse, inputRef);
   const controller = usePlanning();
   const creative = controller?.page.creative;
-  const marked = useSelectedShots();
-  const shots = !answering && creative?.plan ? marked : undefined;
-  const body = shots?.text ?? draft;
+  const selected = useSelectedCanvas();
+  const activeSelection = !answering && creative?.plan ? selected : undefined;
+  const cutTarget = activeSelection?.selection;
+
+  const shots =
+    activeSelection && cutTarget ? { ...activeSelection, selection: cutTarget } : undefined;
+
+  const body = activeSelection?.text ?? draft;
   const [picked, setPicked] = useState<PickedIdea>();
   const [sending, setSending] = useSessionField("sending");
   const [versions, setVersions] = useSessionField("versions");
@@ -257,7 +264,8 @@ export function Composer({
     !sending &&
     files.uploading === 0 &&
     (!planning || !controller?.disabled) &&
-    (!shots || (!shots.pending && !running && Option.isNone(feedbackCommand(text))));
+    (!activeSelection ||
+      (!activeSelection.pending && !running && Option.isNone(feedbackCommand(text))));
 
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
   const settings = picks[agent];
@@ -266,8 +274,8 @@ export function Composer({
     if (!ready) return;
 
     if (controller && planning && Option.isNone(feedbackCommand(text))) {
-      if (shots) {
-        shots.dispatch({ type: "submit", send: controller.revise });
+      if (activeSelection) {
+        activeSelection.dispatch({ type: "submit", send: controller.revise });
 
         return;
       }
@@ -326,16 +334,36 @@ export function Composer({
       ideas={!answering && !(isEmptyTarget(target) && item.doc.feedback.length > 0)}
       target={target}
       selectionLabel={
-        shots
-          ? (shots.selection.styleFrames
-              ? t.story.colorResult(shotNumbers(shots.selection.selected))
-              : t.story.selection(shotNumbers(shots.selection.selected))) +
-            (shots.selection.region ? " · " + t.story.region : "")
-          : undefined
+        activeSelection && activeSelection.items.length > 0 && controller?.page.kind === "board"
+          ? selectionChip(
+              selectionCounts(
+                selectionItems(
+                  controller.canvas,
+                  controller.page.book,
+                  controller.page.key,
+                  controller.page.plan.shots.length,
+                ),
+                activeSelection.items,
+                activeSelection.selection?.selected.length ?? 0,
+              ),
+              t.canvas.selection,
+            ) || undefined
+          : shots
+            ? (shots.selection.styleFrames
+                ? t.story.colorResult(shotNumbers(shots.selection.selected))
+                : t.story.selection(shotNumbers(shots.selection.selected))) +
+              (shots.selection.region ? " · " + t.story.region : "")
+            : undefined
       }
-      onClearTarget={shots ? () => shots.dispatch({ type: "cancel" }) : onClearTarget}
+      onClearTarget={
+        activeSelection ? () => activeSelection.dispatch({ type: "cancel" }) : onClearTarget
+      }
       body={body}
-      onBody={shots ? (value) => shots.dispatch({ type: "write", text: value }) : setBody}
+      onBody={
+        activeSelection
+          ? (value) => activeSelection.dispatch({ type: "write", text: value })
+          : setBody
+      }
       suggestion={
         planning || !isEmptyTarget(target) || attaching || (steering && mode === "queue")
           ? undefined

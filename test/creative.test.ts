@@ -200,7 +200,12 @@ test("reopening a work in progress keeps incomplete text and a shot draft separa
     new Map([["shots", { text: "Tighter", target: { selected: [1], shotIds: ["opening"] } }]]),
   );
   editor.set("storyDrafts", new Map([["shots", plan]]));
-  editor.set("storyPick", { id: "ideas", index: 0, selected: [0, 2] });
+  editor.set("storyPick", {
+    id: "ideas",
+    index: 0,
+    selected: [0, 2],
+    back: { id: "board", index: 1, version: "v-board" },
+  });
 
   for (let i = 0; i < 48; i++) {
     const id = "other-" + i;
@@ -217,6 +222,7 @@ test("reopening a work in progress keeps incomplete text and a shot draft separa
   expect(restored.get("storyRequests").get("shots")?.text).toBe("Tighter");
   expect(restored.get("storyDrafts").get("shots")?.shots[0]?.line).toBe("Made it");
   expect(restored.get("storyPick")?.selected).toEqual([0, 2]);
+  expect(restored.get("storyPick")?.back).toEqual({ id: "board", index: 1, version: "v-board" });
   expect(sessions.drafts().has(item.id)).toBe(true);
   const other = new EditorSessions("other", saved).open(item.id);
   other.rememberItem(item);

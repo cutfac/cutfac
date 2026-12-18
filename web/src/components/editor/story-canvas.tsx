@@ -9,8 +9,9 @@ import { cn } from "@/lib/utils";
 
 import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import type { SubmitStory } from "../../lib/story-machine.ts";
+import type { StorySelection, SubmitStory } from "../../lib/story-machine.ts";
 import { timeline, validPlan, type Concept, type StoryTarget } from "../../lib/storyboard.ts";
+import { canvasMoves } from "./canvas-board.ts";
 import { CanvasFlow } from "./canvas-flow.tsx";
 import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { CanvasToolbar } from "./canvas-toolbar.tsx";
@@ -69,7 +70,9 @@ function Canvas({
   const submitting = state.matches("submitting");
   const asking = state.matches({ ready: "asking" });
   const marking = state.matches({ ready: "marking" });
-  const selection = asking || marking || submitting ? state.context.selection : undefined;
+  const selecting = asking || marking || submitting;
+  const selection = selecting ? state.context.selection : undefined;
+  const selectedItems = selecting ? state.context.items : [];
   const editing = state.matches({ ready: "editing" });
   const pan = state.matches({ ready: "panning" });
   const playing = state.matches({ ready: "playing" });
@@ -82,6 +85,7 @@ function Canvas({
   const valid = validPlan(plan);
   const blocked = busy || page.pending || page.queued || submitting || comparing;
   const locked = blocked || previewing || !page.version;
+  const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
   const cancel = () => dispatch({ type: "cancel" });
 
   const refresh = () => {
@@ -97,18 +101,72 @@ function Canvas({
     }
 
     const paint = target.selected.every((n) => !!plan.shots[n - 1]?.frame);
-    dispatch({ type: "select", target: paint ? { ...target, styleFrames: true } : target });
+    dispatch({
+      type: "select",
+      target: paint ? { ...target, styleFrames: true } : target,
+      items: [],
+    });
   }
 
-  const { events, outline } = useStorySelection(
-    blocked || pan,
-    selection,
-    choose,
-    () => dispatch({ type: "mark" }),
-    marking,
-  );
+  function choosePick(pick: StorySelection | undefined) {
+    if (!pick) {
+      cancel();
 
-  const { nodes, shots } = buildCanvasNodes({
+      return;
+    }
+
+    const { target, items } = pick;
+
+    if (!target && items.length === 0) {
+      cancel();
+
+      return;
+    }
+
+    const paint =
+      target && items.length === 0
+        ? target.selected.every((n) => !!plan.shots[n - 1]?.frame)
+        : false;
+
+    if (target)
+      dispatch({
+        type: "select",
+        target: paint ? { ...target, styleFrames: true } : target,
+        items,
+      });
+    else dispatch({ type: "select", items });
+  }
+
+  function selectItem(id: string, shift: boolean) {
+    const currentTarget = state.context.selection;
+    const currentItems = state.context.items;
+
+    if (shift) {
+      const items = currentItems.includes(id)
+        ? currentItems.filter((entry) => entry !== id)
+        : [...currentItems, id];
+
+      if (items.length === 0 && currentTarget === undefined) {
+        cancel();
+
+        return;
+      }
+
+      if (currentTarget !== undefined) dispatch({ type: "select", target: currentTarget, items });
+      else dispatch({ type: "select", items });
+
+      return;
+    }
+
+    dispatch({ type: "select", target: undefined, items: [id] });
+  }
+
+  const {
+    nodes,
+    shots,
+    boxes,
+    active: activeBox,
+  } = buildCanvasNodes({
     canvas,
     book: page.book,
     pageKey: page.key,
@@ -124,6 +182,8 @@ function Canvas({
     updated,
     index,
     selection,
+    selectedItems,
+    selectItem,
     edit,
     choose,
     cancel,
@@ -131,6 +191,16 @@ function Canvas({
     change,
     refit: () => void flow.fitView(fit),
   });
+
+  const { events, outline } = useStorySelection(
+    blocked || pan,
+    selection,
+    choose,
+    () => dispatch({ type: "mark" }),
+    marking,
+    false,
+    { boxes, active: activeBox, selected: selectedItems, choose: choosePick },
+  );
 
   const painted = plan.shots.filter((s) => s.frame).length;
 
@@ -140,13 +210,20 @@ function Canvas({
     dispatch({
       type: "select",
       target: { ...target, styleFrames: true },
-      ...(selection && { text: state.context.text }),
+      items: [],
+      ...(selecting && { text: state.context.text }),
     });
   }
 
-  const bounds = useStoryViewport(shots, width, height, attachments.length > 0);
+  const bounds = useStoryViewport(
+    shots,
+    nodes.map((node) => node.id),
+    width,
+    height,
+    attachments.length > 0,
+  );
 
-  const prompt = (asking || submitting) && selection && (
+  const prompt = (asking || submitting) && (selection || selectedItems.length > 0) && (
     <StoryPrompt
       state={state}
       dispatch={dispatch}
@@ -167,6 +244,7 @@ function Canvas({
         painted={painted}
         valid={valid}
         locked={locked}
+        layoutLocked={moves.layoutLocked}
         styleFrames={selection?.styleFrames === true}
         comparing={comparing}
         updated={updated}

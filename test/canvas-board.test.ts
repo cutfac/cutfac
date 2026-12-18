@@ -3,10 +3,12 @@ import { expect, test } from "bun:test";
 import { ROW_STEP } from "../src/core/planningCanvas.ts";
 import {
   belowPlace,
+  canvasMoves,
   CUT_GAP,
   CUT_HEIGHT,
   CUT_WIDTH,
   cutPosition,
+  defaultItemSize,
   insertIndex,
   insertShot,
   insideRow,
@@ -123,7 +125,7 @@ const overlaps = (a: Box, b: Box) =>
   a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 
 test("a new note lands in free space instead of on top of the active row", () => {
-  const note = itemSize("note");
+  const note = defaultItemSize("note");
   const row = { x: 0, y: 0, width: 1200, height: rowSize(4).height };
   const place = placeFreeItem({ x: 0, y: 0, zoom: 1 }, { width: 800, height: 600 }, note, [row]);
 
@@ -131,7 +133,7 @@ test("a new note lands in free space instead of on top of the active row", () =>
 });
 
 test("a new reference avoids a row and items already sitting in the nearest free spot", () => {
-  const item = itemSize("reference");
+  const item = defaultItemSize("reference");
   const row = { x: 0, y: 0, width: 1200, height: rowSize(4).height };
   const nearest = placeFreeItem({ x: 0, y: 0, zoom: 1 }, { width: 800, height: 600 }, item, [row]);
   const occupied = [row, { ...nearest, ...item }];
@@ -142,4 +144,50 @@ test("a new reference avoids a row and items already sitting in the nearest free
 
   expect(place).not.toEqual(nearest);
   expect(occupied.every((existing) => !overlaps(rect, existing))).toBe(true);
+});
+
+test("a note's own width and height override its default size", () => {
+  expect(defaultItemSize("note")).toEqual({ width: 240, height: 176 });
+  expect(defaultItemSize("reference")).toEqual({ width: 220, height: 176 });
+  expect(itemSize({ id: "n", kind: "note", x: 0, y: 0, text: "", w: 360, h: 420 })).toEqual({
+    width: 360,
+    height: 420,
+  });
+  expect(itemSize({ id: "n", kind: "note", x: 0, y: 0, text: "" })).toEqual({
+    width: 240,
+    height: 176,
+  });
+});
+
+test("a running request only stops cut drags while locked canvas modes dim every grip", () => {
+  const base = {
+    pan: false,
+    comparing: false,
+    editing: false,
+    previewing: false,
+    planLocked: false,
+  };
+
+  expect(canvasMoves(base)).toEqual({ layoutLocked: false, row: true, free: true, cut: true });
+  expect(canvasMoves({ ...base, planLocked: true })).toEqual({
+    layoutLocked: false,
+    row: true,
+    free: true,
+    cut: false,
+  });
+
+  for (const lock of ["pan", "comparing", "editing", "previewing"] as const)
+    expect(canvasMoves({ ...base, [lock]: true })).toEqual({
+      layoutLocked: true,
+      row: false,
+      free: false,
+      cut: false,
+    });
+
+  expect(canvasMoves({ ...base, planLocked: true, pan: true })).toEqual({
+    layoutLocked: true,
+    row: false,
+    free: false,
+    cut: false,
+  });
 });

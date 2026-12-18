@@ -92,6 +92,13 @@ const snapshot = Schema.Struct({
         index,
         selected: Schema.optionalKey(Schema.Array(index)),
         version: Schema.optionalKey(Schema.NonEmptyString),
+        back: Schema.optionalKey(
+          Schema.Struct({
+            id: Schema.String,
+            index,
+            version: Schema.optionalKey(Schema.NonEmptyString),
+          }),
+        ),
       }),
     ),
   ),

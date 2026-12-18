@@ -12,6 +12,7 @@ import type { ItemDetail } from "../../api.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { asksUser } from "../../lib/requests.ts";
 import { liveFor, runView, type LiveRun } from "../../lib/run.ts";
+import { pageFeedback } from "./canvas-data.ts";
 
 export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked: boolean) {
   const [pick] = useSessionField("storyPick");
@@ -27,18 +28,23 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
   );
 
   if (!item || !book || item.planningError || blocked || pick === null) return;
-  const last = item.doc.feedback.at(-1);
+  const { pick: activePick, last } = pageFeedback(item.doc.feedback, pick, book.versions);
   const current = book.versions.find((v) => v.id === book.current);
-  const chosen = pick?.version ? book.versions.find((v) => v.id === pick.version) : undefined;
+
+  const chosen = activePick?.version
+    ? book.versions.find((v) => v.id === activePick.version)
+    : undefined;
 
   const resume =
-    !pick && last && book.versions.some((v) => v.feedbackId === last.id) ? current : undefined;
+    !activePick && last && book.versions.some((v) => v.feedbackId === last.id)
+      ? current
+      : undefined;
 
-  const entryId = pick?.id ?? resume?.feedbackId ?? last?.id;
+  const entryId = activePick?.id ?? resume?.feedbackId ?? last?.id;
   const entry = item.doc.feedback.find((f) => f.id === entryId);
 
   if (!entry) return;
-  const index = pick?.index ?? resume?.index ?? 0;
+  const index = activePick?.index ?? resume?.index ?? 0;
   const result = Option.getOrUndefined(latestVersion(book, entry.id, index));
   const version = chosen ?? resume ?? result;
   const work = version?.value;
@@ -63,7 +69,9 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
   };
 
   const selectedIds =
-    saved?.value.kind === "ideas" && !draftTokens.has(key) ? saved.value.selected : pick?.selected;
+    saved?.value.kind === "ideas" && !draftTokens.has(key)
+      ? saved.value.selected
+      : activePick?.selected;
 
   const origin = version ?? (edit ? parent : undefined);
 
