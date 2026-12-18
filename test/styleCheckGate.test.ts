@@ -6,6 +6,7 @@ import { defineVideo, type Composition, type Visual } from "../src/core/composit
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
+import { ShotCheck } from "../src/core/styleCheckSchema.ts";
 import {
   checkStyleFrames,
   chooseStyleFrame,
@@ -93,19 +94,7 @@ const produce = Effect.fnUntraced(function* () {
 });
 
 const CheckResult = Schema.Struct({
-  shots: Schema.Array(
-    Schema.Struct({
-      shot: Schema.String,
-      state: Schema.String,
-      note: Schema.optional(Schema.String),
-      layers: Schema.Array(
-        Schema.Struct({
-          layer: Schema.String,
-          issues: Schema.Array(Schema.String),
-        }),
-      ),
-    }),
-  ),
+  shots: Schema.Array(ShotCheck),
   next: Schema.String,
 });
 
@@ -180,6 +169,36 @@ it.live("the board's frame picker does not mark a stale check fresh", () =>
     expect(doc.shots[0]?.frame).toBe(10);
     expect(Option.isNone(yield* styleCheckNeeded(item.id, feedback.id))).toBe(true);
   }),
+);
+
+it.live(
+  "without a live film, the next text asks to compose the approved layers",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { item, feedback } = yield* produce();
+
+      yield* upToDateAgents;
+      const server = yield* mcpServer(ws.root);
+
+      const result = yield* server.call(
+        "check_style_frames",
+        { id: item.id, feedbackId: feedback.id },
+        CheckResult,
+      );
+
+      const next = result.next.toLowerCase();
+
+      expect(result.shots[0]?.state).toBe("changed");
+      expect(next).toContain("compose");
+      expect(next).toContain("approved");
+      expect(next).toContain("render");
+      expect(result.next).toContain(feedback.id);
+      expect(next).toContain("check_style_frames");
+      expect(next).not.toContain("restore the scene");
+      expect(next).not.toContain("one continuous part");
+    }),
+  30_000,
 );
 
 it.live(

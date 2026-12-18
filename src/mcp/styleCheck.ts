@@ -104,14 +104,14 @@ export const styleCheckHandlers = StyleCheckToolkit.toLayer(
 
             const result = nextText(doc.shots);
 
-            return {
-              dir,
-              shots: doc.shots,
-              notes: doc.notes,
-              next: compared
-                ? result
-                : "Render the film first to compare frames visually. " + result,
-            };
+            const next =
+              doc.revision === undefined
+                ? `Compose the film with the approved style layers and feedbackId ${feedbackId}, render it, then call check_style_frames again.`
+                : compared
+                  ? result
+                  : "Render the film first to compare frames visually. " + result;
+
+            return { dir, shots: doc.shots, notes: doc.notes, next };
           }),
         ),
     });
