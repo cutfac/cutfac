@@ -21,6 +21,7 @@ import { agentInstalled } from "../../hooks.ts";
 import { currentLocale, useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
@@ -56,8 +57,11 @@ export function editInput(
   versions = 1,
   attachments: ReadonlyArray<string> = [],
   delivery: Delivery = "steer",
+  revision?: string,
 ) {
   const input: EditInput = { body, agent, delivery, ...settings };
+
+  if (revision) input.revision = revision;
 
   if (versions > 1) input.variants = versions;
 
@@ -139,8 +143,11 @@ function nameUntitled(item: ItemDetail, request: string, onItem: (item: ItemDeta
 }
 
 export interface ComposerProps {
+  blocked?: boolean;
   item: ItemDetail;
   media: Media | undefined;
+  revision?: string | undefined;
+  hasContent: boolean;
   target: Target;
   statuses: ReadonlyArray<AgentStatus> | undefined;
   /** Where requests go; the frame's box prompt sends to the same one. */
@@ -169,8 +176,11 @@ export interface ComposerProps {
  * points, and sends to the chosen agent (or copies a prompt to paste into one).
  */
 export function Composer({
+  blocked,
   item,
   media,
+  revision,
+  hasContent,
   target,
   statuses,
   agent,
@@ -190,18 +200,18 @@ export function Composer({
 }: ComposerProps) {
   const [body, setBody] = useMessageDraft(reuse, inputRef);
   const [picked, setPicked] = useState<PickedIdea>();
-  const [sending, setSending] = useState(false);
-  const [versions, setVersions] = useState(1);
+  const [sending, setSending] = useSessionField("sending");
+  const [versions, setVersions] = useSessionField("versions");
   const t = useMessages();
   const mode = useFollowUp();
   const text = body.trim();
-  const scope = scopeOf(target, media);
+  const scope = scopeOf(target, hasContent);
 
   const scene =
     scope === "whole" && item.sequence !== undefined && item.id !== item.sequence.parent;
 
   // A file still uploading would be left out of the request.
-  const ready = text !== "" && !sending && files.uploading === 0;
+  const ready = !blocked && text !== "" && !sending && files.uploading === 0;
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
   const settings = picks[agent];
 
@@ -215,7 +225,7 @@ export function Composer({
 
       const sentTo = await sendRequest(
         item,
-        editInput(text, agent, settings, media, target, versions, attached, delivery),
+        editInput(text, agent, settings, media, target, versions, attached, delivery, revision),
         onItem,
         onRun,
       );
@@ -232,7 +242,7 @@ export function Composer({
 
       if (sentTo === "item") {
         // Versions cost a run each, so the next request is a single edit unless asked again.
-        setVersions(1);
+        setVersions((current) => (current === versions ? 1 : current));
         onClearTarget();
         files.clear();
       }

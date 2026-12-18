@@ -1,0 +1,208 @@
+import { secondsAt, type LiveComposition, type Track } from "../../../src/core/composition.ts";
+import { fileUrl, playbackUrl } from "../api/client.ts";
+import { PRIME_PLAYBACK_MS, SEEK_FALLBACK_MS } from "./frame-seeker.ts";
+import { seekVideo } from "./player.ts";
+
+export interface LiveFilm extends LiveComposition {
+  editing?: boolean;
+  id: string;
+  dir: string;
+}
+
+export const sourceUrl = (doc: LiveFilm, file: string) =>
+  `${fileUrl(`${doc.dir}/${file}`)}?v=${doc.assets[file]}`;
+
+export class Clip {
+  readonly element = document.createElement("video");
+  url = "";
+  failed = false;
+  #position = 0;
+  #holding = false;
+  #lastCorrection = 0;
+  #settle: ReturnType<typeof setTimeout> | undefined;
+  constructor(ready: () => void) {
+    this.element.preload = "auto";
+    this.element.playsInline = true;
+    this.element.addEventListener("loadeddata", ready);
+    this.element.addEventListener("seeked", ready);
+    this.element.addEventListener("error", () => {
+      if (!this.url) return;
+      this.failed = true;
+      ready();
+    });
+  }
+
+  clock(doc: LiveFilm) {
+    const el = this.element;
+
+    if (
+      !doc.film.music ||
+      el.paused ||
+      el.ended ||
+      el.seeking ||
+      el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
+    )
+      return;
+
+    return el.currentTime - secondsAt(doc.film.fps, doc.film.music.offset ?? 0);
+  }
+
+  positioned(url: string, time: number) {
+    return (
+      url === this.url &&
+      this.element.paused &&
+      !this.element.seeking &&
+      this.element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      !this.#holding &&
+      Math.abs(this.#position - time) < 0.00001
+    );
+  }
+
+  sync(
+    doc: LiveFilm,
+    track: Track | undefined,
+    time: number,
+    paused: boolean,
+    muted: boolean,
+    mode: "track" | "clock" | "scrub" | "thumbnail" | "pending" | "still" = "track",
+  ) {
+    const el = this.element;
+
+    clearTimeout(this.#settle);
+    this.#settle = undefined;
+
+    if (!track) {
+      if (this.url) this.release();
+
+      return true;
+    }
+
+    const url = playbackUrl(sourceUrl(doc, track.src));
+    const at = time + secondsAt(doc.film.fps, track.offset ?? 0);
+
+    if (url !== this.url) {
+      this.failed = false;
+      this.url = url;
+
+      if (!url.startsWith("/")) el.crossOrigin = "anonymous";
+      el.src = url;
+      this.#position = at;
+      this.#lastCorrection = performance.now();
+
+      if (mode !== "still" && mode !== "pending") seekVideo(el, at);
+    }
+
+    const quiet = muted || track.volume === 0;
+
+    if (el.muted !== quiet) el.muted = quiet;
+
+    if (el.preservesPitch === quiet) el.preservesPitch = !quiet;
+
+    if (el.volume !== (track.volume ?? 1)) el.volume = track.volume ?? 1;
+
+    if (this.failed) return false;
+
+    const next = Number.isFinite(el.duration)
+      ? Math.min(at, Math.max(0, el.duration - 0.0001))
+      : at;
+
+    if (mode === "pending" || mode === "still") {
+      if (!el.paused) el.pause();
+      this.#holding = Math.abs(el.currentTime - next) > 0.00002;
+
+      if (this.#holding)
+        this.#settle = setTimeout(
+          () => {
+            this.#position = next;
+            this.#holding = false;
+            seekVideo(el, next);
+          },
+          mode === "pending" ? SEEK_FALLBACK_MS : PRIME_PLAYBACK_MS,
+        );
+      else this.#position = next;
+
+      return false;
+    }
+
+    if (paused && el.seeking) {
+      if (!el.paused) el.pause();
+
+      return false;
+    }
+
+    const drift = next - el.currentTime;
+    const jump = this.#holding || Math.abs(this.#position - next) > 0.18;
+    const now = performance.now();
+    const threshold = secondsAt(doc.film.fps, 1);
+
+    if (
+      paused
+        ? this.#holding || !el.paused || Math.abs(this.#position - next) > 0.00001
+        : jump || (!el.seeking && Math.abs(drift) > 0.2 && now - this.#lastCorrection > 250)
+    ) {
+      if (mode === "thumbnail") {
+        this.#settle = setTimeout(() => this.sync(doc, track, time, true, muted), 65);
+
+        return false;
+      }
+
+      this.#holding = false;
+      this.#lastCorrection = now;
+
+      if (
+        mode === "scrub" &&
+        paused &&
+        Math.abs(drift) < 0.75 &&
+        el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+      ) {
+        // Show the nearest decoded picture during a drag. Only the newest target gets a seek.
+        this.#position = next;
+        queueMicrotask(() => {
+          if (this.url === url && this.#position === next && el.paused) seekVideo(el, next);
+        });
+
+        return true;
+      }
+
+      seekVideo(el, next);
+    } else if (
+      mode !== "clock" &&
+      !paused &&
+      !el.seeking &&
+      el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+    ) {
+      const correction =
+        Math.abs(drift) > threshold * 0.65
+          ? Math.sign(drift) * (Math.abs(drift) > 0.04 ? 0.12 : 0.045)
+          : 0;
+
+      if (el.playbackRate !== 1 + correction) el.playbackRate = 1 + correction;
+    }
+
+    this.#position = next;
+
+    if (paused || at >= el.duration) {
+      if (!el.paused) el.pause();
+    } else if (el.paused) {
+      void el.play().catch((err: Error) => {
+        if (err.name === "AbortError" || this.url !== url) return;
+        this.failed = true;
+        el.dispatchEvent(new Event("error"));
+      });
+    }
+
+    return el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !el.seeking;
+  }
+
+  release() {
+    clearTimeout(this.#settle);
+    this.#settle = undefined;
+    this.url = "";
+    this.#holding = false;
+    this.failed = false;
+    this.element.pause();
+    this.element.playbackRate = 1;
+    this.element.removeAttribute("src");
+    this.element.load();
+  }
+}

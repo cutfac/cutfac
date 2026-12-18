@@ -1,9 +1,16 @@
 /** `83.4` → `1:23.4`. */
 export function formatTime(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = (seconds % 60).toFixed(1).padStart(4, "0");
+  const tenths = Math.round(seconds * 10);
 
-  return `${m}:${s}`;
+  return `${Math.floor(tenths / 600)}:${((tenths % 600) / 10).toFixed(1).padStart(4, "0")}`;
+}
+
+export function formatEdge(seconds: number) {
+  const ms = Math.round(seconds * 1000);
+
+  return ms % 100 === 0
+    ? formatTime(seconds)
+    : `${Math.floor(ms / 60000)}:${((ms % 60000) / 1000).toFixed(3).padStart(6, "0").replace(/0$/, "")}`;
 }
 
 const UNITS: ReadonlyArray<readonly [Intl.RelativeTimeFormatUnit, number]> = [

@@ -25,6 +25,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { ORIGINAL, savedVersions, versionInUse, versionsMedia } from "../../lib/requests.ts";
 import { anchorOf, describeTarget, targetOf, type Target } from "../../lib/target.ts";
 import { formatTime } from "../../lib/time.ts";
+import { FilmComparison } from "./film-comparison.tsx";
 import { HearButton, PlayTogether, useSideBySide } from "./side-by-side.tsx";
 import type { ChooseVersion } from "./version-switcher.tsx";
 
@@ -86,6 +87,17 @@ export function CompareDialog({
   // The box's frame, else the part's start: where the edit shows.
   const from = anchorOf(target) ?? 0;
   const { grid, playing, audible, restart, toggle, hear } = useSideBySide(target, 0);
+
+  if (feedback.context?.beforeRevision)
+    return (
+      <FilmComparison
+        item={item}
+        feedback={feedback}
+        onOpen={onOpen}
+        onApprove={onApprove}
+        onChoose={async () => onRestore()}
+      />
+    );
 
   if (sides === undefined) return null;
 
@@ -214,6 +226,9 @@ export function VersionsDialog({ item, feedback, onOpen, onChoose }: VersionsDia
   );
 
   if (Option.isNone(versioned)) return null;
+
+  if (savedVersions(feedback).some((v) => v.revision))
+    return <FilmComparison item={item} feedback={feedback} onOpen={onOpen} onChoose={onChoose} />;
 
   const media = versioned.value;
   const kind = kindOf(item, media);

@@ -264,6 +264,8 @@ export interface CutfacDesktop {
   openWorkspace: () => Promise<boolean>;
   /** The workspaces in the app's folder. */
   workspaces: () => Promise<LibraryWorkspaces>;
+  loadEditors: (workspace: string) => Promise<string | null>;
+  saveEditors: (workspace: string, data: string) => Promise<boolean>;
   /** Open the workspace of that name in the app's folder. Resolves false if it didn't. */
   switchWorkspace: (name: string) => Promise<boolean>;
   /** Make a workspace of that name in the app's folder and open it. Resolves why it couldn't. */

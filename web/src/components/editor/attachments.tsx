@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { api, fileUrl, type ItemDetail, type Reference, type Upload } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { heldEntries, type HeldEntry } from "../../lib/attachments.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { ReferencePreview } from "./reference-preview.tsx";
 
@@ -21,8 +22,12 @@ export type FileOwner = Pick<ItemDetail, "dir" | "references">;
  * Keep files as the item's reference files. Resolves to the paths they were kept under, such as
  * `references/logo.png` or `references/photos` for a folder; a failure is shown and keeps nothing.
  */
-export function useReferenceUpload(id: string, onItem: (item: ItemDetail) => void) {
-  const [uploading, setUploading] = useState(0);
+function useReferenceUpload(
+  id: string,
+  onItem: (item: ItemDetail) => void,
+  field: "uploading" | "uploadingBox" | "uploadingReference" = "uploadingReference",
+) {
+  const [uploading, setUploading] = useSessionField(field);
 
   async function upload(files: ReadonlyArray<DroppedFile>): Promise<ReadonlyArray<string>> {
     setUploading((count) => count + 1);
@@ -59,9 +64,18 @@ export interface Attachments {
   clear: () => void;
 }
 
-export function useAttachments(id: string, onItem: (item: ItemDetail) => void): Attachments {
-  const [paths, setPaths] = useState<ReadonlyArray<string>>([]);
-  const { uploading, upload } = useReferenceUpload(id, onItem);
+export function useAttachments(
+  id: string,
+  onItem: (item: ItemDetail) => void,
+  field: "boxAttachments" | "attachments" = "attachments",
+): Attachments {
+  const [paths, setPaths] = useSessionField(field);
+
+  const { uploading, upload } = useReferenceUpload(
+    id,
+    onItem,
+    field === "attachments" ? "uploading" : "uploadingBox",
+  );
 
   const attachAll = (added: ReadonlyArray<string>) =>
     setPaths((current) => [...current, ...added.filter((path) => !current.includes(path))]);
@@ -72,7 +86,7 @@ export function useAttachments(id: string, onItem: (item: ItemDetail) => void): 
     add: (files) => void upload(files).then(attachAll),
     attach: (path) => attachAll([path]),
     detach: (path) => setPaths((current) => current.filter((other) => other !== path)),
-    clear: () => setPaths([]),
+    clear: () => setPaths((current) => current.filter((path) => !paths.includes(path))),
   };
 }
 

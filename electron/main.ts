@@ -28,6 +28,8 @@ import {
   EDIT_COMMAND_CHANNEL,
   FOLLOW_UP_CHANNEL,
   LICENSE_KEY_REQUEST_CHANNEL,
+  LOAD_EDITORS_CHANNEL,
+  SAVE_EDITORS_CHANNEL,
   OPEN_LICENSE_KEY_CHANNEL,
   PICK_PATH_CHANNEL,
   QUITTING_CHANNEL,
@@ -67,6 +69,7 @@ import {
   saveFollowUp,
   saveLocale,
   saveWorkspace,
+  Settings,
   settingsWritten,
 } from "./settings.ts";
 import { boardDir, killWorkspaceServer, stopFixes } from "./sidecarRuntime.ts";
@@ -118,6 +121,11 @@ const devTools = app.isPackaged
 app.setName(app.isPackaged ? "Cutfac" : DEV_APP.name);
 
 const guardWindow = Ref.makeUnsafe<(window: BrowserWindow) => void>(() => undefined);
+
+const fromBoard = (event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) =>
+  isFromApp(event) &&
+  event.sender === boardWindow()?.webContents &&
+  event.senderFrame === event.sender.mainFrame;
 
 function start(): void {
   registerBoardScheme();
@@ -217,6 +225,33 @@ function start(): void {
     Menu.setApplicationMenu(Menu.buildFromTemplate(template));
   });
 
+  answer(LOAD_EDITORS_CHANNEL, fromBoard, PATH, (workspace) =>
+    Effect.gen(function* () {
+      if (!Option.contains(openWorkspace(), workspace)) return null;
+
+      return Option.getOrNull(yield* (yield* Settings).readEditors(workspace));
+    }),
+  );
+
+  answer(
+    SAVE_EDITORS_CHANNEL,
+    fromBoard,
+    {
+      schema: Schema.Struct({
+        workspace: PATH.schema,
+        data: Schema.String.check(Schema.isMaxLength(2 * 1024 * 1024)),
+      }),
+      what: "editor state",
+    },
+    ({ workspace, data }) =>
+      Effect.gen(function* () {
+        if (!Option.contains(openWorkspace(), workspace)) return false;
+        yield* (yield* Settings).writeEditors(workspace, data);
+
+        return true;
+      }),
+  );
+
   answer(REVEAL_PATH_CHANNEL, isFromApp, PATH, (target) =>
     revealInWorkspace(Option.getOrUndefined(openWorkspace()), target),
   );
@@ -254,12 +289,7 @@ function start(): void {
     Effect.andThen(saveFollowUp(next), Ref.set(appState.followUp, next)),
   );
   handleUpdates({ quit, locale: () => readNow(appState.locale) });
-  handleDictation(
-    (event) =>
-      isFromApp(event) &&
-      event.sender === boardWindow()?.webContents &&
-      event.senderFrame === event.sender.mainFrame,
-  );
+  handleDictation(fromBoard);
   handleAttention({
     isFromApp,
     bringToFront,

@@ -1,3 +1,7 @@
+export const LOAD_EDITORS_CHANNEL = "cutfac:load-editors";
+
+export const SAVE_EDITORS_CHANNEL = "cutfac:save-editors";
+
 export const OPEN_WORKSPACE_CHANNEL = "cutfac:open-workspace";
 
 /** The workspaces in the app's folder. */

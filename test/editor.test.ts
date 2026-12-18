@@ -17,6 +17,7 @@ import {
 } from "../web/src/lib/run.ts";
 import {
   describeTarget,
+  enteredRange,
   NO_TARGET,
   targetOf,
   withEnd,
@@ -65,6 +66,15 @@ describe("edit target", () => {
     expect(withEnd({ start: 5 }, 2)).toEqual({ start: 2, end: 5 });
   });
 
+  test("a time entered in minutes lands on the same frame as a drag, even at a fractional rate", () => {
+    const fps = 30000 / 1001;
+    const edit = enteredRange("1:02.030", "63", 70, fps);
+    expect(Option.getOrThrow(edit)).toEqual({ start: 1859 / fps, end: 1888 / fps });
+    expect(Option.isNone(enteredRange("12", "12.01", 70, fps))).toBeTrue();
+    expect(Option.isNone(enteredRange("12", "1:13", 70, fps))).toBeTrue();
+    expect(Option.isNone(enteredRange("1:67", "", 300, fps))).toBeTrue();
+  });
+
   test("range and box change independently", () => {
     const boxed = withRegion(withRange(NO_TARGET, 1, 3), BOX);
 
@@ -81,6 +91,7 @@ describe("edit target", () => {
       "0:01.0–0:02.0 · box at 0:04.0",
     );
     expect(describeTarget(NO_TARGET, boxAt)).toBe("");
+    expect(describeTarget({ start: 59 + 29 / 30, end: 60 }, boxAt)).toBe("0:59.967–1:00.0");
   });
 
   test("reads the target back from a saved request", () => {

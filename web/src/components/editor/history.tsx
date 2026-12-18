@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import { api, fileUrl, type ItemDetail, type Media, type MediaVersion } from "../../api.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import type { EditCommand } from "../../lib/edit-commands.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
 import { isHeld, quote, stillOf, versionDays } from "../../lib/history.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { Player } from "../../lib/player.ts";
@@ -68,8 +69,8 @@ export function useVersionPreview(
   player: Player,
   onMedia: (name: string) => void,
 ) {
-  const [open, setOpen] = useState(false);
-  const [previewId, setPreviewId] = useState<string | undefined>(undefined);
+  const [open, setOpen] = useSessionField("history");
+  const [previewId, setPreviewId] = useSessionField("previewId");
   const preview = item?.history.versions.find((version) => version.id === previewId);
 
   function show(version: MediaVersion | undefined) {

@@ -1,31 +1,28 @@
-import { XIcon } from "lucide-react";
-import { useCallback, useState, type PointerEvent, type ReactNode, type Ref } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 
 import { Dropzone, type DroppedFile } from "@/components/ui/dropzone";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
-import { PLAYBACK_SCHEME } from "../../../../src/playback.ts";
-import type { Feedback, Region } from "../../api.ts";
+import type { Feedback, Region, Media } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { MIN_BOX, boxBetween, editBox, isHandle, type Handle, type Point } from "../../lib/box.ts";
 import {
-  MIN_BOX,
-  boxBetween,
-  editBox,
-  isHandle,
-  type Box,
-  type Handle,
-  type Point,
-} from "../../lib/box.ts";
+  captionsAt,
+  editCaption,
+  matchesCaptionBase,
+  withCaption,
+} from "../../lib/caption-edit.ts";
+import type { LiveFilm } from "../../lib/composition-preview.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { usePlayer, useWaitingForFrame, type Player } from "../../lib/player.ts";
 import type { Pin } from "../../lib/requests.ts";
-import { clampUnit, percent, roundTime } from "../../lib/target.ts";
-import { formatTime } from "../../lib/time.ts";
+import { clampUnit } from "../../lib/target.ts";
 import { BoxPrompt, type BoxAsk } from "./box-prompt.tsx";
-import { PinBadge, usePinTitle } from "./pin.tsx";
-
-/** How far the playhead may be from a box's frame before the box fades: it marks one moment. */
-const BOX_NEAR = 0.15;
+import { CaptionDrag } from "./caption-editor.tsx";
+import { CompositionCanvas } from "./composition.tsx";
+import { SourceVideo } from "./source-video.tsx";
+import { PinMark, AreaMark, RegionBox } from "./stage-marks.tsx";
 
 type Drag =
   | {
@@ -73,9 +70,11 @@ export function aspectRatio(aspect: string | undefined): number | undefined {
 }
 
 interface StageProps {
+  live?: LiveFilm | undefined;
   player: Player;
   src: string;
   poster: string | undefined;
+  media: Media;
   kind: "video" | "image";
   /** Width over height to lay the frame out with until the file reports its own. */
   ratio: number | undefined;
@@ -101,9 +100,11 @@ interface StageProps {
  * play keep a numbered pin on their box.
  */
 export function Stage({
+  live,
   player,
   src,
   poster,
+  media,
   kind,
   ratio,
   region,
@@ -115,15 +116,28 @@ export function Stage({
   onPin,
   drawable,
 }: StageProps) {
+  const firstClick = useRef(0);
+  const pendingPlay = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(pendingPlay.current), []);
+  const session = useEditorSession();
+  const [editing] = useSessionField("caption");
+  const [target] = useSessionField("target");
+
+  const edit =
+    drawable && live && editing && matchesCaptionBase(editing, live) ? editing : undefined;
+
   const [drag, setDrag] = useState<Drag | undefined>(undefined);
   const [imageRatio, setImageRatio] = useState<number | undefined>(undefined);
+
   /** The box the request box was opened for; it stays open only while that box is the one set. */
-  const [asking, setAsking] = useState<Region | undefined>(undefined);
+  const [asking, setAsking] = useState<Region | undefined>(() =>
+    session.boxDraft ? region : undefined,
+  );
+
   const [anchor, setAnchor] = useState<HTMLDivElement | null>(null);
-  const attach = useCallback((node: HTMLVideoElement | null) => player.attach(node), [player]);
 
   const videoRatio = usePlayer(player, (state) => state.ratio);
-  const waiting = useWaitingForFrame(player, kind === "video" ? src : undefined);
+  const waiting = useWaitingForFrame(player, !live && kind === "video" ? src : undefined);
   const frameRatio = (kind === "video" ? videoRatio : imageRatio) ?? ratio ?? 9 / 16;
   const t = useMessages();
 
@@ -133,6 +147,7 @@ export function Stage({
     // The box's own buttons and the pins take their clicks themselves.
     if (event.button !== 0 || grabbed?.closest("button") != null) return;
 
+    window.clearTimeout(pendingPlay.current);
     event.currentTarget.setPointerCapture(event.pointerId);
     const at = pointOn(event);
     const handle = grabbed?.closest<HTMLElement>("[data-handle]")?.dataset.handle;
@@ -166,6 +181,15 @@ export function Stage({
     setDrag({ kind: "draw", from: drag.from, to, drawing });
   }
 
+  function titleAt(y: number, time: number) {
+    if (!live || edit || !drawable || region) return;
+    const pixel = y * live.film.height;
+
+    return captionsAt(live.film, time).find(
+      ({ bounds }) => pixel >= bounds.y && pixel < bounds.y + bounds.height,
+    );
+  }
+
   function onPointerUp() {
     if (drag === undefined) return;
 
@@ -182,13 +206,20 @@ export function Stage({
 
       if (!same) onRegion(next);
 
-      if (drag.reopen) setAsking(same ? drag.box : next);
+      if (same || drag.reopen) setAsking(same ? drag.box : next);
 
       return;
     }
 
     if (!drag.drawing) {
-      if (kind === "video") player.toggle();
+      if (kind !== "video") return;
+      const state = player.getState();
+
+      if (state.paused && titleAt(drag.from.y, state.time)) {
+        pendingPlay.current = window.setTimeout(() => {
+          if (player.getState() === state && !session.editing()) player.play();
+        }, 225);
+      } else player.toggle();
 
       return;
     }
@@ -197,13 +228,13 @@ export function Stage({
 
     if (box.w < MIN_BOX || box.h < MIN_BOX) return;
 
-    const marked = { ...box, at: kind === "video" ? roundTime(player.getState().time) : 0 };
+    const marked = { ...box, at: kind === "video" ? player.getState().time : 0 };
     onRegion(marked);
     setAsking(marked);
   }
 
   const draft = drag?.kind === "draw" && drag.drawing ? boxBetween(drag.from, drag.to) : undefined;
-  const shown = drag?.kind === "edit" ? edited(drag) : region;
+  const shown = edit ? undefined : drag?.kind === "edit" ? edited(drag) : region;
 
   /** With a box drawn, a dropped file is about the box; otherwise it goes to the chat. */
   function onFiles(files: ReadonlyArray<DroppedFile>) {
@@ -230,22 +261,40 @@ export function Stage({
           // The captured pointer takes this element's cursor, so it keeps the one the drag began with.
           data-drag={drag?.kind === "edit" ? drag.handle : drag?.kind}
           className="relative aspect-(--ratio) w-[min(100cqw,100cqh*var(--ratio))] touch-none overflow-hidden rounded-3xl bg-muted data-[drag=draw]:cursor-crosshair data-[drag=e]:cursor-ew-resize data-[drag=move]:cursor-move data-[drag=n]:cursor-ns-resize data-[drag=ne]:cursor-nesw-resize data-[drag=nw]:cursor-nwse-resize data-[drag=s]:cursor-ns-resize data-[drag=se]:cursor-nwse-resize data-[drag=sw]:cursor-nesw-resize data-[drag=w]:cursor-ew-resize"
+          onMouseDownCapture={(e) => {
+            if (e.detail === 1) firstClick.current = player.getState().time;
+          }}
+          onDoubleClick={(e) => {
+            window.clearTimeout(pendingPlay.current);
+
+            if (!live || !(e.target instanceof Element) || e.target.closest("button")) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const hit = titleAt((e.clientY - rect.top) / rect.height, firstClick.current);
+
+            if (!hit) return;
+            session.beginCaption(
+              editCaption(live, target, hit.shot, hit.caption),
+              firstClick.current,
+            );
+          }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={() => setDrag(undefined)}
         >
-          {kind === "video" ? (
-            // oxlint-disable-next-line jsx-a11y/media-has-caption -- the user's own footage in edit; there is no caption track to offer yet
-            <video
+          {live ? (
+            <CompositionCanvas
+              doc={edit ? { ...edit.base, editing: true, film: withCaption(edit) } : live}
+              player={player}
+            />
+          ) : kind === "video" ? (
+            <SourceVideo
               key={src}
-              ref={attach}
-              crossOrigin={src.startsWith(`${PLAYBACK_SCHEME}:`) ? "anonymous" : undefined}
               src={src}
+              player={player}
+              id={ask.item.id}
+              media={drawable ? media : undefined}
               poster={poster}
-              playsInline
-              preload="auto"
-              className="size-full object-contain"
             />
           ) : (
             <img
@@ -268,6 +317,7 @@ export function Stage({
             aria-hidden="true"
             className={cn("absolute inset-0", drawable && "cursor-crosshair")}
           />
+          {edit && <CaptionDrag edit={edit} player={player} />}
           {ghost !== undefined && ghost !== region ? <AreaMark box={ghost} look="ghost" /> : null}
           {pins.map((pin) =>
             pin.feedback.region === undefined ? null : (
@@ -285,13 +335,14 @@ export function Stage({
               ref={setAnchor}
               player={player}
               region={shown}
+              onOpen={() => setAsking(shown)}
               onRemove={() => onRegion(undefined)}
             />
           ) : null}
           {draft === undefined ? null : <AreaMark box={draft} look="draft" />}
         </div>
       </Dropzone>
-      {region === undefined ? null : (
+      {edit || region === undefined ? null : (
         <BoxPrompt
           ask={ask}
           open={asking === region}
@@ -301,148 +352,5 @@ export function Stage({
         />
       )}
     </>
-  );
-}
-
-/** The playhead is at the box's frame, or close enough that the box still marks it. */
-const useNearBox = (player: Player, region: Region) =>
-  usePlayer(player, (state) => Math.abs(state.time - region.at) <= BOX_NEAR);
-
-/** A request's number at its box's corner; it opens the request in the chat. */
-function PinMark({
-  player,
-  pin,
-  region,
-  onPin,
-}: {
-  player: Player;
-  pin: Pin;
-  region: Region;
-  onPin: (feedback: Feedback) => void;
-}) {
-  const near = useNearBox(player, region);
-  const title = usePinTitle()(pin);
-
-  return (
-    <button
-      type="button"
-      style={{ "--x": percent(region.x), "--y": percent(region.y) }}
-      data-near={near}
-      title={title}
-      aria-label={title}
-      className="absolute top-(--y) left-(--x) m-1 rounded-full transition-opacity outline-none hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring data-[near=false]:opacity-50"
-      onClick={() => onPin(pin.feedback)}
-    >
-      <PinBadge pin={pin} />
-    </button>
-  );
-}
-
-/** Each edge's grip: a strip across it, wider than the line, with the cursor for its direction. */
-const EDGES = [
-  ["n", "inset-x-2 top-0 h-4 -translate-y-1/2 cursor-ns-resize"],
-  ["s", "inset-x-2 bottom-0 h-4 translate-y-1/2 cursor-ns-resize"],
-  ["w", "inset-y-2 left-0 w-4 -translate-x-1/2 cursor-ew-resize"],
-  ["e", "inset-y-2 right-0 w-4 translate-x-1/2 cursor-ew-resize"],
-] as const;
-
-/** Each corner's grip, centred on the corner, with the cursor for its diagonal. */
-const CORNERS = [
-  ["nw", "top-0 left-0 -translate-x-1/2 -translate-y-1/2 cursor-nwse-resize"],
-  ["ne", "top-0 right-0 translate-x-1/2 -translate-y-1/2 cursor-nesw-resize"],
-  ["sw", "bottom-0 left-0 -translate-x-1/2 translate-y-1/2 cursor-nesw-resize"],
-  ["se", "right-0 bottom-0 translate-x-1/2 translate-y-1/2 cursor-nwse-resize"],
-] as const;
-
-/** The box that will be sent: move it by its inside, resize it by its edges and corners. */
-function RegionBox({
-  ref,
-  player,
-  region,
-  onRemove,
-}: {
-  ref: Ref<HTMLDivElement>;
-  player: Player;
-  region: Region;
-  onRemove: () => void;
-}) {
-  const near = useNearBox(player, region);
-  const t = useMessages();
-
-  return (
-    <AreaMark ref={ref} box={region} look="set" near={near}>
-      <div data-handle="move" className="pointer-events-auto absolute inset-0 cursor-move" />
-      {EDGES.map(([handle, place]) => (
-        <div
-          key={handle}
-          data-handle={handle}
-          className={`pointer-events-auto absolute ${place}`}
-        />
-      ))}
-      {CORNERS.map(([handle, place]) => (
-        // The grip is wider than the dot it shows, so a corner is easy to catch.
-        <div
-          key={handle}
-          data-handle={handle}
-          className={`pointer-events-auto absolute flex size-6 items-center justify-center ${place}`}
-        >
-          <div className="size-3 rounded-full border-2 border-selection bg-background" />
-        </div>
-      ))}
-      <div className="pointer-events-auto absolute bottom-full left-0 mb-2 flex items-center gap-0.5 rounded-lg bg-selection p-0.5 text-xs font-medium whitespace-nowrap text-selection-foreground">
-        <button
-          type="button"
-          className="rounded-md px-1.5 py-0.5 tabular-nums hover:bg-foreground/10"
-          title={t.target.goToBox}
-          onClick={() => player.seek(region.at)}
-        >
-          {formatTime(region.at)}
-        </button>
-        <button
-          type="button"
-          aria-label={t.target.removeBox}
-          // Shown while the box is pointed at, or its label has focus, so the time stands alone.
-          className="hidden rounded-md p-1 group-focus-within/box:block group-hover/box:block hover:bg-foreground/10"
-          onClick={onRemove}
-        >
-          <XIcon className="size-3" />
-        </button>
-      </div>
-    </AreaMark>
-  );
-}
-
-/**
- * A box over the frame. Its place comes in as custom properties so the classes stay static:
- * `ghost` is a past request's box, `draft` the one being drawn, `set` the one that will be sent.
- */
-function AreaMark({
-  ref,
-  box,
-  look,
-  near = true,
-  children,
-}: {
-  ref?: Ref<HTMLDivElement>;
-  box: Box;
-  look: "ghost" | "draft" | "set";
-  near?: boolean;
-  children?: ReactNode;
-}) {
-  return (
-    <div
-      ref={ref}
-      style={{
-        "--x": percent(box.x),
-        "--y": percent(box.y),
-        "--w": percent(box.w),
-        "--h": percent(box.h),
-      }}
-      data-look={look}
-      data-near={near}
-      className="group/box pointer-events-none absolute top-(--y) left-(--x) h-(--h) w-(--w) rounded-sm border-2 border-selection transition-opacity data-[look=draft]:bg-selection/15 data-[look=ghost]:border-dashed data-[look=ghost]:border-selection/80 data-[look=set]:bg-selection/10 data-[look=set]:shadow-spotlight data-[near=false]:opacity-40"
-    >
-      {children}
-    </div>
   );
 }

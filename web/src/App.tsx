@@ -14,8 +14,9 @@ import { SidebarProvider } from "@/components/ui/sidebar-provider";
 import { UpdateToasts } from "@/components/update-card";
 import { cn } from "@/lib/utils";
 
-import { api } from "./api.ts";
+import { api, onWorkspaceChange } from "./api.ts";
 import { briefApi } from "./briefApi.ts";
+import { EditorSessionScope, useEditorSessions } from "./components/editor/session.tsx";
 import { desktop, insetTitleBar } from "./desktop.ts";
 import {
   checkAgents,
@@ -75,6 +76,8 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   const plan = usePlan();
   const [skipped] = useState(view === "new" && id === "skip");
   useConnectAgents(ws?.root, skipped);
+  const sessions = useEditorSessions(ws?.root);
+  useEffect(() => onWorkspaceChange(sessions.invalidate), [sessions]);
   const editing = view === "item" && id ? id : undefined;
   const [sidebarOpen, setSidebarOpen] = useSidebarOpen();
   const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
@@ -101,7 +104,8 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   if (view === "start") return <Start ws={ws} brief={brief} />;
 
   // Nothing to show until it is clear which page opens, so the board doesn't flash first.
-  if (landing) return <div className="h-dvh bg-background" />;
+  if (landing || (ws && ws.root !== sessions.workspace))
+    return <div className="h-dvh bg-background" />;
 
   return (
     <SidebarProvider
@@ -113,6 +117,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
       className={cn("min-h-0", insetTitleBar ? "mt-10 h-[calc(100dvh-2.5rem)]" : "h-dvh")}
     >
       <AppSidebar
+        sessions={sessions}
         ws={ws}
         plan={plan}
         view={view}
@@ -131,8 +136,11 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
             Match.orElse(() => null),
           )}
           {editing !== undefined ? (
-            // Keyed by item so the selection, playback and chat start fresh for each one.
-            <ItemView key={editing} id={editing} workspace={ws} />
+            ws && (
+              <EditorSessionScope key={`${ws.root}/${editing}`} id={editing} sessions={sessions}>
+                <ItemView id={editing} workspace={ws} />
+              </EditorSessionScope>
+            )
           ) : view === "new" ? (
             <NewVideo defaultAgent={ws?.config.agent.default} />
           ) : (

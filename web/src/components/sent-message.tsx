@@ -18,11 +18,12 @@ import {
 
 import { useMessages } from "../i18n/index.ts";
 import { copyText } from "../lib/clipboard.ts";
+import { useSessionField } from "../lib/editor-session.ts";
 
 export type ReuseMessage = RefObject<((body: string) => void) | null>;
 
 export function useMessageDraft(reuse: ReuseMessage, input: RefObject<HTMLTextAreaElement | null>) {
-  const [body, setBody] = useState("");
+  const [body, setBody] = useSessionField("message");
 
   useImperativeHandle(
     reuse,
@@ -40,7 +41,7 @@ export function useMessageDraft(reuse: ReuseMessage, input: RefObject<HTMLTextAr
         field.setSelectionRange(field.value.length, field.value.length);
       });
     },
-    [input],
+    [input, setBody],
   );
 
   return [body, setBody] as const;

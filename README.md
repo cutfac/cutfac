@@ -109,6 +109,11 @@ what should change. Your agent gets the clip, the marked frame and the timecodes
 and streams its steps into the chat. Then compare and keep or restore. Set how many versions to
 make next to the message box to compare several takes.
 
+With an [editable film](docs/compositions.md), compare drafts before exporting. Double-click a
+caption to change its text, size or color. Drag it into place and apply the change. On an existing
+video, **Add caption** creates an editable overlay and keeps the original file. Switch videos in the
+sidebar to resume a selection or an unsent request during the same session.
+
 While the agent works, press Enter to steer the current edit or answer a question in your own
 words. Press Command-Enter (Ctrl-Enter on Windows and Linux) to queue a separate request. Switch
 the two shortcuts in Settings → Chat. OpenCode queues follow-up edits until the current one

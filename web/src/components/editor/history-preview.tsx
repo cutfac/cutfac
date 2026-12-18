@@ -1,4 +1,4 @@
-import { EyeIcon, RotateCcwIcon } from "lucide-react";
+import { EyeIcon, LayersIcon, RotateCcwIcon } from "lucide-react";
 import { useEffect, useRef, useState, type RefObject } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -54,7 +54,7 @@ interface FrameProps {
 export function Frame({ item, version, at, className }: FrameProps) {
   const ref = useRef<HTMLSpanElement>(null);
   const near = useNearView(ref);
-  const src = fileUrl(`${item.dir}/${version.file}`);
+  const src = fileUrl(`${item.dir}/${version.master ?? version.file}`);
   const frame = "size-full object-cover";
 
   return (
@@ -62,7 +62,11 @@ export function Frame({ item, version, at, className }: FrameProps) {
       ref={ref}
       className={cn("block size-10 shrink-0 overflow-hidden rounded-xl bg-muted", className)}
     >
-      {!near ? null : IMAGE.test(version.file) ? (
+      {!near ? null : version.revision && !version.master ? (
+        <span className="grid size-full place-items-center text-muted-foreground">
+          <LayersIcon className="size-4" />
+        </span>
+      ) : IMAGE.test(version.file) ? (
         <img src={src} alt="" className={frame} />
       ) : (
         <video src={`${src}#t=${at ?? FIRST_FRAME}`} muted preload="metadata" className={frame} />

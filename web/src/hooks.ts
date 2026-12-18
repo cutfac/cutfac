@@ -1,5 +1,5 @@
 import { Option, Schema } from "effect";
-import { useEffect, useEffectEvent, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { api, onWorkspaceChange, type AgentChoice, type AgentStatus, type Plan } from "./api.ts";
 import { desktop } from "./desktop.ts";
@@ -32,30 +32,53 @@ export interface Live<T> {
  * Load data for `key` and reload whenever the workspace changes on disk, so agent writes show
  * up without a refresh. A new key drops the previous key's data instead of showing it stale.
  */
-export function useLive<T>(key: string, load: () => Promise<T>): Live<T> {
+export function useLive<T>(
+  key: string,
+  load: () => Promise<T>,
+  initial?: T,
+  item?: string,
+): Live<T> {
   const [version, setVersion] = useState(0);
-  const [loaded, setLoaded] = useState<Loaded<T>>({ key, version, state: LOADING });
-  const fetchData = useEffectEvent(load);
 
-  useEffect(() => onWorkspaceChange(() => setVersion((v) => v + 1)), []);
+  const [loaded, setLoaded] = useState<Loaded<T>>(() => ({
+    key,
+    version,
+    state: initial === undefined ? LOADING : LiveState.Loaded({ data: initial }),
+  }));
+
+  const fetchData = useEffectEvent(load);
+  const generation = useRef(0);
+
+  useEffect(
+    () =>
+      onWorkspaceChange((affects) => {
+        if (item === undefined || affects(item)) setVersion((v) => v + 1);
+      }),
+    [item],
+  );
 
   useEffect(() => {
+    const turn = generation.current;
     let current = true;
-    fetchData().then(
-      (data) => {
-        if (current) setLoaded({ key, version, state: LiveState.Loaded({ data }) });
-      },
-      (cause) => {
-        if (!current) return;
+    queueMicrotask(() => {
+      if (!current || turn !== generation.current) return;
+      fetchData().then(
+        (data) => {
+          if (current && turn === generation.current)
+            setLoaded({ key, version, state: LiveState.Loaded({ data }) });
+        },
+        (cause) => {
+          if (!current || turn !== generation.current) return;
 
-        // Another key's data never carries over.
-        setLoaded((prev) => ({
-          key,
-          version,
-          state: failedAfter(errorText(cause), prev.key === key ? prev.state : LOADING),
-        }));
-      },
-    );
+          // Another key's data never carries over.
+          setLoaded((prev) => ({
+            key,
+            version,
+            state: failedAfter(errorText(cause), prev.key === key ? prev.state : LOADING),
+          }));
+        },
+      );
+    });
 
     return () => {
       current = false;
@@ -68,7 +91,10 @@ export function useLive<T>(key: string, load: () => Promise<T>): Live<T> {
     state,
     data: Option.getOrUndefined(shownOf(state)),
     reload: () => setVersion((v) => v + 1),
-    setData: (data) => setLoaded({ key, version, state: LiveState.Loaded({ data }) }),
+    setData: (data) => {
+      generation.current++;
+      setLoaded({ key, version, state: LiveState.Loaded({ data }) });
+    },
   };
 }
 
@@ -88,6 +114,8 @@ export function usePlan(): Live<Plan> {
 // The last list read, so a page that opens shows the agents at once while it checks again.
 let knownStatuses: ReadonlyArray<AgentStatus> | undefined;
 
+let checkedAt = -Infinity;
+
 let checkingAgents: ReturnType<typeof api.agents> | undefined;
 
 export function checkAgents() {
@@ -102,6 +130,7 @@ const agentListeners = new Set<(list: ReadonlyArray<AgentStatus>) => void>();
 
 export function publishAgentStatuses(list: ReadonlyArray<AgentStatus>) {
   knownStatuses = list;
+  checkedAt = performance.now();
 
   for (const listener of agentListeners) listener(list);
 }
@@ -123,12 +152,15 @@ export function useAgentStatuses(): ReadonlyArray<AgentStatus> | undefined {
     };
 
     agentListeners.add(receive);
-    checkAgents().then(
-      (list) => {
-        if (current) publishAgentStatuses(list);
-      },
-      () => undefined,
-    );
+
+    if (performance.now() - checkedAt > 15000)
+      checkAgents().then(
+        (list) => {
+          if (current) publishAgentStatuses(list);
+        },
+        () => undefined,
+      );
+    else if (knownStatuses) receive(knownStatuses);
 
     return () => {
       current = false;

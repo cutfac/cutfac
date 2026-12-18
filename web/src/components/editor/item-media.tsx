@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { PlusIcon } from "lucide-react";
+import { LayersIcon, PlusIcon } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
 import { StackMark } from "@/components/stack-mark";
@@ -163,6 +163,8 @@ export function EmptyStage({
 /** Every file of the item; pick one to edit, or add another. */
 export function MediaStrip({
   item,
+  files,
+  draft,
   shown,
   waiting,
   poster,
@@ -172,6 +174,8 @@ export function MediaStrip({
 }: {
   item: ItemDetail;
   shown: Media;
+  files: readonly Media[];
+  draft: string | undefined;
   waiting: boolean;
   poster: string | undefined;
   onPick: (name: string) => void;
@@ -191,7 +195,7 @@ export function MediaStrip({
       uploading={uploading}
       onFiles={fromFiles}
     >
-      {item.media.map((media) => (
+      {files.map((media) => (
         <button
           key={media.name}
           type="button"
@@ -200,14 +204,20 @@ export function MediaStrip({
           className="group/media flex w-20 shrink-0 flex-col gap-1 rounded-2xl p-1 text-left outline-none select-none hover:bg-muted focus-visible:bg-muted"
           onClick={() => onPick(media.name)}
         >
-          <Thumbnail
-            src={mediaUrl(item, media)}
-            media={media}
-            waiting={waiting}
-            poster={media.name === shown.name ? poster : undefined}
-          />
+          {draft === media.name ? (
+            <span className="grid aspect-square w-full place-items-center rounded-2xl bg-muted text-muted-foreground group-aria-pressed/media:ring-2 group-aria-pressed/media:ring-selection">
+              <LayersIcon className="size-5" />
+            </span>
+          ) : (
+            <Thumbnail
+              src={mediaUrl(item, media)}
+              media={media}
+              waiting={waiting}
+              poster={media.name === shown.name ? poster : undefined}
+            />
+          )}
           <span className="truncate text-xs text-muted-foreground group-aria-pressed/media:font-medium group-aria-pressed/media:text-foreground">
-            {media.name}
+            {media.name === draft ? t.render.draftCut : media.name}
           </span>
         </button>
       ))}

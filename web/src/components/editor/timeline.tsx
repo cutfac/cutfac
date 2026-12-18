@@ -1,9 +1,9 @@
-import { Option } from "effect";
-import { useCallback, useState, useSyncExternalStore, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useMemo, useState, type PointerEvent } from "react";
 
+import { type LiveComposition } from "../../../../src/core/composition.ts";
 import type { Region } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { filmstrips, type Frames } from "../../lib/filmstrip.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
 import { usePlayer, type Player } from "../../lib/player.ts";
 import type { Pin } from "../../lib/requests.ts";
 import {
@@ -14,34 +14,11 @@ import {
   targetOf,
   type Target,
 } from "../../lib/target.ts";
-import { formatTime } from "../../lib/time.ts";
+import { formatEdge, formatTime } from "../../lib/time.ts";
+import { cutTimes, timeOnTrack, type TimelineWindow } from "../../lib/timeline-window.ts";
 import type { Preview } from "../../lib/video-preview.ts";
 import { PinBadge } from "./pin.tsx";
-
-/** Each slot of `strip`, or of `under` until its frame is drawn. */
-const overlay = (strip: Frames, under: Frames): Frames =>
-  strip.map((frame, slot) => Option.orElse(frame, () => under[slot] ?? Option.none()));
-
-/**
- * Frames of `src` along the track, each as soon as it is drawn. Until the new file's frames
- * arrive, the previous file's stay under them, so an agent's rewrite does not blank the track.
- */
-function useFilmstrip(src: string, { cached, pending, save, waiting }: Preview): Frames {
-  const ready = !waiting && !pending && !cached;
-
-  const watch = useCallback(
-    (onChange: () => void) => (ready ? filmstrips.watch(src, onChange, save) : () => undefined),
-    [src, ready, save],
-  );
-
-  const frames = useSyncExternalStore(watch, () => filmstrips.frames(src));
-  const [under, setUnder] = useState<{ src: string; frames: Frames }>({ src, frames: [] });
-
-  if (under.src !== src)
-    setUnder({ src, frames: overlay(filmstrips.frames(under.src), under.frames) });
-
-  return cached ? cached.frames.map((frame) => Option.some(frame)) : overlay(frames, under.frames);
-}
+import { TimelineStrip } from "./timeline-strip.tsx";
 
 interface Scrub {
   /**
@@ -93,6 +70,7 @@ function pinnedAt(scrub: Scrub | undefined, target: Target): number | undefined 
 }
 
 interface TimelineProps {
+  live?: LiveComposition | undefined;
   player: Player;
   src: string;
   playback: Preview;
@@ -115,6 +93,7 @@ interface TimelineProps {
  * a diamond on top.
  */
 export function Timeline({
+  live,
   player,
   src,
   playback,
@@ -126,18 +105,45 @@ export function Timeline({
   pins,
 }: TimelineProps) {
   const duration = usePlayer(player, (state) => state.duration);
-  const frames = useFilmstrip(src, playback);
+
+  const [zoom, setZoom] = useSessionField("zoom");
+  const cuts = useMemo(() => cutTimes(live?.film), [live?.film]);
+  const view = zoom ?? { start: 0, end: duration };
+  const span = view.end - view.start;
+
+  const strip = (
+    <TimelineStrip player={player} zoom={zoom} live={live} src={src} playback={playback} />
+  );
+
   const [scrub, setScrub] = useState<Scrub | undefined>(undefined);
   const [hover, setHover] = useState<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (hover === undefined || scrub) return;
+    const timer = setTimeout(() => player.prefetch(hover), 45);
+
+    return () => clearTimeout(timer);
+  }, [hover, scrub, player]);
+
+  useEffect(() => {
+    if (!zoom || duration <= 0) return;
+
+    const follow = () => {
+      const { time } = player.getState();
+
+      if (zoom.end > duration || time < zoom.start - 0.001 || time > zoom.end + 0.001)
+        setZoom(undefined);
+    };
+
+    return player.subscribe(follow);
+  }, [duration, zoom, player, setZoom]);
 
   // Until the video says how long it is, the same shape holds the timeline's place.
   if (duration <= 0) {
     return (
       <div className="flex flex-col gap-1">
         <div className="h-3" />
-        <div className="relative h-14 overflow-hidden rounded-2xl bg-muted">
-          <FrameStrip frames={frames} />
-        </div>
+        <div className="relative h-14 overflow-hidden rounded-2xl bg-muted">{strip}</div>
       </div>
     );
   }
@@ -145,7 +151,13 @@ export function Timeline({
   const timeAt = (event: PointerEvent<HTMLElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
 
-    return clampUnit((event.clientX - rect.left) / rect.width) * duration;
+    return timeOnTrack(
+      view,
+      event.clientX - rect.left,
+      rect.width,
+      playback.fps,
+      event.altKey ? [] : cuts,
+    );
   };
 
   function onPointerDown(event: PointerEvent<HTMLDivElement>) {
@@ -168,7 +180,7 @@ export function Timeline({
     if (scrub === undefined) return;
 
     if (scrub.mode === "seek") {
-      player.seek(at);
+      player.scrub(at);
 
       return;
     }
@@ -180,15 +192,21 @@ export function Timeline({
       setScrub({ ...scrub, dragging, to: at });
     }
 
-    player.seek(at);
+    player.scrub(at);
   }
 
   function onPointerUp() {
+    player.endScrub();
+
     if (scrub === undefined) return;
 
     setScrub(undefined);
 
-    if (scrub.mode === "select" && !scrub.dragging && outsideRange(target, scrub.from)) {
+    if (
+      scrub.mode === "select" &&
+      !scrub.dragging &&
+      outsideRange(target, scrub.from, playback.fps)
+    ) {
       onUnmarked();
 
       return;
@@ -201,7 +219,8 @@ export function Timeline({
     onMarked();
   }
 
-  const fraction = (seconds: number) => percent(clampUnit(seconds / duration));
+  const fraction = (seconds: number) => percent((seconds - view.start) / span);
+  const length = (seconds: number) => percent(seconds / span);
   const range = drawnRange(scrub, target);
 
   return (
@@ -215,26 +234,35 @@ export function Timeline({
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={() => setScrub(undefined)}
+        onPointerCancel={() => {
+          player.endScrub();
+          setScrub(undefined);
+        }}
         onPointerLeave={() => setHover(undefined)}
       >
-        <Ruler duration={duration} />
+        <Ruler view={view} />
         {hover === undefined || scrub !== undefined ? null : (
           // Above the ruler, as a video player's scrubber shows it, so it covers none of the frames.
           <span
             style={{ "--at": fraction(hover) }}
-            data-edge={hover < duration * 0.06 ? "start" : hover > duration * 0.94 ? "end" : "mid"}
+            data-edge={
+              hover < view.start + span * 0.06
+                ? "start"
+                : hover > view.start + span * 0.94
+                  ? "end"
+                  : "mid"
+            }
             className="pointer-events-none absolute bottom-full left-(--at) mb-1 -translate-x-1/2 rounded-md bg-popover px-1.5 py-0.5 text-xs text-popover-foreground tabular-nums shadow-sm ring-1 ring-foreground/10 data-[edge=end]:-translate-x-full data-[edge=start]:translate-x-0"
           >
-            {formatTime(hover)}
+            {formatEdge(hover)}
           </span>
         )}
         <div className="group/track relative h-14 cursor-text overflow-hidden rounded-2xl bg-muted">
-          <FrameStrip frames={frames} />
+          {strip}
           {ghost?.start === undefined ? null : (
             <Span
               start={fraction(ghost.start)}
-              width={fraction((ghost.end ?? ghost.start) - ghost.start)}
+              width={length((ghost.end ?? ghost.start) - ghost.start)}
               ghost
               point={false}
             />
@@ -242,7 +270,7 @@ export function Timeline({
           {range.start === undefined ? null : (
             <Span
               start={fraction(range.start)}
-              width={fraction((range.end ?? range.start) - range.start)}
+              width={length((range.end ?? range.start) - range.start)}
               ghost={false}
               point={range.end === undefined}
             />
@@ -269,29 +297,13 @@ export function Timeline({
             );
           })}
         </div>
-        <Playhead player={player} duration={duration} pinned={pinnedAt(scrub, target)} />
+        <Playhead
+          player={player}
+          start={view.start}
+          duration={span}
+          pinned={pinnedAt(scrub, target)}
+        />
       </div>
-    </div>
-  );
-}
-
-/** The frames side by side, each slot holding its place until its frame is drawn. */
-function FrameStrip({ frames }: { frames: Frames }) {
-  return (
-    <div className="pointer-events-none absolute inset-0 flex">
-      {frames.map((frame, slot) => (
-        // oxlint-disable-next-line react/no-array-index-key -- a slot is a fixed position on the track
-        <div key={slot} className="h-full min-w-0 flex-1">
-          {Option.isSome(frame) ? (
-            <img
-              src={frame.value}
-              alt=""
-              draggable={false}
-              className="size-full animate-in object-cover duration-200 fade-in motion-reduce:animate-none"
-            />
-          ) : null}
-        </div>
-      ))}
     </div>
   );
 }
@@ -350,23 +362,29 @@ function BoxMarker({ at, region }: { at: string; region: Region }) {
 }
 
 /** Whole seconds between ruler ticks: the smallest step that keeps them about 30 across. */
-const TICK_STEPS = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+const TICK_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
 
 /** Taller ticks on round seconds a few minor ticks apart, so a glance gives the scale. */
-const MAJOR_STEPS = [1, 5, 10, 30, 60, 300, 600];
+const MAJOR_STEPS = [0.25, 0.5, 1, 5, 10, 30, 60, 300, 600];
 
 /** A thin strip of ticks above the frames; dragging it moves the playhead without selecting. */
-function Ruler({ duration }: { duration: number }) {
+function Ruler({ view }: { view: TimelineWindow }) {
+  const duration = view.end - view.start;
   const step = TICK_STEPS.find((candidate) => duration / candidate <= 30) ?? duration / 30;
   const major = MAJOR_STEPS.find((candidate) => candidate >= step * 4) ?? step * 5;
-  const ticks = Array.from({ length: Math.floor(duration / step) + 1 }, (_, index) => index * step);
+  const first = Math.ceil(view.start / step);
+
+  const ticks = Array.from(
+    { length: Math.floor(view.end / step) - first + 1 },
+    (_, index) => (first + index) * step,
+  );
 
   return (
-    <div data-grip="" className="relative h-3 cursor-ew-resize">
+    <div data-grip="" className="relative h-3 cursor-ew-resize overflow-clip">
       {ticks.map((at) => (
         <div
           key={at}
-          style={{ "--at": percent(clampUnit(at / duration)) }}
+          style={{ "--at": percent(clampUnit((at - view.start) / duration)) }}
           data-major={at % major === 0}
           className="pointer-events-none absolute bottom-0 left-(--at) h-1 w-px -translate-x-1/2 bg-muted-foreground/40 data-[major=true]:h-2 data-[major=true]:bg-muted-foreground/70"
         />
@@ -375,36 +393,46 @@ function Ruler({ duration }: { duration: number }) {
   );
 }
 
-/**
- * Its own component, so only it re-renders on every frame while the video plays. One shape: a head
- * on the ruler that narrows into the line through the frames. Only the head takes a drag, so a
- * selection can start right where the video stopped. While a part is dragged out the preview shows
- * its moving edge, and the playhead stays `pinned` where the drag began.
- */
 function Playhead({
+  start,
   player,
   duration,
   pinned,
 }: {
   player: Player;
   duration: number;
+  start: number;
   pinned: number | undefined;
 }) {
-  const time = usePlayer(player, (state) => state.time);
+  const head = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = head.current;
+
+    if (!node) return;
+
+    const move = () => {
+      node.style.transform = `translateX(${percent(clampUnit(((pinned ?? player.getState().time) - start) / duration))})`;
+    };
+
+    move();
+
+    return player.subscribe(move);
+  }, [player, start, duration, pinned]);
 
   return (
-    <div
-      style={{ "--at": percent(clampUnit((pinned ?? time) / duration)) }}
-      className="pointer-events-none absolute inset-y-0 left-(--at) flex -translate-x-1/2 flex-col items-center text-foreground drop-shadow-xs"
-    >
-      <svg
-        data-grip=""
-        viewBox="0 0 10 12"
-        className="pointer-events-auto h-3 w-2.5 shrink-0 cursor-ew-resize fill-current"
-      >
-        <path d="M2 0H8A2 2 0 0 1 10 2V5.5L6 10V12H4V10L0 5.5V2A2 2 0 0 1 2 0Z" />
-      </svg>
-      <div className="w-0.5 flex-1 bg-current" />
+    <div className="pointer-events-none absolute inset-0 overflow-clip">
+      <div ref={head} className="absolute inset-0 will-change-transform">
+        <div className="absolute inset-y-0 left-0 flex -translate-x-1/2 flex-col items-center text-foreground drop-shadow-xs">
+          <svg
+            data-grip=""
+            viewBox="0 0 10 12"
+            className="pointer-events-auto h-3 w-2.5 shrink-0 cursor-ew-resize fill-current"
+          >
+            <path d="M2 0H8A2 2 0 0 1 10 2V5.5L6 10V12H4V10L0 5.5V2A2 2 0 0 1 2 0Z" />
+          </svg>
+          <div className="w-0.5 flex-1 bg-current" />
+        </div>
+      </div>
     </div>
   );
 }

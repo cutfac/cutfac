@@ -192,6 +192,41 @@ describe("loading the settings", () => {
     }),
   );
 
+  it.live(
+    "restores private editor drafts independently for long workspace paths across launches",
+    () =>
+      Effect.gen(function* () {
+        const { settingsIn, saved } = yield* appData;
+        const name = "/프로젝트/".repeat(30);
+        const a = name + "A";
+        const b = name + "B";
+
+        const drafts = JSON.stringify({
+          workspace: a,
+          version: 1,
+          items: [{ id: "clip", message: "아직 보내지 않음" }],
+        });
+
+        yield* settingsIn(
+          Effect.gen(function* () {
+            const settings = yield* Settings;
+            yield* settings.writeEditors(a, drafts);
+            yield* settings.writeEditors(b, "different");
+            yield* settings.write({ locale: "ko" });
+            yield* settings.written;
+          }),
+        );
+
+        const read = (root: string) =>
+          settingsIn(Effect.flatMap(Settings, (settings) => settings.readEditors(root)));
+
+        expect(yield* read(a)).toEqual(Option.some(drafts));
+        expect(yield* read(b)).toEqual(Option.some("different"));
+        expect(yield* read("/unseen")).toEqual(Option.none());
+        expect(yield* saved).toEqual({ locale: "ko" });
+      }),
+  );
+
   it.live("brings a page back only in the workspace it was shown in", () =>
     Effect.gen(function* () {
       const { settingsIn } = yield* appData;
@@ -200,6 +235,11 @@ describe("loading the settings", () => {
 
       expect(yield* settingsIn(loadPage("/work/a"))).toEqual(Option.some("#/item/x"));
       expect(yield* settingsIn(loadPage("/work/b"))).toEqual(Option.none());
+      yield* settingsIn(savePage("/work/b", "#/item/y"));
+      expect(yield* settingsIn(loadPage("/work/a"))).toEqual(Option.some("#/item/x"));
+      yield* settingsIn(savePage("/work/a", "#/board"));
+      expect(yield* settingsIn(loadPage("/work/a"))).toEqual(Option.some("#/board"));
+      expect(yield* settingsIn(loadPage("/work/b"))).toEqual(Option.some("#/item/y"));
     }),
   );
 

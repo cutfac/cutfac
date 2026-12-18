@@ -1,5 +1,7 @@
+import { Option, Schema } from "effect";
+
 import type { FollowUp, Region } from "../api.ts";
-import { formatTime } from "./time.ts";
+import { formatEdge } from "./time.ts";
 
 /** What an edit request points at: a range (or a point) and optionally a box on one frame. */
 export interface Target {
@@ -13,8 +15,7 @@ type TargetDraft = { -readonly [Key in keyof Target]: Target[Key] };
 
 export const NO_TARGET: Target = {};
 
-/** Times are kept to a hundredth of a second, finer than a frame step; beyond that is noise. */
-export const roundTime = (seconds: number) => Math.round(seconds * 100) / 100;
+export const snap = (seconds: number, fps = 100) => Math.round(Math.max(0, seconds) * fps) / fps;
 
 export const clampUnit = (value: number) => Math.min(1, Math.max(0, value));
 
@@ -33,12 +34,12 @@ export function describeTarget(target: Target, boxAt: (time: string) => string):
   if (target.start !== undefined) {
     parts.push(
       target.end === undefined
-        ? formatTime(target.start)
-        : `${formatTime(target.start)}–${formatTime(target.end)}`,
+        ? formatEdge(target.start)
+        : `${formatEdge(target.start)}–${formatEdge(target.end)}`,
     );
   }
 
-  if (target.region !== undefined) parts.push(boxAt(formatTime(target.region.at)));
+  if (target.region !== undefined) parts.push(boxAt(formatEdge(target.region.at)));
 
   return parts.join(" · ");
 }
@@ -60,35 +61,67 @@ function targetFrom(
   return target;
 }
 
-/** Keep the box, replace the range. A range shorter than a hundredth of a second is a point. */
-export function withRange(target: Target, from: number, to?: number): Target {
-  const a = roundTime(Math.max(0, from));
-  const b = to === undefined ? undefined : roundTime(Math.max(0, to));
+export function withRange(target: Target, from: number, to?: number, fps?: number): Target {
+  const a = snap(from, fps);
+  const b = to === undefined ? undefined : snap(to, fps);
 
   if (b === undefined || b === a) return targetFrom(a, undefined, target.region);
 
   return targetFrom(Math.min(a, b), Math.max(a, b), target.region);
 }
 
+const timeEntry = Schema.decodeOption(
+  Schema.String.check(
+    Schema.isPattern(/^(?:\d{1,6}|(?:\d{1,4}|\d{1,2}:[0-5]?\d):[0-5]?\d)(?:\.\d{1,3})?$/),
+  ),
+);
+
+const parseTime = (text: string) =>
+  Option.map(timeEntry(text.trim()), (value) =>
+    value.split(":").reduce((n, part) => n * 60 + Number(part), 0),
+  );
+
+export function enteredRange(
+  start: string,
+  end: string,
+  duration: number,
+  fps: number,
+): Option.Option<{ start: number; end?: number }> {
+  const a = parseTime(start);
+
+  if (Option.isNone(a) || a.value > duration + 0.0005) return Option.none();
+  const from = snap(a.value, fps);
+
+  if (from >= duration) return Option.none();
+
+  if (end.trim() === "") return Option.some({ start: from });
+  const b = parseTime(end);
+
+  if (Option.isNone(b) || b.value > duration + 0.0005) return Option.none();
+  const until = Math.min(duration, snap(b.value, fps));
+
+  return until > from ? Option.some({ start: from, end: until }) : Option.none();
+}
+
 /** The in point moves to `at`; an out point before it no longer makes a range. */
-export function withStart(target: Target, at: number): Target {
+export function withStart(target: Target, at: number, fps?: number): Target {
   return target.end !== undefined && target.end > at
-    ? withRange(target, at, target.end)
-    : withRange(target, at);
+    ? withRange(target, at, target.end, fps)
+    : withRange(target, at, undefined, fps);
 }
 
 /** The out point moves to `at`, starting the range at 0:00 when there is no in point yet. */
-export const withEnd = (target: Target, at: number): Target =>
-  withRange(target, target.start ?? 0, at);
+export const withEnd = (target: Target, at: number, fps?: number): Target =>
+  withRange(target, target.start ?? 0, at, fps);
 
 export const withoutRange = (target: Target): Target =>
   targetFrom(undefined, undefined, target.region);
 
 /** Whether `at` falls outside the selected range, so a plain click there lets go of it. */
-export function outsideRange(target: Target, at: number): boolean {
+export function outsideRange(target: Target, at: number, fps?: number): boolean {
   if (target.start === undefined) return false;
 
-  const time = roundTime(at);
+  const time = snap(at, fps);
 
   return time < target.start || time > (target.end ?? target.start);
 }

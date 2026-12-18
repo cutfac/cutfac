@@ -3,6 +3,8 @@ import type { EditorMessages } from "./editor-en.tsx";
 
 export const editorKo: EditorMessages = {
   item: {
+    sessionError:
+      "이 기기에서 편집 상태를 저장하거나 불러올 수 없어요. 앱을 닫기 전에 초안을 따로 복사해 주세요.",
     openError: "이 영상을 열 수 없어요",
     download: "내보내기",
     uploadWarning: "내보냈지만, 이 영상은 지금 상태로는 업로드되지 않을 수 있어요",
@@ -148,6 +150,16 @@ export const editorKo: EditorMessages = {
     playAll: (time) => `${time}부터 모두 재생`,
   },
   transport: {
+    selectTime: "시간으로 선택",
+    timeHint: "12.5초는 12.5 또는 0:12.5로 입력하세요.",
+    startTime: "시작",
+    endTime: "끝",
+    seekTime: "이 시점 표시",
+    selectRange: "구간 선택",
+    outsideCaption: "자막이 나오는 시간 안에서 구간을 선택하세요.",
+    invalidTime: "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.",
+    zoom: "선택한 구간이나 재생 위치 확대",
+    zoomOut: "타임라인 전체 보기",
     play: "재생",
     pause: "일시정지",
     mute: "소리 끄기",
@@ -159,7 +171,7 @@ export const editorKo: EditorMessages = {
   target: {
     boxAt: (time) => `${time} 박스`,
     boxMarker: (time) => `${time} 박스`,
-    goToBox: "이 박스가 있는 프레임으로 이동",
+    goToBox: "표시한 프레임으로 이동해 요청 작성",
     removeBox: "박스 지우기",
   },
   guide: {

@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { ErrorAlert, ListSkeleton } from "@/components/page";
 import { SelectionArea } from "@/components/selection-area";
@@ -8,8 +8,7 @@ import type { DroppedFile } from "@/components/ui/dropzone";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-import { api, onAgentRun, type Feedback, type FollowUp, type WorkspaceInfo } from "../api.ts";
-import { playbackUrl } from "../api/client.ts";
+import { api, onAgentRun, type Feedback, type WorkspaceInfo } from "../api.ts";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
   detachEverywhere,
@@ -18,45 +17,35 @@ import {
 } from "../components/editor/attachments.tsx";
 import { Chat, ChatComposer, ChatTabs } from "../components/editor/chat.tsx";
 import { editInput, preferredAgent, sendRequest } from "../components/editor/composer.tsx";
+import { CompositionBar } from "../components/editor/composition.tsx";
 import { Details } from "../components/editor/details.tsx";
 import { SectionGrip } from "../components/editor/dock-grip.tsx";
 import { EditorDock } from "../components/editor/dock.tsx";
 import { PreviewBar } from "../components/editor/history-preview.tsx";
-import {
-  useItemHistory,
-  useVersionPreview,
-  VersionHistory,
-} from "../components/editor/history.tsx";
-import { MediaStrip, NoMedia, shownMedia } from "../components/editor/item-media.tsx";
+import { useItemHistory, VersionHistory } from "../components/editor/history.tsx";
+import { MediaStrip, NoMedia } from "../components/editor/item-media.tsx";
 import { Toolbar } from "../components/editor/item-toolbar.tsx";
-import { RenderFrame, RenderProvider, useItemRender } from "../components/editor/render-card.tsx";
+import { RenderFrame, RenderProvider } from "../components/editor/render-card.tsx";
 import { SampleGuideCard, useSampleGuide } from "../components/editor/sample-guide.tsx";
 import { SceneStrip } from "../components/editor/scene-strip.tsx";
 import { ShortcutsDialog } from "../components/editor/shortcuts.tsx";
-import { aspectRatio, Stage } from "../components/editor/stage.tsx";
+import { Stage } from "../components/editor/stage.tsx";
 import { Timeline } from "../components/editor/timeline.tsx";
 import { Transport } from "../components/editor/transport.tsx";
+import { useEditorPlayback } from "../components/editor/use-editor-playback.ts";
+import { useSelection } from "../components/editor/use-selection.ts";
 import { useAgentStatuses, useLive, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { useEditCommands, type EditCommand } from "../lib/edit-commands.ts";
 import { usePlaybackKeys } from "../lib/editor-keys.ts";
+import { useEditorSession, useSessionField } from "../lib/editor-session.ts";
 import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
 import { chatSelection } from "../lib/models.ts";
-import { Player } from "../lib/player.ts";
-import { renderedName, shellRender } from "../lib/render.ts";
+import { renderedName } from "../lib/render.ts";
 import { pinsOn } from "../lib/requests.ts";
 import { askingOf, NO_RUN, reduceRun, type LiveRun } from "../lib/run.ts";
-import {
-  anchorOf,
-  NO_TARGET,
-  targetOf,
-  withoutRange,
-  withRange,
-  withRegion,
-  type Target,
-} from "../lib/target.ts";
-import { useVideoPreview } from "../lib/video-preview.ts";
+import { NO_TARGET, targetOf, withoutRange, withRange, withRegion } from "../lib/target.ts";
 
 interface ItemViewProps {
   id: string;
@@ -69,58 +58,61 @@ interface ItemViewProps {
  * request with its result to keep or undo.
  */
 export function ItemView({ id, workspace }: ItemViewProps) {
-  const { state: load, data: item, setData, reload } = useLive(`item:${id}`, () => api.item(id));
-  const [player] = useState(() => new Player());
-  const [mediaName, setMediaName] = useState<string | undefined>(undefined);
-  const [target, setTarget] = useState<Target>(NO_TARGET);
-  const [ghost, setGhost] = useState<Target | undefined>(undefined);
-  const [loop, setLoop] = useState(true);
+  const session = useEditorSession();
+
+  const {
+    state: load,
+    data: item,
+    setData,
+    reload,
+  } = useLive(`item:${id}`, () => api.item(id), session.item, id);
+
+  const restoring = useSyncExternalStore(session.subscribe, session.waiting);
+  useLayoutEffect(() => {
+    if (LiveState.$is("Loaded")(load)) session.rememberItem(load.data);
+  }, [session, load]);
+  const { player } = session;
+  const editing = useSyncExternalStore(session.subscribe, session.editing);
+  const [selectedTarget] = useSessionField("target");
   const [run, setRun] = useState<LiveRun>(NO_RUN);
   const [shortcuts, setShortcuts] = useState(false);
-  const [tab, setTab] = useState<string>("chat");
+  const [tab, setTab] = useSessionField("tab");
   const statuses = useAgentStatuses();
   const { chosen, picks: defaults, pick: pickModel } = useModelPicks(statuses, workspace?.root, id);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const reuse = useRef<(body: string) => void>(null);
-  const versionView = useVersionPreview(item, player, setMediaName);
-  const { preview } = versionView;
-  const selected = item === undefined ? undefined : shownMedia(item, preview?.media ?? mediaName);
 
-  // A render that finishes shows what it wrote and plays it from where the request pointed.
-  const renderView = useItemRender(id, shellRender(run.steps, run.status === "running"), (done) => {
-    if (done.first) reload();
+  const {
+    versionView,
+    files,
+    draft,
+    film,
+    preview,
+    media,
+    rendered,
+    download,
+    renderView,
+    video,
+    videoSrc,
+    playback,
+    ratio,
+    setMediaName,
+    live,
+    filmError,
+    addOverlay,
+    onFilm,
+  } = useEditorPlayback(id, item, player, run, selectedTarget, reload);
 
-    const written = Option.flatMap(Option.fromUndefinedOr(item), ({ dir }) =>
-      renderedName(done, dir),
-    );
+  const { target, ghost, loop, setLoop, point, clear, retarget, show, pick, applied } =
+    useSelection(player, files, media, film);
 
-    const at = target.start ?? 0;
+  const selectRange = (from: number, to?: number) =>
+    point((current) => withRange(current, from, to, playback.fps));
 
-    if (Option.isNone(written)) return;
-
-    const name = written.value;
-
-    // The render's end can reach the board before the file it rewrote does.
-    if (!done.first && name === selected?.name && selected.mtime >= done.startedAt) {
-      player.playFrom(at);
-    } else {
-      player.pause();
-      setMediaName(name);
-      player.seekOnLoad(at, true);
-    }
-  });
-
-  const media =
-    renderView.render?.first && renderView.render.status === "running" ? undefined : selected;
-
-  const video = media?.kind === "video";
-  const videoSrc = video && item ? playbackUrl(versionView.src(item, media)) : undefined;
-  const playback = useVideoPreview(id, media, player, videoSrc, preview !== undefined);
-  const ratio = (video ? playback.ratio : undefined) ?? aspectRatio(media?.aspect);
   const running = item !== undefined && (item.running || run.status === "running");
   const history = useItemHistory(setData);
   const chatFiles = useAttachments(id, setData);
-  const boxFiles = useAttachments(id, setData);
+  const boxFiles = useAttachments(id, setData, "boxAttachments");
   const guide = useSampleGuide(id, player, target.region);
   const t = useMessages();
 
@@ -129,73 +121,26 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     [id],
   );
 
-  useEffect(() => {
-    const { start, end } = target;
-
-    player.setLoop(loop && start !== undefined && end !== undefined ? { start, end } : undefined);
-  }, [player, loop, target]);
-
-  /** Change what the next request points at, which stops showing a past one's outline. */
-  const point = (change: (current: Target) => Target) => {
-    setTarget(change);
-    setGhost(undefined);
-  };
-
-  const clear = () => point(() => NO_TARGET);
-
+  const clearSubmitted = () => point((current) => (current === target ? NO_TARGET : current));
   const focusComposer = () => inputRef.current?.focus({ preventScroll: true });
 
-  function attachToChat(files: ReadonlyArray<DroppedFile>) {
-    chatFiles.add(files);
+  function attachToChat(dropped: ReadonlyArray<DroppedFile>) {
+    chatFiles.add(dropped);
     focusComposer();
-  }
-
-  /** Show `name` and put the playhead at `at`, waiting for the file to load if it is another. */
-  function goTo(name: string | undefined, at: number | undefined) {
-    const next = item?.media.find((entry) => entry.name === name);
-    const switching = next !== undefined && next.name !== media?.name;
-
-    if (switching) setMediaName(next.name);
-
-    if (at === undefined || (next ?? media)?.kind !== "video") return;
-
-    if (switching) player.seekOnLoad(at);
-    else player.seek(at);
-  }
-
-  function retarget(next: Target, name?: string) {
-    goTo(name, anchorOf(next));
-    point(() => next);
   }
 
   const replyTimes: ReplyTimes | undefined = video
     ? {
         duration: playback.duration,
         onPick: (from, to) => {
-          retarget(withRange(NO_TARGET, from, to));
+          retarget(withRange(NO_TARGET, from, to, playback.fps));
           focusComposer();
         },
       }
     : undefined;
 
-  /** Show where a past request pointed: its media, its moment, its outline. */
-  function show(feedback: FollowUp) {
-    const shown = targetOf(feedback);
-
-    goTo(feedback.media, anchorOf(shown));
-    setGhost(shown);
-  }
-
-  function pick(name: string) {
-    if (name === media?.name) return;
-
-    player.pause();
-    setMediaName(name);
-    clear();
-  }
-
   function edit(command: EditCommand) {
-    if (item === undefined || running) return;
+    if (item === undefined || running || editing || preview) return;
 
     const entry = command === "undo" ? undoable(item.history) : redoable(item.history);
 
@@ -226,7 +171,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
     );
   }
 
-  if (item === undefined) {
+  if (item === undefined || restoring) {
     // Shows only once loading takes a moment, so a video that opens at once doesn't flash it.
     return (
       <div className="flex-1 animate-in p-6 delay-300 duration-200 fill-mode-backwards fade-in">
@@ -251,7 +196,8 @@ export function ItemView({ id, workspace }: ItemViewProps) {
       <InTitleBar>
         <Toolbar
           item={item}
-          media={media === undefined ? undefined : `${item.dir}/${media.name}`}
+          editing={editing || preview !== undefined}
+          media={editing || download === undefined ? undefined : `${item.dir}/${download.name}`}
           running={running}
           agent={run.agent}
           asking={askingOf(run)}
@@ -265,6 +211,25 @@ export function ItemView({ id, workspace }: ItemViewProps) {
       <EditorDock
         stage={
           <>
+            <CompositionBar
+              doc={preview ? undefined : live}
+              file={addOverlay}
+              error={filmError}
+              onFilm={(saved) => {
+                if (session.editing()) setMediaName(saved.film.output);
+                onFilm(saved);
+                reload();
+              }}
+              player={player}
+              view={renderView}
+              busy={running || renderView.render?.status === "running"}
+              onSelect={(from, to) => {
+                point(() => withRange(NO_TARGET, from, to, playback.fps));
+                setLoop(true);
+                player.setLoop({ start: from, end: to });
+                player.playFrom(from);
+              }}
+            />
             {media === undefined ? (
               <NoMedia
                 item={item}
@@ -292,11 +257,14 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                   view={renderView}
                   ratio={ratio ?? 9 / 16}
                   previous={
+                    !live &&
                     renderView.render?.status === "running" &&
                     Option.contains(renderedName(renderView.render, item.dir), media.name)
                   }
                 >
                   <Stage
+                    media={media}
+                    live={live}
                     player={player}
                     src={videoSrc ?? versionView.src(item, media)}
                     poster={playback.cached?.poster}
@@ -323,6 +291,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                             versions,
                             attachments,
                             delivery,
+                            live?.revision,
                           ),
                           setData,
                           setRun,
@@ -332,7 +301,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
 
                           // `/feedback` leaves the box drawn, so the request about it can still follow.
                           if (sentTo === "item") {
-                            clear();
+                            clearSubmitted();
                             guide.sent(versions);
                           }
 
@@ -351,17 +320,22 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 {video ? (
                   <>
                     <Timeline
+                      live={live}
                       player={player}
                       src={versionView.src(item, media)}
                       playback={playback}
                       target={target}
                       ghost={ghost}
-                      onRange={(from, to) => point((current) => withRange(current, from, to))}
-                      onMarked={focusComposer}
+                      onRange={selectRange}
+                      onMarked={() => {
+                        if (!editing) focusComposer();
+                      }}
                       onUnmarked={() => point(withoutRange)}
                       pins={pins}
                     />
                     <Transport
+                      fps={playback.fps}
+                      onRange={selectRange}
                       duration={playback.duration}
                       player={player}
                       target={target}
@@ -379,7 +353,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 key={item.sequence.batch}
                 item={item}
                 track={item.sequence}
-                media={media}
+                media={rendered}
                 target={target}
                 onRefresh={(name) => {
                   player.pause();
@@ -395,9 +369,11 @@ export function ItemView({ id, workspace }: ItemViewProps) {
         // A strip shows once it holds something to choose from: a second file, or a file kept for agents.
         strips={{
           media:
-            media === undefined || item.media.length < 2 ? undefined : (
+            media === undefined || files.length < 2 ? undefined : (
               <MediaStrip
                 item={item}
+                files={files}
+                draft={draft}
                 shown={media}
                 waiting={playback.waiting || playback.pending}
                 poster={playback.cached?.poster}
@@ -447,10 +423,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                           retarget(targetOf(feedback), feedback.media)
                         }
                         onCompare={() => player.pause()}
-                        onApplied={(feedback: Feedback) => {
-                          goTo(feedback.media, undefined);
-                          player.seekOnLoad(anchorOf(targetOf(feedback)) ?? 0, true);
-                        }}
+                        onApplied={applied}
                       />
                     </ReplyTimesProvider>
                   </RenderProvider>
@@ -461,10 +434,18 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                   </SelectionArea>
                 </TabsContent>
               </Tabs>
+              {editing && (
+                <output className="px-3 text-center text-xs text-muted-foreground">
+                  {t.render.finishCaption}
+                </output>
+              )}
               <ChatComposer
+                blocked={editing || preview !== undefined}
                 reuse={reuse}
                 item={item}
-                media={media}
+                media={preview ? rendered : media}
+                revision={preview ? undefined : live?.revision}
+                hasContent={media !== undefined}
                 target={target}
                 statuses={statuses}
                 agent={agent}
@@ -476,7 +457,7 @@ export function ItemView({ id, workspace }: ItemViewProps) {
                 files={chatFiles}
                 onItem={setData}
                 onRun={setRun}
-                onClearTarget={clear}
+                onClearTarget={clearSubmitted}
                 onSent={() => setTab("chat")}
               />
             </div>

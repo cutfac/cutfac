@@ -14,6 +14,7 @@ function watchedStream(path: string, receive: Listener, onReopen: () => void = (
   let source: EventSource | undefined;
   let silence: ReturnType<typeof setTimeout> | undefined;
   let connected = false;
+  let retry = 500;
 
   const heard = () => {
     clearTimeout(silence);
@@ -31,7 +32,16 @@ function watchedStream(path: string, receive: Listener, onReopen: () => void = (
       if (connected) onReopen();
 
       connected = true;
+      retry = 500;
       heard();
+    });
+
+    next.addEventListener("error", () => {
+      if (source !== next) return;
+      clearTimeout(silence);
+      connected = true;
+      silence = setTimeout(open, retry);
+      retry = Math.min(8000, retry * 2);
     });
 
     const message = (event: MessageEvent<string>) => {
@@ -42,7 +52,7 @@ function watchedStream(path: string, receive: Listener, onReopen: () => void = (
       if (event.type !== "ping") receive(event);
     };
 
-    for (const name of ["ping", "change", "run", "agent", "render"]) {
+    for (const name of ["ping", "change", "run", "agent", "render", "composition"]) {
       next.addEventListener(name, message);
     }
 
@@ -75,10 +85,31 @@ const runListener =
 export const onImportRun = (id: string, listener: (message: RunMessage) => void) =>
   watchedStream(`/api/import/run${q(id)}`, runListener(listener));
 
-const changes = new Set<() => void>();
+type OnChange = (affects: (id: string) => boolean) => void;
 
-const notify = () => {
-  for (const listener of changes) listener();
+const changes = new Set<OnChange>();
+
+const fileBatch = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ items: Schema.NonEmptyArray(Schema.NonEmptyString) })),
+);
+
+const notify = (event?: MessageEvent<string>) => {
+  const batch = fileBatch(event?.data);
+
+  const paths = Option.isSome(batch)
+    ? batch.value.items.map((path) => path.normalize().toLowerCase())
+    : undefined;
+
+  const affects = (id: string) => {
+    if (!paths) return true;
+    const name = id.normalize().toLowerCase();
+
+    return paths.some(
+      (path) => path === name || path.startsWith(name + "/") || name.startsWith(path + "/"),
+    );
+  };
+
+  for (const listener of changes) listener(affects);
 };
 
 interface Feed {
@@ -105,7 +136,7 @@ function syncWorkspace() {
   }
 }
 
-export function onWorkspaceChange(listener: () => void): () => void {
+export function onWorkspaceChange(listener: OnChange): () => void {
   changes.add(listener);
   syncWorkspace();
 
@@ -121,7 +152,7 @@ function editorFeed(id: string): Feed {
   const close = watchedStream(
     `/api/events${q(id)}`,
     (event) => {
-      if (event.type === "change") return notify();
+      if (event.type === "change") return notify(event);
 
       for (const listener of listeners) listener(event);
     },

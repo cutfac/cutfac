@@ -2,7 +2,7 @@ import { Data, Match, Option } from "effect";
 import { useEffect, useEffectEvent } from "react";
 
 import type { Player } from "./player.ts";
-import { isEmptyTarget, roundTime, withEnd, withStart, type Target } from "./target.ts";
+import { isEmptyTarget, withEnd, withStart, type Target } from "./target.ts";
 
 /** Where typing goes to the element, so the editor's single-key shortcuts stay out of the way. */
 const TEXT_ENTRY =
@@ -133,7 +133,7 @@ export function usePlaybackKeys({
   onShortcuts,
 }: PlaybackKeys) {
   useEditorKeys((key) => {
-    const now = () => roundTime(player.getState().time);
+    const now = () => player.getState().time;
 
     const onVideo = (action: () => void) => {
       if (!video) return false;
@@ -151,8 +151,8 @@ export function usePlaybackKeys({
       },
       PlayPause: () => onVideo(() => player.toggle()),
       Mute: () => onVideo(() => player.toggleMute()),
-      MarkIn: () => onVideo(() => point((current) => withStart(current, now()))),
-      MarkOut: () => onVideo(() => point((current) => withEnd(current, now()))),
+      MarkIn: () => onVideo(() => point((current) => withStart(current, now(), fps))),
+      MarkOut: () => onVideo(() => point((current) => withEnd(current, now(), fps))),
       Loop: () => onVideo(toggleLoop),
       Step: ({ frames }) => onVideo(() => player.step(frames / fps)),
       Go: ({ to }) =>

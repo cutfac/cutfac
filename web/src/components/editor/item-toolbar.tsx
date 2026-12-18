@@ -41,6 +41,7 @@ export function Toolbar({
   item,
   media,
   running,
+  editing,
   agent,
   asking,
   versions,
@@ -53,6 +54,7 @@ export function Toolbar({
   /** The media file shown, from the workspace's root, to download; none while there is none. */
   media: string | undefined;
   running: boolean;
+  editing: boolean;
   agent: LiveRun["agent"];
   /** What the agent waits on the user for: a tool it asks to use, or its questions. */
   asking: "approval" | "question" | undefined;
@@ -110,7 +112,7 @@ export function Toolbar({
             variant="ghost"
             size="icon-sm"
             aria-label={t.history.undo}
-            disabled={running || Option.isNone(undoable(item.history))}
+            disabled={editing || running || Option.isNone(undoable(item.history))}
             onMouseDown={keepFocus}
             onClick={() => onEdit("undo")}
           >
@@ -122,7 +124,7 @@ export function Toolbar({
             variant="ghost"
             size="icon-sm"
             aria-label={t.history.redo}
-            disabled={running || Option.isNone(redoable(item.history))}
+            disabled={editing || running || Option.isNone(redoable(item.history))}
             onMouseDown={keepFocus}
             onClick={() => onEdit("redo")}
           >
@@ -134,6 +136,7 @@ export function Toolbar({
             variant="ghost"
             size="icon-sm"
             aria-label={t.history.title}
+            disabled={editing && !versions}
             aria-expanded={versions}
             onMouseDown={keepFocus}
             onClick={onVersions}

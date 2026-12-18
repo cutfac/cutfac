@@ -37,12 +37,26 @@ about.md                what agents read about the product, audience, and voice,
 learned/<id>/           learned.yaml and a first look: pictures, or a video with frames/, contact.jpg, audio.wav
 formats/<id>/           format.yaml, README.md, previews and choice files, optional template/
 items/<id>/             item.yaml, brief.md, shotlist.md, [9x16] video.mp4, [9x16] cover.jpg, …
+items/<id>/composition.json  optional editable film, with frame-based shots and layers
 items/<id>/review/      frames, a contact sheet and cut strips of each video, from review_media
 items/<id>/history/     history.yaml: the undo stack and every saved version of the media
 .cutfac/previews/       disposable posters, timeline frames and video metadata
+.cutfac/segments/       disposable H.264 segments and AAC mixes, keyed by content
 ```
 
 ## Opening a video
+
+For an [editable film](compositions.md), the board can play the composition before there is an
+MP4. Each editor session belongs to a workspace, an item and its creation date. Desktop
+settings store recent positions and unfinished requests in a separate local file per workspace.
+The standalone board uses browser storage for its origin. Reopening a session leaves playback
+paused and pending requests unsent. Only the active editor keeps its decoders. The board
+draws incoming revisions on a canvas, using a bounded cache for recent frames.
+
+The undo stack, marked frames and comparisons can all refer to a film revision. The item keeps
+its saved documents and pinned sources in `history/compositions/`. MP4 export uses shared jobs
+with independent video segments and a continuous soundtrack. The board can prepare the selected
+revision in the background. A stale job cannot replace a newer export.
 
 The editor starts the playable file through `/files/` with HTTP byte ranges. A separate
 `/api/item/preview` request supplies the poster, 16 timeline frames, dimensions, duration and
@@ -53,13 +67,24 @@ the timeline and probe the frame rate in parallel, then save the complete previe
 The server checks the source version again before writing. Each new version replaces the
 previous cache for that path. Removing the preview directory leaves the original files intact.
 
+During a drag, `POST /api/item/composition/scrub` supplies JPEG sheets for the current window
+of source footage and the direction of travel. The server checks the source identity before
+and after extraction. For supported AVC clips a worker reads MP4 packets and transfers the
+selected WebCodecs frame to the board. The native player handles playback, slow seeks and
+unsupported sources. Approximate frames stay in the preview. Edit attachments and exports
+always use a verified master or the selected revision's source files.
+
 After a successful render with a named video output, the render process gives the editor a
 chance to save its frames first. It fills a missing preview with ffmpeg in the background
 while the process remains open. A failed preview never changes the render result.
 
 The editor shares one SSE connection at `/api/events?id=<item>`. Named events carry workspace
-changes, the current render and the agent's replay and live output. Other pages can listen
-for workspace changes at `/api/events`. The separate item run and render routes remain available.
+changes, new film revisions, the current render and the agent's replay and live output.
+A single watcher per workspace survives navigation. The server batches changed paths for up
+to 300 ms so writes to one video leave the others' ready views intact. Reconnects and
+workspace-wide changes trigger a full refresh. A change to the active composition
+also starts a short burst of metadata checks for saves between filesystem notifications.
+Other pages can listen for workspace changes at `/api/events`. The separate item run and render routes remain available.
 
 In Electron, the editor reads the item, its saved preview and the video's byte ranges through
 `cutfac-playback://`. A separate Electron session sends those reads to the same workspace server

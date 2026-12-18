@@ -1,0 +1,444 @@
+import {
+  fadeAt,
+  frameAt,
+  secondsAt,
+  totalFrames,
+  type Shot,
+} from "../../../src/core/composition.ts";
+import { playbackUrl } from "../api/client.ts";
+import { Clip, sourceUrl, type LiveFilm } from "./composition-clip.ts";
+import {
+  CompositionImages,
+  loadBitmap,
+  PREVIEW_BYTES,
+  type PaintRequest,
+} from "./composition-images.ts";
+import { cover, drawLayer, plan, type PaintLayer, type PreparedShot } from "./composition-paint.ts";
+import type { EditorPreviews } from "./editor-previews.ts";
+import { FrameSeeker } from "./frame-seeker.ts";
+import type { Player } from "./player.ts";
+import { PreviewFrames } from "./preview-frames.ts";
+import { ScrubFrames, drawScrubFrame } from "./scrub-preview.ts";
+
+export type { LiveFilm } from "./composition-clip.ts";
+
+export class CompositionPreview {
+  #doc: LiveFilm | undefined;
+  #shots: PreparedShot[] = [];
+  #frame = -1;
+  #poster = -1;
+  #prepare: ReturnType<typeof setTimeout> | undefined;
+  #width = 1;
+  #rasterScale = 1;
+  #still: PreviewFrames;
+  #window:
+    | {
+        shot: Shot;
+        next: Shot | undefined;
+        from: number;
+        until: number;
+        layers: PaintLayer[];
+        keys: string[];
+      }
+    | undefined;
+  #lastIndex = 0;
+  #direction = 1;
+  #scheduled = 0;
+  #observer: ResizeObserver;
+  #detach: () => void;
+  #unsubscribe: () => void;
+
+  #invalidate = () => {
+    if (!this.#doc || this.#scheduled) return;
+    this.#scheduled = requestAnimationFrame(() => {
+      this.#scheduled = 0;
+      this.#frame = -1;
+      this.#paint();
+    });
+  };
+
+  #bitmapReady = () => {
+    if (!this.player.getState().paused) return this.#invalidate();
+    this.#frame = -1;
+    this.#paint();
+  };
+
+  #images: CompositionImages<ImageBitmap>;
+  #scrub: ScrubFrames | undefined;
+  #seeker: FrameSeeker | undefined;
+  #video = new Clip(this.#bitmapReady);
+  #audio = new Clip(this.#invalidate);
+  #music = new Clip(this.#invalidate);
+  #prepared: Shot | undefined;
+  #standbyVideo = new Clip(this.#bitmapReady);
+  #standbyAudio = new Clip(this.#invalidate);
+  #warning = false;
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly player: Player,
+    private readonly warn: (failed: boolean) => void,
+    private readonly budget = PREVIEW_BYTES,
+    private readonly previews?: EditorPreviews,
+  ) {
+    if (budget === PREVIEW_BYTES) {
+      this.#scrub = new ScrubFrames(this.#invalidate, player.stripFrame, previews?.sheets);
+      this.#seeker = new FrameSeeker(this.#bitmapReady);
+    }
+
+    this.#still = previews?.footage ?? new PreviewFrames(Math.floor(budget / 4));
+    this.#images = new CompositionImages(
+      loadBitmap,
+      this.#bitmapReady,
+      previews?.layers ?? Math.ceil(budget * 0.75),
+    );
+    this.#width = canvas.clientWidth;
+    this.#detach = player.attachComposition(
+      () => (this.#doc ? this.#music.clock(this.#doc) : undefined),
+      (time) => this.#prefetch(time),
+    );
+    this.#unsubscribe = player.subscribe(this.#paint);
+    this.#observer = new ResizeObserver(() => {
+      this.#width = canvas.clientWidth;
+
+      if (this.#doc) this.#resize(this.#doc);
+      this.#invalidate();
+    });
+    this.#observer.observe(canvas);
+  }
+
+  #resize(doc: LiveFilm, force = false) {
+    const scale = Math.min(
+      1,
+      Math.max(0.25, Math.ceil(((this.#width * devicePixelRatio) / doc.film.width) * 4) / 4),
+    );
+
+    if (!force && scale === this.#rasterScale) return;
+
+    const same =
+      scale === this.#rasterScale &&
+      this.#doc?.assets === doc.assets &&
+      this.#doc.film.width === doc.film.width;
+
+    this.#rasterScale = scale;
+    this.#shots = plan(doc, scale, Math.ceil(this.budget * 0.75), same ? this.#shots : undefined);
+    this.#window = undefined;
+  }
+
+  update(doc: LiveFilm) {
+    if (this.#doc?.revision === doc.revision && !doc.editing && !this.#doc.editing) return;
+
+    if (this.#doc?.film === doc.film && this.#doc.revision === doc.revision) return;
+    const attaching = this.#doc === undefined || this.#poster >= 0;
+    clearTimeout(this.#prepare);
+    this.#poster = -1;
+    this.#resize(doc, true);
+    this.#frame = -1;
+    this.#doc = doc;
+    const { width, height, fps } = doc.film;
+
+    if (attaching && this.previews && this.player.getState().paused) {
+      const frame = Math.min(frameAt(fps, this.player.getState().time), totalFrames(doc.film) - 1);
+      const still = this.previews.posters.get(this.#posterKey(doc, frame));
+
+      if (still) {
+        this.canvas.width = still.width;
+        this.canvas.height = still.height;
+        this.canvas.getContext("2d", { alpha: false })?.drawImage(still, 0, 0);
+        this.#poster = frame;
+        this.#prepare = setTimeout(() => {
+          this.#poster = -1;
+          this.#invalidate();
+        }, 340);
+      }
+    }
+
+    this.player.updateComposition(
+      secondsAt(fps, totalFrames(doc.film)),
+      width / height,
+      secondsAt(fps, 1),
+    );
+    this.#paint();
+  }
+
+  #posterKey(doc: LiveFilm, index: number) {
+    const edits = doc.editing
+      ? JSON.stringify(this.#shots.find((s) => s.until > index)?.scene.layers)
+      : "";
+
+    return `${doc.dir}:${doc.revision}:${index}:${edits}`;
+  }
+
+  #prefetch(time: number) {
+    const doc = this.#doc;
+
+    if (!doc || !this.#seeker) return;
+    const { fps } = doc.film;
+    const index = frameAt(fps, time);
+    const shot = this.#shots.find((s) => s.until > index);
+    const video = shot?.scene.video;
+
+    if (shot && video && this.#video.url === playbackUrl(sourceUrl(doc, video.src)))
+      this.#seeker.prefetch(secondsAt(fps, index - shot.from + (video.offset ?? 0)));
+  }
+
+  #paint = () => {
+    const doc = this.#doc;
+
+    if (!doc) return;
+    const { width, height, fps, music } = doc.film;
+    const { paused, time, muted } = this.player.getState();
+    const index = Math.min(frameAt(fps, time), (this.#shots.at(-1)?.until ?? 1) - 1);
+
+    if (this.#poster >= 0) {
+      if (this.#poster === index && paused && !this.player.scrubbing) {
+        this.#frame = index;
+
+        return;
+      }
+
+      this.#poster = -1;
+      clearTimeout(this.#prepare);
+      this.#frame = -1;
+    }
+
+    const at = this.#shots.findIndex((s) => s.until > index);
+    const shot = this.#shots[at];
+
+    if (!shot) return;
+    const { scene } = shot;
+    const frame = index - shot.from;
+    const local = paused ? secondsAt(fps, frame) : Math.max(0, time - secondsAt(fps, shot.from));
+
+    if (shot === this.#prepared) {
+      [this.#video, this.#standbyVideo] = [this.#standbyVideo, this.#video];
+      [this.#audio, this.#standbyAudio] = [this.#standbyAudio, this.#audio];
+      this.#prepared = undefined;
+      this.#standbyAudio.release();
+      this.#standbyVideo.release();
+    }
+
+    const dragging = paused && this.player.scrubbing;
+
+    if (!dragging) this.#direction = 1;
+    else if (index !== this.#lastIndex) this.#direction = Math.sign(index - this.#lastIndex);
+    this.#lastIndex = index;
+
+    const scale = Math.min(1, (Math.max(1, this.#width) * devicePixelRatio) / width);
+    const w = Math.round(width * scale);
+    const h = Math.max(1, Math.round(height * scale));
+    const offset = scene.video?.offset ?? 0;
+    const sourceTime = secondsAt(fps, offset + frame);
+    const end = secondsAt(fps, offset + scene.frames);
+    const url = paused && scene.video ? playbackUrl(sourceUrl(doc, scene.video.src)) : undefined;
+    const videoKey = url ? `${url}:${fps.num}/${fps.den}:${offset + frame}:${w}x${h}` : undefined;
+    const cached = videoKey ? this.#still.get(videoKey) : undefined;
+
+    if (url) this.#seeker?.warm(url);
+    else {
+      this.#scrub?.release();
+      this.#seeker?.dispose();
+    }
+
+    const still =
+      url &&
+      !cached &&
+      (!dragging || this.#seeker?.matches(sourceTime)) &&
+      sourceTime > 0 &&
+      !this.#video.positioned(url, sourceTime)
+        ? this.#seeker?.seek(sourceTime)
+        : undefined;
+
+    if (!still) this.#seeker?.cancel();
+
+    if (still === "pending") this.#scrub?.release();
+    const exact = still === "pending" ? undefined : still;
+
+    const quick =
+      paused && scene.video && !cached && !exact
+        ? this.#scrub?.get(doc, scene.video.src, sourceTime, end, dragging ? this.#direction : 0)
+        : undefined;
+
+    const motion = dragging ? (quick || this.#seeker?.available ? "thumbnail" : "scrub") : "track";
+
+    const mode =
+      still === "pending" ? "pending" : exact || (cached && !dragging) ? "still" : motion;
+
+    const picture = this.#video.sync(doc, scene.video, local, paused, muted, mode);
+
+    const temporary = picture ? undefined : quick;
+
+    if (!dragging) {
+      this.#audio.sync(doc, scene.audio, local, paused, muted);
+      this.#music.sync(doc, music, time, paused, muted, "clock");
+    }
+
+    if (index === this.#frame) return;
+    const loop = this.player.loop;
+
+    const next =
+      !dragging &&
+      loop &&
+      frameAt(fps, loop.end) <= shot.until &&
+      loop.start <= time &&
+      time < loop.end
+        ? this.#shots.find((s) => s.until > frameAt(fps, loop.start))
+        : this.#shots[at + this.#direction];
+
+    const ahead = next === shot ? undefined : next;
+
+    if (this.#prepared !== ahead) {
+      const position =
+        ahead && this.#direction < 0
+          ? secondsAt(fps, ahead.scene.frames - 1)
+          : ahead && loop && ahead.from < shot.from
+            ? Math.max(0, loop.start - secondsAt(fps, ahead.from))
+            : 0;
+
+      this.#prepared = ahead;
+      this.#standbyVideo.sync(doc, ahead?.scene.video, position, true, true);
+      this.#standbyAudio.sync(doc, ahead?.scene.audio, position, true, true);
+    }
+
+    const window = this.#window;
+
+    if (
+      !window ||
+      window.shot !== shot ||
+      window.next !== next ||
+      frame < window.from ||
+      frame >= window.until
+    ) {
+      const layers: PaintLayer[] = [];
+      const requests: PaintRequest[] = [];
+      const future: PaintRequest[] = [];
+      const past: PaintRequest[] = [];
+
+      let from = 0,
+        until = scene.frames;
+
+      for (const entry of shot.layers) {
+        const span = entry.span;
+
+        if (span.from > frame) {
+          until = Math.min(until, span.from);
+
+          if (entry.asset) future.push(entry.asset);
+        } else if (span.until <= frame) {
+          from = Math.max(from, span.until);
+
+          if (entry.asset) past.push(entry.asset);
+        } else {
+          from = Math.max(from, span.from);
+          until = Math.min(until, span.until);
+          layers.push(entry);
+
+          if (entry.asset) requests.push(entry.asset);
+        }
+      }
+
+      const current = new Set(requests.map((r) => r.key));
+      requests.push(...future);
+
+      if (next) for (const entry of next.layers) if (entry.asset) requests.push(entry.asset);
+      requests.push(...past.toReversed());
+      this.#images.plan(requests, current);
+      this.#window = { shot, next, layers, from, until, keys: [...current] };
+    }
+
+    const view = this.#window;
+
+    if (!view) return;
+
+    const failed =
+      this.#video.failed ||
+      this.#audio.failed ||
+      this.#music.failed ||
+      view.keys.some((k) => this.#images.failed(k));
+
+    if (this.#warning !== failed) {
+      this.#warning = failed;
+      this.warn(failed);
+    }
+
+    if (view.keys.some((key) => !this.#images.get(key))) return;
+    const { canvas } = this;
+    const ctx = canvas.getContext("2d", { alpha: false });
+
+    if (!ctx) return;
+
+    if (!picture && !exact && !cached && !quick) return;
+
+    if (canvas.width !== w) canvas.width = w;
+
+    if (canvas.height !== h) canvas.height = h;
+    ctx.setTransform(w / width, 0, 0, h / height, 0, 0);
+    ctx.fillStyle = scene.background;
+    ctx.fillRect(0, 0, width, height);
+
+    if (cached) ctx.drawImage(cached, 0, 0, width, height);
+    else if (temporary) drawScrubFrame(ctx, temporary, width, height);
+    else if (scene.video) {
+      cover(ctx, exact ?? this.#video.element, width, height);
+
+      if (videoKey && (!dragging || exact)) this.#still.remember(videoKey, canvas);
+    }
+
+    for (const entry of view.layers) {
+      drawLayer(
+        ctx,
+        entry,
+        frame,
+        width,
+        entry.asset ? this.#images.get(entry.asset.key) : undefined,
+      );
+    }
+
+    const fade = fadeAt(scene, frame);
+
+    if (fade < 1) {
+      ctx.fillStyle = "#000";
+      ctx.globalAlpha = 1 - fade;
+      ctx.fillRect(0, 0, width, height);
+      ctx.globalAlpha = 1;
+    }
+
+    this.#frame = temporary ? -1 : index;
+
+    if (paused && !dragging && scene.video && !temporary)
+      this.#scrub?.warm(doc, scene.video.src, sourceTime, end);
+  };
+
+  retry() {
+    this.#images.retry();
+
+    for (const clip of [this.#video, this.#audio, this.#music]) {
+      if (clip.failed) clip.release();
+    }
+
+    this.#invalidate();
+  }
+
+  dispose() {
+    if (this.previews && this.#doc && this.#frame >= 0 && !this.#warning && !this.player.scrubbing)
+      this.previews.posters.remember(this.#posterKey(this.#doc, this.#frame), this.canvas);
+    this.#doc = undefined;
+    this.#observer.disconnect();
+    clearTimeout(this.#prepare);
+    cancelAnimationFrame(this.#scheduled);
+    this.#unsubscribe();
+    this.#detach();
+
+    this.#images.dispose();
+
+    if (!this.previews) this.#still.dispose();
+
+    this.#scrub?.dispose();
+    this.#seeker?.dispose();
+    this.#video.release();
+    this.#audio.release();
+    this.#music.release();
+    this.#standbyVideo.release();
+    this.#standbyAudio.release();
+  }
+}

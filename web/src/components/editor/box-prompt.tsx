@@ -1,5 +1,5 @@
 import { ArrowUpIcon, ListPlusIcon, PaperclipIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useRef } from "react";
 
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,7 @@ import { sendEditOnEnter } from "@/lib/utils";
 
 import type { AgentChoice, Delivery, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -58,9 +59,9 @@ interface BoxPromptProps {
  * Say what should change in a box right where it was drawn. Closing it keeps the text for the next box.
  */
 export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) {
-  const [body, setBody] = useState("");
-  const [sending, setSending] = useState(false);
-  const [versions, setVersions] = useState(1);
+  const [body, setBody] = useSessionField("boxMessage");
+  const [sending, setSending] = useSessionField("sendingBox");
+  const [versions, setVersions] = useSessionField("boxVersions");
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const openFiles = useRef<() => void>(null);
   const text = body.trim();
@@ -101,7 +102,7 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
 
         if (sentTo === "item") {
           // Versions cost a run each, so the next request is a single edit unless asked again.
-          setVersions(1);
+          setVersions((current) => (current === versions ? 1 : current));
           files.clear();
         }
       }, sendFailed)

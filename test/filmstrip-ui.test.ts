@@ -74,6 +74,20 @@ test("coming back while the frames are still being drawn carries on instead of s
   expect(calls[0]?.wanted()).toBe(true);
 });
 
+test("zooming into a selection fills a separate strip and keeps the full video thumbnails", () => {
+  const { calls, grab } = decoder();
+  const store = filmstripStore(grab);
+  const zoom = { start: 12, end: 15 };
+  const leave = store.watch("clip.mp4", () => undefined);
+  calls[0]?.onFrame(0, "opening");
+  leave();
+  const close = store.watch("clip.mp4", () => undefined, undefined, zoom);
+  calls[1]?.onFrame(0, "middle");
+  close();
+  expect(store.frames("clip.mp4", zoom)[0]).toEqual(Option.some("middle"));
+  expect(store.frames("clip.mp4")[0]).toEqual(Option.some("opening"));
+});
+
 test("a video the browser can't decode isn't decoded again while it stays open", async () => {
   const { calls, grab } = decoder();
   const store = filmstripStore(grab);

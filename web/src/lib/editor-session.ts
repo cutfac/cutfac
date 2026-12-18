@@ -1,0 +1,460 @@
+import { Predicate } from "effect";
+import {
+  useContext,
+  useCallback,
+  useState,
+  useSyncExternalStore,
+  type SetStateAction,
+} from "react";
+
+import type { LiveComposition } from "../../../src/core/composition.ts";
+import type { ItemDetail } from "../api.ts";
+import { captionTarget, retimeCaption, type CaptionEdit } from "./caption-edit.ts";
+import { EditorContext } from "./editor-context.ts";
+import { EditorPreviews } from "./editor-previews.ts";
+import {
+  hasDraft,
+  readSessions,
+  saveCaption,
+  writeSessions,
+  type CaptionDraft,
+  type EditorSnapshot,
+} from "./editor-snapshot.ts";
+import { Player } from "./player.ts";
+import { NO_TARGET, type Target } from "./target.ts";
+import type { TimelineWindow } from "./timeline-window.ts";
+
+interface SessionFields {
+  caption: CaptionEdit | undefined;
+  target: Target;
+  loop: boolean;
+  zoom: TimelineWindow | undefined;
+  media: string | undefined;
+  tab: string;
+  history: boolean;
+  previewId: string | undefined;
+  message: string;
+  versions: number;
+  boxMessage: string;
+  boxVersions: number;
+  attachments: readonly string[];
+  boxAttachments: readonly string[];
+  sending: boolean;
+  sendingBox: boolean;
+  uploading: number;
+  uploadingBox: number;
+  uploadingReference: number;
+}
+
+const initialFields = (): SessionFields => ({
+  caption: undefined,
+  target: NO_TARGET,
+  loop: true,
+  zoom: undefined,
+  media: undefined,
+  tab: "chat",
+  history: false,
+  previewId: undefined,
+  message: "",
+  versions: 1,
+  boxMessage: "",
+  boxVersions: 1,
+  attachments: [],
+  boxAttachments: [],
+  sending: false,
+  sendingBox: false,
+  uploading: 0,
+  uploadingBox: 0,
+  uploadingReference: 0,
+});
+
+export class EditorSession {
+  readonly player = new Player();
+  item: ItemDetail | undefined;
+  composition: LiveComposition | null | undefined;
+
+  #saved: EditorSnapshot | undefined;
+  #restoring: CaptionDraft | undefined;
+  #owner: Pick<EditorSnapshot, "id" | "created"> | undefined;
+
+  constructor(
+    readonly previews?: EditorPreviews,
+    saved?: EditorSnapshot,
+  ) {
+    this.#saved = saved;
+  }
+
+  waiting = () => !!this.#saved;
+
+  #resumeCaption() {
+    const saved = this.#restoring;
+
+    if (!saved || !this.item) return;
+    const doc = saved.imported?.base ?? this.composition;
+
+    if (!doc) return;
+    const { id, dir } = this.item;
+    const { revision, shot, scope, range, caption, imported } = saved;
+    this.#previous = saved.previous;
+    this.#restoring = undefined;
+    this.set("caption", {
+      base: { ...doc, id, dir },
+      ...(revision !== doc.revision && { awaitingRevision: revision }),
+      range,
+      caption,
+      ...(shot !== undefined && { shot }),
+      ...(scope !== undefined && { scope }),
+      ...(imported && { source: imported.source }),
+    });
+  }
+
+  snapshot(): EditorSnapshot | undefined {
+    if (!this.#owner) return this.#saved;
+
+    const {
+      caption,
+      target,
+      loop,
+      zoom,
+      media,
+      tab,
+      history,
+      previewId,
+      message,
+      versions,
+      boxMessage,
+      boxVersions,
+      attachments,
+      boxAttachments,
+    } = this.#fields;
+
+    return {
+      ...this.#owner,
+      time: this.player.position,
+      muted: this.player.getState().muted,
+      target,
+      loop,
+      zoom,
+      media,
+      tab,
+      history,
+      previewId,
+      message,
+      versions,
+      boxMessage,
+      boxVersions,
+      attachments,
+      boxAttachments,
+      caption: caption ? saveCaption(caption, this.#previous) : this.#restoring,
+    };
+  }
+
+  rememberItem(value: ItemDetail) {
+    const replaced =
+      this.#owner !== undefined &&
+      (this.#owner.id !== value.id || this.#owner.created !== value.doc.created);
+
+    this.item = value;
+    this.#owner = { id: value.id, created: value.doc.created };
+    const saved = this.#saved;
+    this.#saved = undefined;
+
+    if (replaced) {
+      this.#fields = initialFields();
+      this.#restoring = undefined;
+      this.#previous = NO_TARGET;
+      this.composition = undefined;
+      this.player.restore(0, false);
+    }
+
+    if (saved && saved.id === value.id && saved.created === value.doc.created) {
+      const references = new Set(value.references.map((ref) => ref.path));
+
+      const {
+        target,
+        loop,
+        zoom,
+        media,
+        tab,
+        history,
+        previewId,
+        message,
+        versions,
+        boxMessage,
+        boxVersions,
+        attachments,
+        boxAttachments,
+      } = saved;
+
+      Object.assign(this.#fields, {
+        target,
+        loop,
+        zoom,
+        media,
+        tab: tab === "details" ? tab : "chat",
+        history,
+        message,
+        versions,
+        boxMessage,
+        boxVersions,
+        previewId:
+          history && value.history.versions.some((v) => v.id === previewId) ? previewId : undefined,
+        attachments: attachments.filter((path) => references.has(path)),
+        boxAttachments: boxAttachments.filter((path) => references.has(path)),
+      });
+      this.#restoring = saved.caption;
+      this.player.restore(saved.time, saved.muted);
+      this.#resumeCaption();
+    }
+
+    if (saved || replaced) for (const listener of this.#listeners) listener();
+  }
+  rememberComposition(value: LiveComposition | null) {
+    this.composition = value;
+    this.#resumeCaption();
+    const edit = this.#fields.caption;
+
+    if (value && this.item && edit && edit.awaitingRevision === value.revision) {
+      const { id, dir } = this.item;
+      const { awaitingRevision: _, ...draft } = edit;
+      this.set("caption", { ...draft, base: { ...value, id, dir } });
+    }
+  }
+  clearView() {
+    this.item = undefined;
+    this.composition = undefined;
+  }
+
+  get boxDraft() {
+    const f = this.#fields;
+
+    return f.boxMessage.trim() !== "" || f.boxAttachments.length > 0 || f.uploadingBox > 0;
+  }
+
+  get draft() {
+    const f = this.#fields;
+
+    return (
+      this.#restoring !== undefined ||
+      f.caption !== undefined ||
+      f.message.trim() !== "" ||
+      f.attachments.length > 0 ||
+      f.uploading > 0 ||
+      this.boxDraft
+    );
+  }
+  readonly #listeners = new Set<() => void>();
+  #fields = initialFields();
+  #previous: Target = NO_TARGET;
+
+  beginCaption(edit: CaptionEdit, time?: number) {
+    this.#previous = this.#fields.target;
+    const selected = captionTarget(edit, this.#previous);
+    const { num, den } = edit.base.film.fps;
+    this.player.pause();
+
+    if (edit.source) {
+      this.set("media", edit.base.film.output);
+      this.player.seekOnLoad(selected.start);
+    } else
+      this.player.seek(
+        Math.min(selected.end - den / num, Math.max(selected.start, time ?? selected.start)),
+      );
+    this.set("caption", edit);
+    this.set("target", selected);
+  }
+
+  cancelCaption() {
+    const source = this.#fields.caption?.source;
+    this.set("caption", undefined);
+
+    if (source) {
+      this.player.seekOnLoad(this.player.getState().time);
+      this.set("media", source);
+    }
+
+    this.set("target", this.#previous);
+  }
+
+  editing = () => {
+    const { caption, media } = this.#fields;
+
+    return caption !== undefined && (media === undefined || media === caption.base.film.output);
+  };
+  imported = () => {
+    const edit = this.#fields.caption;
+
+    return edit?.source ? edit.base : undefined;
+  };
+
+  subscribe = (onChange: () => void) => {
+    this.#listeners.add(onChange);
+
+    return () => this.#listeners.delete(onChange);
+  };
+
+  get<K extends keyof SessionFields>(key: K) {
+    return this.#fields[key];
+  }
+
+  set<K extends keyof SessionFields>(key: K, change: SetStateAction<SessionFields[K]>) {
+    const old = this.#fields[key];
+    const value = Predicate.isFunction(change) ? change(old) : change;
+
+    if (Object.is(old, value)) return;
+    this.#fields[key] = value;
+
+    if (key === "media" && old !== undefined) this.#fields.zoom = undefined;
+
+    if (key === "media" && this.#fields.caption && this.editing()) {
+      const selected = captionTarget(this.#fields.caption, this.#previous);
+      this.#fields.target = selected;
+      this.player.seekOnLoad(selected.start);
+    }
+
+    if (key === "target" && this.#fields.caption && this.editing()) {
+      const { caption, target } = this.#fields;
+      this.#fields.caption = retimeCaption(caption, target);
+      this.#fields.target = captionTarget(this.#fields.caption, target);
+    }
+
+    for (const listener of this.#listeners) listener();
+  }
+
+  leave() {
+    const time = this.player.position;
+    this.player.pause();
+    this.player.seekOnLoad(time);
+  }
+}
+
+const RECENT_VIEWS = 6;
+
+export class EditorSessions {
+  readonly #items = new Map<string, EditorSession>();
+  readonly #previews = new EditorPreviews();
+  dispose = () => this.#previews.dispose();
+  readonly #listeners = new Set<() => void>();
+  #drafts: ReadonlySet<string> = new Set();
+  #recent: ReadonlySet<string> = new Set();
+  readonly #views = new Map<string, EditorSnapshot>();
+  #queued = false;
+
+  constructor(
+    readonly workspace = "",
+    saved: string | null = null,
+    private readonly write?: (json: string) => void,
+  ) {
+    for (const view of readSessions(workspace, saved)) this.#views.set(view.id, view);
+    this.#drafts = new Set([...this.#views.values()].flatMap((v) => (hasDraft(v) ? [v.id] : [])));
+    this.#recent = new Set([...this.#views.keys()].slice(-RECENT_VIEWS));
+  }
+
+  #save(id: string, session: EditorSession) {
+    if (!this.write) return;
+    const view = session.snapshot();
+
+    if (!view) return;
+    this.#views.set(id, view);
+
+    if (this.#queued) return;
+    this.#queued = true;
+    queueMicrotask(() => {
+      this.#queued = false;
+      this.write?.(writeSessions(this.workspace, [...this.#views.values()]));
+    });
+  }
+
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+
+    return () => this.#listeners.delete(listener);
+  };
+  drafts = () => this.#drafts;
+  recent = () => this.#recent;
+
+  activate(id: string) {
+    const view = this.#views.get(id);
+
+    if (view) {
+      this.#views.delete(id);
+      this.#views.set(id, view);
+    }
+
+    const next = new Set(this.#recent);
+    next.delete(id);
+    next.add(id);
+    const oldest = next.values().next().value;
+
+    if (next.size > RECENT_VIEWS && oldest !== undefined) {
+      next.delete(oldest);
+      this.#items.get(oldest)?.clearView();
+    }
+
+    this.#recent = next;
+
+    for (const listener of this.#listeners) listener();
+  }
+  invalidate = (affects: (id: string) => boolean = () => true) => {
+    for (const [id, session] of this.#items) if (affects(id)) session.clearView();
+  };
+
+  open(id: string) {
+    const existing = this.#items.get(id);
+    const active = existing ?? new EditorSession(this.#previews, this.#views.get(id));
+
+    if (!existing) {
+      if (this.write) {
+        let last = 0;
+        active.player.subscribe(() => {
+          const { duration, paused } = active.player.getState();
+
+          if (!duration || active.waiting()) return;
+          const now = performance.now();
+
+          if ((!paused || active.player.scrubbing) && now - last < 500) return;
+          last = now;
+          this.#save(id, active);
+        });
+      }
+
+      active.subscribe(() => {
+        this.#save(id, active);
+
+        if (active.draft === this.#drafts.has(id)) return;
+        const next = new Set(this.#drafts);
+
+        if (active.draft) next.add(id);
+        else next.delete(id);
+        this.#drafts = next;
+
+        for (const listener of this.#listeners) listener();
+      });
+    }
+
+    this.#items.set(id, active);
+
+    return active;
+  }
+}
+
+export function useEditorSession() {
+  const session = useContext(EditorContext);
+
+  if (!session) throw new Error("Missing editor session.");
+
+  return session;
+}
+
+export function useSessionField<K extends keyof SessionFields>(key: K) {
+  const session = useContext(EditorContext);
+  const [local] = useState(() => session ?? new EditorSession());
+  const value = useSyncExternalStore(local.subscribe, () => local.get(key));
+
+  const update = useCallback(
+    (change: SetStateAction<SessionFields[K]>) => local.set(key, change),
+    [local, key],
+  );
+
+  return [value, update] as const;
+}

@@ -131,6 +131,7 @@ const MediaReport = Schema.Struct({
 export type MediaReport = typeof MediaReport.Type;
 
 export interface EditInput extends ModelSettings {
+  revision?: string;
   delivery?: Delivery;
   body: string;
   media?: string;

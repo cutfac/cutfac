@@ -6,11 +6,12 @@ import {
   LayoutTemplateIcon,
   MessageSquareIcon,
   PlugZapIcon,
+  PencilLineIcon,
   PlusIcon,
   WrenchIcon,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 
 import { FeedbackDialog } from "@/components/feedback-dialog";
 import { ItemMenu } from "@/components/item-menu";
@@ -55,6 +56,7 @@ import {
   useMessages,
 } from "../i18n/index.ts";
 import { APP_KEYS } from "../lib/app-commands.ts";
+import type { EditorSessions } from "../lib/editor-session.ts";
 import { openNewVideo } from "../lib/firstVideo.ts";
 import { archiveItems, moveItems } from "../lib/items.ts";
 import { failureSeen } from "../lib/render-seen.ts";
@@ -70,9 +72,6 @@ export const MAIN_NAV: ReadonlyArray<MainNavItem> = [
   { view: "learn", icon: TargetIcon },
   { view: "templates", icon: LayoutTemplateIcon },
 ];
-
-/** How many videos the sidebar lists before pointing at the board. */
-const MAX_VIDEOS = 8;
 
 interface LinkRowProps {
   to: string;
@@ -206,6 +205,7 @@ function withKeys(label: string, keys: string | undefined): ReactNode {
 }
 
 interface AppSidebarProps {
+  sessions: EditorSessions;
   ws: WorkspaceInfo | undefined;
   plan: Live<Plan>;
   view: string;
@@ -216,11 +216,16 @@ interface AppSidebarProps {
   onWidth: (width: number) => void;
 }
 
-export function AppSidebar({ ws, plan, view, id, width, onWidth }: AppSidebarProps) {
+export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: AppSidebarProps) {
   const t = useMessages();
   const live = useLive("items", api.items);
   const items = live.data ?? [];
-  const videos = inProgress(items, failureSeen).slice(0, MAX_VIDEOS);
+  const drafts = useSyncExternalStore(sessions.subscribe, sessions.drafts);
+  const hasDraft = (itemId: string) => drafts.has(itemId);
+
+  const recent = useSyncExternalStore(sessions.subscribe, sessions.recent);
+
+  const videos = inProgress(items, failureSeen, (itemId) => hasDraft(itemId) || recent.has(itemId));
 
   const editing = view === "item" && id ? videoId(id) : undefined;
   const notice = attention(items, failureSeen);
@@ -303,7 +308,15 @@ export function AppSidebar({ ws, plan, view, id, width, onWidth }: AppSidebarPro
                       >
                         <StatusDot status={video.status} />
                         <span className="sr-only">{t.status[video.status]}</span>
-                        <span>{video.title}</span>
+                        <span className="min-w-0 truncate">{video.title}</span>
+                        {hasDraft(video.id) && (
+                          <span
+                            className="shrink-0 text-sidebar-foreground/65"
+                            title={t.render.draft}
+                          >
+                            <PencilLineIcon aria-label={t.render.draft} className="size-3.5" />
+                          </span>
+                        )}
                       </LinkRow>
                     </VideoRow>
                   );

@@ -1,11 +1,24 @@
 import path from "node:path";
 
-import { Context, Effect, FileSystem, Layer, Option, Redacted, Schema, Semaphore } from "effect";
+import {
+  Context,
+  Effect,
+  FileSystem,
+  HashMap,
+  Latch,
+  Layer,
+  Option,
+  Redacted,
+  Ref,
+  Schema,
+  Semaphore,
+} from "effect";
 import type { Crypto } from "effect/Crypto";
 import type { Path } from "effect/Path";
 
 import { readAppFile, writeAppFile } from "../src/core/appData.ts";
 import { PLATFORMS, PURPOSES } from "../src/core/brief.ts";
+import { fileKey } from "../src/core/fileName.ts";
 import { Delivery } from "../src/core/schema.ts";
 import { LicenseRecord, savedLicenseOf } from "../src/license.ts";
 import type { OnboardingDraft as Draft, OnboardingStep } from "../web/src/desktop.ts";
@@ -49,6 +62,7 @@ interface Saved {
   licenseActivation: string | undefined;
   window: WindowPlace;
   page: typeof Page.Type;
+  otherPages: ReadonlyArray<typeof Page.Type>;
   onboarding: OnboardingStep | undefined;
   onboardingDraft: typeof OnboardingDraft.Encoded | undefined;
   /** The app version the board last heard it was running, to say once that it updated. */
@@ -80,6 +94,13 @@ const decodeDelivery = Schema.decodeUnknownOption(Delivery);
 
 const decodePage = Schema.decodeUnknownOption(Page);
 
+const decodePages = Schema.decodeUnknownOption(Schema.Array(Page));
+
+const pages = (settings: Schema.JsonObject) => [
+  ...Option.toArray(decodePage(settings.page)),
+  ...Option.getOrElse(decodePages(settings.otherPages), () => []),
+];
+
 const decodeOnboarding = Schema.decodeUnknownOption(Schema.Literals(ONBOARDING_STEPS));
 
 const decodeDraft = Schema.decodeUnknownOption(OnboardingDraft);
@@ -96,6 +117,8 @@ export class Settings extends Context.Service<
     readonly defaultLibrary: string;
     readonly read: Effect.Effect<Schema.JsonObject>;
     write(patch: Partial<Saved>): Effect.Effect<void, SettingsNotSaved>;
+    readEditors(workspace: string): Effect.Effect<Option.Option<string>, SettingsNotSaved>;
+    writeEditors(workspace: string, data: string): Effect.Effect<void, SettingsNotSaved>;
     readonly written: Effect.Effect<void>;
     readonly setAside: Effect.Effect<void, SettingsNotSaved>;
     readonly restore: Effect.Effect<boolean, SettingsNotSaved>;
@@ -110,6 +133,7 @@ const make = Effect.fnUntraced(function* ({ dir, defaultLibrary }: SettingsPlace
   const lock = yield* Semaphore.make(1);
   const file = path.join(dir, "settings.json");
   const backup = path.join(dir, "settings.dev-backup.json");
+  const editors = (workspace: string) => path.join(dir, "editors", `${fileKey(workspace)}.json`);
 
   const readStored = readAppFile(file, SETTINGS_BYTES).pipe(
     Effect.map(
@@ -129,18 +153,70 @@ const make = Effect.fnUntraced(function* ({ dir, defaultLibrary }: SettingsPlace
   const write = (patch: Partial<Saved>) =>
     queued(
       Effect.gen(function* () {
-        const settings = { ...(yield* readStored), ...patch };
+        const previous = yield* readStored;
+        const settings = { ...previous, ...patch };
+
+        if (patch.page) {
+          const other = pages(previous)
+            .filter((page) => page.workspace !== patch.page?.workspace)
+            .slice(0, 20);
+
+          if (other.length > 0) settings.otherPages = other;
+          else delete settings.otherPages;
+        }
 
         yield* writeAppFile(file, `${JSON.stringify(settings, null, 2)}\n`);
       }),
     ).pipe(Effect.mapError(notSaved));
+
+  const pending = yield* Ref.make(HashMap.empty<string, string>());
+  const closing = yield* Latch.make();
+  const writing = yield* Semaphore.make(1);
+
+  const flushEditors = queued(
+    Effect.gen(function* () {
+      const entries = yield* Ref.getAndSet(pending, HashMap.empty());
+
+      for (const [workspace, data] of entries) yield* writeAppFile(editors(workspace), data);
+    }),
+  ).pipe(Effect.mapError(notSaved));
+
+  const readEditors = (workspace: string) =>
+    queued(
+      Effect.gen(function* () {
+        const latest = HashMap.get(yield* Ref.get(pending), workspace);
+
+        if (Option.isSome(latest)) return latest;
+
+        return yield* readAppFile(editors(workspace), 8 * 1024 * 1024);
+      }),
+    ).pipe(Effect.mapError(notSaved));
+
+  const writeEditors = Effect.fn("settings.writeEditors")(function* (
+    workspace: string,
+    data: string,
+  ) {
+    const before = yield* Ref.getAndUpdate(pending, HashMap.set(workspace, data));
+
+    if (!HashMap.isEmpty(before)) return;
+    yield* writing.withPermits(1)(
+      closing.await.pipe(Effect.timeoutOption("100 millis"), Effect.andThen(flushEditors)),
+    );
+  });
 
   return Settings.of({
     file,
     defaultLibrary,
     read,
     write,
-    written: queued(Effect.void),
+    readEditors,
+    writeEditors,
+    written: Effect.andThen(
+      closing.open,
+      writing.withPermits(1)(
+        Effect.ignore(flushEditors, { log: "Warn", message: "Couldn't save editor state" }),
+      ),
+    ),
     setAside: queued(setAside(file, backup)).pipe(Effect.mapError(notSaved)),
     restore: queued(restore(file, backup)).pipe(Effect.mapError(notSaved)),
     isSetAside: Effect.provideContext(isSetAside(backup), services),
@@ -260,9 +336,9 @@ export const loadWindowPlace = Effect.map(saved("window"), decodeWindowPlace);
 export const saveWindowPlace = (place: WindowPlace) => save({ window: place });
 
 export const loadPage = (workspace: string) =>
-  Effect.map(saved("page"), (page) =>
-    Option.flatMap(decodePage(page), (found) =>
-      found.workspace === workspace ? Option.some(found.hash) : Option.none(),
+  Effect.flatMap(Settings, (settings) =>
+    Effect.map(settings.read, (data) =>
+      Option.fromUndefinedOr(pages(data).find((page) => page.workspace === workspace)?.hash),
     ),
   );
 

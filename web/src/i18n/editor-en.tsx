@@ -1,5 +1,7 @@
 export const editorEn = {
   item: {
+    sessionError:
+      "Couldn’t save or load your editing session on this device. Copy any drafts before closing the app.",
     openError: "Cannot open this video",
     /** Saves a copy of the finished file shown; the agent renders it with every edit. */
     download: "Export",
@@ -156,6 +158,16 @@ export const editorEn = {
     playAll: (time: string) => `Play all from ${time}`,
   },
   transport: {
+    selectTime: "Select by time",
+    timeHint: "Enter seconds or minutes and seconds (0:12.5).",
+    startTime: "Start",
+    endTime: "End",
+    seekTime: "Mark this time",
+    selectRange: "Select range",
+    outsideCaption: "Select a range within this caption.",
+    invalidTime: "Enter a time in the video. The end must come after the start.",
+    zoom: "Zoom in on selection or playhead",
+    zoomOut: "Show full timeline",
     play: "Play",
     pause: "Pause",
     mute: "Mute",
@@ -168,7 +180,7 @@ export const editorEn = {
     /** Follows a range in a selection's summary: `0:01.0–0:02.0 · box at 0:04.0`. */
     boxAt: (time: string) => `box at ${time}`,
     boxMarker: (time: string) => `Box at ${time}`,
-    goToBox: "Go to the frame this box is on",
+    goToBox: "Go to this frame and edit the request",
     removeBox: "Remove the box",
   },
   /** The steps that walk a new user through editing a sample, one card at a time. */

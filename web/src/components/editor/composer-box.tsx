@@ -18,7 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/u
 import { TrustNote } from "@/components/workspace-trust";
 import { alternateDelivery, blurOnEscape, composing, sendEditOnEnter } from "@/lib/utils";
 
-import type { AgentChoice, AgentStatus, Delivery, Media } from "../../api.ts";
+import type { AgentChoice, AgentStatus, Delivery } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
@@ -31,8 +31,8 @@ import { ModelPicker } from "./model-picker.tsx";
 /** What the request points at, which picks the starting points and the placeholder. */
 export type Scope = "new" | "box" | "range" | "whole";
 
-export function scopeOf(target: Target, media: Media | undefined): Scope {
-  if (media === undefined) return "new";
+export function scopeOf(target: Target, hasContent: boolean): Scope {
+  if (!hasContent) return "new";
 
   if (target.region !== undefined) return "box";
 

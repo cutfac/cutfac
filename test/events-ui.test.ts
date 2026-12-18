@@ -158,3 +158,52 @@ test("the editor shares one live connection and stops hearing the previous item 
 
   expect(live()).toHaveLength(0);
 });
+
+test("a failed editor stream recovers changes promptly even when the browser stops retrying", async () => {
+  jest.useFakeTimers();
+  let reloads = 0;
+  const leave = events.onWorkspaceChange(() => reloads++);
+  const stop = events.onAgentRun("offline", () => {});
+
+  try {
+    const first = live()[0];
+    first?.emit("open");
+    first?.emit("error");
+    jest.advanceTimersByTime(2000);
+    const [next] = live();
+    expect(next).not.toBe(first);
+    next?.emit("open");
+    expect(reloads).toBe(1);
+    next?.emit("error");
+    stop();
+    leave();
+    jest.advanceTimersByTime(events.SILENT_MS);
+    expect(live()).toEqual([]);
+  } finally {
+    stop();
+    leave();
+  }
+});
+
+test("background edits only refresh matching videos, including nested items in the same batch", async () => {
+  const touched: string[] = [];
+
+  const stop = events.onWorkspaceChange((affects) => {
+    for (const id of ["video", "video-2", "series/바다", "series/산"]) {
+      if (affects(id)) touched.push(id);
+    }
+  });
+
+  try {
+    await Promise.resolve();
+    const [source] = live();
+    const items = ["video-2/history/history.yaml", "series/바다/composition.json".normalize("NFD")];
+    source?.dispatchEvent(new MessageEvent("change", { data: JSON.stringify({ items }) }));
+    expect(touched).toEqual(["video-2", "series/바다"]);
+    touched.length = 0;
+    source?.emit("change");
+    expect(touched).toHaveLength(4);
+  } finally {
+    stop();
+  }
+});

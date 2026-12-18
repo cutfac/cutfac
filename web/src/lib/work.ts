@@ -137,12 +137,17 @@ export function byWork<T extends { readonly item: ItemSummary; readonly work: It
 /** Finished work never asks for the user, so it stays on the board. */
 const unfinished = (item: ItemSummary) => item.status !== "done" && item.status !== "archived";
 
+const MAX_VIDEOS = 8;
+
 /** The videos still in progress, in the gallery's order, as the sidebar lists them. */
 export const inProgress = (
   items: ReadonlyArray<ItemSummary>,
   seen?: (render: RenderState) => boolean,
+  keep: (id: string) => boolean = () => false,
 ) =>
-  byWork(items.flatMap((item) => (unfinished(item) ? [{ item, work: itemWork(item, seen) }] : [])));
+  byWork(
+    items.flatMap((item) => (unfinished(item) ? [{ item, work: itemWork(item, seen) }] : [])),
+  ).filter(({ item }, index) => index < MAX_VIDEOS || keep(item.id));
 
 /** How many videos wait for the user, finished ones too: versions there still need picking. */
 export const waitingCount = (

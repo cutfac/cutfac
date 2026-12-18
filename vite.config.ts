@@ -15,7 +15,19 @@ export default defineConfig({
   server: {
     // Keep the board's own Host, so the server sees its requests as same-origin.
     proxy: {
-      "/api": { target: server, changeOrigin: false },
+      "/api": {
+        target: server,
+        changeOrigin: false,
+        configure(proxy) {
+          // Bun's watch restart closes the upstream without ending the proxied event stream.
+          proxy.on("proxyRes", (upstream, _request, response) => {
+            if (!upstream.headers["content-type"]?.startsWith("text/event-stream")) return;
+            upstream.once("close", () => {
+              if (!upstream.complete && !response.writableEnded) response.end();
+            });
+          });
+        },
+      },
       "/files": { target: server, changeOrigin: false },
     },
   },

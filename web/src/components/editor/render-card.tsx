@@ -164,7 +164,7 @@ export function useRenderLine(): string | undefined {
 }
 
 /** `Rendering 27%`, or just `Rendering` while it can't tell how far. */
-function runningLine(render: RenderState, t: Messages) {
+export function runningLine(render: RenderState, t: Messages) {
   return Option.match(renderShare(render), {
     onNone: () => t.render.rendering,
     onSome: (share) => t.render.percent(Math.round(share * 100)),
@@ -222,8 +222,9 @@ export function RenderFrame({
   const [outer, setOuter] = useState<HTMLDivElement | null>(null);
   const [box, setBox] = useState<HTMLDivElement | null>(null);
   const t = useMessages();
-  const opening = view.render?.first && view.render.status === "done";
-  const showing = !opening && (view.render !== undefined || Option.isSome(view.shell));
+  const quiet = view.render?.background && view.render.status !== "failed";
+  const opening = !quiet && view.render?.first && view.render.status === "done";
+  const showing = !quiet && !opening && (view.render !== undefined || Option.isSome(view.shell));
   // Decided on the whole area, line included: the line under the frame shrinks the stage, which
   // would otherwise make room beside it and flip the card back and forth.
   const beside = frameIn(useSize(outer), ratio).left >= CARD_WIDTH + CARD_GAP * 2;
@@ -347,6 +348,9 @@ export function RenderCard({
               progress.done !== undefined &&
               progress.total !== undefined ? (
                 <span>{t.render.frames(progress.done, progress.total)}</span>
+              ) : null}
+              {done && render.reuse && render.reuse.reused > 0 ? (
+                <span>{t.render.reused(render.reuse.reused)}</span>
               ) : null}
               {running ? <span>{t.render.elapsed(spanTime(elapsed))}</span> : null}
               {Option.isSome(left) ? (
