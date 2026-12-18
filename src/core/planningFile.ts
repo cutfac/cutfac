@@ -22,6 +22,19 @@ const conflict = () =>
 const unreadable = () =>
   new WorkspaceError({ message: "Cannot read planning.json. Your plan has not been overwritten." });
 
+const consistent = (book: Planning) => {
+  const ids = new Set(book.versions.map((v) => v.id));
+
+  return (
+    ids.size === book.versions.length &&
+    (book.current === undefined || ids.has(book.current)) &&
+    new Set(book.drafts.map((d) => d.base)).size === book.drafts.length &&
+    book.drafts.every(
+      (d) => book.versions.find((v) => v.id === d.base)?.value.kind === d.value.kind,
+    )
+  );
+};
+
 export const readPlanning = Effect.fn("planning.read")(function* (item: Item) {
   const ws = yield* Workspace;
   const file = planFile(item);
@@ -30,15 +43,8 @@ export const readPlanning = Effect.fn("planning.read")(function* (item: Item) {
   const book = yield* decode(yield* ws.readText(file)).pipe(Effect.mapError(unreadable));
 
   if (book.created !== (item.doc.created ?? "")) return yield* conflict();
-  const ids = new Set(book.versions.map((v) => v.id));
 
-  if (
-    ids.size !== book.versions.length ||
-    (book.current !== undefined && !ids.has(book.current)) ||
-    new Set(book.drafts.map((d) => d.base)).size !== book.drafts.length ||
-    book.drafts.some((d) => book.versions.find((v) => v.id === d.base)?.value.kind !== d.value.kind)
-  )
-    return yield* unreadable();
+  if (!consistent(book)) return yield* unreadable();
 
   return book;
 });
@@ -60,6 +66,13 @@ export const writePlanning = Effect.fn("planning.write")(function* (item: Item, 
   const content = yield* encode(saved).pipe(
     Effect.mapError(() => new InvalidRequest({ message: "This plan could not be saved." })),
   );
+
+  const readable = yield* decode(content).pipe(
+    Effect.map(consistent),
+    Effect.orElseSucceed(() => false),
+  );
+
+  if (!readable) return yield* new InvalidRequest({ message: "This plan could not be saved." });
 
   yield* ws.writeText(planFile(item), content);
 
