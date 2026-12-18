@@ -121,10 +121,7 @@ export class CompositionPreview {
 
     if (!force && scale === this.#rasterScale) return;
 
-    const same =
-      scale === this.#rasterScale &&
-      this.#doc?.assets === doc.assets &&
-      this.#doc.film.width === doc.film.width;
+    const same = scale === this.#rasterScale && this.#doc?.film.width === doc.film.width;
 
     const previous = same ? this.#shots : undefined;
     const start = timingEnabled ? performance.now() : 0;

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 
-import { defineScene, defineVideo } from "../src/core/composition.ts";
+import { defineScene, defineVideo, type Visual } from "../src/core/composition.ts";
 import type { LiveFilm } from "../web/src/lib/composition-clip.ts";
 import { PREVIEW_BYTES } from "../web/src/lib/composition-images.ts";
 
@@ -20,33 +20,46 @@ afterAll(() => {
 });
 
 function fixture(): LiveFilm {
-  const scenes = Array.from({ length: 10 }, (_, index) =>
-    defineScene({
+  const scenes = Array.from({ length: 10 }, (_, index) => {
+    const layers: Visual[] = [
+      {
+        kind: "box",
+        id: "panel",
+        x: 320 + index * 40,
+        y: 720,
+        width: 420,
+        height: 240,
+        color: index % 2 === 0 ? "#d5f857" : "#e34624",
+      },
+      {
+        kind: "text",
+        id: "title",
+        x: 540,
+        y: 1100,
+        size: 96,
+        color: "#f8f5ea",
+        text: `장면 ${index + 1}`,
+      },
+    ];
+
+    if (index === 4)
+      layers.push({
+        kind: "image",
+        id: "sticker",
+        x: 540,
+        y: 400,
+        width: 240,
+        height: 240,
+        src: "sticker.png",
+      });
+
+    return defineScene({
       id: `scene-${String(index + 1).padStart(2, "0")}`,
       frames: 90,
       background: index % 2 === 0 ? "#101f3b" : "#f8f5ea",
-      layers: [
-        {
-          kind: "box",
-          id: "panel",
-          x: 320 + index * 40,
-          y: 720,
-          width: 420,
-          height: 240,
-          color: index % 2 === 0 ? "#d5f857" : "#e34624",
-        },
-        {
-          kind: "text",
-          id: "title",
-          x: 540,
-          y: 1100,
-          size: 96,
-          color: "#f8f5ea",
-          text: `장면 ${index + 1}`,
-        },
-      ],
-    }),
-  );
+      layers,
+    });
+  });
 
   const film = defineVideo({
     version: 1,
@@ -60,7 +73,7 @@ function fixture(): LiveFilm {
   return {
     film,
     revision: "1",
-    assets: {},
+    assets: { "sticker.png": "1" },
     changes: [],
     published: true,
     id: "paint",
@@ -100,10 +113,10 @@ test("plan reuses untouched scenes after a local edit", () => {
   const panel = next[3]?.layers.find(({ layer }) => layer.kind === "box" && layer.id === "panel");
 
   expect(panel?.layer).toMatchObject({ kind: "box", id: "panel", x: 777 });
+  expect(next).toEqual(plan(edited(doc, 777), 1, PREVIEW_BYTES));
 });
 
-// P1-1 (scene-level refresh) should turn this into a plain test.
-test.failing("plan reuses untouched scenes after the edit returns as JSON", () => {
+test("plan reuses untouched scenes after the edit returns as JSON", () => {
   const doc = fixture();
   const previous = plan(doc, 1, PREVIEW_BYTES);
   const copy: LiveFilm = JSON.parse(JSON.stringify(edited(doc, 777)));
@@ -117,4 +130,19 @@ test.failing("plan reuses untouched scenes after the edit returns as JSON", () =
   const panel = next[3]?.layers.find(({ layer }) => layer.kind === "box" && layer.id === "panel");
 
   expect(panel?.layer).toMatchObject({ kind: "box", id: "panel", x: 777 });
+  expect(next).toEqual(plan(copy, 1, PREVIEW_BYTES));
+});
+
+test("plan replans only the scene whose image asset stamp changed", () => {
+  const doc = fixture();
+  const previous = plan(doc, 1, PREVIEW_BYTES);
+  const next: LiveFilm = JSON.parse(JSON.stringify({ ...doc, assets: { "sticker.png": "2" } }));
+  const planned = plan(next, 1, PREVIEW_BYTES, previous);
+  const reused = planned.filter((shot, index) => shot === previous[index]).length;
+
+  expect(reused).toBe(9);
+  expect(planned[4]).not.toBe(previous[4]);
+  const image = planned[4]?.layers.find(({ layer }) => layer.kind === "image");
+  expect(image?.asset?.url).toContain("/sticker.png?v=2");
+  expect(planned).toEqual(plan(next, 1, PREVIEW_BYTES));
 });
