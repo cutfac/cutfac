@@ -22,6 +22,7 @@ import { currentLocale, useMessages } from "../../i18n/index.ts";
 import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import { validOutline, type CreativeRequest } from "../../lib/creative.ts";
+import { cutOnCanvas } from "../../lib/cut-canvas.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
@@ -250,10 +251,29 @@ export function Composer({
   const [picked, setPicked] = useState<PickedIdea>();
   const [sending, setSending] = useSessionField("sending");
   const [versions, setVersions] = useSessionField("versions");
+  const [history] = useSessionField("history");
+  const [caption] = useSessionField("caption");
+  const [, setPick] = useSessionField("storyPick");
+  const [, setJump] = useSessionField("storyJump");
   const t = useMessages();
   const mode = useFollowUp();
   const text = body.trim();
   const scope = scopeOf(target, hasContent);
+  const cut = cutRef(target);
+  const onCanvasCut = Option.isSome(cut) ? cutOnCanvas(item, cut.value) : Option.none();
+
+  const openCut =
+    Option.isSome(onCanvasCut) && !blocked && !history && !caption
+      ? () => {
+          const { pick, selected: positions, shotIds } = onCanvasCut.value;
+          const [first, ...rest] = positions;
+
+          if (first === undefined) return;
+
+          setPick({ id: pick.id, index: pick.index, version: pick.version });
+          setJump({ version: pick.version, target: { selected: [first, ...rest], shotIds } });
+        }
+      : undefined;
 
   const scene =
     scope === "whole" && item.sequence !== undefined && item.id !== item.sequence.parent;
@@ -375,6 +395,7 @@ export function Composer({
       onClearTarget={
         activeSelection ? () => activeSelection.dispatch({ type: "cancel" }) : onClearTarget
       }
+      onOpenCut={openCut}
       body={body}
       onBody={
         activeSelection

@@ -7,6 +7,8 @@ export const stripKo: typeof stripEn = {
   cutLabel: (n) => `${n}번 컷`,
   cutsLabel: (cut) =>
     `${cutNumbers(cut)}번 컷${cut.piece === undefined ? "" : ` · 조각 ${cut.piece.index}/${cut.piece.count}`}`,
+  openOnCanvas: "캔버스에서 보기",
+  openOnCanvasTip: "이 영상을 만든 기획을 열고 이 컷을 골라 둬요",
   preview: "미리보기",
   changedInVideo: "영상에서 바뀜",
   changedCut: (n) => `${n} · 영상에서 바뀜`,

@@ -1,5 +1,13 @@
 import { Option } from "effect";
-import { ArrowUpIcon, LayersIcon, ListPlusIcon, PlusIcon, SquareIcon, XIcon } from "lucide-react";
+import {
+  ArrowUpIcon,
+  LayersIcon,
+  ListPlusIcon,
+  PanelsTopLeftIcon,
+  PlusIcon,
+  SquareIcon,
+  XIcon,
+} from "lucide-react";
 import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
@@ -24,7 +32,7 @@ import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import { statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
 import { MAX_VARIANTS, type PromptSuggestion } from "../../lib/requests.ts";
-import { describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
+import { cutRef, describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { useDictation } from "./dictation.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 
@@ -90,6 +98,7 @@ export interface ComposerBoxProps {
   ideas: boolean;
   target: Target;
   onClearTarget: () => void;
+  onOpenCut?: (() => void) | undefined;
   body: string;
   onBody: (body: string) => void;
   /** One of the first videos the agent suggests was picked, and fills the box. */
@@ -125,6 +134,7 @@ export function ComposerBox({
   ideas,
   target,
   onClearTarget,
+  onOpenCut,
   body,
   onBody,
   onIdea,
@@ -233,19 +243,33 @@ export function ComposerBox({
           </div>
         )}
         {isEmptyTarget(target) && !selectionLabel ? null : (
-          <span className="flex w-fit items-center gap-1 rounded-full bg-selection py-0.5 pr-0.5 pl-2.5 text-xs font-medium text-selection-foreground tabular-nums">
-            {selectionLabel ??
-              describeTarget(target, t.target.boxAt, (cut) => t.strip.cutLabel(cut.number))}
-            <Button
-              variant="ghost"
-              pill
-              size="icon-xs"
-              aria-label={t.composer.clear}
-              onClick={onClearTarget}
-            >
-              <XIcon />
-            </Button>
-          </span>
+          <div className="flex w-fit flex-wrap items-center gap-1">
+            <span className="flex w-fit items-center gap-1 rounded-full bg-selection py-0.5 pr-0.5 pl-2.5 text-xs font-medium text-selection-foreground tabular-nums">
+              {selectionLabel ??
+                describeTarget(target, t.target.boxAt, (cut) => t.strip.cutsLabel(cut))}
+              <Button
+                variant="ghost"
+                pill
+                size="icon-xs"
+                aria-label={t.composer.clear}
+                onClick={onClearTarget}
+              >
+                <XIcon />
+              </Button>
+            </span>
+            {onOpenCut && Option.isSome(cutRef(target)) ? (
+              <Button
+                variant="soft"
+                pill
+                size="xs"
+                title={t.strip.openOnCanvasTip}
+                onClick={onOpenCut}
+              >
+                <PanelsTopLeftIcon />
+                {t.strip.openOnCanvas}
+              </Button>
+            ) : null}
+          </div>
         )}
         {/* The text on top and the + and send in a row under it, as in Aside and the Codex app. */}
         <InputGroup variant="floating">

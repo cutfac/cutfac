@@ -2,7 +2,7 @@ import { useMachine } from "@xstate/react";
 import { Option } from "effect";
 import { createContext, use, useLayoutEffect, useState, type ReactNode } from "react";
 
-import { useEditorSession } from "../../lib/editor-session.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { storyMachine, type StorySend, type StoryState } from "../../lib/story-machine.ts";
 import { followShots } from "../../lib/storyboard.ts";
 import { filterCanvasIds } from "./canvas-data.ts";
@@ -21,6 +21,7 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   const { page, canvas } = usePlanning()!;
   const key = page.key;
   const [saved] = useState(() => session.get("storyRequests").get(key));
+  const [jump, setJump] = useSessionField("storyJump");
   const { selection, items, text } = state.context;
   const shots = page.kind === "board" ? page.plan.shots : undefined;
   const asking = state.matches({ ready: "asking" });
@@ -28,6 +29,14 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   useLayoutEffect(() => {
     if (saved) dispatch({ type: "select", ...saved });
   }, [dispatch, saved]);
+
+  useLayoutEffect(() => {
+    if (jump === undefined) return;
+    setJump(undefined);
+
+    if (page.kind === "board" && key === jump.version)
+      dispatch({ type: "select", target: jump.target, items: [] });
+  }, [jump, page.kind, key, setJump, dispatch]);
 
   useLayoutEffect(() => {
     if (!asking || !shots || !selection) return;

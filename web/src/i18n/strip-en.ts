@@ -28,6 +28,8 @@ export const stripEn = {
   cutLabel: (n: number) => `Cut ${n}`,
   cutsLabel: (cut: ShotRef) =>
     `${cut.rest === undefined ? "Cut" : "Cuts"} ${cutNumbers(cut)}${cut.piece === undefined ? "" : ` · piece ${cut.piece.index}/${cut.piece.count}`}`,
+  openOnCanvas: "View on canvas",
+  openOnCanvasTip: "Open the plan that made this video, with these cuts selected",
   preview: "Preview",
   changedInVideo: "Changed in video",
   changedCut: (n: number) => `${n} · Changed in video`,

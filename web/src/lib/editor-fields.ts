@@ -2,7 +2,7 @@ import type { LiveComposition } from "../../../src/core/composition.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import type { Outline } from "./creative.ts";
 import type { StoryRequest } from "./editor-snapshot.ts";
-import type { Concept, StoryPick } from "./storyboard.ts";
+import type { Concept, StoryPick, StoryTarget } from "./storyboard.ts";
 import { NO_TARGET, type Target } from "./target.ts";
 import type { TimelineWindow } from "./timeline-window.ts";
 
@@ -10,6 +10,7 @@ export interface SessionFields {
   storyRequests: ReadonlyMap<string, StoryRequest>;
   draftTokens: ReadonlyMap<string, string | null>;
   storyPick: StoryPick | null | undefined;
+  storyJump: { version: string; target: StoryTarget } | undefined;
   storyDrafts: ReadonlyMap<string, Concept>;
   outlineDrafts: ReadonlyMap<string, Outline>;
   caption: CaptionEdit | undefined;
@@ -39,6 +40,7 @@ export const initialFields = (): SessionFields => ({
   storyRequests: new Map(),
   draftTokens: new Map(),
   storyPick: undefined,
+  storyJump: undefined,
   storyDrafts: new Map(),
   outlineDrafts: new Map(),
   caption: undefined,
