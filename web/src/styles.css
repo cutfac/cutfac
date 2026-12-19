@@ -190,6 +190,11 @@
   corner-shape: superellipse(1.4);
 }
 
+/* React Flow's pan filter marker; it carries no style of its own. */
+@utility nopan {
+  --nopan: 1;
+}
+
 @layer base {
   * {
     @apply border-border;

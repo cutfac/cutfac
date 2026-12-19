@@ -265,94 +265,97 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   return (
     <>
-      {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- pointing at or focusing the row only reveals its toolbar */}
-      <article
-        data-free
+      <div
+        className="contents"
         onPointerEnter={hoverIn}
         onPointerLeave={hoverOut}
         onFocus={focusIn}
         onBlur={focusOut}
-        aria-label={kind === "inactive" ? `${c.openRow}: ${title}` : c.row}
-        {...(kind === "inactive"
-          ? {
-              role: "button",
-              tabIndex: 0,
-              onClick: open,
-              onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
-                if (event.target !== event.currentTarget) return;
-
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  open?.();
-                }
-              },
-            }
-          : {})}
-        className={cn(
-          "relative flex size-full flex-col overflow-hidden rounded-3xl border bg-muted/40 transition-colors outline-none",
-          kind === "inactive" &&
-            !selected &&
-            "hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:ring-2 focus-visible:ring-selection",
-          selected
-            ? "border-brand ring-2 ring-brand/40"
-            : active && "border-brand/50 ring-2 ring-brand/25",
-          recent && !selected && "border-selection ring-2 ring-selection/60",
-        )}
       >
-        <header className="flex h-16 shrink-0 items-center gap-1.5 overflow-hidden px-3 text-xs text-muted-foreground">
-          {row !== undefined && (
-            <span
-              data-canvas-grip
-              title={canDrag ? c.drag : undefined}
-              className={cn(
-                "shrink-0 p-1",
-                canDrag
-                  ? "cursor-grab text-muted-foreground active:cursor-grabbing"
-                  : "cursor-default text-muted-foreground/35",
-              )}
-            >
-              <GripVerticalIcon className="size-4" />
-            </span>
+        <article
+          data-free
+          aria-label={kind === "inactive" ? `${c.openRow}: ${title}` : c.row}
+          {...(kind === "inactive"
+            ? {
+                role: "button",
+                tabIndex: 0,
+                onClick: open,
+                onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+                  if (event.target !== event.currentTarget) return;
+
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    open?.();
+                  }
+                },
+              }
+            : {})}
+          className={cn(
+            "relative flex size-full flex-col overflow-hidden rounded-3xl border bg-muted/40 transition-colors outline-none",
+            kind === "inactive" &&
+              !selected &&
+              "hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:ring-2 focus-visible:ring-selection",
+            selected
+              ? "border-brand ring-2 ring-brand/40"
+              : active && "border-brand/50 ring-2 ring-brand/25",
+            recent && !selected && "border-selection ring-2 ring-selection/60",
           )}
-          <span
-            style={titleScaled ? { "--row-title-font": `${titleFont}px` } : undefined}
-            className={cn(
-              "min-w-0 flex-1 truncate font-medium text-foreground",
-              titleScaled ? "text-(length:--row-title-font) leading-tight" : "text-sm",
+        >
+          <header className="flex h-16 shrink-0 items-center gap-1.5 overflow-hidden px-3 text-xs text-muted-foreground">
+            {row !== undefined && (
+              <span
+                data-canvas-grip
+                title={canDrag ? c.drag : undefined}
+                className={cn(
+                  "shrink-0 p-1",
+                  canDrag
+                    ? "cursor-grab text-muted-foreground active:cursor-grabbing"
+                    : "cursor-default text-muted-foreground/35",
+                )}
+              >
+                <GripVerticalIcon className="size-4" />
+              </span>
             )}
-            title={kind === "inactive" ? c.openRow : title}
-          >
-            {title}
-          </span>
-          {kind === "temp" && (
-            <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
-          )}
-          {active && (
-            <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium text-brand">
-              {c.active}
+            <span
+              style={titleScaled ? { "--row-title-font": `${titleFont}px` } : undefined}
+              className={cn(
+                "min-w-0 flex-1 truncate font-medium text-foreground",
+                titleScaled ? "text-(length:--row-title-font) leading-tight" : "text-sm",
+              )}
+              title={kind === "inactive" ? c.openRow : title}
+            >
+              {title}
             </span>
+            {kind === "temp" && (
+              <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
+            )}
+            {active && (
+              <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium text-brand">
+                {c.active}
+              </span>
+            )}
+            <span className="shrink-0 tabular-nums">
+              {total}
+              {s.seconds} · {shots.length}
+              {s.shots}
+            </span>
+            {versionLabel !== undefined && (
+              <span className="shrink-0 tabular-nums">{versionLabel}</span>
+            )}
+            {row !== undefined && <ProductionChips row={row} />}
+            {!toolbar && controls}
+          </header>
+          {kind === "inactive" && (
+            <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
+              {shots.map((shot, i) => (
+                <div key={shot.id ?? i} className="h-[312px] w-[266px] shrink-0">
+                  <ReadOnlyCut shot={shot} />
+                </div>
+              ))}
+            </div>
           )}
-          <span className="shrink-0 tabular-nums">
-            {total}
-            {s.seconds} · {shots.length}
-            {s.shots}
-          </span>
-          {versionLabel !== undefined && (
-            <span className="shrink-0 tabular-nums">{versionLabel}</span>
-          )}
-          {row !== undefined && <ProductionChips row={row} />}
-          {!toolbar && controls}
-        </header>
-        {kind === "inactive" && (
-          <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
-            {shots.map((shot, i) => (
-              <div key={shot.id ?? i} className="h-[312px] w-[266px] shrink-0">
-                <ReadOnlyCut shot={shot} />
-              </div>
-            ))}
-          </div>
-        )}
-      </article>
+        </article>
+      </div>
       {toolbar && (
         <NodeToolbar
           nodeId={id}
@@ -365,8 +368,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
           onPointerLeave={hoverOut}
           onFocus={focusIn}
           onBlur={focusOut}
-          // oxlint-disable-next-line shadcn/no-unknown-classes -- React Flow's pan filter skips the nopan marker class
-          className="nopan flex items-center gap-1 rounded-2xl border bg-card p-1 text-card-foreground shadow-md"
+          className="flex items-center gap-1 rounded-2xl border bg-card p-1 text-card-foreground shadow-md nopan"
         >
           {controls}
         </NodeToolbar>
