@@ -70,13 +70,14 @@ export const exportPlan = Effect.fn("composition.plan")(function* (
   return { revision, range, focus, output };
 });
 
-const inspect = Effect.fnUntraced(function* (
+export const inspect = Effect.fnUntraced(function* (
   item: Item,
   film: Composition,
   versions: LiveComposition["assets"],
+  names: readonly string[] = sources(film),
 ) {
   const entries = yield* Effect.forEach(
-    sources(film),
+    names,
     (src) =>
       Effect.gen(function* () {
         const { path, digest } = yield* pinSource(item, src, versions[src]);

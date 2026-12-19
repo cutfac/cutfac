@@ -1,15 +1,17 @@
 import { Effect, Option } from "effect";
 
-import { type LiveComposition, secondsAt } from "./composition.ts";
-import { renderRange } from "./compositionExport.ts";
+import { type Composition, type LiveComposition, secondsAt } from "./composition.ts";
+import { encodePictures, engineVersion, frameParts } from "./compositionCache.ts";
+import type { Part } from "./compositionEncode.ts";
+import { inspect } from "./compositionExport.ts";
 import { assetFile, pinSource } from "./compositionRevision.ts";
 import { assertOutput } from "./compositionStore.ts";
 import { newUuid } from "./crypto.ts";
-import { frameArgs } from "./editContext.ts";
-import { Conflict } from "./errors.ts";
+import { CommandFailed, Conflict } from "./errors.ts";
 import type { Item } from "./items.ts";
-import { ffmpeg, probe } from "./media.ts";
+import { ffmpeg } from "./media.ts";
 import { Workspace } from "./workspace.ts";
+import { STATE_DIR } from "./workspaceRoot.ts";
 
 const LONG_EDGE = 540;
 
@@ -55,32 +57,50 @@ const stillArgs = (
   output,
 ];
 
-const renderStill = Effect.fnUntraced(function* (
+const pictureStillArgs = (source: string, output: string, width: number, height: number) => [
+  "-i",
+  source,
+  "-frames:v",
+  "1",
+  "-an",
+  // A decoded PNG frame is full-range gbr; the JPEG encoder picks its RGB matrix from that.
+  "-vf",
+  `format=rgb24,setparams=colorspace=gbr:range=pc,scale=${width}:${height}`,
+  "-q:v",
+  "3",
+  output,
+];
+
+const pictureSources = (parts: ReadonlyArray<Part>) => {
+  const paths = new Set<string>();
+
+  for (const { shot } of parts) {
+    const { scene } = shot;
+
+    if (scene.video !== undefined) paths.add(scene.video.src);
+
+    for (const layer of scene.layers) if (layer.kind === "image") paths.add(layer.src);
+  }
+
+  return [...paths];
+};
+
+const preparePictures = Effect.fnUntraced(function* (
   item: Item,
+  film: Composition,
   live: LiveComposition,
-  frame: number,
-  outputAbs: string,
-  pictureRel: string,
-  size: { readonly width: number; readonly height: number },
+  frames: ReadonlyArray<number>,
 ) {
   const ws = yield* Workspace;
+  const parts = yield* frameParts(film, frames);
+  const scratch = `${STATE_DIR}/segments/.${yield* newUuid}`;
 
-  return yield* Effect.scoped(
-    Effect.gen(function* () {
-      const made = yield* renderRange(
-        item,
-        live,
-        { from: frame, until: frame + 1 },
-        frame,
-        () => Effect.void,
-      );
+  yield* Effect.acquireRelease(ws.safeDirectory(scratch), () => Effect.ignore(ws.remove(scratch)));
+  const scenes = parts.map((part) => part.shot.scene);
+  const assets = yield* inspect(item, { ...film, scenes }, live.assets, pictureSources(parts));
+  const engine = yield* engineVersion;
 
-      const pictureAbs = yield* ws.abs(`${item.dir}/${pictureRel}`);
-
-      yield* ffmpeg(frameArgs(yield* ws.regularFile(made.file), pictureAbs));
-      yield* ffmpeg(stillArgs(pictureAbs, outputAbs, undefined, size.width, size.height));
-    }),
-  );
+  return yield* encodePictures(film, parts, assets, scratch, "selection", engine);
 });
 
 /** Pull one still per target scene from the film, pin it under the composition assets and clean up. */
@@ -113,39 +133,59 @@ export const sceneStills = Effect.fn("filmRow.stills")(function* (
   yield* ws.safeDirectory(dir);
 
   const indexed = targets.map((target, index) => ({ target, index }));
+  const frames = targets.map((target) => target.frame);
 
-  const stills = yield* Effect.forEach(
-    indexed,
-    Effect.fnUntraced(function* ({ target, index }) {
-      const rel = `${folder}/${index}.jpg`;
-      const fileRel = `${item.dir}/${rel}`;
-      const outputAbs = yield* ws.abs(fileRel);
+  const stills = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const pictures =
+        videoAbs === undefined ? yield* preparePictures(item, film, live, frames) : undefined;
 
-      if (videoAbs !== undefined) {
-        yield* ffmpeg(
-          stillArgs(
-            videoAbs,
-            outputAbs,
-            secondsAt(film.fps, target.frame),
-            size.width,
-            size.height,
-          ),
-        );
-      } else {
-        yield* renderStill(item, live, target.frame, outputAbs, `${folder}/${index}.png`, size);
-      }
+      return yield* Effect.forEach(
+        indexed,
+        Effect.fnUntraced(function* ({ target, index }) {
+          const rel = `${folder}/${index}.jpg`;
+          const fileRel = `${item.dir}/${rel}`;
+          const outputAbs = yield* ws.abs(fileRel);
 
-      const info = yield* probe(outputAbs);
-      const stamp = yield* ws.identity(fileRel);
-      const pinned = yield* pinSource(item, rel, stamp);
+          if (videoAbs !== undefined) {
+            yield* ffmpeg(
+              stillArgs(
+                videoAbs,
+                outputAbs,
+                secondsAt(film.fps, target.frame),
+                size.width,
+                size.height,
+              ),
+            );
+          } else {
+            const sourceRel = pictures?.[index];
 
-      return {
-        src: assetFile(pinned.digest, rel),
-        width: info.width,
-        height: info.height,
-      } satisfies SceneStill;
+            if (sourceRel === undefined)
+              return yield* new CommandFailed({
+                message: `Could not render frame ${target.frame}`,
+              });
+            yield* ffmpeg(
+              pictureStillArgs(
+                yield* ws.regularFile(sourceRel),
+                outputAbs,
+                size.width,
+                size.height,
+              ),
+            );
+          }
+
+          const stamp = yield* ws.identity(fileRel);
+          const pinned = yield* pinSource(item, rel, stamp);
+
+          return {
+            src: assetFile(pinned.digest, rel),
+            width: size.width,
+            height: size.height,
+          } satisfies SceneStill;
+        }),
+        { concurrency: 4 },
+      );
     }),
-    { concurrency: 2 },
   ).pipe(Effect.ensuring(Effect.ignore(ws.remove(dir))));
 
   if (pinnedDigest !== undefined) {

@@ -5,6 +5,7 @@ import {
   activeLayers,
   relativeLayer,
   sourceAt,
+  timeline,
   type Composition,
   type FrameRange,
   type TimelineFrame,
@@ -314,6 +315,72 @@ export const encodeParts = Effect.fn("composition.encodeParts")(
     yield* trimCache(new Set([...files, audio])).pipe(Effect.ignore);
 
     return { files, audio, encoded, mixed };
+  },
+  Effect.mapError((error) => new CommandFailed({ message: error.message })),
+);
+
+export const frameParts = Effect.fn("composition.frameParts")(function* (
+  film: Composition,
+  frames: ReadonlyArray<TimelineFrame>,
+) {
+  const shots = timeline(film);
+
+  return yield* Effect.forEach(frames, (frame) =>
+    Effect.gen(function* () {
+      const [part, ...rest] = pictureParts(
+        film,
+        splitRange(shots, { from: frame, until: frame + 1 }),
+      );
+
+      if (part === undefined || rest.length > 0)
+        return yield* new CommandFailed({ message: `No single picture at frame ${frame}` });
+
+      return part;
+    }),
+  );
+});
+
+export const encodePictures = Effect.fn("composition.encodePictures")(
+  function* (
+    film: Composition,
+    parts: ReadonlyArray<Part>,
+    assets: Assets,
+    dir: string,
+    priority: Priority,
+    engine: string,
+  ) {
+    if (parts.length === 0) return [];
+
+    const typeface = parts.some((part) => part.shot.scene.layers.some((l) => l.kind === "text"))
+      ? yield* fontDigest
+      : "";
+
+    const plan = yield* Effect.forEach(parts, (part) =>
+      Effect.map(identify(film, part, assets, engine, typeface), (key) => ({ key, part })),
+    );
+
+    const unique = new Map<string, Part>();
+
+    for (const { key, part } of plan) {
+      if (!unique.has(key)) unique.set(key, part);
+    }
+
+    yield* Effect.forEach(
+      [...unique],
+      ([key, part]) =>
+        Effect.asVoid(
+          materialize(key + ".mp4", dir, priority, (file, scratch) =>
+            encodePart(film, part, assets, scratch, file),
+          ),
+        ),
+      { concurrency: 2 },
+    );
+
+    const files = plan.map(({ key }) => key + ".mp4");
+
+    yield* trimCache(new Set(files)).pipe(Effect.ignore);
+
+    return files.map((file) => `${dir}/${file}`);
   },
   Effect.mapError((error) => new CommandFailed({ message: error.message })),
 );

@@ -152,13 +152,13 @@ Once a video exists it is the truth, and its storyboard may drift. To explore ag
 film: one cut per scene in film order, the scene id as the cut id, the scene's seconds, the
 production plan's text, and a `still`, a JPEG of the scene at a chosen frame pinned under
 `history/compositions/assets/` with the scene id, composition revision, scene digest and time it
-shows. Stills come from the published MP4 when it matches the live revision, else from rendering
-that frame. The version has `origin: "film"`, and its row and any moves land in the same planning
-write. The revision is checked when the request arrives and again just before that write, so a
-video saved or exported while stills are made refuses the row; a retry with the same row id
-changes nothing. A storyboard revision that changes a cut drops its `still`, and so does a new
-style frame. In an alternative, a cut whose `visual`, `sketch` or `drawing` changed also drops its
-`frame`; a single revision keeps it.
+shows. Stills come from the published MP4 when it matches the live revision, else from encoding only
+that frame's picture and scaling it to JPEG, without an audio mix. The version has `origin: "film"`,
+and its row and any moves land in the same planning write. The revision is checked when the request
+arrives and again just before that write, so a video saved or exported while stills are made
+refuses the row; a retry with the same row id changes nothing. A storyboard revision that changes a
+cut drops its `still`, and so does a new style frame. In an alternative, a cut whose `visual`,
+`sketch` or `drawing` changed also drops its `frame`; a single revision keeps it.
 
 A storyboard revision may also return `alternatives`, two to four complete change sets for the
 selected cuts. Each may carry a `title` (fallback "<source title> · n"). Each becomes a version on

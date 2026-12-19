@@ -4,9 +4,11 @@ import { Deferred, Effect, Fiber, Option, Schema } from "effect";
 
 import { secondsAt, type Composition } from "../src/core/composition.ts";
 import { exportComposition, exportPlan } from "../src/core/compositionExport.ts";
+import { CACHE } from "../src/core/compositionScheduler.ts";
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { deriveFilmRow } from "../src/core/filmRow.ts";
 import type { FilmRowRequest } from "../src/core/filmRowSchema.ts";
+import { sceneStills } from "../src/core/filmRowStills.ts";
 import { createItem } from "../src/core/items.ts";
 import { probe } from "../src/core/media.ts";
 import { Planning } from "../src/core/planning.ts";
@@ -314,6 +316,128 @@ live(
         message: "The video changed. Make the row again.",
       });
       expect((yield* readPlanning(item)).versions).toHaveLength(1);
+    }),
+  30000,
+);
+
+live(
+  "stills for an unpublished film with music do not mix audio",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const board = yield* plainProduction();
+      const item = board.item;
+      const music = "art/music.wav";
+
+      yield* ws.mkdir(`${item.dir}/art`);
+      yield* runChecked("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=2",
+        "-y",
+        yield* ws.abs(`${item.dir}/${music}`),
+      ]);
+
+      const film = { ...filmFor(board.plan), music: { src: music } };
+
+      yield* saveFilm(item, film, undefined);
+      const doc = Option.getOrThrow(yield* liveComposition(item));
+
+      expect(doc.published).toBeFalse();
+
+      const stills = yield* sceneStills(item, doc, [{ frame: 15 }, { frame: 40 }]);
+
+      expect(stills).toHaveLength(2);
+
+      for (const still of stills) {
+        expect(still).toMatchObject({ width: 540, height: 304 });
+        expect(yield* ws.exists(`${item.dir}/${still.src}`)).toBe(true);
+      }
+
+      const cache = yield* ws.list(CACHE);
+
+      expect(cache.filter((entry) => entry.name.endsWith(".m4a"))).toEqual([]);
+      expect(yield* ws.list(`${item.dir}/review/film-row`)).toEqual([]);
+    }),
+  30000,
+);
+
+live(
+  "stills ignore an off-frame image layer whose source is missing",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const board = yield* plainProduction();
+      const item = board.item;
+
+      yield* ws.mkdir(`${item.dir}/art`);
+
+      for (const [name, color] of [
+        ["block.png", "red"],
+        ["offscreen.png", "blue"],
+      ] as const) {
+        yield* runChecked("ffmpeg", [
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          `color=c=${color}:s=64x64`,
+          "-frames:v",
+          "1",
+          "-update",
+          "1",
+          yield* ws.abs(`${item.dir}/art/${name}`),
+        ]);
+      }
+
+      const film = filmFor(board.plan);
+
+      const withLayers: Composition = {
+        ...film,
+        scenes: film.scenes.map((scene, index) =>
+          index === 0
+            ? {
+                ...scene,
+                layers: [
+                  {
+                    kind: "image" as const,
+                    id: "block",
+                    src: "art/block.png",
+                    x: 320,
+                    y: 180,
+                    width: 64,
+                    height: 64,
+                  },
+                  {
+                    kind: "image" as const,
+                    id: "offscreen",
+                    src: "art/offscreen.png",
+                    x: 320,
+                    y: 180,
+                    width: 64,
+                    height: 64,
+                    from: 0,
+                    until: 5,
+                  },
+                ],
+              }
+            : scene,
+        ),
+      };
+
+      yield* saveFilm(item, withLayers, undefined);
+      yield* ws.remove(`${item.dir}/art/offscreen.png`);
+
+      const doc = Option.getOrThrow(yield* liveComposition(item));
+      const stills = yield* sceneStills(item, doc, [{ frame: 15 }]);
+
+      expect(stills).toHaveLength(1);
+      expect(stills[0]).toMatchObject({ width: 540, height: 304 });
+      expect(yield* ws.exists(`${item.dir}/${stills[0]!.src}`)).toBe(true);
     }),
   30000,
 );
