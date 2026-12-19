@@ -1,0 +1,292 @@
+import type { ParityCase } from "./render-parity-cases.ts";
+import type { ImageStats, PlaybackAnalysis } from "./render-parity-metrics.ts";
+
+export interface FrameRow {
+  caseName: string;
+  frame: number;
+  width: number;
+  height: number;
+  stats: ImageStats | null;
+  sourcePreview: number | null;
+  sourceExport: number | null;
+  sourceExpected: number | null;
+  overlayPreview: number | null;
+  overlayExport: number | null;
+  overlayExpected: number | null;
+  overlayUnit: string;
+  kind: string;
+  ms: number | null;
+  pass: boolean | "skipped";
+  problems: ReadonlyArray<string>;
+  triptych: string;
+}
+
+export interface PlaybackRow {
+  caseName: string;
+  samples: number;
+  seconds: number;
+  rafHz: number;
+  measuredRafHz: number;
+  analysis: PlaybackAnalysis;
+  callbacks: number;
+  callbackElements: number;
+  callbackMediaSpan: number;
+  callbackMaxPresented: number;
+  pass: boolean;
+  problems: ReadonlyArray<string>;
+}
+
+export interface AudioRow {
+  caseName: string;
+  audioStartMs: number;
+  captureDurationS: number;
+  exportDurationS: number;
+  lagMs: number;
+  lagSamples: number;
+  correlation: number;
+  overallDb: number;
+  sceneDb: string;
+  bursts: number | null;
+  flashes: number | null;
+  avPairs: number | null;
+  avOffsetMs: number | null;
+  avOffsetMaxAbsMs: number | null;
+  avOffsetFrames: number | null;
+  pass: boolean;
+  problems: ReadonlyArray<string>;
+}
+
+export interface CaseResult {
+  spec: ParityCase;
+  frameRows: ReadonlyArray<FrameRow>;
+  playbackRow: PlaybackRow | undefined;
+  audioRow: AudioRow | undefined;
+}
+
+export const formatNumber = (value: number | null | undefined, digits = 4) => {
+  if (value === null || value === undefined || Number.isNaN(value)) return "";
+
+  if (!Number.isFinite(value)) return value > 0 ? "inf" : "-inf";
+
+  return value.toFixed(digits);
+};
+
+export const formatInt = (value: number | null | undefined) =>
+  value === null || value === undefined || Number.isNaN(value) ? "" : String(Math.round(value));
+
+export const median = (values: ReadonlyArray<number>) => {
+  const sorted = values.toSorted((a, b) => a - b);
+
+  return sorted.length === 0 ? Number.NaN : (sorted[Math.floor(sorted.length / 2)] ?? Number.NaN);
+};
+
+const csv = (header: string, rows: ReadonlyArray<ReadonlyArray<string | number>>) =>
+  `${[header, ...rows.map((row) => row.join(","))].join("\n")}\n`;
+
+export const framesCsv = (results: ReadonlyArray<CaseResult>) =>
+  csv(
+    "case,frame,width,height,psnr,ssim,mad,p99,sourcePreview,sourceExport,sourceExpected,overlayPreview,overlayExport,overlayExpected,overlayUnit,kind,ms,pass,problems,triptych",
+    results.flatMap((result) =>
+      result.frameRows.map((row) => [
+        row.caseName,
+        row.frame,
+        row.width,
+        row.height,
+        formatNumber(row.stats?.psnr),
+        formatNumber(row.stats?.ssim, 6),
+        formatNumber(row.stats?.mad, 4),
+        formatInt(row.stats?.p99),
+        formatInt(row.sourcePreview),
+        formatInt(row.sourceExport),
+        formatInt(row.sourceExpected),
+        formatNumber(row.overlayPreview, 2),
+        formatNumber(row.overlayExport, 2),
+        formatNumber(row.overlayExpected, 2),
+        row.overlayUnit,
+        row.kind,
+        formatNumber(row.ms, 1),
+        String(row.pass),
+        row.problems.join("|"),
+        row.triptych,
+      ]),
+    ),
+  );
+
+export const playbackCsv = (results: ReadonlyArray<CaseResult>) =>
+  csv(
+    "case,samples,seconds,rafHz,measuredRafHz,expectedFrames,shownFrames,droppedFrames,repeatedFrames,sourceSamples,sourceMismatch,sourceOffsetP50,sourceOffsetP95,sourceOffsetMax,videoOverlayCount,videoOverlayP50,videoOverlayP95,videoOverlayMax,videoClockCount,videoClockP50,videoClockP95,videoClockMax,flashCount,overlayFlashCount,rvfcCallbacks,rvfcElements,rvfcMediaSpanS,rvfcMaxPresented,pass,problems",
+    results.flatMap((result) => {
+      const row = result.playbackRow;
+
+      if (row === undefined) return [];
+
+      const analysis = row.analysis;
+
+      return [
+        [
+          row.caseName,
+          row.samples,
+          formatNumber(row.seconds, 2),
+          formatNumber(row.rafHz, 2),
+          formatNumber(row.measuredRafHz, 2),
+          analysis.expectedFrames,
+          analysis.shownFrames,
+          analysis.droppedFrames,
+          analysis.repeatedFrames,
+          analysis.sourceSamples,
+          analysis.sourceMismatches,
+          formatNumber(analysis.sourceOffset.p50, 2),
+          formatNumber(analysis.sourceOffset.p95, 2),
+          formatNumber(analysis.sourceOffset.max, 2),
+          analysis.videoOverlay.count,
+          formatNumber(analysis.videoOverlay.p50, 2),
+          formatNumber(analysis.videoOverlay.p95, 2),
+          formatNumber(analysis.videoOverlay.max, 2),
+          analysis.videoClock.count,
+          formatNumber(analysis.videoClock.p50, 2),
+          formatNumber(analysis.videoClock.p95, 2),
+          formatNumber(analysis.videoClock.max, 2),
+          analysis.flashTimes.length,
+          analysis.overlayFlashTimes.length,
+          row.callbacks,
+          row.callbackElements,
+          formatNumber(row.callbackMediaSpan, 3),
+          row.callbackMaxPresented,
+          String(row.pass),
+          row.problems.join("|"),
+        ],
+      ];
+    }),
+  );
+
+export const audioCsv = (results: ReadonlyArray<CaseResult>) =>
+  csv(
+    "case,audioStartMs,captureDurationS,exportDurationS,lagMs,lagSamples,correlation,overallRmsDb,sceneRmsDb,bursts,flashesDisplayed,avPairs,avOffsetMs,avOffsetMaxAbsMs,avOffsetFrames,pass,problems",
+    results.flatMap((result) => {
+      const row = result.audioRow;
+
+      return row === undefined
+        ? []
+        : [
+            [
+              row.caseName,
+              formatNumber(row.audioStartMs, 1),
+              formatNumber(row.captureDurationS, 3),
+              formatNumber(row.exportDurationS, 3),
+              formatNumber(row.lagMs, 3),
+              formatInt(row.lagSamples),
+              formatNumber(row.correlation, 4),
+              formatNumber(row.overallDb, 2),
+              row.sceneDb,
+              formatInt(row.bursts),
+              formatInt(row.flashes),
+              formatInt(row.avPairs),
+              formatNumber(row.avOffsetMs, 2),
+              formatNumber(row.avOffsetMaxAbsMs, 2),
+              formatNumber(row.avOffsetFrames, 2),
+              String(row.pass),
+              row.problems.join("|"),
+            ],
+          ];
+    }),
+  );
+
+export const summaryMd = (
+  results: ReadonlyArray<CaseResult>,
+  strict: boolean,
+  noBrowser: boolean,
+) => {
+  const lines = [
+    "# Render parity",
+    "",
+    `Strict: ${strict} · Browser: ${noBrowser ? "skipped" : "used"} · Cases: ${results.map((r) => r.spec.name).join(", ")}`,
+    "",
+    "## Frame comparison (preview vs export, rgb24)",
+    "",
+    "| case | frames | PSNR min | PSNR median | SSIM min | SSIM median | preview≠export source | ≠expected source | overlay max | failures |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  ];
+
+  let failures = 0;
+
+  for (const result of results) {
+    const rows = result.frameRows.filter((row) => row.pass !== "skipped");
+    const psnrs = rows.flatMap((row) => (row.stats === null ? [] : [row.stats.psnr]));
+    const ssims = rows.flatMap((row) => (row.stats === null ? [] : [row.stats.ssim]));
+    const sourceMismatches = rows.filter((row) => row.sourcePreview !== row.sourceExport).length;
+
+    const expectedMismatches = rows.filter(
+      (row) =>
+        row.sourceExpected !== null &&
+        (row.sourcePreview !== row.sourceExpected || row.sourceExport !== row.sourceExpected),
+    ).length;
+
+    const overlayDiffs = rows.flatMap((row) =>
+      row.overlayPreview !== null && row.overlayExport !== null
+        ? [Math.abs(row.overlayPreview - row.overlayExport)]
+        : [],
+    );
+
+    const failedRows = rows.filter((row) => row.pass === false).length;
+
+    failures += failedRows;
+    lines.push(
+      `| ${result.spec.name} | ${result.frameRows.length} | ${formatNumber(psnrs.length === 0 ? null : Math.min(...psnrs), 2)} | ${formatNumber(median(psnrs), 2)} | ${formatNumber(ssims.length === 0 ? null : Math.min(...ssims), 4)} | ${formatNumber(median(ssims), 4)} | ${sourceMismatches} | ${expectedMismatches} | ${formatNumber(overlayDiffs.length === 0 ? null : Math.max(...overlayDiffs), 2)} | ${failedRows} |`,
+    );
+  }
+
+  lines.push(
+    "",
+    "## Playback",
+    "",
+    "| case | rafHz | frames shown/expected | dropped | repeated | source mismatch | source offset P50/P95/max | video−overlay P50/P95/max | video−clock P50/P95/max | flashes | rVFC | pass |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  );
+
+  for (const result of results) {
+    const row = result.playbackRow;
+
+    if (row === undefined) continue;
+
+    const analysis = row.analysis;
+
+    failures += row.pass ? 0 : 1;
+    lines.push(
+      `| ${row.caseName} | ${formatNumber(row.rafHz, 1)} | ${analysis.shownFrames}/${analysis.expectedFrames} | ${analysis.droppedFrames} | ${analysis.repeatedFrames} | ${analysis.sourceMismatches}/${analysis.sourceSamples} | ${formatNumber(analysis.sourceOffset.p50, 2)}/${formatNumber(analysis.sourceOffset.p95, 2)}/${formatNumber(analysis.sourceOffset.max, 2)} | ${formatNumber(analysis.videoOverlay.p50, 2)}/${formatNumber(analysis.videoOverlay.p95, 2)}/${formatNumber(analysis.videoOverlay.max, 2)} | ${formatNumber(analysis.videoClock.p50, 2)}/${formatNumber(analysis.videoClock.p95, 2)}/${formatNumber(analysis.videoClock.max, 2)} | ${analysis.flashTimes.length}/${analysis.overlayFlashTimes.length} | ${row.callbacks} (${row.callbackElements} el) | ${row.pass ? "ok" : row.problems.join("; ")} |`,
+    );
+  }
+
+  lines.push(
+    "",
+    "## Audio (preview capture vs exported AAC, 48 kHz mono)",
+    "",
+    "| case | capture s | lag ms | corr | overall RMS dB | scene RMS dB | bursts/flashes | A/V pairs | A/V median ms | A/V max abs ms (frames) | pass |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  );
+
+  for (const result of results) {
+    const row = result.audioRow;
+
+    if (row === undefined) continue;
+
+    failures += row.pass ? 0 : 1;
+    lines.push(
+      `| ${row.caseName} | ${formatNumber(row.captureDurationS, 2)} | ${formatNumber(row.lagMs, 2)} | ${formatNumber(row.correlation, 3)} | ${formatNumber(row.overallDb, 2)} | ${row.sceneDb} | ${formatInt(row.bursts)}/${formatInt(row.flashes)} | ${formatInt(row.avPairs)} | ${formatNumber(row.avOffsetMs, 2)} | ${formatNumber(row.avOffsetMaxAbsMs, 2)} (${formatNumber(row.avOffsetFrames, 2)}) | ${row.pass ? "ok" : row.problems.join("; ")} |`,
+    );
+  }
+
+  lines.push(
+    "",
+    "## Thresholds and notes",
+    "",
+    "- Non-HDR frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`) frames only check the source barcode.",
+    "- SSIM is luma with sliding 8×8 windows, stride 4; PSNR is over rgb24; diff triptychs use 4× absolute RGB difference.",
+    `- ${strict ? (failures === 0 ? "Strict result: PASS" : `Strict result: FAIL (${failures} failures)`) : failures === 0 ? "No threshold failures." : `${failures} threshold failures (reported only; use --strict to fail).`}`,
+    "- `sourceExpected` is `pictureAt()` in the film timebase. Sources with a different fps than the film (fps24, fps2997) convert by file timestamp, so their decoded barcode can differ from `sourceExpected` by design.",
+    "- Flash and fade frames can mask the barcode in the top 64 rows; a full-white flash decodes as 4095.",
+    "- Audio A/V maps WAV sample 0 to `audioStart`; capture and output-device latency are included. Per-scene RMS is compared after cross-correlation lag alignment; pure-tone sources (fps24, speed) make lag periodic and prone to scene-alignment aliasing, so use sync/audio for latency.",
+    "- Playback samples only see the canvas on rAF; GPU presentation is approximated by rAF timestamps and `requestVideoFrameCallback` `expectedDisplayTime`.",
+  );
+
+  return { failures, markdown: `${lines.join("\n")}\n` };
+};

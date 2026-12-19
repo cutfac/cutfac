@@ -1,0 +1,70 @@
+import { app, BrowserWindow } from "electron";
+
+const arg = (name) => {
+  const index = process.argv.indexOf(name);
+
+  return index >= 0 ? process.argv[index + 1] : undefined;
+};
+
+const url = arg("--url");
+const port = arg("--port");
+const userData = arg("--user-data");
+const mode = arg("--mode") ?? "hidden";
+
+if (url === undefined || port === undefined || userData === undefined) {
+  console.error(
+    "Usage: electron render-parity-electron.mjs --url <page> --port <cdp> --user-data <dir>",
+  );
+  process.exit(2);
+}
+
+if (port === "9222") {
+  console.error("Port 9222 is reserved for the development app.");
+  process.exit(2);
+}
+
+app.commandLine.appendSwitch("force-device-scale-factor", "1");
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+app.commandLine.appendSwitch("mute-audio");
+app.commandLine.appendSwitch("remote-debugging-port", port);
+
+app.setPath("userData", userData);
+app.setPath("sessionData", userData);
+
+process.on("SIGTERM", () => app.quit());
+process.on("SIGINT", () => app.quit());
+
+app.on("window-all-closed", () => app.quit());
+
+void app.whenReady().then(async () => {
+  if (app.dock) app.dock.hide();
+
+  const board = new BrowserWindow({
+    width: 720,
+    height: 1280,
+    show: false,
+    focusable: false,
+    frame: false,
+    skipTaskbar: true,
+    webPreferences: {
+      backgroundThrottling: false,
+      paintWhenInitiallyHidden: true,
+      offscreen: mode === "offscreen",
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  board.webContents.on("render-process-gone", () => app.quit());
+  board.on("closed", () => app.quit());
+
+  if (mode === "offscreen") board.webContents.setFrameRate(60);
+
+  if (mode === "shown") {
+    board.setPosition(-10000, -10000);
+    board.showInactive();
+  }
+
+  await board.loadURL(url);
+});
