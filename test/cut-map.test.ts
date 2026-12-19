@@ -7,6 +7,7 @@ import { frameInFilm } from "../src/core/styleFrameCheck.ts";
 import {
   canExtend,
   cutMap,
+  cutPlaces,
   cutsBetween,
   extendRange,
   frameTime,
@@ -21,6 +22,9 @@ const brief = (segments: readonly CutMapSegment[]) =>
       ? { kind: segment.kind }
       : { kind: segment.kind, from: segment.from, until: segment.until, number: segment.number },
   );
+
+const turnScene = (id: string, from: number, frames = 30) =>
+  scene(id, frames, { id: "turn", from, until: from + frames });
 
 describe("cut map", () => {
   test("a contiguous cut maps to its span in the film", () => {
@@ -317,5 +321,70 @@ describe("cut map", () => {
     expect(Option.getOrThrow(frameTime(film, "a", 45))).toBe(23 / 30);
     expect(Option.isNone(frameTime(film, "a", 60))).toBeTrue();
     expect(Option.isNone(frameTime(film, "missing", 0))).toBeTrue();
+  });
+});
+
+describe("cut places", () => {
+  test("a cut that plays whole is one span at its place in the film", () => {
+    const source = scene("a", 60);
+    const whole = video([scene("b", 30), source]);
+    const retimed = video([scene("b", 30), retimeClip(source, 2)]);
+
+    expect(cutPlaces(whole, "a")).toEqual({ kind: "one", start: 1, end: 3 });
+    expect(cutPlaces(retimed, "a")).toEqual({ kind: "one", start: 1, end: 2 });
+    expect(cutPlaces(whole, "b")).toEqual({ kind: "one", start: 0, end: 1 });
+  });
+
+  test("a split or duplicated cut lists each piece in film order with its times", () => {
+    const source = scene("a", 60);
+
+    const split = video([
+      sliceClip(source, 30, 60, "a-late"),
+      scene("b", 30),
+      sliceClip(source, 0, 30, "a-early"),
+    ]);
+
+    const duplicate = video([
+      scene("a-one", 30, { id: "a", from: 0, until: 30 }),
+      scene("b", 30),
+      scene("a-two", 30, { id: "a", from: 0, until: 30 }),
+    ]);
+
+    expect(cutPlaces(split, "a")).toEqual({
+      kind: "pieces",
+      pieces: [
+        { index: 1, count: 2, start: 0, end: 1 },
+        { index: 2, count: 2, start: 2, end: 3 },
+      ],
+    });
+    expect(cutPlaces(duplicate, "a")).toEqual({
+      kind: "pieces",
+      pieces: [
+        { index: 1, count: 2, start: 0, end: 1 },
+        { index: 2, count: 2, start: 2, end: 3 },
+      ],
+    });
+  });
+
+  test("adjacent halves that continue in the source stay one span", () => {
+    const source = scene("a", 60);
+
+    const film = video([sliceClip(source, 0, 30, "a-left"), sliceClip(source, 30, 60, "a-right")]);
+
+    expect(cutPlaces(film, "a")).toEqual({ kind: "one", start: 0, end: 2 });
+  });
+
+  test("adjacent runs that do not continue in the source stay separate pieces", () => {
+    expect({
+      swapped: cutPlaces(video([turnScene("late", 30), turnScene("early", 0)]), "turn").kind,
+      duplicated: cutPlaces(video([turnScene("one", 0), turnScene("two", 0)]), "turn").kind,
+      deleted: cutPlaces(video([turnScene("first", 0), turnScene("second", 45)]), "turn").kind,
+    }).toEqual({ swapped: "pieces", duplicated: "pieces", deleted: "pieces" });
+  });
+
+  test("a cut no longer in the film has no place", () => {
+    const film = video([scene("b", 30)]);
+
+    expect(cutPlaces(film, "a")).toEqual({ kind: "none" });
   });
 });

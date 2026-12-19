@@ -2,12 +2,12 @@ import { describe, expect, test } from "bun:test";
 
 import { Option } from "effect";
 
-import { retimeClip, sliceClip } from "../src/core/clipSlice.ts";
 import type { HistoryDoc, MediaChange, MediaVersion } from "../src/core/historySchema.ts";
 import type { Feedback } from "../web/src/api.ts";
 import { stripEn } from "../web/src/i18n/strip-en.ts";
 import { stripKo } from "../web/src/i18n/strip-ko.ts";
-import { cutMap, cutPlaces, madeByProduction, productionFor } from "../web/src/lib/cut-map.ts";
+import { madeByProduction, productionFor } from "../web/src/lib/cut-lineage.ts";
+import { cutMap } from "../web/src/lib/cut-map.ts";
 import { readSessions } from "../web/src/lib/editor-snapshot.ts";
 import {
   cutRef,
@@ -18,9 +18,6 @@ import {
   withRegion,
 } from "../web/src/lib/target.ts";
 import { plan, scene, video } from "./cutFixtures.ts";
-
-const turnScene = (id: string, from: number, frames = 30) =>
-  scene(id, frames, { id: "turn", from, until: from + frames });
 
 const production = (id: string, ids: readonly string[]): Feedback => ({
   id,
@@ -321,6 +318,48 @@ describe("productionFor", () => {
     expect(Option.getOrThrow(productionFor([p, a], history, film)).feedback.id).toBe("p1");
   });
 
+  test("resolves a restore-before's start from its first edit entry, not an undone branch neighbor", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const q = production("q1", ["a", "b"]);
+    const p = production("p1", ["a", "b"]);
+    const a = production("a1", ["a", "b"]);
+
+    const versions = [
+      revisionVersion("v0", "original", "r0", "q1"),
+      revisionVersion("v1", "edit", "r-a", "a1"),
+      revisionVersion("v2", "edit", "r-p", "p1"),
+      revisionVersion("v3", "restore", "r-restore", "p1"),
+    ];
+
+    const edits = [
+      mediaChange("eP", "v0", "v2", "edit", "p1"),
+      mediaChange("eR", "v2", "v3", "restore", "p1"),
+    ];
+
+    const history = historyDoc(versions, "v3", edits);
+
+    expect(Option.getOrThrow(productionFor([q, p, a], history, film)).feedback.id).toBe("q1");
+  });
+
+  test("does not walk forward past a restore to a later version in the versions list", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const q = production("q1", ["a", "b"]);
+    const p = production("p1", ["a", "b"]);
+    const x = production("x1", ["a", "b"]);
+
+    const versions = [
+      revisionVersion("v0", "original", "r0", "q1"),
+      revisionVersion("v1", "restore", "r-restore", "p1"),
+      revisionVersion("v2", "edit", "r-x", "x1"),
+      revisionVersion("v3", "edit", "r-p", "p1"),
+      revisionVersion("v4", "restore", "r-x-restore", "x1"),
+    ];
+
+    const history = historyDoc(versions, "v1", [mediaChange("eR", "v0", "v1", "restore", "p1")]);
+
+    expect(Option.getOrThrow(productionFor([q, p, x], history, film)).feedback.id).toBe("p1");
+  });
+
   test("prefers the production covering more of the film over a newer overlapping one", () => {
     const film = video([scene("a", 30), scene("b", 30)]);
     const p1 = production("p1", ["a", "b"]);
@@ -364,71 +403,6 @@ describe("madeByProduction", () => {
       p1: madeByProduction([p1, p2], history, film, "p1"),
       p2: madeByProduction([p1, p2], history, film, "p2"),
     }).toEqual({ p1: false, p2: true });
-  });
-});
-
-describe("cut places", () => {
-  test("a cut that plays whole is one span at its place in the film", () => {
-    const source = scene("a", 60);
-    const whole = video([scene("b", 30), source]);
-    const retimed = video([scene("b", 30), retimeClip(source, 2)]);
-
-    expect(cutPlaces(whole, "a")).toEqual({ kind: "one", start: 1, end: 3 });
-    expect(cutPlaces(retimed, "a")).toEqual({ kind: "one", start: 1, end: 2 });
-    expect(cutPlaces(whole, "b")).toEqual({ kind: "one", start: 0, end: 1 });
-  });
-
-  test("a split or duplicated cut lists each piece in film order with its times", () => {
-    const source = scene("a", 60);
-
-    const split = video([
-      sliceClip(source, 30, 60, "a-late"),
-      scene("b", 30),
-      sliceClip(source, 0, 30, "a-early"),
-    ]);
-
-    const duplicate = video([
-      scene("a-one", 30, { id: "a", from: 0, until: 30 }),
-      scene("b", 30),
-      scene("a-two", 30, { id: "a", from: 0, until: 30 }),
-    ]);
-
-    expect(cutPlaces(split, "a")).toEqual({
-      kind: "pieces",
-      pieces: [
-        { index: 1, count: 2, start: 0, end: 1 },
-        { index: 2, count: 2, start: 2, end: 3 },
-      ],
-    });
-    expect(cutPlaces(duplicate, "a")).toEqual({
-      kind: "pieces",
-      pieces: [
-        { index: 1, count: 2, start: 0, end: 1 },
-        { index: 2, count: 2, start: 2, end: 3 },
-      ],
-    });
-  });
-
-  test("adjacent halves that continue in the source stay one span", () => {
-    const source = scene("a", 60);
-
-    const film = video([sliceClip(source, 0, 30, "a-left"), sliceClip(source, 30, 60, "a-right")]);
-
-    expect(cutPlaces(film, "a")).toEqual({ kind: "one", start: 0, end: 2 });
-  });
-
-  test("adjacent runs that do not continue in the source stay separate pieces", () => {
-    expect({
-      swapped: cutPlaces(video([turnScene("late", 30), turnScene("early", 0)]), "turn").kind,
-      duplicated: cutPlaces(video([turnScene("one", 0), turnScene("two", 0)]), "turn").kind,
-      deleted: cutPlaces(video([turnScene("first", 0), turnScene("second", 45)]), "turn").kind,
-    }).toEqual({ swapped: "pieces", duplicated: "pieces", deleted: "pieces" });
-  });
-
-  test("a cut no longer in the film has no place", () => {
-    const film = video([scene("b", 30)]);
-
-    expect(cutPlaces(film, "a")).toEqual({ kind: "none" });
   });
 });
 

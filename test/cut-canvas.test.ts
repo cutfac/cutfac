@@ -9,7 +9,8 @@ import type { ShotRef } from "../src/core/shotRef.ts";
 import type { Concept, Shot } from "../src/core/storyboard.ts";
 import type { Feedback, ItemDetail } from "../web/src/api.ts";
 import { cutOnCanvas } from "../web/src/lib/cut-canvas.ts";
-import { cutMap, pieceOf, productionFor, type Production } from "../web/src/lib/cut-map.ts";
+import { productionFor, type Production } from "../web/src/lib/cut-lineage.ts";
+import { cutMap, pieceOf } from "../web/src/lib/cut-map.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 

@@ -7,7 +7,7 @@ import type { LiveComposition } from "../../../../src/core/composition.ts";
 import type { Feedback, ItemDetail, Media, MediaVersion } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { LiveFilm } from "../../lib/composition-clip.ts";
-import { productionFor } from "../../lib/cut-map.ts";
+import { productionFor } from "../../lib/cut-lineage.ts";
 import type { Player } from "../../lib/player.ts";
 import { renderedName } from "../../lib/render.ts";
 import type { Pin } from "../../lib/requests.ts";

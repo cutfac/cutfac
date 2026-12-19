@@ -10,11 +10,11 @@ import type { Concept, Shot } from "../../../../src/core/storyboard.ts";
 import type { ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { LiveFilm } from "../../lib/composition-clip.ts";
+import { productionFor } from "../../lib/cut-lineage.ts";
 import {
   cutMap,
   extendRange,
   pieceOf,
-  productionFor,
   type CutAnchor,
   type CutMapSegment,
 } from "../../lib/cut-map.ts";

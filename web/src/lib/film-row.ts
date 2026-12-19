@@ -9,7 +9,8 @@ import type {
   StyleCheckView,
 } from "../../../src/core/styleCheckSchema.ts";
 import { frameInFilm } from "../../../src/core/styleFrameCheck.ts";
-import { cutMap, pieceOf, type CutMapSegment, type Production } from "./cut-map.ts";
+import type { Production } from "./cut-lineage.ts";
+import { cutMap, pieceOf, type CutMapSegment } from "./cut-map.ts";
 
 export type FilmRowCheck = StyleCheckView | StyleCheckDoc;
 

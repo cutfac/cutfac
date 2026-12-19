@@ -20,7 +20,7 @@ import { FilmRowConflict, deriveFilmRow } from "../../api/film-row.ts";
 import { getStyleCheck } from "../../api/styleCheck.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { newestPlanning } from "../../lib/creative.ts";
-import { productionFor, type Production } from "../../lib/cut-map.ts";
+import { productionFor, type Production } from "../../lib/cut-lineage.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { filmRowShots } from "../../lib/film-row.ts";
 import { sendFailed } from "../../lib/notify.ts";

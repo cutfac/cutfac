@@ -6,7 +6,7 @@ import type { Concept, Shot } from "../src/core/storyboard.ts";
 import type { StyleCheckView } from "../src/core/styleCheckSchema.ts";
 import { canvasEn } from "../web/src/i18n/canvas-en.ts";
 import { canvasKo } from "../web/src/i18n/canvas-ko.ts";
-import type { Production } from "../web/src/lib/cut-map.ts";
+import type { Production } from "../web/src/lib/cut-lineage.ts";
 import { filmRowShots } from "../web/src/lib/film-row.ts";
 
 const shot = (id: string, purpose: string): Shot => ({
