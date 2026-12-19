@@ -21,6 +21,7 @@ import { sendFailed } from "../../lib/notify.ts";
 import type { LiveRun } from "../../lib/run.ts";
 import { FileStrip } from "./attachments.tsx";
 import { FirstCut } from "./first-cut.tsx";
+import { MediaThumbnail } from "./media-thumbnail.tsx";
 import { RenderCard, type RenderView } from "./render-card.tsx";
 
 /** The media to show: the chosen one, else the first video, else whatever there is. */
@@ -209,7 +210,7 @@ export function MediaStrip({
               <LayersIcon className="size-5" />
             </span>
           ) : (
-            <Thumbnail
+            <MediaThumbnail
               src={mediaUrl(item, media)}
               media={media}
               waiting={waiting}
@@ -222,29 +223,5 @@ export function MediaStrip({
         </button>
       ))}
     </FileStrip>
-  );
-}
-
-function Thumbnail({
-  src,
-  media,
-  waiting,
-  poster,
-}: {
-  src: string;
-  media: Media;
-  waiting: boolean;
-  poster: string | undefined;
-}) {
-  const frame =
-    "aspect-square w-full rounded-2xl bg-muted object-cover group-aria-pressed/media:ring-2 group-aria-pressed/media:ring-selection";
-
-  if (poster) return <img src={poster} alt="" className={frame} />;
-
-  if (media.kind === "image") return <img src={src} alt="" loading="lazy" className={frame} />;
-
-  // `#t` shows a frame a little in, past a black first frame.
-  return (
-    <video src={`${src}#t=0.5`} muted preload={waiting ? "none" : "metadata"} className={frame} />
   );
 }
