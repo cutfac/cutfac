@@ -1,20 +1,26 @@
 import { describe, expect, test } from "bun:test";
 
-import { Effect, Layer, Option, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 
 import { mcpLaunch } from "../src/core/agents.ts";
 import { defineVideo } from "../src/core/composition.ts";
-import { liveComposition, saveCommand, saveFilm } from "../src/core/compositionStore.ts";
+import { saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit } from "../src/core/edits.ts";
-import { fileKey } from "../src/core/fileName.ts";
-import { addFeedback, createItem, getItem, mutateItem } from "../src/core/items.ts";
-import type { Feedback } from "../src/core/schema.ts";
+import { addFeedback, createItem } from "../src/core/items.ts";
 import { STYLE_CHECK_FILE, styleCheckFolder } from "../src/core/styleCheckSchema.ts";
 import { Workspace } from "../src/core/workspace.ts";
-import { STATE_DIR } from "../src/core/workspaceRoot.ts";
-import { McpRun, guardWrite } from "../src/mcp/runGuard.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer, upToDateAgents } from "./mcpClient.ts";
+import {
+  ENDED,
+  WAITING,
+  WORKING,
+  boardRun,
+  changeFeedback,
+  film,
+  framedPlan,
+  volume,
+} from "./mcpGuardSupport.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("run guard"), fakeAgents));
@@ -26,77 +32,6 @@ const OkResult = Schema.Struct({ ok: Schema.Boolean });
 const Choice = Schema.Struct({ variant: Schema.Struct({ id: Schema.String }) });
 
 const Failed = Schema.Struct({ updated: Schema.Unknown });
-
-const film = {
-  version: 1,
-  output: "[9x16] Guard.mp4",
-  width: 144,
-  height: 256,
-  fps: { num: 30, den: 1 },
-  scenes: [{ id: "opening", frames: 30, background: "#221122", layers: [] }],
-};
-
-const framedPlan = {
-  title: "Guard",
-  why: "Opens",
-  shots: [
-    {
-      id: "opening",
-      seconds: 1,
-      sketch: "",
-      visual: "Title",
-      line: "",
-      purpose: "Open",
-      frame: {
-        width: 144,
-        height: 256,
-        background: "#221122",
-        layers: [
-          {
-            kind: "image" as const,
-            id: "title",
-            x: 72,
-            y: 128,
-            width: 60,
-            height: 60,
-            src: `history/compositions/assets/${"a".repeat(64)}.png`,
-          },
-        ],
-      },
-    },
-  ],
-};
-
-const boardRun = (runId: string, status: "running" | "stopped" = "running") => ({
-  agent: "claude" as const,
-  status,
-  startedAt: "2026-12-18T00:00:00.000Z",
-  id: runId,
-  host: process.pid,
-  owned: true,
-});
-
-const changeFeedback = (id: string, feedbackId: string, change: (entry: Feedback) => Feedback) =>
-  mutateItem(id, (doc) =>
-    Effect.succeed({
-      ...doc,
-      feedback: doc.feedback.map((entry) => (entry.id === feedbackId ? change(entry) : entry)),
-    }),
-  );
-
-const ENDED = "This run has ended, so Cutfac did not save this change.";
-
-const WAITING =
-  "This request is waiting for the board's agent. Leave it, or cancel it on the board first.";
-
-const WORKING = "The board's agent is working on this request. Leave it, or stop that run first.";
-
-const volume = (feedbackId: string) => ({
-  kind: "volume" as const,
-  range: { from: 0, until: 15 },
-  level: 0.5,
-  feedbackId,
-});
 
 describe("MCP run guard", () => {
   it.live(
@@ -300,53 +235,6 @@ describe("MCP run guard", () => {
           "resolve_feedback",
           { item: id, feedbackId: manual.feedback.id, resolution: "Done" },
           OkResult,
-        );
-      }),
-    30_000,
-  );
-
-  it.live(
-    "a guard that turns false after the lock is taken refuses the compose write under it",
-    () =>
-      Effect.gen(function* () {
-        const ws = yield* Workspace;
-        const item = yield* createItem({ title: "Claimed mid-save" });
-        const { feedback } = yield* addFeedback(item.id, { body: "Manual edit" });
-
-        yield* saveFilm(item, defineVideo({ ...film, version: 1 }), undefined);
-
-        const before = yield* liveComposition(item);
-
-        if (Option.isNone(before)) throw new Error("The initial film was not saved");
-
-        const lock = `${STATE_DIR}/compositions/${fileKey(item.id)}.lock`;
-        const tokenless = McpRun.of({ token: Option.none() });
-        let locked = false;
-
-        const guard = Effect.gen(function* () {
-          locked = yield* ws.exists(lock);
-          yield* changeFeedback(item.id, feedback.id, (entry) => ({
-            ...entry,
-            run: boardRun("run-claimed"),
-          }));
-          yield* guardWrite(item.id, feedback.id).pipe(Effect.provideService(McpRun, tokenless));
-        });
-
-        const error = yield* Effect.flip(
-          saveCommand(
-            item.id,
-            volume(feedback.id),
-            before.value.revision,
-            "agent",
-            undefined,
-            guard,
-          ),
-        );
-
-        expect(locked).toBe(true);
-        expect(error.message).toContain(WORKING);
-        expect(Option.getOrThrow(yield* liveComposition(yield* getItem(item.id))).revision).toBe(
-          before.value.revision,
         );
       }),
     30_000,

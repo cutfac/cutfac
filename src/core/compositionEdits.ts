@@ -60,46 +60,49 @@ export const saveSelection = Effect.fn("composition.saveSelection")(function* (
   return context;
 });
 
+export const returnToSelectionInLock = Effect.fnUntraced(function* (
+  item: Item,
+  f: Feedback,
+  revision?: string,
+) {
+  const live = yield* liveComposition(item);
+
+  if (Option.isNone(live) || live.value.revision === revision) return;
+
+  if (f.variants?.saved.some((v) => v.revision === live.value.revision) !== true)
+    return yield* new Conflict({
+      message: "A different edit is open. Save it as a version before comparing.",
+    });
+  const ws = yield* Workspace;
+  const output = `${item.dir}/${live.value.film.output}`;
+  const old = f.context?.master;
+  const current = yield* assertOutput(item, live.value.film);
+
+  if (Option.isSome(current) && old !== `history/compositions/${current.value.digest}.mp4`) {
+    if (!live.value.published)
+      return yield* new Conflict({ message: "The output changed while comparing versions." });
+
+    if (old === undefined) yield* ws.remove(output);
+    else {
+      const file = `${item.dir}/${old}`;
+
+      if (old !== `history/compositions/${yield* ws.digest(file)}.mp4`)
+        return yield* new Conflict({ message: "The previous video changed." });
+      yield* ws.importFile(yield* ws.regularFile(file), output);
+      yield* restoreComposition(item, live.value.film.output);
+    }
+  }
+
+  if (revision === undefined) yield* ws.remove(sourceFile(item));
+  else yield* placeRevision(item, revision);
+});
+
 export const returnToSelection = Effect.fnUntraced(function* (
   item: Item,
   f: Feedback,
   revision?: string,
 ) {
-  yield* withFilmLock(
-    item,
-    Effect.gen(function* () {
-      const live = yield* liveComposition(item);
-
-      if (Option.isNone(live) || live.value.revision === revision) return;
-
-      if (f.variants?.saved.some((v) => v.revision === live.value.revision) !== true)
-        return yield* new Conflict({
-          message: "A different edit is open. Save it as a version before comparing.",
-        });
-      const ws = yield* Workspace;
-      const output = `${item.dir}/${live.value.film.output}`;
-      const old = f.context?.master;
-      const current = yield* assertOutput(item, live.value.film);
-
-      if (Option.isSome(current) && old !== `history/compositions/${current.value.digest}.mp4`) {
-        if (!live.value.published)
-          return yield* new Conflict({ message: "The output changed while comparing versions." });
-
-        if (old === undefined) yield* ws.remove(output);
-        else {
-          const file = `${item.dir}/${old}`;
-
-          if (old !== `history/compositions/${yield* ws.digest(file)}.mp4`)
-            return yield* new Conflict({ message: "The previous video changed." });
-          yield* ws.importFile(yield* ws.regularFile(file), output);
-          yield* restoreComposition(item, live.value.film.output);
-        }
-      }
-
-      if (revision === undefined) yield* ws.remove(sourceFile(item));
-      else yield* placeRevision(item, revision);
-    }),
-  );
+  yield* withFilmLock(item, returnToSelectionInLock(item, f, revision));
 });
 
 export const chooseRevision = Effect.fn("composition.chooseRevision")(function* (

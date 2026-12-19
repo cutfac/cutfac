@@ -236,20 +236,26 @@ export const saveCommand = Effect.fn("composition.saveCommand")(function* (
   );
 });
 
-export const saveFilm = (
+/** Caller holds the item's composition lock (withFilmLock). */
+export const saveFilmInLock = (
   item: Item,
   film: Composition,
   expected: string | undefined,
   edit?: RevisionEdit,
   before?: Effect.Effect<void, CutfacError, Workspace>,
 ) =>
-  withFilmLock(
-    item,
-    Effect.andThen(
-      before ?? Effect.void,
-      writeFilm(item, film, expected, edit).pipe(Effect.map((saved) => saved.revision)),
-    ),
+  Effect.andThen(
+    before ?? Effect.void,
+    writeFilm(item, film, expected, edit).pipe(Effect.map((saved) => saved.revision)),
   );
+
+export const saveFilm = (
+  item: Item,
+  film: Composition,
+  expected: string | undefined,
+  edit?: RevisionEdit,
+  before?: Effect.Effect<void, CutfacError, Workspace>,
+) => withFilmLock(item, saveFilmInLock(item, film, expected, edit, before));
 
 export const saveProduction = Effect.fn("composition.saveProduction")(
   function* (

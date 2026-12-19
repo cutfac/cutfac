@@ -15,8 +15,9 @@ import { prepareMaterial } from "./editMaterial.ts";
 import { editImages, followUpPrompt } from "./editPrompt.ts";
 import { saveBefore, snapshotAfter } from "./editSnapshots.ts";
 import { hasVersions, markKept, pendingVariants } from "./editVariants.ts";
-import { Conflict, InvalidRequest } from "./errors.ts";
+import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
 import { recordMedia } from "./historyMedia.ts";
+import { withItemLock } from "./itemLock.ts";
 import {
   type Item,
   addFeedback,
@@ -290,7 +291,9 @@ export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(fu
   suggestion?: string,
   planning?: PlanningResult,
   canvas?: CanvasEdit,
+  before?: Effect.Effect<void, CutfacError, Workspace>,
 ) {
+  if (before !== undefined) yield* before;
   const item = yield* getItem(id);
   const entry = yield* findFeedback(item, feedbackId);
 
@@ -320,24 +323,32 @@ export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(fu
 
   if (resolvesPlanning) yield* validatePlanning(id, feedbackId, resolution, planning);
 
-  const applied =
-    canvas === undefined || entry.canvas === undefined
-      ? undefined
-      : yield* applyAgentCanvas(id, feedbackId, entry.canvas, canvas);
+  return yield* withItemLock(
+    "composition",
+    { id },
+    Effect.gen(function* () {
+      if (before !== undefined) yield* before;
 
-  if (resolvesPlanning) {
-    if (yield* finishPlanning(id, feedbackId, resolution, planning)) {
+      const applied =
+        canvas === undefined || entry.canvas === undefined
+          ? undefined
+          : yield* applyAgentCanvas(id, feedbackId, entry.canvas, canvas);
+
+      if (resolvesPlanning) {
+        if (yield* finishPlanning(id, feedbackId, resolution, planning)) {
+          const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
+
+          return { item: resolved, ...(applied !== undefined && { canvas: applied }) };
+        }
+      }
+
+      yield* snapshotAfter(id, feedbackId, true);
+
       const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
 
       return { item: resolved, ...(applied !== undefined && { canvas: applied }) };
-    }
-  }
-
-  yield* snapshotAfter(id, feedbackId);
-
-  const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
-
-  return { item: resolved, ...(applied !== undefined && { canvas: applied }) };
+    }),
+  );
 });
 
 /** Resolve a request and keep the result for comparison. Used by agents (MCP) and the runner. */

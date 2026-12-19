@@ -13,7 +13,7 @@ import { Feedback, Variant } from "../core/schema.ts";
 import { styleCheckNeeded } from "../core/styleCheckStore.ts";
 import { Workspace } from "../core/workspace.ts";
 import { workOn } from "../plan.ts";
-import { guardWrite } from "./runGuard.ts";
+import { McpRun, guardWrite } from "./runGuard.ts";
 import { AbsDir, Id, Ok, describe, tool, toolRunner } from "./tool.ts";
 
 const OpenFeedbackEntry = Schema.Struct({
@@ -119,9 +119,13 @@ export const EditsToolkit = Toolkit.make(ListOpenFeedback, ResolveFeedback, Save
 export const editsHandlers = EditsToolkit.toLayer(
   Effect.gen(function* () {
     const ws = yield* Workspace;
+    const mcpRun = yield* McpRun;
     const run = yield* toolRunner;
 
     const itemAbs = (id: string) => ws.abs(`${ws.config.paths.items}/${id}`);
+
+    const guard = (item: string, feedbackId: string) =>
+      guardWrite(item, feedbackId).pipe(Effect.provideService(McpRun, mcpRun));
 
     return EditsToolkit.of({
       list_open_feedback: () =>
@@ -149,7 +153,7 @@ export const editsHandlers = EditsToolkit.toLayer(
       resolve_feedback: ({ item, feedbackId, resolution, suggestion, planning, canvas }) =>
         run(
           Effect.gen(function* () {
-            yield* guardWrite(item, feedbackId);
+            yield* guard(item, feedbackId);
 
             const needed = yield* styleCheckNeeded(item, feedbackId);
 
@@ -162,6 +166,7 @@ export const editsHandlers = EditsToolkit.toLayer(
               suggestion,
               planning,
               canvas,
+              guard(item, feedbackId),
             );
 
             return {
@@ -176,14 +181,13 @@ export const editsHandlers = EditsToolkit.toLayer(
           Effect.gen(function* () {
             yield* workOn(item);
 
-            yield* guardWrite(item, feedbackId);
-
             const { variant, saved, wanted } = yield* saveVariant(
               item,
               feedbackId,
               label,
               media,
               revision,
+              guard(item, feedbackId),
             );
 
             return { variant, saved, wanted };

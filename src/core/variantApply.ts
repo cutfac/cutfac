@@ -11,10 +11,10 @@ import {
 } from "./composition.ts";
 import { describeFilm, openRevision, revisionFile } from "./compositionRevision.ts";
 import { requestSelection } from "./compositionSelection.ts";
-import { liveComposition, saveFilm } from "./compositionStore.ts";
+import { liveComposition, saveFilmInLock, withFilmLock } from "./compositionStore.ts";
 import { showsBaseline, snapshotAfter } from "./editSnapshots.ts";
 import { markKept } from "./editVariants.ts";
-import { Conflict, InvalidRequest } from "./errors.ts";
+import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
 import { findFeedback, getItem } from "./items.ts";
 import {
   type MergeBlock,
@@ -23,6 +23,7 @@ import {
   type MergeSide,
   mergeVariant,
 } from "./variantMerge.ts";
+import type { Workspace } from "./workspace.ts";
 
 export interface VariantMergeOptions {
   readonly range?: FrameRange;
@@ -280,8 +281,17 @@ export const applyVariantMerge = Effect.fn("variantApply.applyVariantMerge")(fun
   feedbackId: string,
   variantId: string,
   options: VariantMergeOptions & { readonly revision: string },
+  before?: Effect.Effect<void, CutfacError, Workspace>,
 ) {
-  const item = yield* snapshotAfter(id, feedbackId);
+  const item = yield* withFilmLock(
+    { id },
+    Effect.gen(function* () {
+      if (before !== undefined) yield* before;
+
+      return yield* snapshotAfter(id, feedbackId, true);
+    }),
+  );
+
   const f = yield* findFeedback(item, feedbackId);
   const preview = yield* previewVariantMerge(id, feedbackId, variantId, options);
 
@@ -312,22 +322,33 @@ export const applyVariantMerge = Effect.fn("variantApply.applyVariantMerge")(fun
     end: secondsAt(preview.film.film.fps, preview.range.until),
   };
 
-  const saved = yield* saveFilm(item, preview.film.film, options.revision, {
-    cause: "edit",
-    feedbackId,
-    variant: chosen.label,
-    part,
-  });
-
-  const kept = yield* markKept(
+  return yield* withFilmLock(
     item,
-    feedbackId,
-    chosen.label,
-    revisionFile(saved),
-    saved,
-    saved,
-    part,
-  );
+    Effect.gen(function* () {
+      const saved = yield* saveFilmInLock(
+        item,
+        preview.film.film,
+        options.revision,
+        {
+          cause: "edit",
+          feedbackId,
+          variant: chosen.label,
+          part,
+        },
+        before,
+      );
 
-  return { item: kept, revision: saved, taken: preview.taken };
+      const kept = yield* markKept(
+        item,
+        feedbackId,
+        chosen.label,
+        revisionFile(saved),
+        saved,
+        saved,
+        part,
+      );
+
+      return { item: kept, revision: saved, taken: preview.taken };
+    }),
+  );
 });

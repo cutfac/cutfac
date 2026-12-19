@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect";
 
 import type { LiveComposition } from "./composition.ts";
-import { returnToSelection, saveSelection } from "./compositionEdits.ts";
+import { returnToSelection, returnToSelectionInLock, saveSelection } from "./compositionEdits.ts";
 import { trackDraft } from "./compositionHistory.ts";
 import { rememberRevision } from "./compositionRevision.ts";
 import { liveComposition } from "./compositionStore.ts";
@@ -75,6 +75,7 @@ export const showsBaseline = (f: Feedback) =>
 export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
   id: string,
   feedbackId: string,
+  locked: boolean = false,
 ) {
   const item = yield* getItem(id);
   const f = yield* findFeedback(item, feedbackId);
@@ -84,7 +85,10 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
   const baseline = f.context?.beforeRevision;
 
   if (showsBaseline(f)) {
-    if (f.status === "open") yield* returnToSelection(item, f, baseline);
+    if (f.status === "open") {
+      if (locked) yield* returnToSelectionInLock(item, f, baseline);
+      else yield* returnToSelection(item, f, baseline);
+    }
 
     return yield* getItem(id);
   }

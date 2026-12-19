@@ -2,7 +2,7 @@ import { Effect, Option, Schema } from "effect";
 
 import type { Composition, LiveComposition } from "./composition.ts";
 import { liveComposition } from "./compositionStore.ts";
-import { InvalidRequest } from "./errors.ts";
+import { type CutfacError, InvalidRequest } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
 import { getItem, type Item } from "./items.ts";
 import type { Concept } from "./storyboard.ts";
@@ -258,7 +258,13 @@ export interface StyleCheckFramesInput {
 }
 
 export const checkStyleFrames = Effect.fn("styleCheck.check")(
-  function* (id: string, production: string, input: StyleCheckFramesInput = {}) {
+  function* (
+    id: string,
+    production: string,
+    input: StyleCheckFramesInput = {},
+    before?: Effect.Effect<void, CutfacError, Workspace>,
+  ) {
+    if (before !== undefined) yield* before;
     const ws = yield* Workspace;
     const item = yield* getItem(id);
     const plan = yield* productionOf(item, production);

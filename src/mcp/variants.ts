@@ -9,7 +9,7 @@ import {
 } from "../core/variantApply.ts";
 import { PartRange, PartSide, PartSummary } from "../core/variantMergeSchema.ts";
 import { workOn } from "../plan.ts";
-import { guardWrite } from "./runGuard.ts";
+import { McpRun, guardWrite } from "./runGuard.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
 const mergeOptions = (body: {
@@ -99,6 +99,7 @@ export const VariantsToolkit = Toolkit.make(PreviewVariantPart, ApplyVariantPart
 
 export const variantsHandlers = VariantsToolkit.toLayer(
   Effect.gen(function* () {
+    const mcpRun = yield* McpRun;
     const run = yield* toolRunner;
 
     return VariantsToolkit.of({
@@ -117,10 +118,17 @@ export const variantsHandlers = VariantsToolkit.toLayer(
           Effect.gen(function* () {
             yield* workOn(item);
 
-            yield* guardWrite(item, feedbackId);
+            yield* guardWrite(item, feedbackId).pipe(Effect.provideService(McpRun, mcpRun));
 
             const options = { ...mergeOptions({ range, choices, split }), revision };
-            const applied = yield* applyVariantMerge(item, feedbackId, variantId, options);
+
+            const applied = yield* applyVariantMerge(
+              item,
+              feedbackId,
+              variantId,
+              options,
+              guardWrite(item, feedbackId).pipe(Effect.provideService(McpRun, mcpRun)),
+            );
 
             return {
               ok: true as const,

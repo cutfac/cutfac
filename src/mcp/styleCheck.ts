@@ -3,7 +3,7 @@ import { Toolkit } from "effect/ai";
 
 import { ShotCheck } from "../core/styleCheckSchema.ts";
 import { checkStyleFrames } from "../core/styleCheckStore.ts";
-import { guardWrite } from "./runGuard.ts";
+import { McpRun, guardWrite } from "./runGuard.ts";
 import { AbsDir, Id, describe, tool, toolRunner } from "./tool.ts";
 
 const ShotFrame = Schema.Struct({
@@ -89,18 +89,19 @@ export const StyleCheckToolkit = Toolkit.make(CheckStyleFrames);
 
 export const styleCheckHandlers = StyleCheckToolkit.toLayer(
   Effect.gen(function* () {
+    const mcpRun = yield* McpRun;
     const run = yield* toolRunner;
 
     return StyleCheckToolkit.of({
       check_style_frames: ({ id, feedbackId, frames, notes }) =>
         run(
           Effect.gen(function* () {
-            yield* guardWrite(id, feedbackId);
-
-            const { dir, doc, compared } = yield* checkStyleFrames(id, feedbackId, {
-              frames,
-              notes,
-            });
+            const { dir, doc, compared } = yield* checkStyleFrames(
+              id,
+              feedbackId,
+              { frames, notes },
+              guardWrite(id, feedbackId).pipe(Effect.provideService(McpRun, mcpRun)),
+            );
 
             const result = nextText(doc.shots);
 
