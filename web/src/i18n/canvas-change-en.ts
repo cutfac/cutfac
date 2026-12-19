@@ -18,5 +18,7 @@ export const canvasChangeEn = {
   requestChanged: (count: number) =>
     count === 1 ? "Changed 1 on canvas" : `Changed ${count} on canvas`,
   skippedCount: (count: number) => `${count} skipped`,
+  repeatedNotes: (count: number) =>
+    count === 1 ? "1 note was already on the canvas" : `${count} notes were already on the canvas`,
   undoneShort: "Undone",
 };

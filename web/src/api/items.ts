@@ -214,8 +214,11 @@ export const itemApi = {
     send(ItemDetail, "POST", `/api/item/references/remove${q(id)}`, { path }),
   addFeedback: (id: string, input: NewFeedback) =>
     send(ItemDetail, "POST", `/api/item/feedback${q(id)}`, input),
-  resolveFeedback: (id: string, feedbackId: string) =>
-    send(ItemDetail, "POST", `/api/item/feedback/resolve${q(id)}`, { feedbackId }),
+  resolveFeedback: (id: string, feedbackId: string, resolution?: string) =>
+    send(ItemDetail, "POST", `/api/item/feedback/resolve${q(id)}`, {
+      feedbackId,
+      ...(resolution !== undefined && { resolution }),
+    }),
   requestEdit: (id: string, input: EditInput) =>
     send(EditReceipt, "POST", `/api/item/edit${q(id)}`, input),
   runEdit: (id: string, feedbackId: string, agent: AgentName, settings: ModelSettings) =>

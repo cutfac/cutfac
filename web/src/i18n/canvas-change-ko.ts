@@ -11,5 +11,6 @@ export const canvasChangeKo: typeof canvasChangeEn = {
   dismiss: "닫기",
   requestChanged: (count) => `캔버스 ${count}곳 변경`,
   skippedCount: (count) => `건너뜀 ${count}`,
+  repeatedNotes: (count) => `이미 있던 메모 ${count}개`,
   undoneShort: "되돌림",
 };

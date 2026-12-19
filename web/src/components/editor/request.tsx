@@ -396,8 +396,7 @@ function CanvasChangeLine({
   feedback: Feedback;
   onItem: (item: ItemDetail) => void;
 }) {
-  const messages = useMessages();
-  const t = messages.canvasChange;
+  const t = useMessages().canvasChange;
   const planning = usePlanning();
   const [undoing, setUndoing] = useState(false);
   const record = item.planning?.canvasChanges?.findLast((entry) => entry.feedback === feedback.id);
@@ -434,9 +433,7 @@ function CanvasChangeLine({
     <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
       {total > 0 ? <span className="tabular-nums">{t.requestChanged(total)}</span> : null}
       {stale > 0 ? <span className="tabular-nums">{t.skippedCount(stale)}</span> : null}
-      {repeated > 0 ? (
-        <span className="tabular-nums">{messages.chat.repeatedNotes(repeated)}</span>
-      ) : null}
+      {repeated > 0 ? <span className="tabular-nums">{t.repeatedNotes(repeated)}</span> : null}
       {total > 0 && undone ? <span>{t.undoneShort}</span> : null}
       {total > 0 && !undone ? (
         <Button variant="ghost" pill size="xs" disabled={undoing} onClick={() => void undo()}>

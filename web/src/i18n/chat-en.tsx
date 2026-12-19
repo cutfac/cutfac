@@ -53,10 +53,6 @@ export const chatEn = {
     doneAsIs: "Done as is",
     doneAsIsResolution: "I checked the video and marked it done as is.",
     savedFilmOpen: "The video is saved but the request is still open",
-    repeatedNotes: (count: number) =>
-      count === 1
-        ? "1 note was already on the canvas"
-        : `${count} notes were already on the canvas`,
     copyMessage: "Copy message",
     copySelection: "Copy selection",
     copied: "Copied",

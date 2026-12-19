@@ -215,6 +215,22 @@ describe("the board's API client against the server's routes: items and the work
     await expect(api.createItem({ title: "  " })).rejects.toThrow(/title/i);
   });
 
+  test("a resolve keeps the resolution the board sends", async () => {
+    const made = await api.createItem({ title: "Resolved" });
+    const added = await api.addFeedback(made.id, { body: "Check this" });
+
+    const resolved = await api.resolveFeedback(
+      made.id,
+      added.doc.feedback[0]?.id ?? "",
+      "I checked the video and marked it done as is.",
+    );
+
+    expect(resolved.doc.feedback[0]).toMatchObject({
+      status: "resolved",
+      resolution: "I checked the video and marked it done as is.",
+    });
+  });
+
   test("the workspace lists its formats and what each lacks", async () => {
     expect(await api.health()).toEqual({ ok: true });
 

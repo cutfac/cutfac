@@ -47,7 +47,6 @@ export const chatKo: ChatMessages = {
     doneAsIs: "이대로 완료",
     doneAsIsResolution: "영상을 확인하고 이대로 완료했어요.",
     savedFilmOpen: "영상은 저장됐지만 요청이 아직 열려 있어요",
-    repeatedNotes: (count) => `이미 있던 메모 ${count}개`,
     copyMessage: "메시지 복사",
     copySelection: "선택한 텍스트 복사",
     copied: "복사했어요",

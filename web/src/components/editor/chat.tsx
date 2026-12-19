@@ -26,8 +26,6 @@ import type { Composition } from "../../../../src/core/composition.ts";
 import {
   api,
   ItemDetail,
-  q,
-  send,
   type AgentChoice,
   type AgentStatus,
   type Feedback,
@@ -120,10 +118,7 @@ export function Chat({
   };
 
   const resolve = (feedback: Feedback) => {
-    send(ItemDetail, "POST", `/api/item/feedback/resolve${q(item.id)}`, {
-      feedbackId: feedback.id,
-      resolution: t.chat.doneAsIsResolution,
-    }).then(onItem, sendFailed);
+    api.resolveFeedback(item.id, feedback.id, t.chat.doneAsIsResolution).then(onItem, sendFailed);
   };
 
   const actions: RequestActions = {
