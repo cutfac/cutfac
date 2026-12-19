@@ -166,26 +166,17 @@ export function productionFor(
   return Option.fromUndefinedOr(made.at(-1));
 }
 
-/** The span where `id` plays as one cut: all its pieces are adjacent in the film and continue in the source. */
-export function continuousSpan(
+/** Whether `production` is the production whose plan made this film. */
+export function madeByProduction(
+  feedback: readonly Feedback[],
+  history: HistoryDoc,
   film: Composition,
-  id: string,
-): Option.Option<{ readonly from: TimelineFrame; readonly until: TimelineFrame }> {
-  const matches = timeline(film).filter(({ scene }) => clipSpan(scene).id === id);
-  const first = matches[0];
-
-  if (first === undefined) return Option.none();
-
-  for (let index = 1; index < matches.length; index++) {
-    const previous = matches[index - 1]!;
-    const current = matches[index]!;
-
-    if (previous.until !== current.from) return Option.none();
-
-    if (!continuesInSource(clipSpan(previous.scene), clipSpan(current.scene))) return Option.none();
-  }
-
-  return Option.some({ from: first.from, until: matches.at(-1)!.until });
+  production: string,
+): boolean {
+  return Option.match(productionFor(feedback, history, film), {
+    onNone: () => false,
+    onSome: (found) => found.feedback.id === production,
+  });
 }
 
 export interface CutSegment {
@@ -376,18 +367,7 @@ interface Run {
   clip: ClipSpan;
 }
 
-/**
- * Where each storyboard cut lands in the film. A cut that plays as one contiguous run is a cut;
- * a cut broken across the film is changed, one segment per run; unplanned footage is extra.
- */
-export function cutMap(film: Composition, plan: Concept): CutMap {
-  const planned = new Map<string, { number: number; shot: Shot }>();
-
-  plan.shots.forEach((shot, index) => {
-    if (shot.id !== undefined && !planned.has(shot.id))
-      planned.set(shot.id, { number: index + 1, shot });
-  });
-
+function filmRuns(film: Composition): Run[] {
   const runs: Run[] = [];
 
   for (const { scene, from, until } of timeline(film)) {
@@ -400,6 +380,22 @@ export function cutMap(film: Composition, plan: Concept): CutMap {
     } else runs.push({ from, until, clip });
   }
 
+  return runs;
+}
+
+/**
+ * Where each storyboard cut lands in the film. A cut that plays as one contiguous run is a cut;
+ * a cut broken across the film is changed, one segment per run; unplanned footage is extra.
+ */
+export function cutMap(film: Composition, plan: Concept): CutMap {
+  const planned = new Map<string, { number: number; shot: Shot }>();
+
+  plan.shots.forEach((shot, index) => {
+    if (shot.id !== undefined && !planned.has(shot.id))
+      planned.set(shot.id, { number: index + 1, shot });
+  });
+
+  const runs = filmRuns(film);
   const occurrences = new Map<string, number>();
 
   for (const run of runs) {
@@ -425,6 +421,47 @@ export function cutMap(film: Composition, plan: Concept): CutMap {
   );
 
   return { segments, missing };
+}
+
+export interface CutPiecePlace {
+  readonly index: number;
+  readonly count: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface CutPlace {
+  readonly start: number;
+  readonly end: number;
+}
+
+export type CutPlaces =
+  | { readonly kind: "none" }
+  | ({ readonly kind: "one" } & CutPlace)
+  | { readonly kind: "pieces"; readonly pieces: readonly CutPiecePlace[] };
+
+/** Where a cut plays in the film: one continuous span, several pieces in film order, or nowhere. */
+export function cutPlaces(film: Composition, shotId: string): CutPlaces {
+  const runs = filmRuns(film).filter((run) => run.clip.id === shotId);
+  const first = runs[0];
+
+  if (first === undefined) return { kind: "none" };
+
+  const span = (run: Run) => ({
+    start: secondsAt(film.fps, run.from),
+    end: secondsAt(film.fps, run.until),
+  });
+
+  if (runs.length === 1) return { kind: "one", ...span(first) };
+
+  return {
+    kind: "pieces",
+    pieces: runs.map((run, index) => ({
+      index: index + 1,
+      count: runs.length,
+      ...span(run),
+    })),
+  };
 }
 
 /** Seconds into the film where a planned frame of `shotId` plays. */

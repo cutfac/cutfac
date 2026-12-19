@@ -134,8 +134,10 @@ version first. The new feedback contains the chosen material, instructions and a
 with a recovery copy in `history/planning/`. A full film saved through `compose` can name that
 production `feedbackId`. Its media history then points back to the exact request. For a
 one-to-one shot and scene, keep the shot ID as the scene ID. The production plan can jump
-to its current frame range, including adjacent pieces after a split. A missing or
-discontinuous match has no jump action.
+to its current frame range, including adjacent pieces after a split, and the jump names the cut.
+A cut that plays in several parts offers one jump per part, and a missing cut says so; neither
+guesses. After splits, speed changes and reorders the plan and its cuts open from the
+production-time version (`creative.base`), never the current one.
 
 A style frame is optional artwork on a numbered shot. A `storyboard.styleFrames` request
 returns `planning.frames`. The studio validates the new item-local image layers, pins their

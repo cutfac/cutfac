@@ -3,19 +3,13 @@ import { expect, test } from "bun:test";
 import { Effect, Option, Schema } from "effect";
 import { createActor, SimulatedClock, waitFor } from "xstate";
 
-import type { Composition } from "../src/core/composition.ts";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
 import { requestEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
 import { replyPlans } from "../src/core/planningResult.ts";
 import { composerEn } from "../web/src/i18n/composer-en.tsx";
 import { storyMachine, type SubmitStory } from "../web/src/lib/story-machine.ts";
-import {
-  compareShots,
-  productionRequest,
-  followShots,
-  sceneTarget,
-} from "../web/src/lib/storyboard.ts";
+import { compareShots, productionRequest, followShots } from "../web/src/lib/storyboard.ts";
 import { testEffect } from "./effect.ts";
 import { boardServer, decodedOf } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
@@ -185,53 +179,6 @@ test("a marked region follows its shot across insertions and cannot silently tar
   expect(moved.selected).toEqual([2]);
   expect(moved.region).toEqual(marker.region);
   expect(Option.isNone(followShots([other, { ...other, id: "replacement" }], moved))).toBe(true);
-});
-
-const scene = (id: string, frames: number, from?: number) => ({
-  id,
-  frames,
-  layers: [],
-  background: "#151622",
-  ...(from !== undefined && { clip: { id: "turn", from, until: from + frames } }),
-});
-
-test("a storyboard jump uses the current video range, without including an unrelated clip between pieces", () => {
-  const a = scene("opening", 15);
-  const b = scene("split-one", 7, 0);
-  const c = scene("split-two", 8, 7);
-
-  const film: Composition = {
-    version: 1,
-    width: 180,
-    height: 320,
-    fps: { num: 30, den: 1 },
-    scenes: [a, b, c],
-    output: "sample.mp4",
-  };
-
-  expect(Option.getOrThrow(sceneTarget(film, "turn"))).toEqual({ start: 0.5, end: 1 });
-  expect(Option.isNone(sceneTarget({ ...film, scenes: [b, a, c] }, "turn"))).toBe(true);
-  expect(Option.isNone(sceneTarget(film, "missing"))).toBe(true);
-});
-
-const filmOf = (...scenes: Composition["scenes"]): Composition => ({
-  version: 1,
-  width: 180,
-  height: 320,
-  fps: { num: 30, den: 1 },
-  scenes: [...scenes],
-  output: "sample.mp4",
-});
-
-const continuous = (...scenes: Composition["scenes"]) =>
-  Option.isSome(sceneTarget(filmOf(...scenes), "turn"));
-
-test("a storyboard jump rejects pieces that do not continue in the source", () => {
-  expect({
-    swapped: continuous(scene("late", 30, 30), scene("early", 30, 0)),
-    duplicated: continuous(scene("one", 30, 0), scene("two", 30, 0)),
-    deleted: continuous(scene("first", 30, 0), scene("second", 30, 45)),
-  }).toEqual({ swapped: false, duplicated: false, deleted: false });
 });
 
 test("pausing a preview holds the cut and seeking restarts its own duration", () => {

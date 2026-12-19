@@ -33,6 +33,7 @@ export const stripEn = {
   preview: "Preview",
   changedInVideo: "Changed in video",
   changedCut: (n: number) => `${n} · Changed in video`,
+  missingCut: (n: number) => `${n} · Not in video`,
   changedTip: "This cut no longer plays as one continuous part of the video.",
   missingTip: "This cut is no longer in the video.",
   compareShortcut: "Compare the storyboard cut under the playhead",

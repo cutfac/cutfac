@@ -264,7 +264,7 @@ function StoryStripView({
               title={t.missingTip}
               className="min-w-0 truncate rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground"
             >
-              {t.changedCut(number)}
+              {t.missingCut(number)}
             </span>
           ))}
         </div>

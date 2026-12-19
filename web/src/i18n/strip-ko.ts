@@ -12,6 +12,7 @@ export const stripKo: typeof stripEn = {
   preview: "미리보기",
   changedInVideo: "영상에서 바뀜",
   changedCut: (n) => `${n} · 영상에서 바뀜`,
+  missingCut: (n) => `${n} · 영상에 없음`,
   changedTip: "영상이 바뀌면서 이 컷이 콘티와 이어지지 않아요. 시안과 영상을 여기서 비교해 보세요.",
   missingTip: "이 컷은 영상에 더 이상 없어요.",
   compareShortcut: "재생 위치의 콘티 컷을 시안과 비교",

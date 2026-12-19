@@ -1,4 +1,3 @@
-import { Option } from "effect";
 import { PanelsTopLeftIcon, ScanIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -12,22 +11,24 @@ import type { StyleCheckView } from "../../../../src/core/styleCheckSchema.ts";
 import type { Feedback, ItemDetail } from "../../api.ts";
 import { getStyleCheck } from "../../api/styleCheck.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
+import { cutPlaces, madeByProduction } from "../../lib/cut-map.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
-import { sceneTarget, type Beat } from "../../lib/storyboard.ts";
+import type { Beat } from "../../lib/storyboard.ts";
+import { formatTime } from "../../lib/time.ts";
 import { PlanPreview } from "./plan-preview.tsx";
 import type { RequestActions } from "./request-actions.ts";
 
 function productionStatus(
   check: StyleCheckView | null | undefined,
   shotId: string,
-  missingFromFilm: boolean,
+  brokenInFilm: boolean,
   t: Messages["strip"],
 ) {
   const saved = check?.saved?.shots.find((entry) => entry.shot === shotId);
 
   if (saved === undefined) return undefined;
 
-  if (missingFromFilm) return t.checkChanged;
+  if (brokenInFilm) return t.checkChanged;
   const current = check?.current.find((entry) => entry.shot === shotId);
 
   if (current === undefined) return undefined;
@@ -95,14 +96,23 @@ export function ProductionPlan({
   function shotAction({ shot, number }: Beat) {
     const film = actions.film;
 
-    if (!film || !files.has(film.output) || !shot.id || history || editing) return null;
-    const target = sceneTarget(film, shot.id);
-    const status = productionStatus(check, shot.id, Option.isNone(target), s);
+    if (
+      !film ||
+      !madeByProduction(item.doc.feedback, item.history, film, feedback.id) ||
+      history ||
+      editing
+    )
+      return null;
+
+    const id = shot.id;
+    const places = id === undefined ? { kind: "none" as const } : cutPlaces(film, id);
+    const status = productionStatus(check, id ?? "", places.kind !== "one", s);
 
     const used = shot.frame?.layers.filter((source) =>
       film.scenes.some(
         (scene) =>
-          clipSpan(scene).id === shot.id &&
+          id !== undefined &&
+          clipSpan(scene).id === id &&
           scene.layers.some(
             (l) => l.kind === "image" && l.src === source.src && (l.originId ?? l.id) === source.id,
           ),
@@ -120,15 +130,55 @@ export function ProductionPlan({
         </span>
       ) : null;
 
-    if (Option.isNone(target))
+    if (id === undefined || places.kind === "none")
       return (
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <span className="text-xs text-muted-foreground" title={s.changedTip}>
-            {s.changedInVideo}
+          <span className="text-xs text-muted-foreground" title={s.missingTip}>
+            {t.notInVideo}
           </span>
           {detail}
         </div>
       );
+
+    if (places.kind === "pieces")
+      return (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground" title={s.changedTip}>
+            {s.changedInVideo} · {t.pickPart}
+          </span>
+          {places.pieces.map((piece) => {
+            const { start, end } = piece;
+
+            const cut = {
+              production: feedback.id,
+              shot: id,
+              number,
+              piece: { index: piece.index, count: piece.count },
+              start,
+              end,
+            };
+
+            return (
+              <Button
+                key={piece.index}
+                size="xs"
+                variant="outline"
+                aria-label={t.jumpToPiece(number, piece.index, piece.count)}
+                onClick={() => {
+                  setOpen(false);
+                  actions.point({ start, end, cut }, film.output);
+                }}
+              >
+                {piece.index}/{piece.count} · {formatTime(start)}–{formatTime(end)}
+              </Button>
+            );
+          })}
+          {detail}
+        </div>
+      );
+
+    const { start, end } = places;
+    const cut = { production: feedback.id, shot: id, number, start, end };
 
     return (
       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -138,7 +188,7 @@ export function ProductionPlan({
           aria-label={t.jumpToShot(number)}
           onClick={() => {
             setOpen(false);
-            actions.point(target.value, film.output);
+            actions.point({ start, end, cut }, film.output);
           }}
         >
           <ScanIcon />

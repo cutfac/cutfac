@@ -1,6 +1,5 @@
 import { Option, Schema } from "effect";
 
-import { secondsAt, type Composition } from "../../../src/core/composition.ts";
 import {
   Concept,
   Shot,
@@ -8,7 +7,6 @@ import {
   type StoryboardEdit,
 } from "../../../src/core/storyboard.ts";
 import type { Messages } from "../i18n/index.ts";
-import { continuousSpan } from "./cut-map.ts";
 
 export type { Concept, Shot, StoryboardEdit };
 
@@ -44,16 +42,6 @@ export function followShots(
     selected: [first, ...rest],
     shotIds: positions.map((n) => shots[n - 1]!.id!),
   });
-}
-
-export function sceneTarget(
-  film: Composition,
-  id: string,
-): Option.Option<{ start: number; end: number }> {
-  return Option.map(continuousSpan(film, id), ({ from, until }) => ({
-    start: secondsAt(film.fps, from),
-    end: secondsAt(film.fps, until),
-  }));
 }
 
 export function shotNumbers(selected: StoryTarget["selected"]) {

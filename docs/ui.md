@@ -265,8 +265,12 @@ toggle at its right hides it; the choice is stored under `cutfac.storyStrip` and
   listing two and counting the rest.
 - When video edits break the one cut, one span mapping, the cut stays in the strip as a muted
   segment labelled "N · 영상에서 바뀜" wherever it plays, and cuts no longer in the film show as
-  chips at the strip's right end. The production plan dialog shows the same label instead of the
-  select-in-video button.
+  "N · 영상에 없음" chips in the strip's header.
+- In the production plan dialog a cut that plays as one part keeps 영상에서 선택, which selects the
+  cut so the next request names it. A cut in several parts reads "영상에서 바뀜 · 어느 부분인지 골라
+  주세요" with one button per part ("1/2 · 0:03.0–0:04.5"), and a cut no longer in the video reads
+  "영상에 없음". After splits, speed changes and reorders, 캔버스에서 보기 and the dialog's open
+  button still open the plan version the video was made from.
 - The production plan dialog reports a saved style check ("제작 확인: 시안과 같음" or "n곳 다름").
   Without one it only counts the style frame layers the current video uses, never claiming a match
   nobody checked.

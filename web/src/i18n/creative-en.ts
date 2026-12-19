@@ -38,7 +38,11 @@ export const creativeEn = {
   copyVersion: "Start from a copy",
   savedDraft: "Draft saved",
   jumpToShot: (n: number) => "Select shot " + n + " in video",
+  jumpToPiece: (n: number, index: number, count: number) =>
+    "Select piece " + index + "/" + count + " of shot " + n + " in video",
   selectInVideo: "Select in video",
+  notInVideo: "Not in video",
+  pickPart: "pick the part in the video",
   viewPlan: "View production plan",
   customTitle: "Send the plan to production",
   customHint: "Include any extra instructions. The full plan and your edits go with the request.",
