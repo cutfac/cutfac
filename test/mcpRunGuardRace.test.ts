@@ -175,7 +175,7 @@ describe("MCP run guard race", () => {
   );
 
   it.live(
-    "apply_variant_part refuses a board claim made while its composition lock is held",
+    "the board merge apply refuses a board claim made while its composition lock is held",
     () =>
       Effect.gen(function* () {
         const item = yield* createItem({ title: "Variant part race" });
@@ -245,7 +245,7 @@ describe("MCP run guard race", () => {
   );
 
   it.live(
-    "apply_variant_part refuses a claim under its lock even when nothing would be taken",
+    "the board merge apply refuses a claim under its lock even when nothing would be taken",
     () =>
       Effect.gen(function* () {
         const item = yield* createItem({ title: "Variant no-op race" });

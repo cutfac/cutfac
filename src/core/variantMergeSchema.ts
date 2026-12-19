@@ -64,9 +64,6 @@ const PartUnavailable = Schema.Struct({
   message: Schema.String,
 });
 
-/** What `preview_variant_part` returns: the preview without its film. */
-export const PartSummary = Schema.Union([Schema.Struct(ready), PartUnavailable]);
-
 /** What the board's merge preview returns, with the film to show while the user decides. */
 export const PartPreview = Schema.Union([
   Schema.Struct({ ...ready, film: LiveComposition }),

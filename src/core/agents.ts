@@ -73,7 +73,6 @@ export const MCP_READ_TOOLS = [
   "list_formats",
   "get_format",
   "check_format",
-  "preview_variant_part",
   "get_skill",
 ] as const;
 
@@ -90,7 +89,6 @@ export const MCP_WRITE_TOOLS = [
   "render",
   "resolve_feedback",
   "save_variant",
-  "apply_variant_part",
   "save_format",
   "send_feedback_to_cutfac",
 ] as const;

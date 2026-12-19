@@ -12,10 +12,9 @@ import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
 import { createItem, getItem } from "../src/core/items.ts";
-import { PartPreview, PartSummary } from "../src/core/variantMergeSchema.ts";
+import { PartPreview } from "../src/core/variantMergeSchema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
-import { mcpServer, upToDateAgents } from "./mcpClient.ts";
 import { boardServer, decodedOf } from "./routeSupport.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
@@ -211,57 +210,9 @@ it.live("the merge routes preview a partial version and apply the chosen conflic
   }),
 );
 
-it.live("the variant tools preview without the film and apply with the preview revision", () =>
+it.live("the board merge route with split cuts and previews a partial version", () =>
   Effect.gen(function* () {
-    const ws = yield* Workspace;
-
-    yield* upToDateAgents;
-    const server = yield* mcpServer(ws.root);
-    const { id, feedbackId, variantId } = yield* conflictSetup("Merge MCP");
-
-    const preview = yield* server.call(
-      "preview_variant_part",
-      { item: id, feedbackId, variantId },
-      ToolPreview,
-    );
-
-    expect(preview.status).toBe("ready");
-    expect(preview.film).toBeUndefined();
-    expect(preview.range).toEqual({ from: 30, until: 60 });
-    expect(preview.taken).toBe(0);
-
-    const conflict = preview.items.find((entry) => entry.kind === "conflict");
-
-    const applied = yield* server.call(
-      "apply_variant_part",
-      {
-        item: id,
-        feedbackId,
-        variantId,
-        revision: preview.revision,
-        choices: { [conflict?.id ?? ""]: "theirs" },
-      },
-      Schema.Struct({ ok: Schema.Boolean, revision: Schema.String, taken: Schema.Finite }),
-    );
-
-    const live = yield* liveOf(id);
-
-    expect(applied.ok).toBe(true);
-    expect(applied.taken).toBeGreaterThan(0);
-    expect(applied.revision).toBe(live.revision);
-    expect(titleText(live.film, "scene-02")).toBe("variant");
-
-    const item = yield* getItem(id);
-    const f = item.doc.feedback.find((entry) => entry.id === feedbackId);
-
-    expect(f?.variants?.combined).toBe(live.revision);
-  }),
-);
-
-it.live("apply_variant_part with split saves the same film as the board merge route", () =>
-  Effect.gen(function* () {
-    const ws = yield* Workspace;
-    const { id, feedbackId, variantId } = yield* splitSetup("Merge split MCP");
+    const { id, feedbackId, variantId } = yield* splitSetup("Merge split");
     const { sendJson } = yield* boardServer();
 
     const previewResponse = yield* sendJson("POST", `/api/item/edit/merge/preview?id=${id}`, {
@@ -289,35 +240,5 @@ it.live("apply_variant_part with split saves the same film as the board merge ro
     expect(boardPreview.film.film.scenes[1]?.video?.src).toBe("a.mp4");
     expect(boardPreview.film.film.scenes[2]?.frames).toBe(15);
     expect(boardPreview.film.film.scenes[2]?.video?.src).toBe("b.mp4");
-
-    yield* upToDateAgents;
-    const server = yield* mcpServer(ws.root);
-
-    const preview = yield* server.call(
-      "preview_variant_part",
-      { item: id, feedbackId, variantId, split: true },
-      PartSummary,
-    );
-
-    expect(preview.status).toBe("ready");
-
-    if (preview.status !== "ready") return;
-
-    expect(preview.cuts).toEqual([45]);
-    expect(preview.items).toEqual([]);
-
-    const applied = yield* server.call(
-      "apply_variant_part",
-      { item: id, feedbackId, variantId, revision: preview.revision, split: true },
-      Schema.Struct({ ok: Schema.Boolean, revision: Schema.String, taken: Schema.Finite }),
-    );
-
-    const live = yield* liveOf(id);
-
-    expect(applied.ok).toBe(true);
-    expect(applied.taken).toBeGreaterThan(0);
-    expect(applied.revision).toBe(boardPreview.film.revision);
-    expect(live.revision).toBe(boardPreview.film.revision);
-    expect(live.film).toEqual(boardPreview.film.film);
   }),
 );
