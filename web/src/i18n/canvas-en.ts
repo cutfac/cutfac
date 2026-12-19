@@ -25,6 +25,7 @@ export const canvasEn = {
   filmRowNoFilm: "Make a video first to make a row from it.",
   filmRowNoProduction: "This video has no storyboard production behind it.",
   filmRowBusy: "Finish the current edit first.",
+  filmRowPreview: "Go back to the current version to make a row.",
   filmRowChanged: "The video changed. Make the row again.",
   filmRowName: "From the video",
   filmRowWhyText: "One cut per scene of the current video.",

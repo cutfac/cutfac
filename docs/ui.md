@@ -226,10 +226,10 @@ alternatives, and a row's videos stay attached to it.
   representative frame, else the scene's middle) with the production plan's text, marked "(1/2)"
   for split parts and named by its caption or "N번 장면" for a scene the plan didn't have. It lands
   below the production's row, opens as the active row and the canvas frames it. The video doesn't
-  change until cuts are applied. Without a saved video or a production behind it, or while a video
-  edit is still being saved, the button is disabled and its title says why. If the video changed
-  in the meantime it says "영상이 바뀌었어요. 줄을 다시 만들어 주세요." and the next click uses the new
-  video.
+  change until cuts are applied. Without a saved video or a production behind it, while a video
+  edit is still being saved, or while previewing an older version from history, the button is
+  disabled and its title says why. If the video changed in the meantime it says "영상이 바뀌었어요.
+  줄을 다시 만들어 주세요." and the next click uses the new video.
 - Asking for several options for selected cuts ("두 가지 안") gives one version per option, each on
   its own row stacked directly below the source row, headed by the agent's short title for the
   take or "<source title> · n" when it gives none; the source row keeps its version and items in

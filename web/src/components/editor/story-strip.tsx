@@ -50,7 +50,9 @@ interface StoryStripProps {
   retarget: (next: Target) => void;
   onCompare: (cut: CompareCut) => void;
   setItem: (item: ItemDetail) => void;
-  busy: boolean;
+  editing: boolean;
+  merging: boolean;
+  previewing: boolean;
 }
 
 export function StoryStrip({
@@ -61,7 +63,9 @@ export function StoryStrip({
   retarget,
   onCompare,
   setItem,
-  busy,
+  editing,
+  merging,
+  previewing,
 }: StoryStripProps) {
   const film = live?.film;
 
@@ -79,7 +83,9 @@ export function StoryStrip({
     <StoryStripView
       item={item}
       live={live}
-      busy={busy}
+      editing={editing}
+      merging={merging}
+      previewing={previewing}
       setItem={setItem}
       film={film}
       production={found.feedback.id}
@@ -113,7 +119,9 @@ function activeSpan(segments: readonly CutMapSegment[], time: number) {
 function StoryStripView({
   item,
   live,
-  busy,
+  editing,
+  merging,
+  previewing,
   setItem,
   film,
   production,
@@ -125,7 +133,9 @@ function StoryStripView({
 }: {
   item: ItemDetail;
   live: LiveFilm;
-  busy: boolean;
+  editing: boolean;
+  merging: boolean;
+  previewing: boolean;
   setItem: (item: ItemDetail) => void;
   film: Composition;
   production: string;
@@ -273,7 +283,9 @@ function StoryStripView({
           <FilmRowButton
             item={item}
             live={live}
-            busy={busy}
+            editing={editing}
+            merging={merging}
+            previewing={previewing}
             setItem={setItem}
             size="xs"
             variant="ghost"

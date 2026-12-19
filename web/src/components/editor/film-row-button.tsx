@@ -35,6 +35,7 @@ import {
 import { rowPlan } from "./canvas-data.ts";
 import { rowNodeId } from "./canvas-nodes.ts";
 import { useComposition } from "./composition.tsx";
+import { filmRowButtonView } from "./film-row-block.ts";
 import { usePlanning } from "./planning-context.ts";
 import { focusRowOnOpen } from "./story-viewport.ts";
 
@@ -45,7 +46,9 @@ interface ActiveRow {
 
 interface FilmRowOptions {
   readonly live?: LiveComposition | undefined;
-  readonly busy?: boolean | undefined;
+  readonly editing?: boolean | undefined;
+  readonly merging?: boolean | undefined;
+  readonly previewing?: boolean | undefined;
   readonly setItem?: ((item: ItemDetail) => void) | undefined;
 }
 
@@ -105,7 +108,7 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
   const [conflict, setConflict] = useState<string | undefined>(undefined);
   const running = useRef(false);
   const retryRows = useRef(new Map<string, string>());
-  const { live, busy, setItem } = options;
+  const { live, editing, merging, previewing, setItem } = options;
 
   const source =
     live !== undefined && live.revision !== conflict
@@ -122,12 +125,31 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
     [film, item.doc.feedback, item.history],
   );
 
+  const view = filmRowButtonView(
+    {
+      working,
+      editing: editing === true,
+      merging: merging === true,
+      previewing: previewing === true,
+      film: film !== undefined,
+      production: production !== undefined,
+    },
+    {
+      hint: labels.filmRowHint,
+      working: labels.filmRowWorking,
+      busy: labels.filmRowBusy,
+      previewing: labels.filmRowPreview,
+      noFilm: labels.filmRowNoFilm,
+      noProduction: labels.filmRowNoProduction,
+    },
+  );
+
   async function deriveRow() {
     const revision = source?.revision;
 
     if (
       running.current ||
-      busy === true ||
+      view.disabled ||
       film === undefined ||
       revision === undefined ||
       production === undefined
@@ -217,25 +239,15 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
     }
   }
 
-  const disabled = film === undefined || production === undefined || working || busy === true;
-
-  const title = working
-    ? labels.filmRowWorking
-    : busy === true
-      ? labels.filmRowBusy
-      : film === undefined
-        ? labels.filmRowNoFilm
-        : production === undefined
-          ? labels.filmRowNoProduction
-          : labels.filmRowHint;
-
-  return { deriveRow, working, disabled, title };
+  return { deriveRow, ...view };
 }
 
 export function FilmRowButton({
   item,
   live,
-  busy,
+  editing,
+  merging,
+  previewing,
   setItem,
   size = "sm",
   variant = "outline",
@@ -243,7 +255,9 @@ export function FilmRowButton({
 }: {
   item: ItemDetail;
   live?: LiveComposition | undefined;
-  busy?: boolean | undefined;
+  editing?: boolean | undefined;
+  merging?: boolean | undefined;
+  previewing?: boolean | undefined;
   setItem?: ((item: ItemDetail) => void) | undefined;
   size?: "xs" | "sm";
   variant?: "ghost" | "outline";
@@ -251,9 +265,11 @@ export function FilmRowButton({
 }) {
   const labels = useMessages().canvas;
 
-  const { deriveRow, working, disabled, title } = useDeriveFilmRow(item, {
+  const { deriveRow, disabled, spinner, title } = useDeriveFilmRow(item, {
     live,
-    busy,
+    editing,
+    merging,
+    previewing,
     setItem,
   });
 
@@ -267,7 +283,7 @@ export function FilmRowButton({
       aria-label={labels.filmRow}
       onClick={() => void deriveRow()}
     >
-      {working ? (
+      {spinner ? (
         <>
           <Spinner />
           {labels.filmRowWorking}

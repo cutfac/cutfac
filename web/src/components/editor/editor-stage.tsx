@@ -281,7 +281,9 @@ export function EditorStage({
                 target={target}
                 retarget={retarget}
                 setItem={setItem}
-                busy={editing || merging || preview !== undefined}
+                editing={editing}
+                merging={merging}
+                previewing={preview !== undefined}
                 onCompare={(cut) => {
                   if (cut.shot.frame === undefined) return;
 
