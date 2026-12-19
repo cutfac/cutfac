@@ -147,6 +147,29 @@ export const modelLabel = (status: Option.Option<AgentStatus>, model: string) =>
     Option.match({ onNone: () => model, onSome: ({ label }) => label }),
   );
 
+/** The model a request shows for an agent: the picked one, else the agent's default. */
+export function sendModel(
+  status: Option.Option<AgentStatus>,
+  settings: ModelSettings,
+  t: Messages,
+): string {
+  return settings.model === undefined
+    ? (Option.getOrUndefined(status)?.defaultModel ?? t.composer.models.defaultModel)
+    : modelLabel(status, settings.model);
+}
+
+/** What a request goes to: "Copy prompt" for the queue, else the agent and the model it runs. */
+export function sendDestination(
+  statuses: ReadonlyArray<AgentStatus> | undefined,
+  agent: AgentChoice,
+  picks: ModelPicks,
+  t: Messages,
+): string {
+  if (agent === "queue") return t.composer.queue;
+
+  return `${agentLabel(agent)} · ${sendModel(statusOf(statuses, agent), picks[agent], t)}`;
+}
+
 /** An effort in the user's language, or as the agent names it when the board has no word for it. */
 export const effortLabel = (effort: string, t: Messages) =>
   Object.entries(t.composer.models.efforts).find(([key]) => key === effort)?.[1] ?? effort;

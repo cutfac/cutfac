@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 
+import { AgentLogo } from "@/components/agent-logo";
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
 import { FirstIdeaChips, type PickedIdea } from "@/components/first-ideas";
 import { OutdatedAgentNote } from "@/components/outdated-agent";
@@ -30,7 +31,7 @@ import type { AgentChoice, AgentStatus, Delivery } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
-import { statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
+import { sendDestination, statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
 import { MAX_VARIANTS, type PromptSuggestion } from "../../lib/requests.ts";
 import { cutRef, describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { useDictation } from "./dictation.tsx";
@@ -159,6 +160,7 @@ export function ComposerBox({
   const openFiles = useRef<() => void>(null);
   const shownIdeas = ideas ? t.composer.ideas[scope] : [];
   const status = statusOf(statuses, agent);
+  const destination = sendDestination(statuses, agent, picks, t);
   const stop = body.trim() === "" ? onStop : Option.none();
   const voice = useDictation({ body, onBody, agent, inputRef, enabled: !sending });
   const [dismissed, setDismissed] = useState<string>();
@@ -331,6 +333,15 @@ export function ComposerBox({
                 <span className="text-xs">{MOD_KEY}↵</span>
               </InputGroupButton>
             ) : null}
+            {agent === "queue" ? null : (
+              <span
+                className="flex min-w-0 shrink items-center gap-1 text-xs font-medium text-muted-foreground"
+                title={`${t.composer.agent}: ${destination}`}
+              >
+                <AgentLogo agent={agent} className="size-3.5 shrink-0" />
+                <span className="truncate">{destination}</span>
+              </span>
+            )}
             {voice.controls}
             {voice.locked ? null : Option.isSome(stop) ? (
               <InputGroupButton

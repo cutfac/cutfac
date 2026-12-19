@@ -10,6 +10,7 @@ import {
   chatSelection,
   effortsFor,
   modelPicks,
+  sendDestination,
   settingsLabels,
   usableSettings,
 } from "../web/src/lib/models.ts";
@@ -122,6 +123,22 @@ describe("picking a model and effort", () => {
       queue: {},
     });
     expect(modelPicks(undefined, picks).codex).toEqual({});
+  });
+
+  test("the send destination names the agent and model that run a request, or Copy prompt", () => {
+    const picks = {
+      claude: {},
+      codex: { model: "gpt-a", effort: "high" },
+      opencode: {},
+      queue: {},
+    };
+
+    expect(sendDestination([claude, codex], "codex", picks, en)).toBe("Codex · GPT-A");
+    expect(sendDestination([claude, codex], "codex", { ...picks, codex: {} }, en)).toBe(
+      "Codex · Default model",
+    );
+    expect(sendDestination([claude, codex], "queue", picks, en)).toBe("Copy prompt");
+    expect(sendDestination([claude, codex], "claude", picks, ko)).toBe("Claude · 기본 모델");
   });
 
   test("a run names its model as listed and its effort in the user's language", () => {

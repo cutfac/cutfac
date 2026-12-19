@@ -27,10 +27,10 @@ import { agentInstalled, publishAgentStatuses } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
 import {
   AGENTS,
-  agentLabel,
   effortLabel,
   effortsFor,
-  modelLabel,
+  sendDestination,
+  sendModel,
   statusOf,
   usableSettings,
   type ModelPicks,
@@ -69,14 +69,9 @@ export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps
       ? agent
       : AGENTS.find((entry) => agentInstalled(statuses, entry.agent))?.agent;
 
-  const shown =
-    agent === "queue"
-      ? t.composer.queue
-      : settings.model === undefined
-        ? (Option.getOrUndefined(status)?.defaultModel ?? m.defaultModel)
-        : modelLabel(status, settings.model);
+  const shown = agent === "queue" ? t.composer.queue : sendModel(status, settings, t);
 
-  const destination = agent === "queue" ? shown : `${agentLabel(agent)} · ${shown}`;
+  const destination = sendDestination(statuses, agent, picks, t);
 
   const title = `${t.composer.agent}: ${destination}`;
 
