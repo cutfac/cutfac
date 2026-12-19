@@ -157,6 +157,11 @@ video saved or exported while stills are made refuses the row; a retry with the 
 changes nothing. A storyboard revision that changes a cut drops its `still`, and so does a new
 style frame.
 
+A storyboard revision may also return `alternatives`, two to four complete change sets for the
+selected cuts. Each becomes a version on its own row stacked below the source row, or below the
+temporary row when the source isn't on the canvas (`src/core/canvasPlace.ts`); the source row
+keeps its version, and items pushed out of the way keep their `rev`.
+
 ## Opening a video
 
 For an [editable film](compositions.md), the board can play the composition before there is an

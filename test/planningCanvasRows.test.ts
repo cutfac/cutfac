@@ -2,6 +2,8 @@ import { expect } from "bun:test";
 
 import { Effect } from "effect";
 
+import { rowSize } from "../src/core/canvasLayout.ts";
+import { DUPLICATE_GAP } from "../src/core/canvasPlace.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { createItem, getItem, mutateItem } from "../src/core/items.ts";
 import { MAIN_ROW, ROW_STEP, rowsOf } from "../src/core/planningCanvas.ts";
@@ -77,6 +79,74 @@ it.effect(
         base,
         ...added.map((version) => version.id),
       ]);
+    }),
+);
+
+it.effect(
+  "storyboard alternatives keep the source row and stack each option below it, moving items in the way",
+  () =>
+    Effect.gen(function* () {
+      const { item, parent, base, plan } = yield* openBoard();
+      const size = rowSize(plan.shots.length);
+      const step = size.height + DUPLICATE_GAP;
+
+      yield* changePlanning(item.id, {
+        kind: "canvas",
+        ops: [
+          { op: "add", item: note("in-way", "in-way", 0, step) },
+          { op: "add", item: note("beside", "beside", size.width + 100, step) },
+        ],
+      });
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Two options",
+        storyboard: { parent, base, plan, selected: [1] },
+      });
+
+      const first = plan.shots[0]!;
+      const second = plan.shots[1]!;
+      const firstId = first.id!;
+      const changes = (line: string) => [{ ...frame, number: 1, id: firstId, line }] as const;
+
+      const resolved = yield* resolveEdit(item.id, feedback.id, "Two options", undefined, {
+        alternatives: [{ changes: changes("Option A") }, { changes: changes("Option B") }],
+      });
+
+      const book = yield* readPlanning(resolved);
+      const added = book.versions.filter((version) => version.feedbackId === feedback.id);
+
+      expect(added).toHaveLength(2);
+      expect(
+        added.map((version) =>
+          version.value.kind === "board"
+            ? version.value.plan.shots.map((shot) => [shot.id, shot.line])
+            : undefined,
+        ),
+      ).toEqual([
+        [
+          [firstId, "Option A"],
+          [second.id, second.line],
+        ],
+        [
+          [firstId, "Option B"],
+          [second.id, second.line],
+        ],
+      ]);
+
+      const rows = rowsOf(book.canvas!);
+
+      expect(rows.find((row) => row.id === MAIN_ROW)?.version).toBe(base);
+      expect(
+        rows.filter((row) => row.version !== base).map((row) => [row.x, row.y, row.version]),
+      ).toEqual([
+        [0, step, added[0]!.id],
+        [0, step * 2, added[1]!.id],
+      ]);
+
+      const items = book.canvas!.items;
+
+      expect(items.find((entry) => entry.id === "in-way")?.y).toBe(step + step * 2);
+      expect(items.find((entry) => entry.id === "beside")?.y).toBe(step);
     }),
 );
 

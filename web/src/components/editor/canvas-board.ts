@@ -3,7 +3,6 @@ import {
   CUT_HEIGHT,
   CUT_WIDTH,
   cutPosition,
-  freeItemSize,
   NOTE_HEIGHT,
   NOTE_WIDTH,
   REFERENCE_HEIGHT,
@@ -13,7 +12,7 @@ import {
   rowSize,
   type Size,
 } from "../../../../src/core/canvasLayout.ts";
-import { ROW_STEP, type CanvasItem } from "../../../../src/core/planningCanvas.ts";
+import type { Place, Rect } from "../../../../src/core/canvasPlace.ts";
 
 export {
   CUT_GAP,
@@ -30,40 +29,23 @@ export {
   type Size,
 };
 
-export type CanvasNote = Extract<CanvasItem, { kind: "note" }>;
-
-export type CanvasCut = Extract<CanvasItem, { kind: "cut" }>;
-
-export type CanvasReference = Extract<CanvasItem, { kind: "reference" }>;
-
-export type CanvasFreeItem = CanvasNote | CanvasCut | CanvasReference;
-
-export interface Place {
-  readonly x: number;
-  readonly y: number;
-}
-
-export interface Rect extends Place {
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface SizedItem extends Rect {
-  readonly id: string;
-}
+export {
+  DUPLICATE_GAP,
+  duplicatePlace,
+  itemSize,
+  type CanvasCut,
+  type CanvasFreeItem,
+  type CanvasNote,
+  type CanvasReference,
+  type DuplicateMove,
+  type DuplicatePlacement,
+  type Place,
+  type Rect,
+  type SizedItem,
+  temporaryRowPlace,
+} from "../../../../src/core/canvasPlace.ts";
 
 export type RowPlace = Place & { readonly id: string };
-
-export const DUPLICATE_GAP = ROW_STEP - rowSize(1).height;
-
-export interface DuplicateMove extends Place {
-  readonly id: string;
-}
-
-export interface DuplicatePlacement {
-  readonly place: Place;
-  readonly moves: ReadonlyArray<DuplicateMove>;
-}
 
 export const NOTE_FONT = 14;
 
@@ -96,10 +78,6 @@ export function defaultItemSize(kind: FreeKind): Size {
     case "reference":
       return { width: REFERENCE_WIDTH, height: REFERENCE_HEIGHT };
   }
-}
-
-export function itemSize(item: CanvasFreeItem): Size {
-  return freeItemSize(item);
 }
 
 export interface CanvasMoveInput {
@@ -225,31 +203,6 @@ export function moveShot<T>(shots: readonly T[], from: number, to: number): T[] 
 
 export function insertShot<T>(shots: readonly T[], index: number, shot: T): T[] {
   return shots.toSpliced(clamp(index, 0, shots.length), 0, shot);
-}
-
-export function temporaryRowPlace(items: ReadonlyArray<Place>): Place {
-  const top = items.reduce((y, item) => Math.min(y, item.y), 0);
-
-  return { x: 0, y: top - ROW_STEP };
-}
-
-export function duplicatePlace(
-  items: ReadonlyArray<SizedItem>,
-  source: SizedItem,
-): DuplicatePlacement {
-  const shift = source.height + DUPLICATE_GAP;
-  const place = { x: source.x, y: source.y + shift };
-
-  const moves = items.flatMap((item) => {
-    if (item.id === source.id) return [];
-    const inBand = item.x < place.x + source.width && item.x + item.width > place.x;
-
-    return inBand && item.y + item.height > place.y
-      ? [{ id: item.id, x: item.x, y: item.y + shift }]
-      : [];
-  });
-
-  return { place, moves };
 }
 
 export function viewportCenter(

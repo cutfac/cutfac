@@ -16,6 +16,10 @@ const directions = Schema.Struct({
   ),
 });
 
+const ShotChange = Schema.Struct({ number: Schema.Int, ...SketchShot.fields });
+
+const Changes = Schema.NonEmptyArray(ShotChange);
+
 export const PlanningResult = Schema.Union([
   directions,
   Schema.Struct({ outline: Outline }),
@@ -28,8 +32,12 @@ export const PlanningResult = Schema.Union([
     ),
   }),
   Schema.Struct({ frames: Schema.NonEmptyArray(FrameProposal) }),
+  Schema.Struct({ changes: Changes }),
   Schema.Struct({
-    changes: Schema.NonEmptyArray(Schema.Struct({ number: Schema.Int, ...SketchShot.fields })),
+    alternatives: Schema.Array(Schema.Struct({ changes: Changes })).check(
+      Schema.isMinLength(2),
+      Schema.isMaxLength(4),
+    ),
   }),
 ]);
 
@@ -74,10 +82,9 @@ export function planComment(text: string) {
   return block !== null ? trimmed.slice(0, block.index).trim() : "";
 }
 
-function revise(
-  edit: StoryboardEdit,
-  changes: Extract<PlanningResult, { changes: unknown }>["changes"],
-): Option.Option<Concept> {
+type ShotChange = typeof ShotChange.Type;
+
+function revise(edit: StoryboardEdit, changes: readonly ShotChange[]): Option.Option<Concept> {
   const patch = new Map(changes.map(({ number, ...shot }) => [number, shot]));
 
   if (
@@ -107,14 +114,23 @@ export function plansFrom(entry: PlanningRequest, result: PlanningResult): reado
   const request = entry.creative;
 
   if (entry.storyboard !== undefined) {
-    if (entry.storyboard.styleFrames === true || !("changes" in result)) return [];
+    const edit = entry.storyboard;
 
-    return Option.toArray(
-      Option.map(revise(entry.storyboard, result.changes), (plan) => ({
-        kind: "board" as const,
-        plan,
-      })),
-    );
+    if (edit.styleFrames === true) return [];
+
+    const revisions =
+      "changes" in result
+        ? [result.changes]
+        : "alternatives" in result
+          ? result.alternatives.map((alternative) => alternative.changes)
+          : undefined;
+
+    if (revisions === undefined) return [];
+
+    return Option.match(Option.all(revisions.map((changes) => revise(edit, changes))), {
+      onNone: () => [],
+      onSome: (plans) => plans.map((plan) => ({ kind: "board" as const, plan })),
+    });
   }
 
   if (planningRequest(entry.body))

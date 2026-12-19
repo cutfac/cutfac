@@ -163,10 +163,11 @@ test("items overlapping or sitting below the new row's column move down to make 
 
   const { place, moves } = duplicatePlace([source, overlapping, below, beside, above], source);
   const shift = source.height + DUPLICATE_GAP;
+  const copyBottom = place.y + source.height;
 
   expect(place).toEqual({ x: 0, y: shift });
   expect(moves).toEqual([
-    { id: "note-overlap", x: overlapping.x, y: overlapping.y + shift },
+    { id: "note-overlap", x: overlapping.x, y: copyBottom + DUPLICATE_GAP },
     { id: "note-below", x: below.x, y: below.y + shift },
   ]);
 });

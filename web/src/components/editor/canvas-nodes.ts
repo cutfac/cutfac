@@ -1,3 +1,4 @@
+import { temporaryRowPlace } from "../../../../src/core/canvasPlace.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
 import {
   rowsOf,
@@ -11,7 +12,6 @@ import {
   cutPosition,
   itemSize,
   rowSize,
-  temporaryRowPlace,
   type ActiveRowSelection,
   type CanvasBox,
 } from "./canvas-board.ts";

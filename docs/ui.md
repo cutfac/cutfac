@@ -227,6 +227,9 @@ alternatives, and a row's videos stay attached to it.
   edit is still being saved, the button is disabled and its title says why. If the video changed
   in the meantime it says "영상이 바뀌었어요. 줄을 다시 만들어 주세요." and the next click uses the new
   video.
+- Asking for several options for selected cuts ("두 가지 안") gives one version per option, each on
+  its own row stacked directly below the source row; the source row keeps its version and items in
+  the way move down.
 
 ## Storyboard strip
 

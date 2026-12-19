@@ -1,29 +1,15 @@
 import { Effect, Option, Result, Schema } from "effect";
 
+import { placeAlternatives } from "./canvasPlace.ts";
 import { undoCanvasEdit } from "./canvasUndo.ts";
-import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { newUuid } from "./crypto.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
-import { fileKey } from "./fileName.ts";
 import { withItemLock } from "./itemLock.ts";
 import { findFeedback, getItem, type Item } from "./items.ts";
-import {
-  asVersion,
-  creativeFor,
-  latestVersion,
-  Planning,
-  type PlanVersion,
-  type PlanningChange,
-} from "./planning.ts";
-import {
-  advanceRows,
-  applyCanvasOps,
-  canvasOf,
-  derivedRows,
-  placeRows,
-  rowOf,
-} from "./planningCanvas.ts";
+import { asVersion, latestVersion, type PlanVersion, type PlanningChange } from "./planning.ts";
+import { advanceRows, applyCanvasOps, canvasOf, derivedRows, placeRows } from "./planningCanvas.ts";
 import { planningDetail, readPlanning, writePlanning } from "./planningFile.ts";
+import { checkpoint, versionOf } from "./planningProduction.ts";
 import {
   identifyShots,
   isPlanning,
@@ -32,13 +18,12 @@ import {
   PlanValue,
   type PlanningResult,
 } from "./planningResult.ts";
-import type { Feedback, FeedbackInput } from "./schema.ts";
-import { Concept } from "./storyboard.ts";
-import { checkArtwork, colorBoard } from "./styleFrameStore.ts";
+import { colorBoard } from "./styleFrameStore.ts";
 import { nowIso } from "./time.ts";
-import { Workspace } from "./workspace.ts";
 
 export { planningDetail, readPlanning, writePlanning };
+
+export { freezeProduction, preparePlanning } from "./planningProduction.ts";
 
 const invalid = (message: string) => new InvalidRequest({ message });
 
@@ -48,49 +33,6 @@ const conflict = () =>
   });
 
 const write = writePlanning;
-
-const versionOf = Effect.fnUntraced(function* (book: Planning, id: string) {
-  const version = book.versions.find((v) => v.id === id);
-
-  if (version === undefined) return yield* conflict();
-
-  return version;
-});
-
-const checkpoint = Effect.fn("planning.checkpoint")(function* (
-  book: Planning,
-  version: PlanVersion,
-) {
-  const draft = book.drafts.find((d) => d.base === version.id);
-
-  if (draft === undefined || draft.value.kind === "ideas") return { book, version };
-
-  if (!Schema.is(PlanValue)(draft.value))
-    return yield* invalid("Complete the draft before saving a version.");
-
-  const next: PlanVersion = {
-    ...version,
-    id: draft.token,
-    parent: version.id,
-    manual: true,
-    origin: "edit",
-    at: yield* nowIso,
-    value: draft.value,
-  };
-
-  return {
-    book: {
-      ...book,
-      current: next.id,
-      versions: [...book.versions, next],
-      drafts: book.drafts.filter((d) => d.base !== version.id),
-      ...(book.canvas !== undefined && {
-        canvas: advanceRows(book.canvas, version.id, next.id),
-      }),
-    },
-    version: next,
-  };
-});
 
 export const changePlanning = Effect.fn("planning.change")(
   function* (id: string, change: PlanningChange) {
@@ -315,11 +257,26 @@ const recordPlanning = (save: boolean) =>
         multi || (boards && (base === undefined || baseVersion?.value.kind !== "board"));
 
       const placed = advanced ?? canvasOf(book);
+      const stamp = (book.revision ?? 0) + 1;
+
+      const shotCount = (version: string) => {
+        const found =
+          versions.find((candidate) => candidate.id === version) ??
+          book.versions.find((candidate) => candidate.id === version);
+
+        return found?.value.kind === "board" ? found.value.plan.shots.length : 0;
+      };
+
+      const alternatives =
+        entry.storyboard === undefined || !multi || base === undefined
+          ? undefined
+          : placeAlternatives(placed, base, derivedRows(placed, versions), shotCount, stamp);
 
       const canvas =
-        newBoards && (book.canvas !== undefined || multi)
-          ? placeRows(placed, derivedRows(placed, versions), (book.revision ?? 0) + 1)
-          : advanced;
+        alternatives ??
+        (newBoards && (book.canvas !== undefined || multi)
+          ? placeRows(placed, derivedRows(placed, versions), stamp)
+          : advanced);
 
       return yield* write(item, {
         ...book,
@@ -373,126 +330,3 @@ const finishPlanningResult = (save: boolean) =>
 export const validatePlanning = finishPlanningResult(false);
 
 export const finishPlanning = finishPlanningResult(true);
-
-const samePlan = Schema.toEquivalence(Concept);
-
-const sameOutline = Schema.toEquivalence(Outline);
-
-const sameIdeas = Schema.toEquivalence(Schema.Array(Pitch));
-
-export const preparePlanning = Effect.fn("planning.prepare")(
-  function* (id: string, input: FeedbackInput) {
-    const target = input.storyboard ?? input.creative;
-    const base = target?.base;
-    const row = input.creative?.kind === "produce" ? input.creative.row : undefined;
-
-    if (target === undefined || base === undefined) {
-      if (row !== undefined) {
-        const item = yield* getItem(id);
-        const original = yield* readPlanning(item);
-
-        if (Option.isNone(rowOf(canvasOf(original), original.versions, { row })))
-          return yield* invalid(
-            "That storyboard row was removed. Pick a row to make the video from.",
-          );
-      }
-
-      return input;
-    }
-
-    const item = yield* getItem(id);
-    const original = yield* readPlanning(item);
-    const from = yield* versionOf(original, base);
-
-    if (target.parent !== from.feedbackId) return yield* conflict();
-    const { book, version } = yield* checkpoint(original, from);
-    const selection = original.drafts.find((d) => d.base === base)?.value;
-    const selected = selection?.kind === "ideas" ? selection.selected : undefined;
-
-    const current = yield* creativeFor(version, item.doc.feedback, selected).pipe(
-      Effect.fromOption,
-      Effect.mapError(conflict),
-    );
-
-    const submitted = target.plan;
-
-    if (
-      submitted !== undefined &&
-      (current.plan === undefined || !samePlan(submitted, current.plan))
-    )
-      return yield* conflict();
-
-    if (
-      input.creative?.outline !== undefined &&
-      (current.outline === undefined || !sameOutline(input.creative.outline, current.outline))
-    )
-      return yield* conflict();
-
-    const request = input.creative;
-
-    if (
-      request !== undefined &&
-      (request.kind !== "ideas" || request.conversation === true) &&
-      !sameIdeas(request.ideas ?? [], current.ideas ?? [])
-    )
-      return yield* conflict();
-
-    if (input.storyboard !== undefined && current.plan === undefined) return yield* conflict();
-
-    if (row !== undefined && Option.isNone(rowOf(canvasOf(book), book.versions, { row })))
-      return yield* invalid("That storyboard row was removed. Pick a row to make the video from.");
-
-    if (request?.kind === "produce" && current.plan !== undefined)
-      yield* checkArtwork(item, current.plan);
-
-    if (book !== original) yield* write(item, book);
-
-    if (input.storyboard !== undefined) {
-      const plan = current.plan!;
-      const shotIds = input.storyboard.selected.map((n) => plan.shots[n - 1]!.id!);
-
-      return { ...input, storyboard: { ...input.storyboard, plan, base: version.id, shotIds } };
-    }
-
-    if (request === undefined) return yield* invalid("Choose a planning request.");
-    const fresh = request.kind === "ideas" && request.conversation !== true ? {} : current;
-
-    return { ...input, creative: { ...request, ...fresh, kind: request.kind, base: version.id } };
-  },
-  (effect, id) => withItemLock("planning", { id }, effect),
-);
-
-const encodeProduction = Schema.encodeEffect(
-  Schema.fromJsonString(
-    Schema.Struct({
-      version: Schema.Literal(1),
-      feedbackId: Schema.String,
-      at: Schema.String,
-      body: Schema.String,
-      attachments: Schema.optional(Schema.Array(Schema.String)),
-      creative: CreativeRequest,
-    }),
-  ),
-);
-
-export const freezeProduction = Effect.fn("planning.freeze")(function* (
-  item: Item,
-  entry: Feedback,
-) {
-  const creative = entry.creative;
-
-  if (creative?.kind !== "produce") return;
-  const ws = yield* Workspace;
-  const path = `${item.dir}/history/planning/${fileKey(entry.id)}.json`;
-  yield* ws.writeText(
-    path,
-    yield* encodeProduction({
-      version: 1,
-      feedbackId: entry.id,
-      at: entry.at,
-      body: entry.body,
-      attachments: entry.attachments,
-      creative,
-    }).pipe(Effect.orDie),
-  );
-});
