@@ -1,4 +1,4 @@
-import { Effect, Ref, Schema } from "effect";
+import { Effect, Option, Ref, Schema } from "effect";
 import {
   app,
   BrowserWindow,
@@ -7,7 +7,6 @@ import {
   type IpcMainInvokeEvent,
 } from "electron";
 
-import type { AppCommand } from "../web/src/desktop.ts";
 import type { Locale } from "../web/src/i18n/locale.ts";
 import { askingChanges, askingKey, type Asking } from "./asking.ts";
 import { ATTENTION_CHANNEL } from "./ipc.ts";
@@ -32,9 +31,31 @@ const Attention = Schema.Struct({
 export interface AttentionHost {
   isFromApp: (event: IpcMainEvent | IpcMainInvokeEvent) => boolean;
   bringToFront: () => void;
-  sendAppCommand: (command: AppCommand) => void;
+  workspace: () => Option.Option<string>;
+  openItem: (workspace: string, id: string) => void;
   locale: () => Locale;
 }
+
+// What each notification is about, and the workspace that showed it. A notification nothing holds on
+// to is collected, and a click on it goes nowhere.
+const shown = Ref.makeUnsafe<
+  ReadonlyMap<Notification, { readonly key: string; readonly workspace: string }>
+>(new Map());
+
+const asking = Ref.makeUnsafe<ReadonlySet<string>>(new Set());
+
+const forget = (notice: Notification) =>
+  Ref.update(shown, (all) => new Map([...all].filter(([one]) => one !== notice)));
+
+/** Closes every notification up and drops what was asking, for when the workspace or page changes. */
+export const closeNotifications = Effect.fn("attention.closeNotifications")(function* () {
+  const notices = [...(yield* Ref.get(shown)).keys()];
+
+  yield* Ref.set(shown, new Map());
+  yield* Ref.set(asking, new Set());
+
+  for (const notice of notices) notice.close();
+});
 
 /**
  * Keeps the Dock's badge on how many videos wait for the user, and puts up a notification when an
@@ -42,16 +63,13 @@ export interface AttentionHost {
  * on until they answer.
  */
 export function handleAttention(host: AttentionHost): void {
-  // What each notification is about. A notification nothing holds on to is collected, and a click
-  // on it goes nowhere.
-  const shown = Ref.makeUnsafe<ReadonlyMap<Notification, string>>(new Map());
-  const asking = Ref.makeUnsafe<ReadonlySet<string>>(new Set());
-
-  const forget = (notice: Notification) =>
-    Ref.update(shown, (all) => new Map([...all].filter(([one]) => one !== notice)));
-
   const notify = (ask: Asking) =>
     Effect.gen(function* () {
+      const workspace = host.workspace();
+
+      if (Option.isNone(workspace)) return;
+
+      const root = workspace.value;
       const runSync = Effect.runSyncWith(yield* Effect.context<never>());
       const messages = MESSAGES[host.locale()];
 
@@ -60,13 +78,19 @@ export function handleAttention(host: AttentionHost): void {
         body: ask.title,
       });
 
-      yield* Ref.update(shown, (all) => new Map([...all, [notice, askingKey(ask)]]));
+      yield* Ref.update(
+        shown,
+        (all) => new Map([...all, [notice, { key: askingKey(ask), workspace: root }]]),
+      );
 
       notice.on("close", () => runSync(forget(notice)));
       notice.on("click", () => {
         runSync(forget(notice));
+
+        if (!Option.contains(host.workspace(), root)) return;
+
         host.bringToFront();
-        host.sendAppCommand("board");
+        host.openItem(root, ask.id);
       });
       notice.show();
     });
@@ -81,7 +105,7 @@ export function handleAttention(host: AttentionHost): void {
 
       yield* Effect.forEach(changes.notify, notify, { discard: true });
 
-      for (const [notice, key] of yield* Ref.get(shown)) {
+      for (const [notice, { key }] of yield* Ref.get(shown)) {
         if (!changes.now.has(key)) notice.close();
       }
 

@@ -8,8 +8,8 @@ import { describeError } from "../src/core/errors.ts";
 import { Delivery } from "../src/core/schema.ts";
 import type { AppCommand, EditCommand, OnboardingStep } from "../web/src/desktop.ts";
 import { LOCALES, resolveLocale } from "../web/src/i18n/locale.ts";
-import { handleAttention } from "./attention.ts";
-import { BOARD_URL, boardPage, onboardingPage, originOf } from "./boardPages.ts";
+import { closeNotifications, handleAttention } from "./attention.ts";
+import { BOARD_URL, boardPage, itemPage, onboardingPage, originOf } from "./boardPages.ts";
 import { registerBoardScheme, serveBoard, servePlayback } from "./boardProtocol.ts";
 import {
   bringToFront,
@@ -293,7 +293,8 @@ function start(): void {
   handleAttention({
     isFromApp,
     bringToFront,
-    sendAppCommand,
+    workspace: () => readNow(appState.workspace),
+    openItem,
     locale: () => readNow(appState.locale),
   });
   handleOnboarding({
@@ -377,6 +378,46 @@ function sendAppCommand(command: AppCommand): void {
   boardWindow()?.webContents.send(APP_COMMAND_CHANNEL, command);
 }
 
+function openItem(workspace: string, id: string): void {
+  forkInMain(openNotificationItem(workspace, id));
+}
+
+const openNotificationItem = Effect.fn("main.openNotificationItem")(function* (
+  workspace: string,
+  id: string,
+) {
+  const window = boardWindow();
+
+  if (window === undefined || window.isDestroyed()) {
+    return yield* Effect.logDebug("No board window to open the notification's video in");
+  }
+
+  const current = window.webContents.getURL();
+  const open = yield* Ref.get(appState.workspace);
+  const switching = yield* Ref.get(appState.switching);
+
+  if (!Option.contains(open, workspace) || switching || current === "" || !isAppUrl(current)) {
+    return yield* Effect.logWarning("Ignored a notification from another workspace or page", {
+      workspace,
+      open: Option.getOrNull(open),
+      switching,
+      current,
+    });
+  }
+
+  const page = itemPage(current, id);
+
+  if (Option.isNone(page)) {
+    return yield* Effect.logDebug("The notification's video page is already shown", { id });
+  }
+
+  yield* Effect.tryPromise(() => window.webContents.loadURL(page.value)).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not open the notification's video", { id, cause }),
+    ),
+  );
+});
+
 /** Has the board ask for a license key; Electron has no text field dialog of its own. */
 function requestLicenseKey(): void {
   bringToFront();
@@ -403,6 +444,7 @@ const open = Effect.fn("main.open")(
     if (Option.isNone(served)) return false;
 
     yield* Ref.set(appState.workspace, Option.some(workspace));
+    yield* closeNotifications();
     yield* saveWorkspace(workspace, entry);
 
     const page =
@@ -424,6 +466,7 @@ const open = Effect.fn("main.open")(
 const showOnboarding = Effect.fn("main.showOnboarding")(function* (step: OnboardingStep) {
   yield* Effect.flatMap(WorkspaceServer, (server) => server.stop);
   yield* Ref.set(appState.workspace, Option.none());
+  yield* closeNotifications();
   yield* show(boardPage(boardUrl, onboardingPage(step), app.getVersion()), "Cutfac");
 });
 

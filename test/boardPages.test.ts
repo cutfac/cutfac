@@ -6,11 +6,13 @@ import {
   BOARD_URL,
   boardFile,
   boardPage,
+  itemPage,
   ONBOARDING_STEPS,
   onboardingPage,
   onboardingStep,
   originOf,
 } from "../electron/boardPages.ts";
+import { routeOf } from "../web/src/lib/route.ts";
 
 test("an update bypasses the cached board while keeping the origin and open video", () => {
   const base = "http://127.0.0.1:4317/";
@@ -22,6 +24,47 @@ test("an update bypasses the cached board while keeping the origin and open vide
   page.hash = "";
   expect(page.href).not.toBe(base);
   expect(page.href).not.toBe(boardPage(base, "", "0.4.19"));
+});
+
+describe("itemPage", () => {
+  test("keeps the origin and query and encodes the id the route decodes", () => {
+    const id = "video one/한글";
+    const current = "http://127.0.0.1:4317/?v=0.5.0&playback=abc#/board";
+    const next = itemPage(current, id);
+
+    expect(Option.isSome(next)).toBe(true);
+    const url = new URL(Option.getOrThrow(next));
+
+    expect(url.origin).toBe("http://127.0.0.1:4317");
+    expect(url.search).toBe("?v=0.5.0&playback=abc");
+    expect(url.hash).toBe(`#/item/${encodeURIComponent(id)}`);
+    expect(routeOf(url.hash)).toEqual(["item", id]);
+  });
+
+  test("works on the board's own scheme", () => {
+    const next = itemPage(`${BOARD_URL}?v=1#/board`, "a/b");
+
+    expect(next).toEqual(Option.some(`${BOARD_URL}?v=1#/item/a%2Fb`));
+    expect(Option.map(next, (url) => routeOf(new URL(url).hash))).toEqual(
+      Option.some(["item", "a/b"]),
+    );
+  });
+
+  test("has none when the video is already shown", () => {
+    expect(itemPage("http://localhost:5173/?v=1#/item/a%2Fb", "a/b")).toEqual(Option.none());
+  });
+
+  test("has none for an empty, unparseable or non-app page", () => {
+    for (const current of [
+      "",
+      "not a url",
+      "about:blank",
+      "file:///index.html",
+      "https://example.com/",
+    ]) {
+      expect(itemPage(current, "a")).toEqual(Option.none());
+    }
+  });
 });
 
 describe("originOf", () => {
