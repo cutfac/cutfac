@@ -63,6 +63,21 @@ function revertedTo(
   return matching("revision") ?? matching("file");
 }
 
+function beforeFirstVersion(
+  versions: ReadonlyArray<MediaVersion>,
+  media: string,
+  feedbackId: string,
+): MediaVersion | undefined {
+  const first = versions.findIndex(
+    (version) =>
+      version.media === media && version.feedbackId === feedbackId && version.cause !== "restore",
+  );
+
+  if (first < 0) return undefined;
+
+  return versions.slice(0, first).findLast((version) => version.media === media);
+}
+
 function lineageProduction(
   history: HistoryDoc,
   media: string,
@@ -91,9 +106,15 @@ function lineageProduction(
         candidate.kind === "media" && candidate.media === media && candidate.to === id,
     );
 
-    const parent: MediaVersion | undefined =
-      versionOf(source) ??
-      (current.cause === "restore" ? revertedTo(versions, media, current) : versionOf(entry?.from));
+    const restored: MediaVersion | undefined =
+      current.cause === "restore"
+        ? (revertedTo(versions, media, current) ??
+          (current.feedbackId === undefined
+            ? undefined
+            : beforeFirstVersion(versions, media, current.feedbackId)))
+        : versionOf(entry?.from);
+
+    const parent: MediaVersion | undefined = versionOf(source) ?? restored;
 
     current = parent;
   }
@@ -132,11 +153,19 @@ export function productionFor(
 
   if (candidates.length === 0) return Option.none();
 
-  const madeFilm = (id: string) =>
-    versions.some(
+  const madeFilm = (id: string) => {
+    const undoneAt = versions.findLastIndex(
       (version) =>
-        version.media === film.output && madeByVersion(versions, version)?.feedbackId === id,
+        version.media === film.output && version.cause === "restore" && version.feedbackId === id,
     );
+
+    return versions.some(
+      (version, index) =>
+        index > undoneAt &&
+        version.media === film.output &&
+        madeByVersion(versions, version)?.feedbackId === id,
+    );
+  };
 
   const head = headOf(history, film.output);
 

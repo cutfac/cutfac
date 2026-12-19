@@ -255,6 +255,72 @@ describe("productionFor", () => {
     }).toEqual({ direct: "p1", branch: "p1" });
   });
 
+  test("follows the version before a request's first change when a restore's revision matches nothing", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const p = production("p1", ["a", "b"]);
+    const a = production("a1", ["a", "b"]);
+
+    const versions = [
+      revisionVersion("v0", "original", "r0"),
+      revisionVersion("v1", "edit", "r-p", "p1"),
+      revisionVersion("v2", "edit", "6a11c692", "775018b0"),
+      revisionVersion("v3", "edit", "cc8e71ca", "a1"),
+      revisionVersion("v4", "edit", "93f76049", "a1"),
+      revisionVersion("v5", "restore", "f6a9c521", "a1"),
+      revisionVersion("v6", "edit", "1212c6df"),
+      revisionVersion("v7", "edit", "3f9f19c9", "b0baf740"),
+    ];
+
+    const edits = versions
+      .slice(1)
+      .map((version, index) =>
+        mediaChange(
+          `e${index + 1}`,
+          versions[index]!.id,
+          version.id,
+          version.cause === "restore" ? "restore" : "edit",
+          version.feedbackId,
+        ),
+      );
+
+    const history = historyDoc(versions, "v7", edits);
+
+    expect(Option.getOrThrow(productionFor([p, a], history, film)).feedback.id).toBe("p1");
+    expect({
+      p: madeByProduction([p, a], history, film, "p1"),
+      a: madeByProduction([p, a], history, film, "a1"),
+    }).toEqual({ p: true, a: false });
+  });
+
+  test("does not count a production whose versions were undone by its own restore", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const p = production("p1", ["a", "b"]);
+    const a = production("a1", ["a", "b"]);
+
+    const versions = [
+      revisionVersion("v0", "edit", "r-a", "a1"),
+      revisionVersion("v1", "edit", "r-p", "p1"),
+      revisionVersion("v2", "restore", "r-restore", "a1"),
+      revisionVersion("v3", "edit", "r-head"),
+    ];
+
+    const edits = versions
+      .slice(1)
+      .map((version, index) =>
+        mediaChange(
+          `e${index + 1}`,
+          versions[index]!.id,
+          version.id,
+          version.cause === "restore" ? "restore" : "edit",
+          version.feedbackId,
+        ),
+      );
+
+    const history = historyDoc(versions, "v3", edits);
+
+    expect(Option.getOrThrow(productionFor([p, a], history, film)).feedback.id).toBe("p1");
+  });
+
   test("prefers the production covering more of the film over a newer overlapping one", () => {
     const film = video([scene("a", 30), scene("b", 30)]);
     const p1 = production("p1", ["a", "b"]);
