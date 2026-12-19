@@ -1,12 +1,10 @@
 import {
-  Array,
   Cause,
   Context,
   type Crypto,
   type Deferred,
   Effect,
   Option,
-  Order,
   Predicate,
   Ref,
   Schedule,
@@ -30,7 +28,7 @@ import { editReply } from "./editReply.ts";
 import { resolveEdit } from "./edits.ts";
 import { baselineMillis, snapshotAfter } from "./editSnapshots.ts";
 import { pendingVariants } from "./editVariants.ts";
-import { beginEdit, waitingLine, waitingPick } from "./editWaiting.ts";
+import { beginEdit } from "./editWaiting.ts";
 import { Conflict, type CutfacError } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
 import { resolveFeedback, findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
@@ -40,6 +38,7 @@ import { openCodeEnv } from "./openCode.ts";
 import { isPlanning } from "./planningResult.ts";
 import { finishPlanning } from "./planningStore.ts";
 import type { RunToken } from "./runOwnership.ts";
+import { adoptionRefusal, failedBefore, nextWaiting, setRun, type RunInput } from "./runQueue.ts";
 import {
   type Emit,
   type RunSpec,
@@ -49,61 +48,14 @@ import {
   firstLine,
   runsLayer,
 } from "./runRegistry.ts";
-import type { AgentName, AgentPick, AgentRun, EditContext, ItemDoc } from "./schema.ts";
+import type { AgentName, AgentPick, AgentRun } from "./schema.ts";
 import { sourceHosts } from "./sources.ts";
 import { styleCheckNeeded } from "./styleCheckStore.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 import { askingTrusted, requireTrust } from "./workspaceTrust.ts";
 
-export interface RunInput extends AgentPick {
-  readonly itemId: string;
-  readonly feedbackId: string;
-}
-
-/** The request's context without the earlier run's "after" side, which a retry's result replaces. */
-const withoutAfter = (context: EditContext | undefined): EditContext | undefined => {
-  if (context === undefined || (context.after === undefined && context.afterRevision === undefined))
-    return context;
-
-  const { after: _after, afterRevision: _afterRevision, ...rest } = context;
-
-  return rest;
-};
-
-/** A request with a run is no longer waiting for its turn; the run keeps its model and effort. */
-const setRun = (itemId: string, feedbackId: string, run: AgentRun) =>
-  mutateItem(itemId, (doc) =>
-    updateFeedback(doc, itemId, feedbackId, (entry) => {
-      const base = {
-        ...entry,
-        run,
-        waiting: undefined,
-        model: undefined,
-        effort: undefined,
-      };
-
-      return run.status === "running" && entry.run?.id !== run.id
-        ? { ...base, context: withoutAfter(entry.context) }
-        : base;
-    }),
-  );
-
-const byStart = Order.mapInput(Order.String, (run: AgentRun) => run.startedAt);
-
-/** How many runs on the item in a row failed just before now, which the next failure adds to. */
-const failedBefore = (doc: ItemDoc): number => {
-  const runs = Array.getSomes(doc.feedback.map((entry) => Option.fromUndefinedOr(entry.run)));
-
-  return Array.match(runs, {
-    onEmpty: () => 0,
-    onNonEmpty: (some) => {
-      const latest = Array.max(some, byStart);
-
-      return latest.status === "failed" ? (latest.failedInARow ?? 1) : 0;
-    },
-  });
-};
+export type { RunInput } from "./runQueue.ts";
 
 /** Where a run stands, as each save of it says. */
 type RunState = Pick<
@@ -347,6 +299,10 @@ export const runEdit = (cli: CliEntry | undefined) =>
         emit({ type: "error", error: error.message }),
       );
 
+    const refusal = yield* adoptionRefusal(itemId, feedbackId);
+
+    if (Option.isSome(refusal)) return yield* recordFailure(refusal.value);
+
     const recordStop = Effect.gen(function* () {
       const item = yield* getItem(itemId);
       const run = (yield* findFeedback(item, feedbackId)).run;
@@ -374,20 +330,6 @@ export const runEdit = (cli: CliEntry | undefined) =>
       Effect.onInterrupt(() => recordStop),
     );
   });
-
-/** The request on the item waiting longest for the board's agent. */
-const nextWaiting = (input: RunInput) =>
-  getItem(input.itemId).pipe(
-    Effect.map((item) =>
-      Option.map(Option.fromNullishOr(waitingLine(item.doc)[0]), (f): RunInput => ({
-        itemId: input.itemId,
-        feedbackId: f.id,
-        ...waitingPick(f),
-      })),
-    ),
-    Effect.tapError((error) => Effect.logWarning("Could not read the waiting line", error)),
-    Effect.orElseSucceed(() => Option.none<RunInput>()),
-  );
 
 /** Edit requests: one run per item, about one request on it; the item's waiting line runs in turn. */
 export const editRuns = <R>(

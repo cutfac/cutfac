@@ -1,6 +1,7 @@
 import { Clock, Effect, Layer, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
+import { adoptedPlan } from "../core/adoption.ts";
 import { ClipCommand } from "../core/clipCommands.ts";
 import { clipSpan } from "../core/clipSlice.ts";
 import {
@@ -155,19 +156,30 @@ const NEXT: Record<RenderState["status"], string> = {
     "The render was stopped, by the user or because its agent quit. Ask before starting it again.",
 };
 
-const framedShotIds = (feedback: Feedback) =>
-  (feedback.creative?.plan?.shots ?? []).flatMap((shot) =>
+const framedShotIds = (feedback: Feedback) => {
+  const creative = feedback.creative;
+
+  if (creative === undefined) return [];
+  const plan = Option.getOrUndefined(adoptedPlan(creative));
+
+  if (plan === undefined) return [];
+
+  return plan.shots.flatMap((shot) =>
     shot.id !== undefined && shot.frame !== undefined ? [shot.id] : [],
   );
+};
 
 const productionInFilm = (feedback: Feedback, film: Composition) => {
-  if (feedback.creative?.kind !== "produce") return false;
+  const creative = feedback.creative;
+
+  if (creative?.kind !== "produce") return false;
 
   const framed = framedShotIds(feedback);
 
   if (framed.length === 0) return false;
 
-  const present = new Set(film.scenes.map((scene) => clipSpan(scene).id));
+  const byScene = creative.adopt !== undefined;
+  const present = new Set(film.scenes.map((scene) => (byScene ? scene.id : clipSpan(scene).id)));
 
   return framed.some((id) => present.has(id));
 };

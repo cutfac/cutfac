@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import { agentBin } from "../core/agentCommand.ts";
@@ -7,10 +7,11 @@ import { EditMaterial } from "../core/editMaterial.ts";
 import { buildEditPrompt } from "../core/editPrompt.ts";
 import { approveEdit, pickVariant, resolveEdit, restoreBefore } from "../core/edits.ts";
 import { pruneVersions } from "../core/editVariants.ts";
-import { cancelWaiting, rewordWaiting, waitingLine, waitingPick } from "../core/editWaiting.ts";
+import { cancelWaiting, rewordWaiting } from "../core/editWaiting.ts";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { type Item, addFeedback, findFeedback, getItem } from "../core/items.ts";
 import { runIsLive } from "../core/runOwnership.ts";
+import { nextQueued } from "../core/runQueue.ts";
 import { AgentChoice, AgentName, Delivery, FeedbackInput, ModelSettings } from "../core/schema.ts";
 import {
   type VariantMergeOptions,
@@ -168,15 +169,17 @@ const continueRoute = withId((id) =>
     return yield* runs.exclusive(
       id,
       Effect.gen(function* () {
-        const first = waitingLine((yield* getItem(id)).doc)[0];
+        const next = yield* nextQueued(id);
 
-        if (first === undefined) {
+        if (Option.isNone(next)) {
           return yield* new InvalidRequest({ message: "No request is waiting on this item" });
         }
 
-        yield* agentBin(first.waiting);
-        yield* requireTrust(first.waiting);
-        yield* runs.start({ itemId: id, feedbackId: first.id, ...waitingPick(first) });
+        const agent = next.value.agent;
+
+        yield* agentBin(agent);
+        yield* requireTrust(agent);
+        yield* runs.start(next.value);
 
         return { ok: true };
       }),

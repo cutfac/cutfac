@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 
+import { Adoption } from "./adoptionSchema.ts";
 import { Concept, planningInstructions } from "./storyboard.ts";
 
 const filled = Schema.String.check(Schema.isPattern(/\S/));
@@ -48,6 +49,7 @@ export const CreativeRequest = Schema.Struct({
   avoid: Schema.optionalKey(Schema.Array(Schema.String)),
   outline: Schema.optionalKey(Outline),
   plan: Schema.optionalKey(Concept),
+  adopt: Schema.optionalKey(Adoption),
 }).check(
   Schema.makeFilter(
     (request) =>
@@ -60,6 +62,13 @@ export const CreativeRequest = Schema.Struct({
   Schema.makeFilter(
     (request) =>
       request.row === undefined || request.kind === "produce" || "A row belongs to production",
+  ),
+  Schema.makeFilter(
+    (request) =>
+      request.adopt === undefined ||
+      (request.kind === "produce" &&
+        request.adopt.shots.every((id) => request.plan?.shots.some((shot) => shot.id === id))) ||
+      "Adopt cuts of the production plan",
   ),
 );
 
@@ -98,17 +107,44 @@ export function creativeInstructions(request: CreativeRequest, language: string)
     JSON.stringify(context),
   ];
 
-  if (kind === "produce")
+  if (kind === "produce") {
+    const adopt = request.adopt;
+    const picked = adopt === undefined ? undefined : new Set(adopt.shots);
+
+    const framed =
+      request.plan?.shots.some(
+        (s) =>
+          s.frame !== undefined &&
+          (picked === undefined || (s.id !== undefined && picked.has(s.id))),
+      ) === true;
+
+    if (adopt !== undefined) {
+      const cuts = adopt.shots.join(", ");
+
+      return [
+        ...material,
+        `Apply ONLY cuts ${cuts} to the current film. Read the live composition first: call compose with the item id and no film. Rebuild only the scenes whose ids are ${cuts} so they match these cuts: their visual, line, purpose and seconds. Each cut's still shows how that part of the film looks now; follow its path.`,
+        "Keep every other scene, the music and all audio exactly as they are. Keep the film's width, height, fps, scene ids and scene order. Do not edit, trim, move, reorder or restyle scenes outside the adopted cuts.",
+        "Compose the whole film with film and this production feedbackId, keeping the adopted scene ids. Render the resulting revision. Review the changed range. Then resolve.",
+        ...(framed
+          ? [
+              "The adopted cuts include approved style frames. In the scene with each adopted shot id that has a frame, use the pinned image layers from that shot.frame with their original IDs, paths and order at the frame canvas size. Animate individual layers with native motion, light and timing so a key moment matches the approved frame. Never flatten, replace or redraw them. If all frame layers are omitted from that scene, compose inserts them beneath additional layers. Check resizedArtwork in the returned composition. Keep paired layers aligned as they move and scale. Verify that each adopted shot reaches the approved pose. After rendering, call check_style_frames with this production feedbackId, open each pair image, fix obvious mismatches (resized, moved, apart or hidden approved layers at the representative frame) yourself; when an adopted shot is reported changed, it no longer plays as one continuous part of the film, so restore the scene with that shot id as one continuous part; then check again before resolving. Pass notes for intended differences; the user can choose a representative frame on the board and their choice wins.",
+            ]
+          : []),
+      ];
+    }
+
     return [
       ...material,
       "Produce the approved video now. Follow the chosen production method, shot order, timing, visual direction and sound. The latest shots override earlier scripts and conversation. Use sketches as framing guides. Respect intentional silence. Do not publish.",
-      ...(request.plan?.shots.some((s) => s.frame !== undefined) === true
+      ...(framed
         ? [
             "This storyboard already contains approved artwork. You MUST use compose with film and this production feedbackId. Use one scene per supplied shot ID, in order, at the frame canvas size. Use the pinned image layers from shot.frame with their original IDs, paths and order. Animate individual layers with native motion, light and timing so a key moment matches the approved frame. Never flatten, replace or redraw them. If all frame layers are omitted from that scene, compose inserts them beneath additional layers. For remaining shots match the approved visual language. Check resizedArtwork in the returned composition. Keep paired layers aligned as they move and scale. Verify that each shot reaches the approved pose. Render the resulting revision. After rendering, call check_style_frames with this production feedbackId, open each pair image, fix obvious mismatches (resized, moved, apart or hidden approved layers at the representative frame) yourself; when a shot is reported changed, it no longer plays as one continuous part of the film, so restore the scene with that shot id as one continuous part; then check again before resolving. Pass notes for intended differences; the user can choose a representative frame on the board and their choice wins.",
           ]
         : []),
       "Prefer an editable film. Pass this production feedbackId alongside film to compose, using the supplied shot ids as scene ids for matching shots. Keep dialogue and captions editable. Render the resulting revision. Compare the opening, payoff, timing, typography and sound with the approved plan when reviewing.",
     ];
+  }
 
   const finish = `Call resolve_feedback with the result object in planning and a short resolution in ${language}, without a suggestion. Keep your final reply to one useful sentence about the decision, without repeating the cards or listing tools. When this tool is unavailable, return just a fenced creative block containing that JSON. Write the values in ${language}.`;
 

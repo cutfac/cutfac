@@ -1,5 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 
+import { adoptedPlan } from "./adoption.ts";
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { fileKey } from "./fileName.ts";
@@ -133,8 +134,14 @@ export const preparePlanning = Effect.fn("planning.prepare")(
     if (row !== undefined && Option.isNone(rowOf(canvasOf(book), book.versions, { row })))
       return yield* invalid("That storyboard row was removed. Pick a row to make the video from.");
 
-    if (request?.kind === "produce" && current.plan !== undefined)
-      yield* checkArtwork(item, current.plan);
+    if (request?.kind === "produce" && current.plan !== undefined) {
+      const whole = current.plan;
+
+      const plan =
+        request.adopt === undefined ? whole : Option.getOrElse(adoptedPlan(request), () => whole);
+
+      yield* checkArtwork(item, plan);
+    }
 
     if (book !== original) yield* writePlanning(item, book);
 

@@ -1,5 +1,6 @@
 import { Effect, Option, Result, Schema } from "effect";
 
+import { ADOPTION_CHANGED, adoptedPlan, checkAdoptedFilm, checkAdoptionCuts } from "./adoption.ts";
 import { applyClipCommand, type ClipCommand } from "./clipCommands.ts";
 import {
   Composition,
@@ -8,7 +9,7 @@ import {
   changedRanges,
   type LiveComposition,
 } from "./composition.ts";
-import { commitRevision, type RevisionEdit } from "./compositionHistory.ts";
+import { commitRevision, openRequest, type RevisionEdit } from "./compositionHistory.ts";
 import { patchScenes, type ScenePatch } from "./compositionPatch.ts";
 import { reviewChanges, writeReviewedFilm } from "./compositionReview.ts";
 import {
@@ -29,6 +30,7 @@ export { describeFilm, encodeFilm, loadFilm, sourceFile } from "./compositionRev
 
 import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
 import { byteLength } from "./fileName.ts";
+import { readHistory } from "./historyStore.ts";
 import { withItemLock } from "./itemLock.ts";
 import { getItem, type Item } from "./items.ts";
 import { applyArtwork, resizedArtwork } from "./styleFrameStore.ts";
@@ -165,6 +167,22 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   });
 
   const { film, changes } = "version" in input ? { film: input, changes: [] } : yield* apply(input);
+  const isFilm = "version" in input;
+
+  const owner =
+    edit === undefined && !(isFilm && requestId !== undefined)
+      ? openRequest(item, film.output, isFilm ? requestId : input.feedbackId)
+      : undefined;
+
+  const ownerAdopt = owner?.creative?.kind === "produce" ? owner.creative.adopt : undefined;
+
+  if (owner !== undefined && ownerAdopt !== undefined) {
+    const what = isFilm ? "a film without feedbackId" : "a patch or command";
+
+    return yield* new InvalidRequest({
+      message: `This request applies only cuts ${ownerAdopt.shots.join(", ")}. Compose the whole film with film and feedbackId ${owner.id} instead of ${what}.`,
+    });
+  }
 
   if (Option.isSome(current) && current.value.film.output !== film.output)
     return yield* new InvalidRequest({ message: "Keep this composition's output name." });
@@ -281,11 +299,43 @@ export const saveProduction = Effect.fn("composition.saveProduction")(
           "This production request is no longer open for this film. Check get_item before saving.",
       });
 
-    const { plan } = request.creative;
-    const ready = plan !== undefined ? yield* applyArtwork(item, film, plan) : film;
+    const { creative } = request;
+    const adopt = creative.adopt;
+
+    if (adopt !== undefined) {
+      const live = yield* currentRevision(item);
+
+      if (Option.isNone(live)) return yield* new Conflict({ message: ADOPTION_CHANGED });
+
+      if (live.value.revision !== adopt.revision) {
+        const history = yield* readHistory(item);
+
+        const own = history.versions.some(
+          (version) =>
+            version.revision === live.value.revision &&
+            version.feedbackId === feedbackId &&
+            version.media === live.value.film.output,
+        );
+
+        if (!own) return yield* new Conflict({ message: ADOPTION_CHANGED });
+      }
+
+      const adopted = creative.plan;
+
+      if (adopted === undefined)
+        return yield* new InvalidRequest({ message: "Adopt cuts of the production plan." });
+
+      yield* checkAdoptionCuts(live.value.film, adopted, adopt.shots);
+      yield* checkAdoptedFilm(live.value.film, film, adopt.shots);
+    }
+
+    const plan = Option.getOrUndefined(adoptedPlan(creative));
+    const match = adopt === undefined ? "clip" : "scene";
+    const ready = plan !== undefined ? yield* applyArtwork(item, film, plan, match) : film;
+
     yield* writeFilm(item, ready, expected, undefined, feedbackId);
 
-    return plan === undefined ? [] : resizedArtwork(ready, plan);
+    return plan === undefined ? [] : resizedArtwork(ready, plan, match);
   },
   (effect, id) => withFilmLock({ id }, effect),
 );

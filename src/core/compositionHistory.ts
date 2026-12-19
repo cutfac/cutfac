@@ -136,6 +136,17 @@ const reviewBase = Effect.fn("composition.reviewBase")(function* (
   return previous.revision;
 });
 
+export const openRequest = (item: Item, media: string, feedbackId?: string) =>
+  item.doc.feedback.findLast(
+    (f) =>
+      (feedbackId === undefined || f.id === feedbackId) &&
+      f.status === "open" &&
+      !isPlanning(f) &&
+      f.waiting === undefined &&
+      ((f.context?.beforeRevision !== undefined && f.media === media) ||
+        (f.media === undefined && (f.variants?.media ?? media) === media)),
+  );
+
 export const commitRevision = Effect.fn("composition.commitRevision")(function* (
   item: Item,
   before: Option.Option<Revision>,
@@ -144,16 +155,7 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
   saved?: { text: string; feedbackId: string | undefined },
 ) {
   const media = next.film.output;
-
-  const request = item.doc.feedback.findLast(
-    (f) =>
-      (saved?.feedbackId === undefined || f.id === saved.feedbackId) &&
-      f.status === "open" &&
-      !isPlanning(f) &&
-      f.waiting === undefined &&
-      ((f.context?.beforeRevision !== undefined && f.media === media) ||
-        (f.media === undefined && (f.variants?.media ?? media) === media)),
-  );
+  const request = openRequest(item, media, saved?.feedbackId);
 
   const pending = edit === undefined && (request?.variants?.wanted ?? 1) > 1;
   const text = saved?.text ?? (yield* encodeFilm(next.film).pipe(Effect.orDie));

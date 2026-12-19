@@ -1,5 +1,6 @@
 import { Effect, Option } from "effect";
 
+import { checkAdoption } from "./adoption.ts";
 import type { CanvasApplied, CanvasEdit } from "./canvasChange.ts";
 import { applyAgentCanvas, prepareCanvasRequest } from "./canvasEdit.ts";
 import { anchorSelection } from "./clipSelection.ts";
@@ -181,6 +182,10 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
     (input.creative?.kind === "produce" && input.creative.row !== undefined)
       ? yield* preparePlanning(id, input)
       : input;
+
+  const adopted = prepared.creative;
+
+  if (adopted?.adopt !== undefined) yield* checkAdoption(current, adopted);
 
   const film = media?.live;
   let fixed: EditContext | undefined;

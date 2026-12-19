@@ -185,10 +185,15 @@ function withArtwork(layers: readonly Visual[], frame: StyleFrame) {
   return layers;
 }
 
-export function resizedArtwork(film: Composition, plan: Concept) {
+export type ArtworkMatch = "clip" | "scene";
+
+export function resizedArtwork(film: Composition, plan: Concept, match: ArtworkMatch = "clip") {
   return plan.shots.flatMap(({ id, frame }) => {
     if (id === undefined || frame === undefined) return [];
-    const pieces = film.scenes.filter((s) => clipSpan(s).id === id);
+
+    const pieces = film.scenes.filter((s) =>
+      match === "scene" ? s.id === id : clipSpan(s).id === id,
+    );
 
     return frame.layers.flatMap((layer) => {
       for (const scene of pieces) {
@@ -219,6 +224,7 @@ export const applyArtwork = Effect.fn("styleFrame.applyArtwork")(function* (
   item: FilmFolder,
   film: Composition,
   plan: Concept,
+  match: ArtworkMatch = "clip",
 ) {
   const painted = plan.shots.filter(
     (s): s is Shot & { frame: StyleFrame } => s.frame !== undefined,
@@ -237,7 +243,7 @@ export const applyArtwork = Effect.fn("styleFrame.applyArtwork")(function* (
       );
 
     const pieces = film.scenes.flatMap((scene, index) =>
-      clipSpan(scene).id === shot.id ? [index] : [],
+      (match === "scene" ? scene.id === shot.id : clipSpan(scene).id === shot.id) ? [index] : [],
     );
 
     if (pieces.length === 0)

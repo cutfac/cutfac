@@ -16,6 +16,7 @@ import { ImportRuns } from "../core/importRun.ts";
 import { Renders } from "../core/render.ts";
 import { settleInterruptedRuns } from "../core/runRecovery.ts";
 import { ScrubPreview } from "../core/scrubPreview.ts";
+import { adoptionRoutes } from "./adoption.ts";
 import { agentRoutes } from "./agents.ts";
 import { approvalRoutes } from "./approvals.ts";
 import { briefRoutes } from "./brief.ts";
@@ -83,6 +84,7 @@ export const routes = (options: ServerOptions) => {
     itemRoutes,
     sampleRoutes,
     styleCheckRoutes,
+    adoptionRoutes,
     filmRowRoutes,
     editRoutes,
     historyRoutes,

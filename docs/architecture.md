@@ -162,6 +162,26 @@ selected cuts. Each becomes a version on its own row stacked below the source ro
 temporary row when the source isn't on the canvas (`src/core/canvasPlace.ts`); the source row
 keeps its version, and items pushed out of the way keep their `rev`.
 
+Applying picked cuts back is a production request with `creative.adopt: { shots, revision }`
+(`src/core/adoption.ts`). A cut stands for the film scene with the same id. It can't be placed
+when no scene has that id (`missing`), or when its scene shares a clip with another scene the row
+has no cut for, as with a row made before a split (`pieces`). `POST /api/item/adopt/preview`
+reads the row as the board has it (`plan`, unsaved edits included, else the `base` version) and
+reports the scenes the cuts replace, the cuts that can't be placed, cuts whose scene changed
+since its still was taken, and whether the film has music or scene audio. Timing is compared on
+the frame grid (`round(seconds × fps)` against the scene's frames), so an unchanged cut moves
+nothing, and every later scene whose start changes is listed even when the total length stays
+the same.
+
+Accepting the request, starting its run and saving its film each refuse a stale revision
+("The video changed since you checked. Check the cuts again.") or a blocked cut; at save time
+the live revision may also be one this request saved earlier. While it is open, patches,
+commands and films without its `feedbackId` are refused. `saveProduction` requires the composed
+film to keep the format, the scene id sequence, the music and every other scene exactly, so only
+the adopted scenes change, in one composition write and one undo step. Artwork checks,
+`resizedArtwork`, the style-frame gate and render-time detection look only at the adopted cuts
+and match them by scene id.
+
 ## Opening a video
 
 For an [editable film](compositions.md), the board can play the composition before there is an

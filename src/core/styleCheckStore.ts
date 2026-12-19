@@ -1,5 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 
+import { adoptedPlan } from "./adoption.ts";
 import type { Composition, LiveComposition } from "./composition.ts";
 import { liveComposition } from "./compositionStore.ts";
 import { type CutfacError, InvalidRequest } from "./errors.ts";
@@ -79,11 +80,19 @@ const productionOf = Effect.fnUntraced(function* (item: Item, production: string
 
   const creative = entry.creative;
 
-  if (creative === undefined || creative.kind !== "produce" || creative.plan === undefined)
+  if (creative === undefined || creative.kind !== "produce")
     return yield* invalid(`Feedback ${production} is not a production request with a plan.`);
 
-  return creative.plan;
+  const plan = adoptedPlan(creative);
+
+  if (Option.isNone(plan))
+    return yield* invalid(`Feedback ${production} is not a production request with a plan.`);
+
+  return { plan: plan.value, adopted: creative.adopt !== undefined };
 });
+
+const bySceneFilm = (film: Composition, adopted: boolean): Composition =>
+  adopted ? { ...film, scenes: film.scenes.map(({ clip: _clip, ...scene }) => scene) } : film;
 
 const blankFilm = (frame: StyleFrame): Composition => ({
   version: 1,
@@ -169,14 +178,14 @@ export const styleCheckView = Effect.fn("styleCheck.view")(function* (
   production: string,
 ) {
   const item = yield* getItem(id);
-  const plan = yield* productionOf(item, production);
+  const { plan, adopted } = yield* productionOf(item, production);
   const framed = framedShots(plan);
   const saved = Option.getOrNull(yield* readStyleCheck(item, production));
   const live = yield* liveComposition(item);
 
   if (Option.isNone(live)) return { saved, current: [] } satisfies StyleCheckView;
 
-  const film = live.value.film;
+  const film = bySceneFilm(live.value.film, adopted);
 
   const current = framed.map((target) => {
     const previous = saved?.shots.find((entry) => entry.shot === target.id);
@@ -195,14 +204,14 @@ export const styleCheckView = Effect.fn("styleCheck.view")(function* (
 export const chooseStyleFrame = Effect.fn("styleCheck.chooseFrame")(
   function* (id: string, choice: StyleFrameChoice) {
     const item = yield* getItem(id);
-    const plan = yield* productionOf(item, choice.production);
+    const { plan, adopted } = yield* productionOf(item, choice.production);
     const target = framedShots(plan).find((shot) => shot.id === choice.shot);
 
     if (target === undefined)
       return yield* invalid(`Shot ${choice.shot} has no style frame in this production.`);
 
     const live = yield* liveComposition(item);
-    const film = Option.getOrUndefined(Option.map(live, (doc) => doc.film));
+    const film = Option.getOrUndefined(Option.map(live, (doc) => bySceneFilm(doc.film, adopted)));
 
     yield* checkFrame(target, choice.frame, film);
 
@@ -267,10 +276,11 @@ export const checkStyleFrames = Effect.fn("styleCheck.check")(
     if (before !== undefined) yield* before;
     const ws = yield* Workspace;
     const item = yield* getItem(id);
-    const plan = yield* productionOf(item, production);
+    const { plan, adopted } = yield* productionOf(item, production);
     const framed = framedShots(plan);
     const live = yield* liveComposition(item);
-    const film = Option.getOrUndefined(Option.map(live, (doc) => doc.film));
+    const liveFilm = Option.getOrUndefined(Option.map(live, (doc) => doc.film));
+    const film = liveFilm === undefined ? undefined : bySceneFilm(liveFilm, adopted);
     const requested = new Map<string, number>();
 
     for (const entry of input.frames ?? []) {
@@ -420,10 +430,14 @@ export const styleCheckNeeded = Effect.fn("styleCheck.needed")(function* (
   const entry = item.doc.feedback.find((feedback) => feedback.id === feedbackId);
   const creative = entry?.creative;
 
-  if (creative === undefined || creative.kind !== "produce" || creative.plan === undefined)
-    return Option.none<string>();
+  const plan =
+    creative === undefined || creative.kind !== "produce"
+      ? Option.none<Concept>()
+      : adoptedPlan(creative);
 
-  const framed = framedShots(creative.plan);
+  if (Option.isNone(plan)) return Option.none<string>();
+
+  const framed = framedShots(plan.value);
 
   if (framed.length === 0) return Option.none<string>();
 
