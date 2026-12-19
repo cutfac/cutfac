@@ -24,6 +24,7 @@ import {
   type EditorSnapshot,
 } from "./editor-snapshot.ts";
 import { Player } from "./player.ts";
+import { NO_RUN, type LiveRun } from "./run.ts";
 import { followTarget, rememberTarget } from "./selection-memory.ts";
 import { NO_TARGET, type Target } from "./target.ts";
 
@@ -36,6 +37,8 @@ export class EditorSession {
   #selection: EditorSnapshot["selection"];
   #restoring: CaptionDraft | undefined;
   #owner: Pick<EditorSnapshot, "id" | "created"> | undefined;
+  #run: LiveRun = NO_RUN;
+  readonly #runListeners = new Set<() => void>();
 
   constructor(
     readonly previews?: EditorPreviews,
@@ -45,6 +48,23 @@ export class EditorSession {
   }
 
   waiting = () => !!this.#saved;
+
+  getRun = (): LiveRun => this.#run;
+
+  setRun = (change: LiveRun | ((run: LiveRun) => LiveRun)): void => {
+    const next = Predicate.isFunction(change) ? change(this.#run) : change;
+
+    if (Object.is(next, this.#run)) return;
+    this.#run = next;
+
+    for (const listener of this.#runListeners) listener();
+  };
+
+  subscribeRun = (listener: () => void): (() => void) => {
+    this.#runListeners.add(listener);
+
+    return () => this.#runListeners.delete(listener);
+  };
 
   #resumeCaption() {
     const saved = this.#restoring;
@@ -111,6 +131,7 @@ export class EditorSession {
       this.#selection = undefined;
       this.#previous = NO_TARGET;
       this.composition = undefined;
+      this.setRun(NO_RUN);
       this.player.restore(0, false);
     }
 

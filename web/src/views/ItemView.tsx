@@ -8,7 +8,7 @@ import type { DroppedFile } from "@/components/ui/dropzone";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-import { api, onAgentRun, type WorkspaceInfo } from "../api.ts";
+import { api, onAgentRun, type RunMessage, type WorkspaceInfo } from "../api.ts";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
   detachEverywhere,
@@ -42,7 +42,7 @@ import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
 import { chatSelection } from "../lib/models.ts";
 import { pinsOn } from "../lib/requests.ts";
-import { askingOf, NO_RUN, reduceRun, type LiveRun } from "../lib/run.ts";
+import { askingOf, reduceRun } from "../lib/run.ts";
 import { NO_TARGET, withRange } from "../lib/target.ts";
 
 export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
@@ -62,7 +62,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const { player } = session;
   const captionEditing = useSyncExternalStore(session.subscribe, session.editing);
   const [selectedTarget] = useSessionField("target");
-  const [run, setRun] = useState<LiveRun>(NO_RUN);
+  const run = useSyncExternalStore(session.subscribeRun, session.getRun);
   const [shortcuts, setShortcuts] = useState(false);
   const [tab, setTab] = useSessionField("tab");
   const statuses = useAgentStatuses();
@@ -115,10 +115,39 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const guide = useSampleGuide(id, player, target.region);
   const t = useMessages();
 
-  useEffect(
-    () => onAgentRun(id, (message) => setRun((current) => reduceRun(current, message))),
-    [id],
-  );
+  useEffect(() => {
+    const pending: RunMessage[] = [];
+    let frame: number | undefined;
+
+    const apply = () => {
+      const batch = pending.splice(0);
+
+      if (batch.length > 0) session.setRun((current) => batch.reduce(reduceRun, current));
+    };
+
+    const unsubscribe = onAgentRun(id, (message) => {
+      pending.push(message);
+
+      if (document.hidden) {
+        apply();
+
+        return;
+      }
+
+      frame ??= requestAnimationFrame(() => {
+        frame = undefined;
+        apply();
+      });
+    });
+
+    return () => {
+      unsubscribe();
+
+      if (frame !== undefined) cancelAnimationFrame(frame);
+
+      apply();
+    };
+  }, [id, session]);
 
   const clearSubmitted = () => point((current) => (current === target ? NO_TARGET : current));
   const focusComposer = () => inputRef.current?.focus({ preventScroll: true });
@@ -213,7 +242,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
           merging ? undefined : live?.revision,
         ),
         setData,
-        setRun,
+        session.setRun,
         clips.prepare,
       ).then((sentTo) => {
         setTab("chat");
@@ -256,7 +285,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 page,
                 item,
                 onItem: setData,
-                onRun: setRun,
+                onRun: session.setRun,
                 agent,
                 settings: picks[agent],
                 busy: running,
@@ -361,7 +390,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                         onAgent={(runner) => pickModel(runner, picks[runner])}
                         inputRef={inputRef}
                         onItem={setData}
-                        onRun={setRun}
+                        onRun={session.setRun}
                         film={film}
                         onShow={show}
                         onRetarget={retarget}
@@ -400,7 +429,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 inputRef={inputRef}
                 files={chatFiles}
                 onItem={setData}
-                onRun={setRun}
+                onRun={session.setRun}
                 onClearTarget={clearSubmitted}
                 onSent={() => {
                   setTab("chat");
