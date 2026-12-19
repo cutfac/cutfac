@@ -14,6 +14,12 @@ export const canvasEn = {
   placeOnCanvas: "Place on canvas",
   tempRow: "Opened version",
   active: "Active",
+  viewing: "Viewing",
+  missingEdits: (count: number, version: string) =>
+    count === 1
+      ? `1 edit from ${version} isn't in this row`
+      : `${count} edits from ${version} aren't in this row`,
+  bringOver: "Bring over",
   video: "Video",
   openVideo: "Open video",
   onlyCut: "You can take a cut out only when the row has more than one.",

@@ -6,6 +6,7 @@ import {
   type Node,
   type NodeProps,
 } from "@xyflow/react";
+import { Option } from "effect";
 import { CopyIcon, GripVerticalIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 
@@ -18,6 +19,7 @@ import {
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { carryEdits, missingEdits } from "../../lib/row-meta.ts";
 import { timeline, type Concept } from "../../lib/storyboard.ts";
 import {
   DUPLICATE_GAP,
@@ -38,6 +40,7 @@ import { usePlanning } from "./planning-context.ts";
 
 export type RowData = {
   readonly kind: "active" | "inactive" | "temp";
+  readonly working: boolean;
   readonly row: CanvasRow | undefined;
   readonly plan: Concept | undefined;
   readonly locked: boolean;
@@ -67,9 +70,23 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const s = messages.story;
   const c = messages.canvas;
   const cr = messages.creative;
-  const { canvas, page, show, forkRow, sendOps, forking, recentRowId } = usePlanning()!;
+
+  const {
+    canvas,
+    page,
+    show,
+    select,
+    change,
+    forkRow,
+    sendOps,
+    forking,
+    making,
+    disabled,
+    recentRowId,
+  } = usePlanning()!;
+
   const flow = useReactFlow();
-  const { kind, row, plan, locked, canDrag, selected } = data;
+  const { kind, working, row, plan, locked, canDrag, selected } = data;
   const shots = plan?.shots ?? [];
   const beats = timeline(shots);
   const total = beats.at(-1)?.end ?? 0;
@@ -136,7 +153,32 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const versionLabel = versionIndex >= 0 ? cr.version(versionIndex + 1) : undefined;
   const canRemove = row !== undefined && rowsOf(canvas).length > 1;
   const active = kind !== "inactive";
+  const viewing = active && !working;
   const recent = row !== undefined && row.id === recentRowId;
+  const workingId = page.book.current;
+  const viewedPlan = kind === "active" && page.kind === "board" ? page.plan : plan;
+
+  const rowTarget =
+    viewing && versionId !== undefined && viewedPlan !== undefined
+      ? { version: versionId, plan: viewedPlan }
+      : undefined;
+
+  const missing =
+    workingId !== undefined && rowTarget !== undefined
+      ? Option.getOrUndefined(missingEdits(page.book, workingId, rowTarget))
+      : undefined;
+
+  const fromIndex =
+    missing === undefined ? -1 : page.book.versions.findIndex((v) => v.id === missing.from.id);
+
+  const fromLabel = fromIndex < 0 ? undefined : cr.version(fromIndex + 1);
+
+  function bringOver() {
+    if (workingId === undefined || rowTarget === undefined) return;
+    const carried = Option.getOrUndefined(carryEdits(page.book, workingId, rowTarget));
+
+    if (carried !== undefined) change({ kind: "board", plan: carried });
+  }
 
   const open =
     kind === "inactive" && row !== undefined
@@ -329,10 +371,40 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             {kind === "temp" && (
               <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
             )}
-            {active && (
+            {working && (
               <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium text-brand">
-                {c.active}
+                {cr.current}
               </span>
+            )}
+            {viewing && <span className="shrink-0">{c.viewing}</span>}
+            {missing !== undefined && fromLabel !== undefined && (
+              <span className="flex shrink-0 items-center gap-1">
+                {c.missingEdits(missing.shots.length, fromLabel)}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={locked || disabled || making}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    bringOver();
+                  }}
+                >
+                  {c.bringOver}
+                </Button>
+              </span>
+            )}
+            {viewing && versionId !== undefined && (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={locked || disabled || making}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void select("select", versionId);
+                }}
+              >
+                {cr.currentVersion}
+              </Button>
             )}
             <span className="shrink-0 tabular-nums">
               {total}

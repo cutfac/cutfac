@@ -10,6 +10,8 @@ import type { Beat, Concept, Shot, StoryboardEdit, StoryTarget } from "../../lib
 import {
   canvasMoves,
   cutPosition,
+  CUT_HEIGHT,
+  CUT_WIDTH,
   itemSize,
   rowSize,
   type ActiveRowSelection,
@@ -18,7 +20,7 @@ import {
 import { rowPlan } from "./canvas-data.ts";
 import type { FreeFlowNode } from "./canvas-free.tsx";
 import type { RowFlowNode } from "./canvas-row.tsx";
-import { HEIGHT, WIDTH, type ShotNode } from "./story-shot.tsx";
+import type { ShotNode } from "./story-shot.tsx";
 
 export type CanvasFlowNode = ShotNode | RowFlowNode | FreeFlowNode;
 
@@ -110,6 +112,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       zIndex: 0,
       data: {
         kind: active ? "active" : "inactive",
+        working: row.version === book.current,
         row,
         plan: rowShown,
         locked: disabled,
@@ -133,6 +136,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       zIndex: 0,
       data: {
         kind: "temp",
+        working: pageKey === book.current,
         row: undefined,
         plan: shown,
         locked: disabled,
@@ -168,9 +172,9 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       type: "shot",
       parentId,
       position: cutPosition(i),
-      width: WIDTH,
-      height: HEIGHT,
-      measured: { width: WIDTH, height: HEIGHT },
+      width: CUT_WIDTH,
+      height: CUT_HEIGHT,
+      measured: { width: CUT_WIDTH, height: CUT_HEIGHT },
       draggable: moves.cut,
       dragHandle: "[data-canvas-grip]",
       zIndex: 1,
