@@ -291,6 +291,23 @@ export function Composer({
 
   const planning = answering ? undefined : creative;
 
+  const boardPage =
+    planning && controller !== undefined && controller.page.kind === "board"
+      ? controller.page
+      : undefined;
+
+  const boardVersion = boardPage?.version;
+
+  const boardIndex =
+    boardPage !== undefined && boardVersion !== undefined
+      ? boardPage.book.versions.indexOf(boardVersion)
+      : -1;
+
+  const boardBase =
+    boardPage !== undefined && boardVersion !== undefined && boardIndex >= 0
+      ? t.creative.boardBase(t.creative.version(boardIndex + 1), boardPage.plan.title)
+      : undefined;
+
   const usable =
     (!planning?.outline || validOutline(planning.outline)) &&
     (!planning?.plan || validPlan(planning.plan));
@@ -423,7 +440,21 @@ export function Composer({
               ? t.scenes.prompt
               : t.composer.placeholder[scope]
       }
-      chips={attaching ? <AttachmentChips item={item} files={files} /> : null}
+      chips={
+        attaching || boardBase !== undefined ? (
+          <>
+            {attaching ? <AttachmentChips item={item} files={files} /> : null}
+            {boardBase !== undefined && (
+              <span
+                className="min-w-0 flex-1 truncate text-xs font-normal text-muted-foreground"
+                title={boardBase}
+              >
+                {boardBase}
+              </span>
+            )}
+          </>
+        ) : null
+      }
       onFiles={files.add}
       ready={ready}
       sending={sending}

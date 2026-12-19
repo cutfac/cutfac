@@ -124,6 +124,7 @@ export const creativeKo: typeof creativeEn = {
   pickPlaceholder: "고른 아이디어를 어떻게 발전시킬까요?",
   outlinePlaceholder: "결말이나 말투를 어떻게 바꾸고 싶나요?",
   boardPlaceholder: "콘티 전체에 원하는 변화를 적어 주세요…",
+  boardBase: (version, title) => `${version} · ${title} 기준`,
   working: {
     ideas: "아이디어를 찾고 있어요…",
     outline: "이야기와 대본을 쓰고 있어요…",

@@ -121,6 +121,7 @@ export const creativeEn = {
   pickPlaceholder: "What should change about these ideas?",
   outlinePlaceholder: "Ask for a new ending, a different tone…",
   boardPlaceholder: "Describe a change to the whole storyboard…",
+  boardBase: (version: string, title: string) => `Based on ${version} · ${title}`,
   working: {
     ideas: "Finding ideas…",
     outline: "Developing your story…",
