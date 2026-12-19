@@ -6,6 +6,7 @@ import type { Feedback, ItemDetail } from "../web/src/api.ts";
 import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import {
   readSessions,
+  readTabRoutes,
   readTabs,
   writeSessions,
   type EditorSnapshot,
@@ -193,6 +194,23 @@ describe("editor tabs", () => {
     expect(tabs.seen.get("b") ?? 0).toBeLessThan(tabs.seen.get("a") ?? 0);
     expect(tabs.seen.get("a") ?? 0).toBeLessThan(tabs.seen.get("c") ?? 0);
   });
+
+  test("restoring tabs keeps only saved routes for restored ids that start with the id", () => {
+    const tabs = restoreTabs(
+      ["a", "b"],
+      [
+        ["a", "a/edits/scenes/abcdef12/1"],
+        ["b", "c/edits/scenes/abcdef12/1"],
+        ["x", "x/edits/scenes/abcdef12/1"],
+        ["b", "other"],
+        ["b", "b/edits/scenes/abcdef12/2"],
+      ],
+    );
+
+    expect(tabRoute(tabs, "a")).toBe("a/edits/scenes/abcdef12/1");
+    expect(tabRoute(tabs, "b")).toBe("b/edits/scenes/abcdef12/2");
+    expect(tabs.routes.has("x")).toBeFalse();
+  });
 });
 
 const snapshot = (id: string, extra: Partial<EditorSnapshot> = {}): EditorSnapshot => ({
@@ -258,6 +276,38 @@ describe("editor tabs snapshot", () => {
     expect(readTabs("/work", "not json")).toEqual([]);
   });
 
+  test("tab routes round-trip only for saved tabs and drop routes outside their id", () => {
+    const scene = "a/edits/scenes/abcdef12/1";
+
+    const saved = writeSessions(
+      "/work",
+      [snapshot("a")],
+      ["a", "b"],
+      [
+        ["a", scene],
+        ["b", "c/edits/scenes/abcdef12/1"],
+        ["missing", "missing/edits/scenes/abcdef12/1"],
+        ["b", "other"],
+      ],
+    );
+
+    expect(readTabRoutes("/work", saved)).toEqual([["a", scene]]);
+
+    const raw = JSON.stringify({
+      version: 1,
+      workspace: "/work",
+      items: [],
+      tabs: ["a"],
+      routes: [
+        ["a", scene],
+        ["a", "b/edits/scenes/abcdef12/1"],
+        ["x", "x/edits/scenes/abcdef12/1"],
+      ],
+    });
+
+    expect(readTabRoutes("/work", raw)).toEqual([["a", scene]]);
+  });
+
   test("an open tab's snapshot survives the 48-item trim", () => {
     const items = Array.from({ length: 50 }, (_, index) => snapshot(`v${index}`));
 
@@ -304,6 +354,36 @@ describe("EditorSessions tabs", () => {
     expect(restored.tabs().seen.get("other")).toBeGreaterThan(
       restored.tabs().seen.get("news") ?? 0,
     );
+  });
+
+  test("a saved envelope restores an inactive tab on its saved route", async () => {
+    const { sessions, written } = saving();
+    const scene = "news/edits/scenes/abcdef12/1";
+
+    editor(sessions, "news", scene);
+    editor(sessions, "other");
+    await Promise.resolve();
+
+    const restored = new EditorSessions("/work", written.json);
+
+    expect(restored.tabs().ids).toEqual(["news", "other"]);
+    expect(tabRoute(restored.tabs(), "news")).toBe(scene);
+    expect(tabRoute(restored.tabs(), "other")).toBe("other");
+  });
+
+  test("an old envelope without routes restores tabs on their item routes", () => {
+    const old = JSON.stringify({
+      version: 1,
+      workspace: "/work",
+      items: [snapshot("a")],
+      tabs: ["a", "b"],
+    });
+
+    const restored = new EditorSessions("/work", old);
+
+    expect(restored.tabs().ids).toEqual(["a", "b"]);
+    expect(tabRoute(restored.tabs(), "a")).toBe("a");
+    expect(tabRoute(restored.tabs(), "b")).toBe("b");
   });
 
   test("eviction drops the evicted video's session", () => {

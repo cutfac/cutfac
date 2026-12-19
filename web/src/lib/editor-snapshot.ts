@@ -7,6 +7,7 @@ import { MAX_VARIANTS } from "../../../src/core/schema.ts";
 import { ShotRef } from "../../../src/core/shotRef.ts";
 import { StorySelection } from "../../../src/core/storyboard.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
+import { tabRouteFits } from "./editor-tabs.ts";
 import { SavedSelection, selected } from "./selection-memory.ts";
 import type { Target } from "./target.ts";
 
@@ -135,6 +136,7 @@ const decode = Schema.decodeUnknownOption(
       workspace: Schema.String,
       items: Schema.Array(Schema.Unknown),
       tabs: Schema.optional(Schema.Array(Schema.String)),
+      routes: Schema.optional(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
     }),
   ),
 );
@@ -162,6 +164,20 @@ export function readTabs(workspace: string, json: string | null): ReadonlyArray<
   return Option.isNone(saved) ? [] : (saved.value.tabs ?? []);
 }
 
+export function readTabRoutes(
+  workspace: string,
+  json: string | null,
+): ReadonlyArray<readonly [string, string]> {
+  const saved = readEnvelope(workspace, json);
+
+  if (Option.isNone(saved)) return [];
+  const open = new Set((saved.value.tabs ?? []).map(videoId));
+
+  return (saved.value.routes ?? [])
+    .map(([id, route]): readonly [string, string] => [videoId(id), route])
+    .filter(([id, route]) => open.has(id) && tabRouteFits(id, route));
+}
+
 export function hasDraft(item: EditorSnapshot) {
   return (
     !!item.storyRequests?.length ||
@@ -179,6 +195,7 @@ export function writeSessions(
   workspace: string,
   items: EditorSnapshot[],
   tabs: ReadonlyArray<string> = [],
+  routes: ReadonlyArray<readonly [string, string]> = [],
 ) {
   const open = new Set(tabs);
 
@@ -186,5 +203,13 @@ export function writeSessions(
     (item, at) => at >= items.length - 48 || hasDraft(item) || open.has(videoId(item.id)),
   );
 
-  return JSON.stringify({ version: 1, workspace, items: kept, tabs });
+  const savedRoutes = routes.filter(([id, route]) => open.has(id) && tabRouteFits(id, route));
+
+  return JSON.stringify({
+    version: 1,
+    workspace,
+    items: kept,
+    tabs,
+    ...(savedRoutes.length > 0 && { routes: savedRoutes }),
+  });
 }

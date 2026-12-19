@@ -6,6 +6,7 @@ import { EditorSession } from "./editor-session.ts";
 import {
   hasDraft,
   readSessions,
+  readTabRoutes,
   readTabs,
   writeSessions,
   type EditorSnapshot,
@@ -44,7 +45,7 @@ export class EditorSessions {
     }
 
     this.#drafts = new Set([...this.#views.values()].flatMap((v) => (hasDraft(v) ? [v.id] : [])));
-    this.#tabs = restoreTabs(readTabs(workspace, saved));
+    this.#tabs = restoreTabs(readTabs(workspace, saved), readTabRoutes(workspace, saved));
   }
 
   #persist() {
@@ -52,7 +53,11 @@ export class EditorSessions {
     this.#queued = true;
     queueMicrotask(() => {
       this.#queued = false;
-      this.write?.(writeSessions(this.workspace, [...this.#views.values()], this.#tabs.ids));
+      this.write?.(
+        writeSessions(this.workspace, [...this.#views.values()], this.#tabs.ids, [
+          ...this.#tabs.routes,
+        ]),
+      );
     });
   }
 

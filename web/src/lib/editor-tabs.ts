@@ -45,15 +45,31 @@ export const NO_TABS: OpenTabs = {
   clock: 0,
 };
 
-export function restoreTabs(ids: ReadonlyArray<string>): OpenTabs {
+export function tabRouteFits(id: string, route: string): boolean {
+  return route === id || route.startsWith(`${id}/`);
+}
+
+export function restoreTabs(
+  ids: ReadonlyArray<string>,
+  savedRoutes: ReadonlyArray<readonly [string, string]> = [],
+): OpenTabs {
   const unique = [...new Set(ids.map(videoId))];
 
   if (unique.length === 0) return NO_TABS;
 
+  const routes = new Map<string, string>();
+
+  for (const [savedId, route] of savedRoutes) {
+    const id = videoId(savedId);
+
+    if (!unique.includes(id) || !tabRouteFits(id, route)) continue;
+    routes.set(id, route);
+  }
+
   return {
     ids: unique,
     seen: new Map(unique.map((id, index) => [id, index + 1])),
-    routes: new Map(),
+    routes,
     clock: unique.length,
   };
 }
