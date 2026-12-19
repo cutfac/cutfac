@@ -24,6 +24,8 @@ export function cutNumbers(cut: ShotRef) {
 const piece = (part: { readonly index: number; readonly count: number }) =>
   `piece ${part.index}/${part.count}`;
 
+const layers = (count: number) => (count === 1 ? "1 layer" : `${count} layers`);
+
 export const stripEn = {
   strip: "Storyboard",
   show: "Show",
@@ -59,16 +61,17 @@ export const stripEn = {
   matches: "Same as the style frame",
   differs: "Differs from the style frame",
   changedStatus: "Changed in the video",
-  missingLayer: (layer: string) => `${layer} missing`,
-  hiddenLayer: (layer: string) => `${layer} hidden`,
-  replacedLayer: (layer: string) => `${layer} replaced`,
-  movedLayer: (layer: string) => `${layer} moved`,
-  resizedLayer: (layer: string) => `${layer} resized`,
-  movedReason: (layer: string, px: number) => `${layer} is ${px}px off`,
-  resizedReason: (layer: string, planned: string, actual: string) =>
-    `style ${planned} → video ${actual} (${layer})`,
+  missingLayer: (count: number) => `${layers(count)} missing`,
+  hiddenLayer: (count: number) => `${layers(count)} hidden`,
+  replacedLayer: (count: number) => `${layers(count)} replaced`,
+  movedLayer: (count: number) => `${layers(count)} moved`,
+  resizedLayer: (count: number) => `${layers(count)} resized`,
+  movedReason: (count: number, px: number) =>
+    `${layers(count)} ${count === 1 ? "is" : "are"} ${px}px off`,
+  resizedReason: (count: number, planned: string, actual: string) =>
+    `${layers(count)} resized (style ${planned} → video ${actual})`,
   moreReasons: (count: number) => `+${count} more`,
-  apart: (layers: string) => `${layers} no longer aligned`,
+  apart: (count: number) => `${layers(count)} ${count === 1 ? "is" : "are"} no longer aligned`,
   noFrames: "This cut no longer plays in the video.",
   checkMatches: "Production check: same as style frame",
   checkDiffers: (n: number) =>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 
 import { Dropzone, type DroppedFile } from "@/components/ui/dropzone";
 import { Spinner } from "@/components/ui/spinner";
@@ -96,6 +96,8 @@ interface StageProps {
   drawable: boolean;
   /** A merge preview is showing; caption edits wait until it ends. */
   merging: boolean;
+  /** Marks drawn over the frame, such as a style-check layer outline. */
+  overlay?: ReactNode;
 }
 
 /**
@@ -122,6 +124,7 @@ export function Stage({
   onPin,
   drawable,
   merging,
+  overlay,
 }: StageProps) {
   const firstClick = useRef(0);
   const pendingPlay = useRef<number | undefined>(undefined);
@@ -386,6 +389,7 @@ export function Stage({
             />
           ) : null}
           {draft === undefined ? null : <AreaMark box={draft} look="draft" />}
+          {overlay}
         </div>
       </Dropzone>
       {edit || region === undefined ? null : (

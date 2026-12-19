@@ -13,6 +13,7 @@ import type { Player } from "../../lib/player.ts";
 import { renderedName } from "../../lib/render.ts";
 import type { Pin } from "../../lib/requests.ts";
 import type { LiveRun } from "../../lib/run.ts";
+import type { OutlineBox } from "../../lib/style-check-outline.ts";
 import { NO_TARGET, withRange, withRegion, withoutRange, type Target } from "../../lib/target.ts";
 import type { BoxAsk } from "./box-prompt.tsx";
 import { CompositionBar } from "./composition.tsx";
@@ -20,6 +21,7 @@ import { CutCompare } from "./cut-compare.tsx";
 import { Ago, useVersionNames } from "./history-preview.tsx";
 import type { useVersionPreview } from "./history.tsx";
 import { NoMedia } from "./item-media.tsx";
+import { LayerOutlines } from "./layer-outlines.tsx";
 import { PreviewBanner, useMergePreview } from "./preview-banner.tsx";
 import { RenderFrame, type RenderView } from "./render-card.tsx";
 import { SampleGuideCard, type SampleGuide } from "./sample-guide.tsx";
@@ -109,6 +111,7 @@ export function EditorStage({
 }: EditorStageProps) {
   const t = useMessages();
   const [compare, setCompare] = useState<{ cut: CompareCut; media: string | undefined }>();
+  const [compareOutlines, setCompareOutlines] = useState<readonly OutlineBox[]>([]);
   const [restoring, setRestoring] = useState<string | undefined>(undefined);
   const preview = versionView.preview;
   const mediaName = media?.name;
@@ -237,6 +240,7 @@ export function EditorStage({
                   number={comparing.cut.number}
                   shot={comparing.cut.shot}
                   onClose={() => setCompare(undefined)}
+                  onVideoOutlines={setCompareOutlines}
                 />
               </div>
             ) : null}
@@ -268,6 +272,9 @@ export function EditorStage({
                   onPin={onPin}
                   drawable={preview === undefined}
                   merging={merging}
+                  overlay={
+                    comparing !== undefined ? <LayerOutlines boxes={compareOutlines} /> : undefined
+                  }
                 />
               </RenderFrame>
             </div>
@@ -287,6 +294,7 @@ export function EditorStage({
                 onCompare={(cut) => {
                   if (cut.shot.frame === undefined) return;
 
+                  setCompareOutlines([]);
                   setCompare({ cut, media: mediaName });
                 }}
               />

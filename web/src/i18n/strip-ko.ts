@@ -3,6 +3,8 @@ import { cutNumbers, type stripEn } from "./strip-en.ts";
 const piece = (part: { readonly index: number; readonly count: number }) =>
   `조각 ${part.index}/${part.count}`;
 
+const layers = (count: number) => (count === 1 ? "레이어 하나" : `레이어 ${count}개`);
+
 export const stripKo: typeof stripEn = {
   strip: "콘티",
   show: "보기",
@@ -37,15 +39,16 @@ export const stripKo: typeof stripEn = {
   matches: "같음",
   differs: "다름",
   changedStatus: "영상에서 바뀜",
-  missingLayer: (layer) => `${layer} 없음`,
-  hiddenLayer: (layer) => `${layer} 안 보임`,
-  replacedLayer: (layer) => `${layer} 그림 다름`,
-  movedLayer: (layer) => `${layer} 위치 다름`,
-  resizedLayer: (layer) => `${layer} 크기 다름`,
-  movedReason: (layer, px) => `${layer} 위치 ${px}px 어긋남`,
-  resizedReason: (layer, planned, actual) => `시안 ${planned} → 영상 ${actual} (${layer})`,
+  missingLayer: (count) => `${layers(count)}가 없어요`,
+  hiddenLayer: (count) => `${layers(count)}가 안 보여요`,
+  replacedLayer: (count) => `${layers(count)} 그림이 달라요`,
+  movedLayer: (count) => `${layers(count)} 위치가 달라요`,
+  resizedLayer: (count) => `${layers(count)} 크기가 달라요`,
+  movedReason: (count, px) => `${layers(count)} 위치가 ${px}px 어긋나요`,
+  resizedReason: (count, planned, actual) =>
+    `${layers(count)} 크기가 달라요 (시안 ${planned} → 영상 ${actual})`,
   moreReasons: (count) => `외 ${count}곳`,
-  apart: (layers) => `${layers} 어긋남`,
+  apart: (count) => `${layers(count)}가 어긋나요`,
   noFrames: "이 컷은 영상에 더 이상 재생되지 않아요.",
   checkMatches: "제작 확인: 시안과 같음",
   checkDiffers: (n) => `제작 확인: ${n}곳 다름`,

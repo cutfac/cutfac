@@ -305,8 +305,13 @@ toggle at its right hides it; the choice is stored under `cutfac.storyStrip` and
   representative frame for the style check. It opens at the checked frame, else the saved one,
   else the middle of what still plays, never the cut's last frame. Away from the saved frame the
   label reads "미리보기" and the status hides; at the saved frame one short line says whether the
-  check matches or how layers differ, in sizes the user can see ("시안 220px → 영상 88px (steam)"),
-  listing two and counting the rest.
+  check matches or how layers differ, in sizes the user can see and without layer ids: one layer
+  reads "레이어 하나 크기가 달라요 (시안 220px → 영상 88px)" ("1 layer resized (style 220px → video
+  88px)") and several share a counted reason ("레이어 2개 …" / "2 layers …"), listing two reasons
+  and counting the rest ("외 N곳" / "+N more"). Each flagged layer is outlined on both pictures, its
+  planned box on the style frame and its actual box on the video when there is one, in the selection
+  color. Opening the comparison and moving the slider pause the player, and the outlines and the
+  status show only while the video is within half a frame of the checked frame.
 - When video edits break the one cut, one span mapping, the cut stays in the strip as a muted
   segment labelled "N · 영상에서 바뀜" wherever it plays. When it plays in several pieces, each
   piece shows its piece number ("N · 조각 1/2", "N · 조각 2/2") so the pieces fit the strip and stay

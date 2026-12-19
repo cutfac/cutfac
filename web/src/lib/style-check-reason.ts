@@ -1,11 +1,11 @@
-import { Match } from "effect";
-
 import type { ShotCheck } from "../../../src/core/styleCheckSchema.ts";
 import type { stripEn } from "../i18n/strip-en.ts";
 
 type LayerCheck = ShotCheck["layers"][number];
 
 type Box = LayerCheck["planned"];
+
+type Issue = LayerCheck["issues"][number];
 
 type StripMessages = typeof stripEn;
 
@@ -26,54 +26,126 @@ const sizeText = (box: Box, detailed: boolean) =>
 const centerDistance = (planned: Box, actual: Box) =>
   Math.round(Math.hypot(actual.x - planned.x, actual.y - planned.y));
 
+interface Group {
+  readonly kind: Issue;
+  readonly layers: Set<string>;
+  readonly px: number | undefined;
+  readonly planned: string | undefined;
+  readonly actual: string | undefined;
+}
+
+const NONE = { px: undefined, planned: undefined, actual: undefined } as const;
+
 export function styleCheckReason(check: ShotCheck, order: readonly string[], t: StripMessages) {
-  const phrases: string[] = [];
-
-  const add = (phrase: string) => {
-    if (!phrases.includes(phrase)) phrases.push(phrase);
-  };
-
   const rank = (name: string) => {
     const index = order.indexOf(name);
 
     return index === -1 ? order.length : index;
   };
 
-  for (const layer of check.layers) {
+  const groups = new Map<string, Group>();
+  const keys: string[] = [];
+
+  const record = (
+    key: string,
+    kind: Issue,
+    layer: string,
+    details: Pick<Group, "px" | "planned" | "actual"> = NONE,
+  ) => {
+    const existing = groups.get(key);
+
+    if (existing !== undefined) {
+      existing.layers.add(layer);
+
+      return;
+    }
+
+    groups.set(key, { kind, layers: new Set([layer]), ...details });
+    keys.push(key);
+  };
+
+  const layers = check.layers.toSorted((a, b) => rank(a.layer) - rank(b.layer));
+
+  for (const layer of layers) {
     for (const issue of layer.issues) {
-      add(
-        Match.value(issue).pipe(
-          Match.when("missing", () => t.missingLayer(layer.layer)),
-          Match.when("hidden", () => t.hiddenLayer(layer.layer)),
-          Match.when("replaced", () => t.replacedLayer(layer.layer)),
-          Match.when("moved", () => {
-            if (layer.actual === undefined) return t.movedLayer(layer.layer);
-            const distance = centerDistance(layer.planned, layer.actual);
+      switch (issue) {
+        case "missing":
+        case "hidden":
+        case "replaced":
+          record(issue, issue, layer.layer);
+          break;
+        case "moved": {
+          if (layer.actual === undefined) {
+            record("moved", "moved", layer.layer);
+            break;
+          }
 
-            return distance > 0 ? t.movedReason(layer.layer, distance) : t.movedLayer(layer.layer);
-          }),
-          Match.when("resized", () => {
-            if (layer.actual === undefined) return t.resizedLayer(layer.layer);
+          const distance = centerDistance(layer.planned, layer.actual);
+          const px = distance > 0 ? distance : undefined;
+
+          record(px === undefined ? "moved" : `moved:${px}`, "moved", layer.layer, { ...NONE, px });
+          break;
+        }
+
+        case "resized": {
+          let planned: string | undefined;
+          let actual: string | undefined;
+
+          if (layer.actual !== undefined) {
             const detailed = aspectChanged(layer.planned, layer.actual);
-            const planned = sizeText(layer.planned, detailed);
-            const actual = sizeText(layer.actual, detailed);
+            const before = sizeText(layer.planned, detailed);
+            const after = sizeText(layer.actual, detailed);
 
-            return planned === actual
-              ? t.resizedLayer(layer.layer)
-              : t.resizedReason(layer.layer, planned, actual);
-          }),
-          Match.when("apart", () =>
-            t.apart(
-              [layer.layer, ...(layer.apartFrom ?? [])]
-                .toSorted((a, b) => rank(a) - rank(b))
-                .join("·"),
-            ),
-          ),
-          Match.exhaustive,
-        ),
-      );
+            if (before !== after) {
+              planned = before;
+              actual = after;
+            }
+          }
+
+          record(
+            planned === undefined || actual === undefined
+              ? "resized"
+              : `resized:${planned}:${actual}`,
+            "resized",
+            layer.layer,
+            { ...NONE, planned, actual },
+          );
+          break;
+        }
+
+        case "apart":
+          for (const id of [layer.layer, ...(layer.apartFrom ?? [])]) record("apart", "apart", id);
+          break;
+      }
     }
   }
+
+  const phrases = keys.flatMap((key) => {
+    const group = groups.get(key);
+
+    if (group === undefined) return [];
+
+    const count = group.layers.size;
+
+    switch (group.kind) {
+      case "missing":
+        return [t.missingLayer(count)];
+      case "hidden":
+        return [t.hiddenLayer(count)];
+      case "replaced":
+        return [t.replacedLayer(count)];
+      case "moved":
+        return [group.px === undefined ? t.movedLayer(count) : t.movedReason(count, group.px)];
+      case "resized":
+        return [
+          group.planned !== undefined && group.actual !== undefined
+            ? t.resizedReason(count, group.planned, group.actual)
+            : t.resizedLayer(count),
+        ];
+      case "apart":
+        return [t.apart(count)];
+    }
+  });
 
   if (phrases.length <= MAX_REASONS) return phrases.join(", ");
 

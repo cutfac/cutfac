@@ -13,9 +13,11 @@ import { chooseStyleFrame, getStyleCheck } from "../../api/styleCheck.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { frameTime } from "../../lib/cut-map.ts";
 import { sendFailed } from "../../lib/notify.ts";
-import type { Player } from "../../lib/player.ts";
+import { usePlayer, type Player } from "../../lib/player.ts";
+import { isOnCheckedFrame, layerOutlines, type OutlineBox } from "../../lib/style-check-outline.ts";
 import { styleCheckReason } from "../../lib/style-check-reason.ts";
 import { formatTime } from "../../lib/time.ts";
+import { LayerOutlines } from "./layer-outlines.tsx";
 import { StoryDrawing } from "./story-shot.tsx";
 import { StyleArtwork } from "./style-artwork.tsx";
 
@@ -111,6 +113,7 @@ interface CutCompareProps {
   number: number;
   shot: Shot;
   onClose: () => void;
+  onVideoOutlines?: ((boxes: readonly OutlineBox[]) => void) | undefined;
 }
 
 /** The cut's style frame beside the video: pick the frame that should match it. */
@@ -123,6 +126,7 @@ export function CutCompare({
   number,
   shot,
   onClose,
+  onVideoOutlines,
 }: CutCompareProps) {
   const t = useMessages().strip;
   const shotId = shot.id ?? "";
@@ -133,7 +137,10 @@ export function CutCompare({
   const runs = useMemo(() => presentFrames(film, shotId), [film, shotId]);
   const total = runLength(runs);
 
+  useEffect(() => player.pause(), [player]);
+
   const openAt = useEffectEvent((next: StyleCheckView | null, initial: boolean) => {
+    player.pause();
     const saved = next?.saved?.shots.find((entry) => entry.shot === shotId);
     const current = next?.current.find((entry) => entry.shot === shotId);
     const preferred = current?.frame ?? saved?.frame;
@@ -233,6 +240,19 @@ export function CutCompare({
 
   const order = shot.frame?.layers.map((layer) => layer.id) ?? [];
 
+  const differs = currentShot?.state === "differs";
+
+  const checkedTime =
+    currentShot === undefined
+      ? undefined
+      : Option.getOrUndefined(frameTime(film, shotId, currentShot.frame));
+
+  const onCheckedFrame = usePlayer(player, (state) =>
+    isOnCheckedFrame(state.time, checkedTime, film.fps),
+  );
+
+  const showing = !previewing && onCheckedFrame;
+
   const status =
     currentShot === undefined
       ? undefined
@@ -241,6 +261,17 @@ export function CutCompare({
         : currentShot.state === "changed"
           ? t.changedStatus
           : styleCheckReason(currentShot, order, t) || t.differs;
+
+  const outlines = useMemo(
+    () => layerOutlines(differs && showing ? currentShot : undefined, film),
+    [differs, showing, currentShot, film],
+  );
+
+  useEffect(() => {
+    onVideoOutlines?.(outlines.video);
+  }, [onVideoOutlines, outlines.video]);
+
+  useEffect(() => () => onVideoOutlines?.([]), [onVideoOutlines]);
 
   const picture = shot.frame ?? shot.still;
   const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
@@ -284,6 +315,7 @@ export function CutCompare({
           ) : (
             <StoryDrawing shot={shot} />
           )}
+          <LayerOutlines boxes={outlines.style} />
         </div>
       </div>
       <div className="flex shrink-0 flex-col gap-1.5 text-xs">
@@ -299,6 +331,8 @@ export function CutCompare({
             const next = frameAt(runs, Number(event.currentTarget.value));
 
             if (next === undefined) return;
+
+            player.pause();
             setFrame(next);
             const at = Option.getOrUndefined(frameTime(film, shotId, next));
 
@@ -319,7 +353,7 @@ export function CutCompare({
           </Button>
         </div>
         {status !== undefined ? (
-          <p className={previewing ? "invisible" : "text-muted-foreground"}>{status}</p>
+          <p className={showing ? "text-muted-foreground" : "invisible"}>{status}</p>
         ) : null}
       </div>
     </div>
