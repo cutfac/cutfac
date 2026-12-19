@@ -136,9 +136,19 @@ interface BarProps {
   player: Player;
   onSelect: (start: number, end: number) => void;
   locked: boolean;
+  past?: boolean;
 }
 
-export function CompositionBar({ doc, error, player, clips, onSelect, onFilm, locked }: BarProps) {
+export function CompositionBar({
+  doc,
+  error,
+  player,
+  clips,
+  onSelect,
+  onFilm,
+  locked,
+  past = false,
+}: BarProps) {
   const t = useMessages().render;
   const [edit] = useSessionField("caption");
   const [target, setTarget] = useSessionField("target");
@@ -182,10 +192,12 @@ export function CompositionBar({ doc, error, player, clips, onSelect, onFilm, lo
   return (
     <>
       <div className="flex min-h-7 min-w-0 items-center gap-2 text-xs">
-        <output className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
-          <span className="size-1.5 rounded-full bg-brand" />
-          {clips.pending ? t.saving : published ? t.ready : t.live}
-        </output>
+        {past ? null : (
+          <output className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+            <span className="size-1.5 rounded-full bg-brand" />
+            {clips.pending ? t.saving : published ? t.ready : t.live}
+          </output>
+        )}
         <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
           {reviewRanges(changes).map(({ from, until }) => {
             const start = secondsAt(film.fps, from);
