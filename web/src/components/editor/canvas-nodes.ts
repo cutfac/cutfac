@@ -5,6 +5,7 @@ import {
   type CanvasRow,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
+import { workingRow } from "../../lib/row-meta.ts";
 import type { StorySend } from "../../lib/story-machine.ts";
 import type { Beat, Concept, Shot, StoryboardEdit, StoryTarget } from "../../lib/storyboard.ts";
 import {
@@ -86,6 +87,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
   } = input;
 
   const rows = rowsOf(canvas);
+  const working = workingRow(book);
   const activeRow: CanvasRow | undefined = rows.find((row) => row.version === pageKey);
   const parentId = activeRow === undefined ? TEMP_ROW_NODE_ID : rowNodeId(activeRow.id);
   const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
@@ -112,7 +114,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       zIndex: 0,
       data: {
         kind: active ? "active" : "inactive",
-        working: row.version === book.current,
+        working: row.version === working,
         row,
         plan: rowShown,
         locked: disabled,
@@ -136,7 +138,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       zIndex: 0,
       data: {
         kind: "temp",
-        working: pageKey === book.current,
+        working: pageKey === working,
         row: undefined,
         plan: shown,
         locked: disabled,

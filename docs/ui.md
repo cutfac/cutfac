@@ -267,18 +267,22 @@ alternatives, and a row's videos stay attached to it.
   lands once, and one whose video a later production already replaced doesn't. Requests already
   finished when the item opens leave the editor alone, and a preview of an older version, a caption
   edit or the open board hold the landing until they close.
-- The row on the current version wears the gold 작업 줄 (Working row) badge. The row being viewed that
-  isn't the working row shows a quiet 보는 중 (Viewing) label and a 작업 줄로 쓰기 (Make working row) button,
-  the same words as the planning bar's button; when that row has an unsaved draft, the button saves
-  it as a new version first, and otherwise makes the row the working row. When the working row has
-  line, visual or purpose edits (saved, or still in its unsaved draft) that the viewed row lacks,
-  the viewed row's header says "v9의 수정 1개가 이 줄엔 없어요" ("1 edit from v9 isn't in this row"), counting
-  edited fields rather than cuts, with 가져오기 (Bring over), which copies only those missing text edits
-  into the viewed row and keeps its seconds, stills, sketches and frames. A row that already has
-  those edits, or that changed the same field itself, reports nothing missing. The badges, the
-  notice and the buttons scale with the row title when zoomed out, sit right after the title so
-  totals, version labels and controls clip before they do, and work in pan mode; the notice reads in
-  brand gold at the size of the row's other header text.
+- The working row is the storyboard version the current plan stands on: the current version when it
+  is a storyboard, else its nearest storyboard ancestor, so an AI reply with ideas doesn't take the
+  badge away, and no row when there is none. It wears the gold 작업 줄 (Working row) badge, and the
+  planning bar's check follows it. The row being viewed that isn't the working row shows a quiet 보는
+  중 (Viewing) label and a 작업 줄로 쓰기 (Make working row) button, the same words as the planning bar's
+  button; when that row has an unsaved draft, the button saves it as a new version first, and
+  otherwise makes the row the working row. A viewed row has a gold outline only when it is also the
+  working row; a viewed row that isn't working has a neutral outline of the same weight. When the
+  working row has line, visual or purpose edits (saved, or still in its unsaved draft) that the
+  viewed row lacks, the viewed row's header says "v9의 수정 1개가 이 줄엔 없어요" ("1 edit from v9 isn't in
+  this row"), counting edited fields rather than cuts, with 가져오기 (Bring over), which copies only
+  those missing text edits into the viewed row and keeps its seconds, stills, sketches and frames. A
+  row that already has those edits, or that changed the same field itself, reports nothing missing.
+  The badges, the notice and the buttons scale with the row title when zoomed out, sit right after
+  the title so totals, version labels and controls clip before they do, and work in pan mode; the
+  notice reads in brand gold at the size of the row's other header text.
 - While a board-page request can be sent, the composer keeps a quiet line naming the row it builds
   on: the viewed row's version and plan title ("v11 · 영상에서 가져온 콘티 기준" / "Based on v11 · …"),
   truncated when long. Requests build on the viewed row, so the line says which row that is.

@@ -39,6 +39,24 @@ const draftPlan = (book: Book, working: string): Concept | undefined => {
   return draft?.value.kind === "board" ? draft.value.plan : undefined;
 };
 
+export function workingRow(book: Pick<Planning, "current" | "versions">): string | undefined {
+  const seen = new Set<string>();
+  let id = book.current;
+
+  while (id !== undefined && !seen.has(id)) {
+    seen.add(id);
+    const version = book.versions.find((entry) => entry.id === id);
+
+    if (version === undefined) return undefined;
+
+    if (version.value.kind === "board") return version.id;
+
+    id = version.parent;
+  }
+
+  return undefined;
+}
+
 function chainOf(book: Book, leaf: string): string[] {
   const seen = new Set<string>();
   const ids: string[] = [];

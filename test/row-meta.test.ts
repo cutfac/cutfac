@@ -4,7 +4,13 @@ import { Option } from "effect";
 
 import type { PlanVersion, Planning } from "../src/core/planning.ts";
 import type { Concept, FilmStill, Shot } from "../src/core/storyboard.ts";
-import { carryEdits, missingEdits, rowOrigin, rowTitle } from "../web/src/lib/row-meta.ts";
+import {
+  carryEdits,
+  missingEdits,
+  rowOrigin,
+  rowTitle,
+  workingRow,
+} from "../web/src/lib/row-meta.ts";
 
 const shot = (id: string, line = "", more: Partial<Shot> = {}): Shot => ({
   id,
@@ -108,6 +114,28 @@ function usability() {
     filmPlan: film.value.kind === "board" ? film.value.plan : plan("", []),
   };
 }
+
+test("the working row follows the current version's nearest board ancestor", () => {
+  const base = board("v11", { plan: plan("달을 빌려 가는 가게", baseShots), feedbackId: "f11" });
+
+  const ideas: PlanVersion = {
+    id: "v12",
+    feedbackId: "v12",
+    index: 0,
+    at: "2026-12-18T00:00:00.000Z",
+    parent: "v11",
+    value: {
+      kind: "ideas",
+      ideas: [{ title: "다른 첫 장면", hook: "h", premise: "p", why: "w", seconds: 10 }],
+    },
+  };
+
+  const book = bookOf([base, ideas], "v12");
+
+  expect(workingRow(book)).toBe("v11");
+  expect(workingRow(bookOf([base], "v11"))).toBe("v11");
+  expect(workingRow(bookOf([ideas], "v12"))).toBeUndefined();
+});
 
 test("a film row from the base lacks the working row's edited cut line", () => {
   const { book, filmPlan } = usability();

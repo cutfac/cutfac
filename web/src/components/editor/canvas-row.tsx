@@ -19,7 +19,7 @@ import {
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { carryEdits, missingEdits, rowOrigin, rowTitle } from "../../lib/row-meta.ts";
+import { carryEdits, missingEdits, rowOrigin, rowTitle, workingRow } from "../../lib/row-meta.ts";
 import { timeline, type Concept } from "../../lib/storyboard.ts";
 import {
   DUPLICATE_GAP,
@@ -163,7 +163,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const active = kind !== "inactive";
   const viewing = active && !working;
   const recent = row !== undefined && row.id === recentRowId;
-  const workingId = page.book.current;
+  const workingId = workingRow(page.book);
   const viewedPlan = kind !== "inactive" && page.kind === "board" ? page.plan : plan;
 
   const rowTarget =
@@ -372,7 +372,10 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
               "hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:ring-2 focus-visible:ring-selection",
             selected
               ? "border-brand ring-2 ring-brand/40"
-              : active && "border-brand/50 ring-2 ring-brand/25",
+              : active &&
+                  (working
+                    ? "border-brand/50 ring-2 ring-brand/25"
+                    : "border-foreground/20 ring-2 ring-foreground/10"),
             recent && !selected && "border-selection ring-2 ring-selection/60",
           )}
         >

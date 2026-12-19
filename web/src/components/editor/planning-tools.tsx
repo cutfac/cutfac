@@ -20,6 +20,7 @@ import type { PlanVersion } from "../../../../src/core/planning.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { validOutline } from "../../lib/creative.ts";
 import { errorText, sendFailed } from "../../lib/notify.ts";
+import { workingRow } from "../../lib/row-meta.ts";
 import { timeline, validPlan, productionRequest } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { CompareBoards, PlanPreview } from "./plan-preview.tsx";
@@ -59,7 +60,7 @@ export function PlanningBar() {
   const { current, versions } = page.book;
   const sameStage = versions.filter((v) => v.value.kind === version.value.kind);
   const number = versions.indexOf(version) + 1;
-  const active = current === version.id;
+  const active = current === version.id || workingRow(page.book) === version.id;
   const dirty = !!page.saved && page.kind !== "ideas";
 
   const valid =
@@ -300,7 +301,9 @@ function CompareVersions({
                   {t.compareBase(number(version))}
                 </span>
               )}
-              {i === 1 && right === version && v.id === page.book.current ? (
+              {i === 1 &&
+              right === version &&
+              (v.id === page.book.current || v.id === workingRow(page.book)) ? (
                 <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                   <CheckIcon className="size-3 text-brand" />
                   {t.current}
