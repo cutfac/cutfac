@@ -99,7 +99,7 @@ export const editorEn = {
     goneRequest: "Deleted request",
     picked: "Picked version",
     original: (media?: string) => (media === undefined ? "Original" : `Original ${media}`),
-    edited: (media?: string) => (media === undefined ? "Agent's edit" : `Edit to ${media}`),
+    edited: (media?: string) => (media === undefined ? "Edit" : `Edit to ${media}`),
     rolledBack: (media?: string) =>
       media === undefined ? "Rolled back to before" : `Rolled ${media} back to before`,
     restored: (media?: string) =>

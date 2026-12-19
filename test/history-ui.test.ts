@@ -89,7 +89,7 @@ describe("version names", () => {
 
   test("a pick is named by the version picked, any other by what put it in", () => {
     expect(describeVersion({ cause: "edit", variant: "v2: Fast cuts" }, en)).toBe("v2: Fast cuts");
-    expect(describeVersion({ cause: "edit" }, en)).toBe("Agent's edit");
+    expect(describeVersion({ cause: "edit" }, en)).toBe("Edit");
     expect(describeVersion({ cause: "original" }, en)).toBe("Original");
     expect(describeVersion({ cause: undefined }, en)).toBe("Earlier version");
   });

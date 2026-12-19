@@ -96,7 +96,7 @@ export const editorKo: EditorMessages = {
     goneRequest: "지운 요청",
     picked: "버전 선택",
     original: (media) => (media === undefined ? "처음 상태" : `${media} 처음 상태`),
-    edited: (media) => (media === undefined ? "에이전트 편집" : `${media} 편집`),
+    edited: (media) => (media === undefined ? "편집" : `${media} 편집`),
     rolledBack: (media) =>
       media === undefined ? "요청 전으로 되돌림" : `${media} 요청 전으로 되돌림`,
     restored: (media) => (media === undefined ? "이전 버전 복원" : `${media} 이전 버전 복원`),
