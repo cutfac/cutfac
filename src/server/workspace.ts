@@ -6,7 +6,7 @@ import { liveComposition, sourceFile } from "../core/compositionStore.ts";
 import { formatStatuses } from "../core/formatSpec.ts";
 import { openFeedback, requireItemDir } from "../core/items.ts";
 import { getFormat, listFormats } from "../core/library.ts";
-import { Workspace } from "../core/workspace.ts";
+import { ANY_CHANGE, Workspace } from "../core/workspace.ts";
 import { planStatus } from "../plan.ts";
 import { renderChanges, renderEvents } from "./render.ts";
 import { json, raw, withId } from "./respond.ts";
@@ -49,7 +49,8 @@ const changesRoute = Effect.gen(function* () {
     Stream.map((batch) => {
       const paths = [...new Set(batch.map((path) => path.normalize()))];
 
-      if (!paths.every((path) => path.startsWith(root))) return sseEvent("change", "workspace");
+      if (batch.includes(ANY_CHANGE) || !paths.every((path) => path.startsWith(root)))
+        return sseEvent("change", "workspace");
 
       return sseEvent(
         "change",

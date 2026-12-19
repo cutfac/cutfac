@@ -1,7 +1,6 @@
 import {
   Context,
   Crypto,
-  Duration,
   Effect,
   FileSystem,
   Layer,
@@ -15,6 +14,7 @@ import {
 import type { PlatformError } from "effect/PlatformError";
 import { parse, stringify } from "yaml";
 
+import { changeFeed } from "./changeFeed.ts";
 import { WorkspaceError } from "./errors.ts";
 import { byteLength, MAX_FILE_NAME_BYTES } from "./fileName.ts";
 import { replaceFile } from "./replaceFile.ts";
@@ -23,6 +23,8 @@ import { canMemoize, workspaceFiles } from "./workspaceFiles.ts";
 import { CONFIG_FILE, fileFailure, findRoot, renameLegacyFiles } from "./workspaceRoot.ts";
 
 export { slugify } from "./fileName.ts";
+
+export const ANY_CHANGE = "";
 
 export interface FileStat {
   readonly size: number;
@@ -105,7 +107,9 @@ export class Workspace extends Context.Service<
     ) => Effect.Effect<A, E, R>;
     /**
      * Workspace-relative paths that changed on disk, without dot folders, `dist`, or
-     * `node_modules`. The stream ends if the platform cannot watch the folder.
+     * `node_modules`. A subscriber that falls too far behind gets `ANY_CHANGE` once instead of
+     * the paths it missed, and should re-read everything. The stream ends if the platform cannot
+     * watch the folder.
      */
     readonly changes: Stream.Stream<string>;
     readonly fileChanges: (file: string) => Stream.Stream<void>;
@@ -395,7 +399,9 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
             Effect.withSpan("Workspace.peekBytes"),
           );
 
-  const events = yield* fs.watch(root, { recursive: true }).pipe(
+  const layerScope = yield* Effect.scope;
+
+  const source = fs.watch(root, { recursive: true }).pipe(
     Stream.map((event) => event.path.split(path.sep).join("/")),
     Stream.filter((changed) => !ignoredChange(changed)),
     Stream.catch((error) =>
@@ -403,15 +409,16 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
         Stream.drain,
       ),
     ),
-    Stream.share({ capacity: 256, strategy: "sliding", idleTimeToLive: Duration.infinity }),
   );
+
+  const changes = yield* changeFeed(source, layerScope, { anyChange: ANY_CHANGE });
 
   const { stampOf, ...files } = yield* workspaceFiles({ root, abs, rel });
 
   // Bun can retain a descriptor per file watch. Follow a burst of atomic saves between folder events.
   const fileChanges = (file: string) =>
-    events.pipe(
-      Stream.filter((changed) => changed === file),
+    changes.pipe(
+      Stream.filter((changed) => changed === file || changed === ANY_CHANGE),
       Stream.switchMap(() =>
         Stream.tick("16 millis").pipe(
           Stream.take(28),
@@ -458,7 +465,7 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     peekText,
     peekBytes,
     exclusive,
-    changes: events,
+    changes,
     fileChanges,
     fastIdentity: (file) =>
       stampOf(file).pipe(
