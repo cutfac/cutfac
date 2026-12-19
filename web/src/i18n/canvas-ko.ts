@@ -15,7 +15,6 @@ export const canvasKo: typeof canvasEn = {
   openRow: "이 줄 열기",
   placeOnCanvas: "캔버스에 놓기",
   tempRow: "열어 둔 버전",
-  active: "작업 중",
   viewing: "보는 중",
   missingEdits: (count, version) => `${version}의 수정 ${count}개가 이 줄엔 없어요`,
   bringOver: "가져오기",

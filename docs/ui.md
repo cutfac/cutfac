@@ -263,11 +263,13 @@ alternatives, and a row's videos stay attached to it.
   the compare and Restore like any production, and Restore undoes it in one step.
 - The row on the current version wears the gold 작업 줄 (Working row) badge. The row being viewed that
   isn't the working row shows a quiet 보는 중 (Viewing) label and a 작업 줄로 쓰기 (Make working row) button,
-  the same words as the planning bar's button, which makes it the working row. When the working row
-  has line, visual or purpose edits that the viewed row lacks, the viewed row's header says "v9의 수정
-  1개가 이 줄엔 없어요" ("1 edit from v9 isn't in this row") with 가져오기 (Bring over), which copies only those
-  missing text edits into the viewed row and keeps its seconds, stills, sketches and frames. A row
-  that already has those edits, or that changed the same field itself, reports nothing missing.
+  the same words as the planning bar's button; when that row has an unsaved draft, the button saves
+  it as a new version first, and otherwise makes the row the working row. When the working row has
+  line, visual or purpose edits (saved, or still in its unsaved draft) that the viewed row lacks,
+  the viewed row's header says "v9의 수정 1개가 이 줄엔 없어요" ("1 edit from v9 isn't in this row"), counting
+  edited fields rather than cuts, with 가져오기 (Bring over), which copies only those missing text edits
+  into the viewed row and keeps its seconds, stills, sketches and frames. A row that already has
+  those edits, or that changed the same field itself, reports nothing missing.
 - While a board-page request can be sent, the composer keeps a quiet line naming the row it builds
   on: the viewed row's version and plan title ("v11 · 영상에서 가져온 콘티 기준" / "Based on v11 · …"),
   truncated when long. Requests build on the viewed row, so the line says which row that is.

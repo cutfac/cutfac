@@ -13,7 +13,6 @@ export const canvasEn = {
   openRow: "Open row",
   placeOnCanvas: "Place on canvas",
   tempRow: "Opened version",
-  active: "Active",
   viewing: "Viewing",
   missingEdits: (count: number, version: string) =>
     count === 1

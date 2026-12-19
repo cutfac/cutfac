@@ -3,7 +3,7 @@ import { Option } from "effect";
 import { planTitle, type PlanVersion, type Planning } from "../../../src/core/planning.ts";
 import type { Concept, Shot } from "../../../src/core/storyboard.ts";
 
-type Book = Pick<Planning, "versions">;
+type Book = Pick<Planning, "versions" | "drafts">;
 
 export interface RowTarget {
   readonly version: string;
@@ -13,6 +13,7 @@ export interface RowTarget {
 export interface MissingEdits {
   readonly from: PlanVersion;
   readonly shots: readonly string[];
+  readonly count: number;
 }
 
 type TextField = "line" | "visual" | "purpose";
@@ -32,6 +33,12 @@ interface FoundEdits extends MissingEdits {
 const boardPlan = (version: PlanVersion | undefined): Concept | undefined =>
   version?.value.kind === "board" ? version.value.plan : undefined;
 
+const draftPlan = (book: Book, working: string): Concept | undefined => {
+  const draft = book.drafts.find((entry) => entry.base === working);
+
+  return draft?.value.kind === "board" ? draft.value.plan : undefined;
+};
+
 function chainOf(book: Book, leaf: string): string[] {
   const seen = new Set<string>();
   const ids: string[] = [];
@@ -46,8 +53,32 @@ function chainOf(book: Book, leaf: string): string[] {
   return ids;
 }
 
-function editedFields(book: Book, working: string, base: string): EditedField[] {
+function shotPairs(plan: Concept, before: Concept): EditedField[] {
   const pairs: EditedField[] = [];
+
+  for (const shot of plan.shots) {
+    if (shot.id === undefined) continue;
+    const previous = before.shots.find((entry) => entry.id === shot.id);
+
+    if (previous === undefined) continue;
+
+    for (const field of fields)
+      if (shot[field] !== previous[field]) pairs.push({ shot: shot.id, field });
+  }
+
+  return pairs;
+}
+
+function editedFields(
+  book: Book,
+  working: string,
+  base: string,
+  draft: Concept | undefined,
+): EditedField[] {
+  const pairs: EditedField[] = [];
+  const stored = boardPlan(book.versions.find((entry) => entry.id === working));
+
+  if (draft !== undefined && stored !== undefined) pairs.push(...shotPairs(draft, stored));
   const seen = new Set<string>();
   let id: string | undefined = working;
 
@@ -69,17 +100,8 @@ function editedFields(book: Book, working: string, base: string): EditedField[] 
       parent !== undefined &&
       version.manual === true &&
       version.origin !== "film"
-    ) {
-      for (const shot of plan.shots) {
-        if (shot.id === undefined) continue;
-        const before = parent.shots.find((entry) => entry.id === shot.id);
-
-        if (before === undefined) continue;
-
-        for (const field of fields)
-          if (shot[field] !== before[field]) pairs.push({ shot: shot.id, field });
-      }
-    }
+    )
+      pairs.push(...shotPairs(plan, parent));
 
     id = version.parent;
   }
@@ -87,34 +109,59 @@ function editedFields(book: Book, working: string, base: string): EditedField[] 
   return pairs;
 }
 
+function uniquePairs(pairs: readonly EditedField[]): EditedField[] {
+  const seen = new Set<string>();
+
+  return pairs.filter(({ shot, field }) => {
+    const key = `${shot}:${field}`;
+
+    if (seen.has(key)) return false;
+    seen.add(key);
+
+    return true;
+  });
+}
+
 function findMissing(book: Book, working: string, row: RowTarget): FoundEdits | undefined {
   if (working === row.version) return undefined;
 
   const workingVersion = book.versions.find((version) => version.id === working);
-  const workingPlan = boardPlan(workingVersion);
+  const storedPlan = boardPlan(workingVersion);
   const rowVersion = book.versions.find((version) => version.id === row.version);
 
-  if (workingVersion === undefined || workingPlan === undefined) return undefined;
+  if (workingVersion === undefined || storedPlan === undefined) return undefined;
 
   if (rowVersion === undefined || boardPlan(rowVersion) === undefined) return undefined;
 
   const rowChain = new Set(chainOf(book, row.version));
-  const baseId = chainOf(book, working).find((id) => rowChain.has(id));
 
-  if (baseId === undefined || baseId === working) return undefined;
+  const baseId = chainOf(book, working).find(
+    (id) =>
+      rowChain.has(id) &&
+      boardPlan(book.versions.find((version) => version.id === id)) !== undefined,
+  );
+
+  if (baseId === undefined) return undefined;
+  const draft = draftPlan(book, working);
+
+  if (baseId === working && draft === undefined) return undefined;
+
   const basePlan = boardPlan(book.versions.find((version) => version.id === baseId));
 
   if (basePlan === undefined) return undefined;
+  const workingPlan = draft ?? storedPlan;
 
-  const pairs = editedFields(book, working, baseId).filter(({ shot: id, field }) => {
-    const target: Shot | undefined = row.plan.shots.find((shot) => shot.id === id);
-    const baseShot = basePlan.shots.find((shot) => shot.id === id);
-    const workingShot = workingPlan.shots.find((shot) => shot.id === id);
+  const pairs = uniquePairs(editedFields(book, working, baseId, draft)).filter(
+    ({ shot: id, field }) => {
+      const target: Shot | undefined = row.plan.shots.find((shot) => shot.id === id);
+      const baseShot = basePlan.shots.find((shot) => shot.id === id);
+      const workingShot = workingPlan.shots.find((shot) => shot.id === id);
 
-    if (target === undefined || baseShot === undefined || workingShot === undefined) return false;
+      if (target === undefined || baseShot === undefined || workingShot === undefined) return false;
 
-    return target[field] === baseShot[field] && target[field] !== workingShot[field];
-  });
+      return target[field] === baseShot[field] && target[field] !== workingShot[field];
+    },
+  );
 
   if (pairs.length === 0) return undefined;
 
@@ -126,7 +173,7 @@ function findMissing(book: Book, working: string, row: RowTarget): FoundEdits | 
 
   if (shots.length === 0) return undefined;
 
-  return { from: workingVersion, shots, pairs, workingPlan };
+  return { from: workingVersion, shots, count: pairs.length, pairs, workingPlan };
 }
 
 export function missingEdits(
@@ -138,7 +185,7 @@ export function missingEdits(
 
   return found === undefined
     ? Option.none()
-    : Option.some({ from: found.from, shots: found.shots });
+    : Option.some({ from: found.from, shots: found.shots, count: found.count });
 }
 
 export function carryEdits(book: Book, working: string, row: RowTarget): Option.Option<Concept> {

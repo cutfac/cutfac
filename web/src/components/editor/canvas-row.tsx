@@ -391,7 +391,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             shotCount={shots.length}
             missing={
               missing !== undefined && fromLabel !== undefined
-                ? { count: missing.shots.length, fromLabel }
+                ? { count: missing.count, fromLabel }
                 : undefined
             }
             changed={changed.length}
@@ -401,7 +401,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             onSelectWorking={
               viewing && versionId !== undefined
                 ? () => {
-                    void select("select", versionId);
+                    if (page.saved !== undefined && page.kind === "board")
+                      void select("checkpoint");
+                    else void select("select", versionId);
                   }
                 : undefined
             }

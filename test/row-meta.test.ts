@@ -64,6 +64,18 @@ const bookOf = (versions: readonly PlanVersion[], current: string): Planning => 
   drafts: [],
 });
 
+const outline = (id: string, parent: string): PlanVersion => ({
+  id,
+  feedbackId: id,
+  index: 0,
+  at: "2026-12-18T00:00:00.000Z",
+  parent,
+  value: {
+    kind: "outline",
+    outline: { title: "달", hook: "h", cast: "c", story: "s", look: "l", script: "sc" },
+  },
+});
+
 const baseShots = [shot("cut-1"), shot("cut-2")];
 
 const first = baseShots[0]!;
@@ -153,6 +165,89 @@ test("a row descended from the working row reports no missing edits", () => {
       missingEdits(withChild, "v9", { version: "child", plan: plan("아무거나", childShots) }),
     ),
   ).toBeUndefined();
+});
+
+test("a pending draft on the working row counts as missing edits for another row", () => {
+  const base = board("v7", { plan: plan("달을 빌려 가는 가게", baseShots), feedbackId: "f7" });
+
+  const working = board("v9", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    feedbackId: "f7",
+    parent: "v7",
+    manual: true,
+    origin: "edit",
+  });
+
+  const film = board("v10", {
+    plan: plan("영상에서 가져온 콘티", baseShots),
+    feedbackId: "f10",
+    parent: "v7",
+    manual: true,
+    origin: "film",
+  });
+
+  const filmPlan = plan("영상에서 가져온 콘티", baseShots);
+
+  const book: Planning = {
+    ...bookOf([base, working, film], "v9"),
+    drafts: [
+      {
+        base: "v9",
+        token: "draft-v9",
+        value: {
+          kind: "board",
+          plan: plan("달을 빌려 가는 가게", [first, shot("cut-2", "초안 대사")]),
+        },
+      },
+    ],
+  };
+
+  const found = Option.getOrThrow(missingEdits(book, "v9", { version: "v10", plan: filmPlan }));
+
+  expect(found.from.id).toBe("v9");
+  expect(found.shots).toEqual(["cut-2"]);
+  expect(found.count).toBe(1);
+});
+
+test("the common ancestor is the nearest shared board version, skipping an outline", () => {
+  const root = board("v5", { plan: plan("달을 빌려 가는 가게", baseShots), feedbackId: "f5" });
+  const middle = outline("v6", "v5");
+
+  const left = board("v7", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    feedbackId: "f-left",
+    parent: "v6",
+  });
+
+  const right = board("v8", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    feedbackId: "f-right",
+    parent: "v6",
+  });
+
+  const working = board("v9", {
+    plan: plan("달을 빌려 가는 가게", [first, shot("cut-2", editedLine)]),
+    feedbackId: "f-left",
+    parent: "v7",
+    manual: true,
+    origin: "edit",
+  });
+
+  const row = board("v10", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    feedbackId: "f-right",
+    parent: "v8",
+    manual: true,
+    origin: "copy",
+  });
+
+  const book = bookOf([root, middle, left, right, working, row], "v9");
+  const rowPlan = plan("달을 빌려 가는 가게", baseShots);
+
+  const found = Option.getOrThrow(missingEdits(book, "v9", { version: "v10", plan: rowPlan }));
+
+  expect(found.shots).toEqual(["cut-2"]);
+  expect(found.count).toBe(1);
 });
 
 const labels = { copy: "사본", option: (letter: string) => `안 ${letter}` };
