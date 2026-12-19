@@ -186,12 +186,15 @@ alternatives, and a row's videos stay attached to it.
   changed the canvas shows the agent's reply in the chat.
 - An agent's canvas change lands at once, without a comparison. The items it added or changed get
   an outline in the selection color that stays until the next pointer, wheel or key on the canvas
-  (after a short grace), then fades. A pill at the bottom of the canvas says how many places
-  changed, how many it skipped because the user changed them in the meantime, and offers 되돌리기
-  (Undo) and dismiss; it clears once a newer request is sent or the canvas is edited again. Undo
-  puts the canvas back as it was before the change and briefly says so. The request in chat keeps
-  the same summary with its own Undo. Under reduced motion the outlines appear and disappear
-  without fading.
+  itself (after a short grace), then fades; typing in chat or switching the shown version keeps it.
+  A pill at the bottom of the canvas says how many places changed, how many it skipped because the
+  user changed them in the meantime, and how many notes it didn't add again because they were
+  already there, and offers 되돌리기 (Undo) and dismiss. It clears for good once a request sent
+  after the change or the user's own canvas edit makes it stale; the agent's own follow-up rows and
+  a request queued before the change don't. Undo puts the canvas back as it was before the change
+  and briefly says so. The request in chat keeps the same summary with its own Undo. A change that
+  applied nothing, such as a note that was already there, shows no pill and no Undo. Under reduced
+  motion the outlines appear and disappear without fading.
 - 정리해 줘 keeps to what is selected: with several items or a row selected it arranges positions,
   sizes and grouping without rewriting text, removing items or adding notes; with one note or loose
   cut selected it rewrites that item's text in place. Words in the request that say otherwise win.

@@ -1,7 +1,7 @@
-import { Panel, ViewportPortal } from "@xyflow/react";
+import { Panel, ViewportPortal, useOptionsStore } from "@xyflow/react";
 import { Option } from "effect";
 import { Undo2Icon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -16,10 +16,12 @@ import {
   canvasChangeSeenFor,
   latestCanvasChangeEvent,
   pillOutdated,
+  skippedCounts,
   type CanvasChangeCounts,
   type CanvasChangeSeenStore,
 } from "../../lib/canvas-change.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { canvasUserOps, subscribeCanvasUserOps } from "./canvas-ops.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
 
@@ -42,24 +44,77 @@ type Pill =
       readonly kind: "apply";
       readonly record: CanvasChangeRecord;
       readonly counts: CanvasChangeCounts;
+      readonly userOps: number;
     }
   | { readonly kind: "undone"; readonly skipped: number };
+
+interface Transient {
+  readonly highlight: Highlight | undefined;
+  readonly pill: Pill | undefined;
+}
+
+const EMPTY_TRANSIENT: Transient = { highlight: undefined, pill: undefined };
+
+const transients = new Map<string, Transient>();
+
+const transientListeners = new Set<() => void>();
+
+interface ChangeTimers {
+  clear?: ReturnType<typeof setTimeout>;
+  done?: ReturnType<typeof setTimeout>;
+}
+
+const timersByItem = new Map<string, ChangeTimers>();
+
+let nextKey = 0;
+
+function subscribeTransient(listener: () => void) {
+  transientListeners.add(listener);
+
+  return () => {
+    transientListeners.delete(listener);
+  };
+}
+
+function setTransient(key: string, change: (current: Transient) => Transient) {
+  const current = transients.get(key) ?? EMPTY_TRANSIENT;
+  const next = change(current);
+
+  if (next === current) return;
+  transients.set(key, next);
+
+  for (const listener of transientListeners) listener();
+}
+
+function timersFor(key: string) {
+  const existing = timersByItem.get(key);
+
+  if (existing !== undefined) return existing;
+
+  const created: ChangeTimers = {};
+
+  timersByItem.set(key, created);
+
+  return created;
+}
 
 export function CanvasAgentChange() {
   const t = useMessages().canvasChange;
   const { page, item, writer } = usePlanning()!;
   const view = useCanvasWindow();
+  const container = useOptionsStore((state) => state.domNode);
   const changes = page.book.canvasChanges;
   const itemKey = `${item.id}:${item.doc.created ?? ""}`;
-  const [highlight, setHighlight] = useState<Highlight>();
-  const [pill, setPill] = useState<Pill>();
-  const [undoing, setUndoing] = useState(false);
-  const nextKey = useRef(0);
 
-  const timers = useRef<{
-    clear?: ReturnType<typeof setTimeout>;
-    done?: ReturnType<typeof setTimeout>;
-  }>({});
+  const transient = useSyncExternalStore(
+    subscribeTransient,
+    () => transients.get(itemKey) ?? EMPTY_TRANSIENT,
+  );
+
+  const userOps = useSyncExternalStore(subscribeCanvasUserOps, () => canvasUserOps(item.id));
+
+  const [undoing, setUndoing] = useState(false);
+  const { highlight, pill } = transient;
 
   useEffect(() => {
     const result = canvasChangeSeenFor(seenByItem, itemKey, changes);
@@ -67,30 +122,50 @@ export function CanvasAgentChange() {
 
     if (Option.isNone(latest)) return;
     const event = latest.value;
-    const key = nextKey.current++;
-
-    clearTimeout(timers.current.clear);
-    setHighlight({ key, ids: event.ids, fading: false });
+    const key = nextKey++;
+    const timers = timersFor(itemKey);
 
     if (event.kind === "apply") {
-      clearTimeout(timers.current.done);
-      setUndoing(false);
-      setPill({ kind: "apply", record: event.record, counts: event.counts });
+      const total = event.counts.added + event.counts.changed + event.counts.removed;
+
+      if (total === 0) {
+        setTransient(itemKey, (current) =>
+          current.pill?.kind === "apply" ? { ...current, pill: undefined } : current,
+        );
+
+        return;
+      }
+
+      clearTimeout(timers.done);
+      clearTimeout(timers.clear);
+      setTransient(itemKey, () => ({
+        highlight: { key, ids: event.ids, fading: false },
+        pill: {
+          kind: "apply",
+          record: event.record,
+          counts: event.counts,
+          userOps: canvasUserOps(item.id),
+        },
+      }));
 
       return;
     }
 
-    setUndoing(false);
-    setPill({ kind: "undone", skipped: event.counts.skipped });
-    clearTimeout(timers.current.done);
-    timers.current.done = setTimeout(
-      () => setPill((current) => (current?.kind === "undone" ? undefined : current)),
-      UNDONE_MS,
-    );
-  }, [changes, itemKey]);
+    clearTimeout(timers.clear);
+    setTransient(itemKey, () => ({
+      highlight: { key, ids: event.ids, fading: false },
+      pill: { kind: "undone", skipped: event.counts.skipped },
+    }));
+    clearTimeout(timers.done);
+    timers.done = setTimeout(() => {
+      setTransient(itemKey, (current) =>
+        current.pill?.kind === "undone" ? { ...current, pill: undefined } : current,
+      );
+    }, UNDONE_MS);
+  }, [changes, itemKey, item.id]);
 
   useEffect(() => {
-    if (highlight === undefined || highlight.fading) return;
+    if (highlight === undefined || highlight.fading || container === null) return;
     const key = highlight.key;
     let waiting = true;
 
@@ -102,38 +177,39 @@ export function CanvasAgentChange() {
       if (waiting) return;
 
       if (view.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        setHighlight((current) => (current?.key === key ? undefined : current));
+        setTransient(itemKey, (current) =>
+          current.highlight?.key === key ? { ...current, highlight: undefined } : current,
+        );
 
         return;
       }
 
-      setHighlight((current) => (current?.key === key ? { ...current, fading: true } : current));
-      clearTimeout(timers.current.clear);
-      timers.current.clear = setTimeout(
-        () => setHighlight((current) => (current?.key === key ? undefined : current)),
-        FADE_MS,
+      setTransient(itemKey, (current) =>
+        current.highlight?.key === key
+          ? { ...current, highlight: { ...current.highlight, fading: true } }
+          : current,
       );
+      const timers = timersFor(itemKey);
+
+      clearTimeout(timers.clear);
+      timers.clear = setTimeout(() => {
+        setTransient(itemKey, (current) =>
+          current.highlight?.key === key ? { ...current, highlight: undefined } : current,
+        );
+      }, FADE_MS);
     };
 
-    view.addEventListener("pointerdown", dismiss, true);
-    view.addEventListener("wheel", dismiss, { capture: true, passive: true });
-    view.addEventListener("keydown", dismiss, true);
+    container.addEventListener("pointerdown", dismiss, true);
+    container.addEventListener("wheel", dismiss, { capture: true, passive: true });
+    container.addEventListener("keydown", dismiss, true);
 
     return () => {
       clearTimeout(grace);
-      view.removeEventListener("pointerdown", dismiss, true);
-      view.removeEventListener("wheel", dismiss, true);
-      view.removeEventListener("keydown", dismiss, true);
+      container.removeEventListener("pointerdown", dismiss, true);
+      container.removeEventListener("wheel", dismiss, true);
+      container.removeEventListener("keydown", dismiss, true);
     };
-  }, [highlight, view]);
-
-  useEffect(
-    () => () => {
-      clearTimeout(timers.current.clear);
-      clearTimeout(timers.current.done);
-    },
-    [],
-  );
+  }, [highlight, container, itemKey, view]);
 
   const canvas = useMemo(() => canvasOf(page.book), [page.book]);
 
@@ -142,7 +218,23 @@ export function CanvasAgentChange() {
       ? (changes?.findLast((entry) => entry.feedback === pill.record.feedback) ?? pill.record)
       : undefined;
 
-  const pillOutOfDate = record !== undefined && pillOutdated(record, item.doc.feedback, canvas);
+  const outdated =
+    pill?.kind === "apply" &&
+    record !== undefined &&
+    pillOutdated(record, item.doc.feedback, canvas, {
+      versions: page.book.versions,
+      userEdited: userOps > pill.userOps,
+    });
+
+  useEffect(() => {
+    if (pill?.kind !== "apply" || !outdated) return;
+
+    setTransient(itemKey, (current) =>
+      current.pill?.kind === "apply" && current.pill.record.feedback === pill.record.feedback
+        ? { ...current, pill: undefined }
+        : current,
+    );
+  }, [itemKey, outdated, pill]);
 
   const layout = useMemo(() => canvasLayout(page.book), [page.book]);
 
@@ -171,6 +263,8 @@ export function CanvasAgentChange() {
   const total =
     pill?.kind === "apply" ? pill.counts.added + pill.counts.changed + pill.counts.removed : 0;
 
+  const skipped = pill?.kind === "apply" ? skippedCounts(pill.record) : { stale: 0, repeated: 0 };
+
   return (
     <>
       {highlight !== undefined && boxes.length > 0 ? (
@@ -193,14 +287,15 @@ export function CanvasAgentChange() {
           ))}
         </ViewportPortal>
       ) : null}
-      {pill === undefined || pillOutOfDate ? null : (
+      {pill === undefined || outdated ? null : (
         <Panel position="bottom-center" className="pointer-events-none">
           <div className="pointer-events-auto flex items-center gap-1.5 rounded-full border bg-background py-1 pr-1 pl-3.5 text-xs shadow-md">
             {pill.kind === "apply" ? (
               <>
                 <span>
                   {t.changed(total)}
-                  {pill.counts.skipped > 0 ? ` · ${t.skipped(pill.counts.skipped)}` : null}
+                  {skipped.stale > 0 ? ` · ${t.skipped(skipped.stale)}` : null}
+                  {skipped.repeated > 0 ? ` · ${t.repeated(skipped.repeated)}` : null}
                 </span>
                 <Button
                   variant="soft"
@@ -228,7 +323,11 @@ export function CanvasAgentChange() {
               variant="ghost"
               aria-label={t.dismiss}
               title={t.dismiss}
-              onClick={() => setPill(undefined)}
+              onClick={() =>
+                setTransient(itemKey, (current) =>
+                  current.pill === undefined ? current : { ...current, pill: undefined },
+                )
+              }
             >
               <XIcon />
             </Button>

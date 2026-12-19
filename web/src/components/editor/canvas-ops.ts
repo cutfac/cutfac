@@ -12,6 +12,28 @@ interface QueuedOp {
 
 const MAX_OPS = 64;
 
+const userOps = new Map<string, number>();
+
+const userOpsListeners = new Set<() => void>();
+
+export function canvasUserOps(itemId: string) {
+  return userOps.get(itemId) ?? 0;
+}
+
+export function subscribeCanvasUserOps(listener: () => void) {
+  userOpsListeners.add(listener);
+
+  return () => {
+    userOpsListeners.delete(listener);
+  };
+}
+
+function recordCanvasOp(itemId: string) {
+  userOps.set(itemId, (userOps.get(itemId) ?? 0) + 1);
+
+  for (const listener of userOpsListeners) listener();
+}
+
 /** Canvas ops go to the server one batch at a time, in the order they were made. */
 export function useCanvasOps(
   itemId: string,
@@ -38,6 +60,7 @@ export function useCanvasOps(
 
         try {
           onSaved(await api.changePlanning(itemId, { kind: "canvas", ops }));
+          recordCanvasOp(itemId);
           ok = true;
         } catch (error) {
           sendFailed(error);

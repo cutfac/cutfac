@@ -140,16 +140,51 @@ export function latestCanvasChangeEvent(
   return Option.fromUndefinedOr(events.at(-1));
 }
 
+const duplicateNoteReason = "a note with this text is already on the canvas";
+
+export function skippedCounts(record: Pick<CanvasChangeRecord, "skipped">) {
+  let repeated = 0;
+
+  for (const skip of record.skipped) {
+    if (skip.reason === duplicateNoteReason) repeated += 1;
+  }
+
+  return { stale: record.skipped.length - repeated, repeated };
+}
+
+export interface PillOutdatedContext {
+  readonly versions: ReadonlyArray<{ readonly id: string; readonly feedbackId: string }>;
+  readonly userEdited: boolean;
+}
+
 export function pillOutdated(
   record: CanvasChangeRecord,
   feedback: readonly Feedback[],
   canvas: PlanningCanvas,
+  { versions, userEdited }: PillOutdatedContext,
 ): boolean {
+  if (userEdited) return true;
+
   const index = feedback.findIndex((entry) => entry.id === record.feedback);
 
-  if (index !== -1 && index < feedback.length - 1) return true;
+  if (index !== -1 && feedback.slice(index + 1).some((entry) => entry.at > record.at)) return true;
 
   const undone = record.undone?.revision;
+  const versionFeedback = new Map(versions.map((version) => [version.id, version.feedbackId]));
 
-  return canvas.items.some((item) => (item.rev ?? 0) > record.revision && item.rev !== undone);
+  const followUp = canvas.items.reduce<number | undefined>((lowest, item) => {
+    if (item.kind !== "row" || versionFeedback.get(item.version) !== record.feedback) return lowest;
+
+    const rev = item.rev ?? 0;
+
+    if (rev <= record.revision) return lowest;
+
+    return lowest === undefined || rev < lowest ? rev : lowest;
+  }, undefined);
+
+  return canvas.items.some((item) => {
+    const rev = item.rev ?? 0;
+
+    return rev > record.revision && rev !== undone && rev !== followUp;
+  });
 }

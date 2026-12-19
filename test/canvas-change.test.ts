@@ -1,13 +1,14 @@
 import { expect, test } from "bun:test";
 
 import type { CanvasChangeRecord } from "../src/core/canvasChange.ts";
-import type { PlanningCanvas } from "../src/core/planningCanvas.ts";
+import type { CanvasItem, PlanningCanvas } from "../src/core/planningCanvas.ts";
 import type { Feedback } from "../src/core/schema.ts";
 import {
   canvasChangeCounts,
   canvasChangeSeenFor,
   canvasChangeSkipped,
   pillOutdated,
+  skippedCounts,
   type CanvasChangeSeenStore,
 } from "../web/src/lib/canvas-change.ts";
 
@@ -174,31 +175,71 @@ const request = (id: string, at: string): Feedback => ({
   status: "open",
 });
 
-const canvasWith = (...items: ReadonlyArray<{ id: string; rev?: number }>): PlanningCanvas => ({
-  items: items.map(({ id, rev }) => ({
-    id,
-    kind: "note",
-    x: 0,
-    y: 0,
-    text: id,
-    ...(rev !== undefined && { rev }),
-  })),
+const note = (id: string, rev?: number): CanvasItem => ({
+  id,
+  kind: "note",
+  x: 0,
+  y: 0,
+  text: id,
+  ...(rev !== undefined && { rev }),
 });
 
-test("the apply pill goes stale when a newer request is sent", () => {
-  const applied = record({ feedback: "f1", revision: 2 });
-  const canvas = canvasWith({ id: "a", rev: 2 });
+const row = (id: string, version: string, rev?: number): CanvasItem => ({
+  id,
+  kind: "row",
+  x: 0,
+  y: 0,
+  version,
+  ...(rev !== undefined && { rev }),
+});
 
-  expect(pillOutdated(applied, [request("f0", "1"), request("f1", "2")], canvas)).toBe(false);
-  expect(pillOutdated(applied, [request("f1", "2"), request("f2", "3")], canvas)).toBe(true);
+const canvasWith = (...items: readonly CanvasItem[]): PlanningCanvas => ({ items });
+
+const pillContext = { versions: [], userEdited: false };
+
+test("the apply pill goes stale when a later request is sent after the change", () => {
+  const applied = record({ feedback: "f1", revision: 2, at: "2026-01-01T00:00:10.000Z" });
+  const canvas = canvasWith(note("a", 2));
+  const earlier = request("f0", "2026-01-01T00:00:00.000Z");
+  const current = request("f1", "2026-01-01T00:00:05.000Z");
+  const later = request("f2", "2026-01-01T00:00:11.000Z");
+
+  expect(pillOutdated(applied, [earlier, current], canvas, pillContext)).toBe(false);
+  expect(pillOutdated(applied, [earlier, current, later], canvas, pillContext)).toBe(true);
+});
+
+test("a request queued before the change does not stale the pill", () => {
+  const applied = record({ feedback: "f1", revision: 2, at: "2026-01-01T00:00:10.000Z" });
+  const canvas = canvasWith(note("a", 2));
+  const current = request("f1", "2026-01-01T00:00:05.000Z");
+  const queued = request("f2", "2026-01-01T00:00:08.000Z");
+
+  expect(pillOutdated(applied, [current, queued], canvas, pillContext)).toBe(false);
 });
 
 test("the apply pill goes stale when the canvas has an unrelated edit", () => {
   const applied = record({ feedback: "f1", revision: 5 });
-  const feedback = [request("f1", "1")];
+  const feedback = [request("f1", "2026-01-01T00:00:00.000Z")];
 
-  expect(pillOutdated(applied, feedback, canvasWith({ id: "a", rev: 5 }))).toBe(false);
-  expect(pillOutdated(applied, feedback, canvasWith({ id: "a", rev: 6 }))).toBe(true);
+  expect(pillOutdated(applied, feedback, canvasWith(note("a", 5)), pillContext)).toBe(false);
+  expect(pillOutdated(applied, feedback, canvasWith(note("a", 6)), pillContext)).toBe(true);
+});
+
+test("planning follow-up rows and shifts for the same request do not stale the pill", () => {
+  const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
+  const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
+  const versions = [{ id: "v2", feedbackId: "f1" }];
+  const canvas = canvasWith(note("a", 6), row("row-v2", "v2", 6));
+
+  expect(pillOutdated(applied, feedback, canvas, { versions, userEdited: false })).toBe(false);
+});
+
+test("a user canvas op after the change stales the pill", () => {
+  const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
+  const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
+  const canvas = canvasWith(note("a", 5));
+
+  expect(pillOutdated(applied, feedback, canvas, { versions: [], userEdited: true })).toBe(true);
 });
 
 test("items restored by the undo do not count as unrelated edits", () => {
@@ -209,8 +250,20 @@ test("items restored by the undo do not count as unrelated edits", () => {
     undone: { revision: 6, at: "2026-01-01T00:00:05.000Z", skipped: [] },
   };
 
-  const feedback = [request("f1", "1")];
+  const feedback = [request("f1", "2026-01-01T00:00:00.000Z")];
 
-  expect(pillOutdated(undone, feedback, canvasWith({ id: "a", rev: 6 }))).toBe(false);
-  expect(pillOutdated(undone, feedback, canvasWith({ id: "a", rev: 7 }))).toBe(true);
+  expect(pillOutdated(undone, feedback, canvasWith(note("a", 6)), pillContext)).toBe(false);
+  expect(pillOutdated(undone, feedback, canvasWith(note("a", 7)), pillContext)).toBe(true);
+});
+
+test("skipped counts separate stale items from repeated notes", () => {
+  expect(
+    skippedCounts({
+      skipped: [
+        { id: "a", reason: "changed on the board after the request" },
+        { id: "b", reason: "a note with this text is already on the canvas" },
+        { id: "c", reason: "a note with this text is already on the canvas" },
+      ],
+    }),
+  ).toEqual({ stale: 1, repeated: 2 });
 });

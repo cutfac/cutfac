@@ -4,6 +4,7 @@ export const canvasChangeKo: typeof canvasChangeEn = {
   request: "캔버스",
   changed: (count) => `에이전트가 캔버스 ${count}곳을 바꿨어요`,
   skipped: (count) => `${count}곳은 그사이 바뀌어 건너뛰었어요`,
+  repeated: (count) => `이미 있는 메모 ${count}개는 다시 넣지 않았어요`,
   undone: "되돌렸어요",
   undoSkipped: (count) => `${count}곳은 그사이 바뀌어 되돌리지 못했어요`,
   undo: "되돌리기",
