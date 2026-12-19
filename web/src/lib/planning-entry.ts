@@ -1,5 +1,5 @@
 import type { Planning } from "../../../src/core/planning.ts";
-import { canvasOf, rowsOf } from "../../../src/core/planningCanvas.ts";
+import { canvasOf, rowsOf, workingRow } from "../../../src/core/planningCanvas.ts";
 import type { StoryPick } from "./storyboard.ts";
 
 export interface PlanningEntry {
@@ -12,6 +12,7 @@ export function planningEntry(book: Planning | undefined): PlanningEntry | undef
   if (book === undefined || book.versions.length === 0) return undefined;
 
   const version =
+    book.versions.find((entry) => entry.id === workingRow(book)) ??
     book.versions.find((entry) => entry.id === book.current) ??
     book.versions.findLast((entry) => entry.value.kind === "board") ??
     book.versions.at(-1);

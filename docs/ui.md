@@ -312,11 +312,12 @@ number. It follows the timeline's zoom, and the cut under the playhead gets a br
 toggle at its right hides it; the choice is stored under `cutfac.storyStrip` and it starts shown.
 
 - 기획 캔버스 (Planning canvas), in the strip's header next to 영상에서 새 줄 and in the editor's title bar
-  next to 기획 기록, opens the planning canvas directly on the current version, framing its row when the
-  canvas has one; with no current version it opens the newest storyboard version, then the newest
-  version. It hides when the item has no planning versions, while the canvas is already open, or
-  while the planning page is blocked (caption editing, version history open, previewing an older
-  version or merging).
+  next to 기획 기록, opens the planning canvas directly on the working row's version (the current
+  version, or the storyboard it stands on when the agent last answered with ideas), framing its row
+  when the canvas has one; without one it opens the current version, then the newest storyboard
+  version, then the newest version. It hides when the item has no planning versions, while the
+  canvas is already open, or while the planning page is blocked (caption editing, version history
+  open, previewing an older version or merging).
 - Clicking a cut selects its span. A request sent while that span is unchanged names the cut, so
   the agent gets the cut's plan with it, and the selection chip and the sent request read
   "5번 컷 · 0:11.0–0:14.0". Changing the range drops the cut. When the selected cut has a style

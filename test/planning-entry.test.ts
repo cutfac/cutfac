@@ -40,6 +40,31 @@ test("opens the working row's version even when a newer film row exists", () => 
   });
 });
 
+test("opens the storyboard behind an ideas current version, and its row", () => {
+  const storyboard = board("v11", "Board");
+
+  const ideas: PlanVersion = {
+    id: "v12",
+    feedbackId: "feedback-v12",
+    index: 0,
+    at: "2026-01-03T00:00:00.000Z",
+    parent: "v11",
+    value: {
+      kind: "ideas",
+      ideas: [{ title: "Idea", premise: "Premise", hook: "Hook", why: "Why", seconds: 3 }],
+    },
+  };
+
+  const canvas = {
+    items: [{ id: "row-board", kind: "row" as const, x: 0, y: 0, version: "v11" }],
+  };
+
+  expect(planningEntry(book([storyboard, ideas], { current: "v12", canvas }))).toEqual({
+    pick: { id: "feedback-v11", index: 0, version: "v11" },
+    rowId: "row-board",
+  });
+});
+
 test("falls back to the newest board row, then the newest version without a row", () => {
   const older = board("v1", "First");
   const newer = board("v2", "Second");
