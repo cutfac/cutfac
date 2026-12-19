@@ -55,8 +55,11 @@ const plan: Concept = {
 
 const edit: StoryboardEdit = { plan, selected: [1] };
 
-const change = (number: number, line: string, id?: string) => ({
+type ChangeShot = { visual?: string; sketch?: string; drawing?: string; purpose?: string };
+
+const change = (number: number, line: string, id?: string, shot: ChangeShot = {}) => ({
   ...baseShot,
+  ...shot,
   number,
   line,
   ...(id !== undefined && { id }),
@@ -68,6 +71,9 @@ const alternatives = (...lines: string[]) => ({
 
 const plans = (text: string) =>
   plansFrom({ body: "Two options", storyboard: edit }, Option.getOrThrow(planningResult(text)));
+
+const titles = (text: string) =>
+  plans(text).map((value) => (value.kind === "board" ? value.plan.title : undefined));
 
 test("storyboard alternatives return one board per option when every option is a complete revision", () => {
   expect(Option.isNone(planningResult(JSON.stringify(alternatives("Option A"))))).toBe(true);
@@ -103,7 +109,9 @@ test("storyboard alternatives return one board per option when every option is a
     planningResult(JSON.stringify({ changes: [change(1, "Single", "s1")] })),
   );
 
-  expect(plansFrom({ body: "Revise", storyboard: edit }, single)).toHaveLength(1);
+  expect(plansFrom({ body: "Revise", storyboard: edit }, single)).toMatchObject([
+    { kind: "board", plan: { title: "Return" } },
+  ]);
 });
 
 test("a storyboard alternative that changes anything but the selected shots rejects every option", () => {
@@ -135,21 +143,84 @@ test("a storyboard alternative that changes anything but the selected shots reje
   expect(plans(JSON.stringify(wrongId))).toEqual([]);
 });
 
-test("a storyboard revision keeps ids and frames but drops the still of changed shots only", () => {
-  const boards = plans(JSON.stringify(alternatives("Option A", "Option B")));
+test("a storyboard alternative that redraws a cut keeps its id and drops its frame and still", () => {
+  const options = [
+    { title: "Close", line: "Option A", shot: { visual: "Face" } },
+    { title: "Wide", line: "Option B", shot: { drawing: "M0 0 L10 10" } },
+    { title: "Leaf", line: "Option C", shot: { sketch: "🌿" } },
+  ];
+
+  const boards = plans(
+    JSON.stringify({
+      alternatives: options.map(({ title, line, shot }) => ({
+        title,
+        changes: [change(1, line, "s1", shot)],
+      })),
+    }),
+  );
 
   for (const [index, value] of boards.entries()) {
     if (value.kind !== "board") throw new Error("Missing board");
     const [first, second, third] = value.plan.shots;
 
-    expect(first).toMatchObject({
-      id: "s1",
-      line: index === 0 ? "Option A" : "Option B",
-      frame,
-    });
+    expect(first).toMatchObject({ id: "s1", line: options[index]!.line });
+    expect(first?.frame).toBeUndefined();
     expect(first?.still).toBeUndefined();
     expect(second).toEqual(plan.shots[1]!);
     expect(second?.still?.digest).toBe(digest);
     expect(third).toEqual(plan.shots[2]!);
   }
+});
+
+test("a storyboard alternative that changes only text keeps the cut's frame", () => {
+  const boards = plans(
+    JSON.stringify({
+      alternatives: [
+        { changes: [change(1, "Option A", "s1", { purpose: "New beat" })] },
+        { changes: [change(1, "Option B", "s1", { purpose: "Other beat" })] },
+      ],
+    }),
+  );
+
+  for (const [index, value] of boards.entries()) {
+    if (value.kind !== "board") throw new Error("Missing board");
+    const [first] = value.plan.shots;
+
+    expect(first).toMatchObject({
+      id: "s1",
+      line: index === 0 ? "Option A" : "Option B",
+      purpose: index === 0 ? "New beat" : "Other beat",
+      frame,
+    });
+    expect(first?.still).toBeUndefined();
+  }
+});
+
+test("storyboard alternatives keep their own titles or number untitled ones", () => {
+  expect(
+    titles(
+      JSON.stringify({
+        alternatives: [
+          { title: "Quiet start", changes: [change(1, "Option A", "s1")] },
+          { title: "Loud start", changes: [change(1, "Option B", "s1")] },
+        ],
+      }),
+    ),
+  ).toEqual(["Quiet start", "Loud start"]);
+
+  expect(titles(JSON.stringify(alternatives("Option A", "Option B")))).toEqual([
+    "Return · 1",
+    "Return · 2",
+  ]);
+});
+
+test("a single storyboard revision keeps the frame when it redraws a cut", () => {
+  const single = Option.getOrThrow(
+    planningResult(JSON.stringify({ changes: [change(1, "Single", "s1", { visual: "Face" })] })),
+  );
+
+  const [value] = plansFrom({ body: "Revise", storyboard: edit }, single);
+
+  if (value?.kind !== "board") throw new Error("Missing board");
+  expect(value.plan.shots[0]).toMatchObject({ visual: "Face", frame });
 });

@@ -96,10 +96,10 @@ const revise = (edit: StoryboardEdit) => [
         "The marked region is relative to the sketch, with x/y from the top left and w/h as fractions of the frame. Subjects are the symbols touched by the box. Edit that detail in the shot description and sketch. Preserve unrelated details.",
       ]
     : []),
-  "The user is editing shot notes. Existing frame image layers are preserved automatically. Leave frame out of changes. Do not generate new image files.",
+  "The user is editing shot notes. Existing frame image layers are preserved automatically, except in an alternative that changes a cut's visual, sketch or drawing, which drops its frame. Leave frame out of changes. Do not generate new image files.",
   "When a shot has a drawing, return the revised simple 240 by 128 SVG path d string in drawing. Preserve the drawing for text-only edits.",
   "Return a changes array with exactly one complete shot per selected number, using number for the original shot number. Preserve shot IDs. Keep fields the user did not ask to change. Do not include other shots or propose new concepts.",
-  'When the user asks for several options or alternatives (such as "두 가지 안" or "options"), return {"alternatives":[{"changes":[...]},{"changes":[...]}]} instead of changes: 2 to 4 entries, each with its own complete changes array for the same selected numbers (use 2 when the count is unclear). Each entry is one distinct take on the selected shots and preserves their shot IDs. Return either changes or alternatives, not both.',
+  'When the user asks for several options or alternatives (such as "두 가지 안" or "options"), return {"alternatives":[{"title":"…","changes":[...]},{"title":"…","changes":[...]}]} instead of changes: 2 to 4 entries, each with a short title naming the take in the user\'s language, its own sketch or drawing, and its own complete changes array for the same selected numbers (use 2 when the count is unclear). Each entry is one distinct take on the selected shots and preserves their shot IDs. Return either changes or alternatives, not both.',
 ];
 
 export const planningInstructions = (language: string, edit?: StoryboardEdit, single = false) => [

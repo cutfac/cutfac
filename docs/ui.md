@@ -231,7 +231,8 @@ alternatives, and a row's videos stay attached to it.
   in the meantime it says "영상이 바뀌었어요. 줄을 다시 만들어 주세요." and the next click uses the new
   video.
 - Asking for several options for selected cuts ("두 가지 안") gives one version per option, each on
-  its own row stacked directly below the source row; the source row keeps its version and items in
+  its own row stacked directly below the source row, headed by the agent's short title for the
+  take or "<source title> · n" when it gives none; the source row keeps its version and items in
   the way move down.
 - With cuts selected on a row whose cuts are scenes of the current video, the floating prompt
   offers 영상에 적용 next to send. It checks first and says, in plain words, which scenes the cuts

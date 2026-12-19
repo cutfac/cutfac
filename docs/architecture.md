@@ -157,12 +157,14 @@ that frame. The version has `origin: "film"`, and its row and any moves land in 
 write. The revision is checked when the request arrives and again just before that write, so a
 video saved or exported while stills are made refuses the row; a retry with the same row id
 changes nothing. A storyboard revision that changes a cut drops its `still`, and so does a new
-style frame.
+style frame. In an alternative, a cut whose `visual`, `sketch` or `drawing` changed also drops its
+`frame`; a single revision keeps it.
 
 A storyboard revision may also return `alternatives`, two to four complete change sets for the
-selected cuts. Each becomes a version on its own row stacked below the source row, or below the
-temporary row when the source isn't on the canvas (`src/core/canvasPlace.ts`); the source row
-keeps its version, and items pushed out of the way keep their `rev`.
+selected cuts. Each may carry a `title` (fallback "<source title> · n"). Each becomes a version on
+its own row stacked below the source row, or below the temporary row when the source isn't on the
+canvas (`src/core/canvasPlace.ts`); the source row keeps its version, and items pushed out of the
+way keep their `rev`.
 
 Applying picked cuts back is a production request with `creative.adopt: { shots, revision }`
 (`src/core/adoption.ts`). A cut stands for the film scene with the same id. It can't be placed

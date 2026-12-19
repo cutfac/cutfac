@@ -34,10 +34,9 @@ export const PlanningResult = Schema.Union([
   Schema.Struct({ frames: Schema.NonEmptyArray(FrameProposal) }),
   Schema.Struct({ changes: Changes }),
   Schema.Struct({
-    alternatives: Schema.Array(Schema.Struct({ changes: Changes })).check(
-      Schema.isMinLength(2),
-      Schema.isMaxLength(4),
-    ),
+    alternatives: Schema.Array(
+      Schema.Struct({ title: Schema.optionalKey(Concept.fields.title), changes: Changes }),
+    ).check(Schema.isMinLength(2), Schema.isMaxLength(4)),
   }),
 ]);
 
@@ -84,7 +83,11 @@ export function planComment(text: string) {
 
 type ShotChange = typeof ShotChange.Type;
 
-function revise(edit: StoryboardEdit, changes: readonly ShotChange[]): Option.Option<Concept> {
+function revise(
+  edit: StoryboardEdit,
+  changes: readonly ShotChange[],
+  alternative: boolean,
+): Option.Option<Concept> {
   const patch = new Map(changes.map(({ number, ...shot }) => [number, shot]));
 
   if (
@@ -100,10 +103,16 @@ function revise(edit: StoryboardEdit, changes: readonly ShotChange[]): Option.Op
     if (next === undefined) return before;
     const { id: _, ...content } = next;
 
+    const redrawn =
+      alternative &&
+      (content.visual !== before.visual ||
+        content.sketch !== before.sketch ||
+        content.drawing !== before.drawing);
+
     return {
       ...content,
       ...(before.id !== undefined && { id: before.id }),
-      ...(before.frame && { frame: before.frame }),
+      ...(!redrawn && before.frame && { frame: before.frame }),
     };
   });
 
@@ -118,19 +127,30 @@ export function plansFrom(entry: PlanningRequest, result: PlanningResult): reado
 
     if (edit.styleFrames === true) return [];
 
-    const revisions =
-      "changes" in result
-        ? [result.changes]
-        : "alternatives" in result
-          ? result.alternatives.map((alternative) => alternative.changes)
-          : undefined;
+    const alternative = "alternatives" in result;
+
+    const revisions = alternative
+      ? result.alternatives.map((option, i) => ({
+          title: option.title ?? `${edit.plan.title} · ${i + 1}`,
+          changes: option.changes,
+        }))
+      : "changes" in result
+        ? [{ title: edit.plan.title, changes: result.changes }]
+        : undefined;
 
     if (revisions === undefined) return [];
 
-    return Option.match(Option.all(revisions.map((changes) => revise(edit, changes))), {
-      onNone: () => [],
-      onSome: (plans) => plans.map((plan) => ({ kind: "board" as const, plan })),
-    });
+    return Option.match(
+      Option.all(revisions.map(({ changes }) => revise(edit, changes, alternative))),
+      {
+        onNone: () => [],
+        onSome: (plans) =>
+          plans.map((plan, i) => ({
+            kind: "board" as const,
+            plan: { ...plan, title: revisions[i]?.title ?? edit.plan.title },
+          })),
+      },
+    );
   }
 
   if (planningRequest(entry.body))

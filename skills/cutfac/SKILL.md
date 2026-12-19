@@ -297,9 +297,11 @@ draft exists. Leave files untouched when planning, except for requested color ar
 - For other `storyboard.selected` requests send `changes` with one complete shot per selected number.
   Keep each shot ID and leave every other shot out. A region uses fractions of that sketch. When
   the user asks for several options ("두 가지 안", "options"), send
-  `alternatives: [{changes: [...]}, ...]` instead: 2 to 4 entries (2 when the count is unclear),
-  each a complete `changes` for the same selected numbers and a distinct take. Never send both.
-  Each option becomes its own row below the source row.
+  `alternatives: [{title, changes}, ...]` instead: 2 to 4 entries (2 when the count is unclear),
+  each with a short `title` naming the take in the user's language and a complete `changes` for
+  the same selected numbers, all distinct takes. An alternative that redraws a cut (changes its
+  `visual`, `sketch` or `drawing`) drops its old color frame, so give each take its own
+  `sketch`/`drawing`. Never send both. Each option becomes its own row below the source row.
 - A cut with `still` comes from a row made from the current video: its id is the film scene id
   and `still` is a frame showing how that scene looks now. Treat it as reference, not as artwork
   to copy. Changing a cut drops its `still`. Nothing changes the video until the user applies
