@@ -69,6 +69,7 @@ export const BUNDLED_SKILL: BundledSkill = {
     "41a5b399fbdd4b4dce46c2373c444fce40fa4066a19924a0a9166fe2752a511e",
     "939d54cf06d716cecf44b6fa6b3358125791e74cb12953cacdf6ea02649c13ea",
     "75e2da85d92582cd422da2ba79311a2f9ca06770164a5faf434c8629a41b33c8",
+    "a3e1db27316cb22588602207dc0240553a7bfc9367e78cbceb7c69d4cac2eab1",
   ]),
 };
 

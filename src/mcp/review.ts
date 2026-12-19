@@ -18,8 +18,10 @@ const Check = Schema.Struct({ name: Schema.String, ok: Schema.Boolean, detail: S
 const VerifyItem = tool("verify_item", {
   description:
     "Run ffprobe on each video in the item and check codec, aspect, resolution, audio, stream start, and the " +
-    "format's rules. Call it after every render and fix each failed check before the item goes to review. " +
-    "It checks the files' technical properties only and changes nothing; review_media shows what a viewer sees.",
+    "format's rules. For an editable film, also check whether its output MP4 exists, matches the film's " +
+    "frame count and duration, and is the latest edit; these checks matter when the MP4 is the deliverable, " +
+    "and a draft kept only in the film needs no MP4. Call it after every render and fix each failed check " +
+    "before the item goes to review. It changes nothing; review_media shows what a viewer sees.",
   parameters: Schema.Struct({ id: Id }),
   success: Schema.Struct({
     ok: Schema.Boolean.annotate(describe("every check on every video passed")),

@@ -109,8 +109,11 @@ contact sheet) and adds a section to `about.md` marked `> Not read yet`. Then:
    originals. For a single scene request, work only on that scene's clip and leave `scenes` out.
 7. Masters must be clean: no platform watermarks or UI. Every MP4 needs an AAC track whose start
    and duration match the video; pad with silence if needed.
-8. `verify_item`, then fix every failed check. Then call `review_media` for each video, open the
-   sheet and strips it returns, and go through the checklist it returns; open images at phone size.
+8. `verify_item`, then fix every failed check. For an editable film the film checks matter when the
+   MP4 is the deliverable: they report whether the output exists, matches the film's frame count
+   and duration, and is the latest edit. A draft kept only in the film needs no MP4. Then call
+   `review_media` for each video, open the sheet and strips it returns, and go through the
+   checklist it returns; open images at phone size.
    For each frame, name what it is meant to show before you judge it. Check that:
    - every line of text is readable at phone size and nothing covers it (a band, a box, another
      layer);
