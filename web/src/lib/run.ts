@@ -134,6 +134,19 @@ export function reduceRun(run: LiveRun, message: RunMessage): LiveRun {
   }
 }
 
+/** One update from the run stream: a message, or the stream opening before it replays. */
+export type RunStreamUpdate = RunMessage | "open";
+
+/**
+ * Fold one stream update into the run. An open starts from no run, so a run the server no longer
+ * has is cleared before any replay replaces it; a request still being sent stays.
+ */
+export function reduceRunStream(run: LiveRun, update: RunStreamUpdate): LiveRun {
+  if (update !== "open") return reduceRun(run, update);
+
+  return run.sending === undefined ? NO_RUN : { ...NO_RUN, sending: run.sending };
+}
+
 /** Changes the run the chat shows, as React's `setState` does. */
 /** What the agent waits on the user for: a tool it asks to use, or its questions. */
 export const askingOf = (run: LiveRun): "approval" | "question" | undefined =>

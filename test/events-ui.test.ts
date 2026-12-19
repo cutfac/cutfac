@@ -114,6 +114,25 @@ test("a run stream that goes quiet without closing is opened again, so the run's
   expect(live()).toEqual([]);
 });
 
+test("a run stream opening tells the board before replay messages arrive", () => {
+  const order: string[] = [];
+
+  const stop = events.onAgentRun(
+    "opened",
+    (message) => order.push(message.type),
+    () => order.push("open"),
+  );
+
+  const [first] = live();
+  first?.emit("open");
+  first?.dispatchEvent(new MessageEvent("run", { data: "f1" }));
+  first?.emit("open");
+  first?.dispatchEvent(new MessageEvent("run", { data: "f2" }));
+
+  expect(order).toEqual(["open", "run", "open", "run"]);
+  stop();
+});
+
 test("the editor shares one live connection and stops hearing the previous item on navigation", async () => {
   const heard: string[] = [];
   const leave = events.onWorkspaceChange(() => heard.push("changed"));

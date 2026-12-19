@@ -105,7 +105,15 @@ export function ImportChat({ id, onChange }: ImportChatProps) {
     }
   });
 
-  useEffect(() => onImportRun(id, (message) => onMessage(message)), [id]);
+  useEffect(
+    () =>
+      onImportRun(
+        id,
+        (message) => onMessage(message),
+        () => setRun(NO_RUN),
+      ),
+    [id],
+  );
 
   /** Send a change to the server and show what it answers; false when it refused. */
   async function act(action: () => Promise<ImportDetail>): Promise<boolean> {

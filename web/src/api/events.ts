@@ -10,7 +10,12 @@ type Listener = (event: MessageEvent<string>) => void;
 /** More than twice the server's ping interval. A proxy can go quiet without closing the stream. */
 export const SILENT_MS = 60_000;
 
-function watchedStream(path: string, receive: Listener, onReopen: () => void = () => {}) {
+function watchedStream(
+  path: string,
+  receive: Listener,
+  onReopen: () => void = () => {},
+  onOpen: () => void = () => {},
+) {
   let source: EventSource | undefined;
   let silence: ReturnType<typeof setTimeout> | undefined;
   let connected = false;
@@ -28,6 +33,8 @@ function watchedStream(path: string, receive: Listener, onReopen: () => void = (
 
     next.addEventListener("open", () => {
       if (source !== next) return;
+
+      onOpen();
 
       if (connected) onReopen();
 
@@ -82,8 +89,11 @@ const runListener =
     if (Option.isSome(message)) listener(message.value);
   };
 
-export const onImportRun = (id: string, listener: (message: RunMessage) => void) =>
-  watchedStream(`/api/import/run${q(id)}`, runListener(listener));
+export const onImportRun = (
+  id: string,
+  listener: (message: RunMessage) => void,
+  onOpen?: () => void,
+) => watchedStream(`/api/import/run${q(id)}`, runListener(listener), undefined, onOpen);
 
 type OnChange = (affects: (id: string) => boolean) => void;
 
@@ -114,6 +124,7 @@ const notify = (event?: MessageEvent<string>) => {
 
 interface Feed {
   listeners: Set<Listener>;
+  opened: Set<() => void>;
   close: () => void;
 }
 
@@ -148,6 +159,7 @@ export function onWorkspaceChange(listener: OnChange): () => void {
 
 function editorFeed(id: string): Feed {
   const listeners = new Set<Listener>();
+  const opened = new Set<() => void>();
 
   const close = watchedStream(
     `/api/events${q(id)}`,
@@ -157,20 +169,27 @@ function editorFeed(id: string): Feed {
       for (const listener of listeners) listener(event);
     },
     notify,
+    () => {
+      for (const listener of opened) listener();
+    },
   );
 
-  const feed = { listeners, close };
+  const feed = { listeners, opened, close };
   editors.set(id, feed);
   syncWorkspace();
 
   return feed;
 }
 
-export function onItemEvent(id: string, listener: Listener) {
+export function onItemEvent(id: string, listener: Listener, onOpen?: () => void) {
   const feed = editors.get(id) ?? editorFeed(id);
   feed.listeners.add(listener);
 
+  if (onOpen !== undefined) feed.opened.add(onOpen);
+
   return () => {
+    if (onOpen !== undefined) feed.opened.delete(onOpen);
+
     if (!feed.listeners.delete(listener) || feed.listeners.size > 0) return;
 
     feed.close();
@@ -179,5 +198,8 @@ export function onItemEvent(id: string, listener: Listener) {
   };
 }
 
-export const onAgentRun = (id: string, listener: (message: RunMessage) => void) =>
-  onItemEvent(id, runListener(listener));
+export const onAgentRun = (
+  id: string,
+  listener: (message: RunMessage) => void,
+  onOpen?: () => void,
+) => onItemEvent(id, runListener(listener), onOpen);

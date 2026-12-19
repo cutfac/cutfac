@@ -42,7 +42,7 @@ import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
 import { chatSelection } from "../lib/models.ts";
 import { pinsOn } from "../lib/requests.ts";
-import { askingOf, reduceRun } from "../lib/run.ts";
+import { askingOf, reduceRunStream } from "../lib/run.ts";
 import { NO_TARGET, withRange } from "../lib/target.ts";
 
 export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
@@ -116,17 +116,17 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const t = useMessages();
 
   useEffect(() => {
-    const pending: RunMessage[] = [];
+    const pending: Array<RunMessage | "open"> = [];
     let frame: number | undefined;
 
     const apply = () => {
       const batch = pending.splice(0);
 
-      if (batch.length > 0) session.setRun((current) => batch.reduce(reduceRun, current));
+      if (batch.length > 0) session.setRun((current) => batch.reduce(reduceRunStream, current));
     };
 
-    const unsubscribe = onAgentRun(id, (message) => {
-      pending.push(message);
+    const receive = (update: RunMessage | "open") => {
+      pending.push(update);
 
       if (document.hidden) {
         apply();
@@ -138,7 +138,9 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
         frame = undefined;
         apply();
       });
-    });
+    };
+
+    const unsubscribe = onAgentRun(id, receive, () => receive("open"));
 
     return () => {
       unsubscribe();

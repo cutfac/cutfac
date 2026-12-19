@@ -11,6 +11,7 @@ import {
   groupSteps,
   NO_RUN,
   reduceRun,
+  reduceRunStream,
   runView,
   toolCounts,
   type LiveRun,
@@ -145,6 +146,17 @@ describe("run transcript", () => {
     ];
 
     expect(fold(replay, fold(replay)).steps).toEqual([{ kind: "text", text: "Working." }]);
+  });
+
+  test("a stream open clears a remembered running run before a replay rebuilds it", () => {
+    const remembered = { ...NO_RUN, subject: "f1", status: "running" as const };
+    const opened = reduceRunStream(remembered, "open");
+
+    expect(opened).toBe(NO_RUN);
+
+    const replayed = [{ type: "run", subject: "f1" } as const].reduce(reduceRunStream, opened);
+
+    expect(replayed).toMatchObject({ subject: "f1", status: "running", steps: [] });
   });
 
   test("a new run on the same stream starts over", () => {
