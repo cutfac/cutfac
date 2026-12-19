@@ -1,4 +1,14 @@
-import { Cache, Duration, Effect, Exit, FileSystem, Path, Predicate, Stream } from "effect";
+import {
+  Cache,
+  DateTime,
+  Duration,
+  Effect,
+  Exit,
+  FileSystem,
+  Path,
+  Predicate,
+  Stream,
+} from "effect";
 
 import { WorkspaceError } from "./errors.ts";
 import type { WorkspaceService } from "./workspace.ts";
@@ -128,5 +138,12 @@ export const workspaceFiles = Effect.fnUntraced(function* ({
       .pipe(Effect.mapError(fileFailure("publish", dest)));
   });
 
-  return { regularFile, safeDirectory, stampOf, identity, digest, publish };
+  const touch = Effect.fn("Workspace.touch")(function* (file: string) {
+    const full = yield* abs(file);
+    const now = yield* DateTime.nowAsDate;
+
+    yield* fs.utimes(full, now, now).pipe(Effect.mapError(fileFailure("touch", file)));
+  });
+
+  return { regularFile, safeDirectory, stampOf, identity, digest, publish, touch };
 });

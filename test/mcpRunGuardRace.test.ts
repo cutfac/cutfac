@@ -314,9 +314,9 @@ describe("MCP run guard race", () => {
 
         const wrapped: WorkspaceService = {
           ...ws,
-          claimFile: (rel, contents) =>
+          claimFolder: (rel) =>
             Effect.gen(function* () {
-              const claimed = yield* ws.claimFile(rel, contents);
+              const claimed = yield* ws.claimFolder(rel);
 
               if (claimed && !injected && rel === lockOf(item.id)) {
                 injected = true;

@@ -4,8 +4,9 @@ import type { CanvasRequest } from "./canvasChange.ts";
 import { prepareCanvasRequest } from "./canvasEdit.ts";
 import { newUuid } from "./crypto.ts";
 import { suggestedPrompt } from "./editReply.ts";
-import { InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
+import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
 import { inputFieldsOf, resolveInputs } from "./formatSpec.ts";
+import { withItemLease } from "./itemLock.ts";
 import { type MediaFile, toMediaFiles } from "./media.ts";
 import { checkAttachments } from "./references.ts";
 import { feedbackForKey, feedbackForRequest } from "./requestKey.ts";
@@ -226,9 +227,9 @@ export const createItem = Effect.fn("items.createItem")(function* (input: NewIte
 });
 
 /**
- * Read-modify-write an item, one at a time per item, so an agent run and the board writing the
- * same item.yaml do not drop each other's changes. `change` returns the next doc, or fails to
- * leave the file as it is; it must not write the item itself.
+ * Read-modify-write an item, one at a time per item across processes, so an agent run, an MCP
+ * server and the board writing the same item.yaml do not drop each other's changes. `change`
+ * returns the next doc, or fails to leave the file as it is; it must not write the item itself.
  */
 export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R>(
   id: string,
@@ -236,14 +237,23 @@ export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R>(
 ) {
   const ws = yield* Workspace;
 
-  return yield* ws.exclusive(
-    `item:${id}`,
+  return yield* withItemLease("item", { id }, (lease) =>
     Effect.gen(function* () {
       const item = yield* getItem(id);
       const next = yield* change(item.doc, item);
 
       if (next === item.doc) return item;
       const updated = yield* nowIso;
+      yield* lease.check.pipe(
+        Effect.catchTag("LockLost", () =>
+          Effect.fail(
+            new Conflict({
+              message:
+                "Another process took this item over while Cutfac was saving it, so nothing was saved. Try again.",
+            }),
+          ),
+        ),
+      );
       yield* ws.writeYaml(`${item.dir}/${ITEM_FILE}`, ItemDoc, { ...next, updated });
 
       return yield* getItem(id);

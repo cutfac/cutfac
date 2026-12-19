@@ -79,6 +79,7 @@ export class Workspace extends Context.Service<
     /** Copy a file from outside the workspace (an upload, a download, a CLI argument) into it. */
     readonly importFile: (source: string, toRel: string) => Effect.Effect<void, WorkspaceError>;
     readonly stat: (rel: string) => Effect.Effect<FileStat, WorkspaceError>;
+    readonly touch: (rel: string) => Effect.Effect<void, WorkspaceError>;
     /** Direct children, without dotfiles, sorted by name. Empty when the folder is missing. */
     readonly list: (rel: string) => Effect.Effect<ReadonlyArray<Entry>, WorkspaceError>;
     readonly remove: (rel: string) => Effect.Effect<void, WorkspaceError>;

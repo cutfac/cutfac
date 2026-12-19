@@ -1,62 +1,70 @@
-import { Clock, Effect, Option, Schema } from "effect";
+import { Effect, Predicate } from "effect";
 
-import { Conflict } from "./errors.ts";
+import { Conflict, type WorkspaceError } from "./errors.ts";
+import { type Lease, type LockOptions, acquireLock } from "./fileLock.ts";
 import { fileKey } from "./fileName.ts";
 import type { Item } from "./items.ts";
-import { processAlive } from "./process.ts";
 import { Workspace } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
 
-type Kind = "planning" | "composition";
+type Kind = "planning" | "composition" | "item";
 
-const acquire = Effect.fnUntraced(function* (item: Pick<Item, "id">, kind: Kind) {
-  const ws = yield* Workspace;
-  const folder = `${STATE_DIR}/${kind === "composition" ? "compositions" : "planning"}`;
-  const lock = `${folder}/${fileKey(item.id)}.lock`;
-  yield* ws.safeDirectory(folder);
-  const claim = ws.claimFile(lock, String(process.pid));
+const FOLDERS: Record<Kind, string> = {
+  planning: "planning",
+  composition: "compositions",
+  item: "items",
+};
 
-  if (yield* claim) return lock;
+const lockPath = (kind: Kind, item: Pick<Item, "id">) =>
+  `${STATE_DIR}/${FOLDERS[kind]}/${fileKey(item.id)}.lock`;
 
-  const conflict = new Conflict({
-    message:
-      kind === "composition"
-        ? "This edit is being saved. Read the latest composition and try again."
-        : "The plan is being saved. Try again.",
+const CONFLICT: Record<Kind, string> = {
+  composition: "This edit is being saved. Read the latest composition and try again.",
+  planning: "The plan is being saved. Try again.",
+  item: "Another process kept this item busy for 10 s. Try again.",
+};
+
+const conflictFor = (kind: Kind) => new Conflict({ message: CONFLICT[kind] });
+
+const optionsFor = (kind: Kind): LockOptions =>
+  kind === "item" ? { timeoutMs: 10_000, baseDelayMs: 5, maxDelayMs: 100 } : { timeoutMs: 0 };
+
+const mapLockErrors = <A, E, R>(effect: Effect.Effect<A, E, R>, kind: Kind) =>
+  effect.pipe(
+    Effect.catchIf(
+      (error) => Predicate.isTagged(error, "LockBusy") || Predicate.isTagged(error, "LockLost"),
+      () => Effect.fail(conflictFor(kind)),
+    ),
+  );
+
+export function withItemLease<A, E, R>(
+  kind: Kind,
+  item: Pick<Item, "id">,
+  work: (lease: Lease) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | Conflict | WorkspaceError, R | Workspace> {
+  return Effect.gen(function* () {
+    const ws = yield* Workspace;
+
+    return yield* ws.exclusive(
+      kind + ":" + item.id,
+      Effect.scoped(
+        Effect.gen(function* () {
+          const lease = yield* acquireLock(lockPath(kind, item), optionsFor(kind)).pipe(
+            Effect.catchTag("LockBusy", () => Effect.fail(conflictFor(kind))),
+          );
+
+          return yield* mapLockErrors(work(lease), kind);
+        }),
+      ),
+    );
   });
-
-  const data = yield* ws.peekText(yield* ws.regularFile(lock), 32);
-
-  const owner = Schema.decodeOption(
-    Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThan(0)),
-  )(data);
-
-  const age = (yield* Clock.currentTimeMillis) - (yield* ws.stat(lock)).mtime;
-
-  if (Option.isSome(owner) ? yield* processAlive(owner.value) : age < 30000) return yield* conflict;
-  yield* ws.remove(lock);
-
-  if (!(yield* claim)) return yield* conflict;
-
-  return lock;
-});
+}
 
 // The board and an agent's MCP server can publish from different processes.
 export function withItemLock<A, E, R>(
   kind: Kind,
   item: Pick<Item, "id">,
   work: Effect.Effect<A, E, R>,
-) {
-  return Effect.gen(function* () {
-    const ws = yield* Workspace;
-
-    return yield* ws.exclusive(
-      kind + ":" + item.id,
-      Effect.acquireUseRelease(
-        acquire(item, kind),
-        () => work,
-        (file) => Effect.ignore(ws.remove(file)),
-      ),
-    );
-  });
+): Effect.Effect<A, E | Conflict | WorkspaceError, R | Workspace> {
+  return withItemLease(kind, item, () => work);
 }
