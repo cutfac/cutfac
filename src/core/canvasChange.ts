@@ -143,6 +143,8 @@ const refuse = (message: string) => Result.fail({ conflict: false, message });
 
 const staleReason = "changed on the board after the request";
 
+const duplicateNoteReason = "a note with this text is already on the canvas";
+
 function validate(
   canvas: PlanningCanvas,
   request: CanvasRequest,
@@ -223,37 +225,85 @@ function sameCut(op: Extract<CanvasEditOp, { op: "cut" }>, shot: CanvasItem & { 
 /**
  * Validate and apply an agent's canvas edit in one step. Refuses unknown ids, ops on items outside a
  * non-empty selection (adds are always allowed), ops on the wrong kind and more than 400 items. Skips
- * ops on items changed after the request (`rev > request.revision`) and reports them.
+ * ops on items changed after the request (`rev > request.revision`) and adds of a note whose trimmed
+ * text is already on the canvas, and reports them.
  */
 export function applyCanvasEdit(
   input: CanvasEditInput,
 ): Result.Result<CanvasEditOutput, CanvasRefusal> {
   const { canvas, request, edit, feedback, stamp, at } = input;
-  const addIds = new Map<number, string>();
-  const plannedTaken = new Set(canvas.items.map((item) => item.id));
-
-  for (const [index, op] of edit.ops.entries()) {
-    if (op.op !== "add") continue;
-
-    const id = nextNoteId(feedback, plannedTaken);
-
-    plannedTaken.add(id);
-    addIds.set(index, id);
-  }
-
-  const checked = validate(canvas, request, edit, addIds);
-
-  if (Result.isFailure(checked)) return Result.fail(checked.failure);
   const byId = new Map(canvas.items.map((item) => [item.id, item]));
   const originalIndex = new Map(canvas.items.map((item, index) => [item.id, index]));
-  const skipped: CanvasSkip[] = [];
   const stale = new Set<string>();
 
   for (const op of edit.ops) {
     if (op.op === "add") continue;
 
-    if ((byId.get(op.id)?.rev ?? 0) > request.revision && !stale.has(op.id)) {
-      stale.add(op.id);
+    if ((byId.get(op.id)?.rev ?? 0) > request.revision) stale.add(op.id);
+  }
+
+  const removedNotes = new Set(
+    edit.ops.flatMap((op) =>
+      op.op === "remove" && !stale.has(op.id) && byId.get(op.id)?.kind === "note" ? [op.id] : [],
+    ),
+  );
+
+  const noteByText = new Map<string, string>();
+
+  for (const item of canvas.items) {
+    if (item.kind !== "note" || removedNotes.has(item.id)) continue;
+
+    const text = item.text.trim();
+
+    if (!noteByText.has(text)) noteByText.set(text, item.id);
+  }
+
+  const addIds = new Map<number, string>();
+  const duplicateOf = new Map<number, string>();
+  const plannedTaken = new Set(canvas.items.map((item) => item.id));
+
+  for (const [index, op] of edit.ops.entries()) {
+    if (op.op === "add") {
+      const text = op.note.text.trim();
+      const existing = noteByText.get(text);
+
+      if (existing !== undefined) {
+        duplicateOf.set(index, existing);
+        continue;
+      }
+
+      const id = nextNoteId(feedback, plannedTaken);
+
+      plannedTaken.add(id);
+      addIds.set(index, id);
+      noteByText.set(text, id);
+      continue;
+    }
+
+    if (op.op === "remove" && !stale.has(op.id)) {
+      const entry = [...noteByText].find(([, noteId]) => noteId === op.id);
+
+      if (entry !== undefined) noteByText.delete(entry[0]);
+    }
+  }
+
+  const checked = validate(canvas, request, edit, addIds);
+
+  if (Result.isFailure(checked)) return Result.fail(checked.failure);
+  const skipped: CanvasSkip[] = [];
+  const reportedStale = new Set<string>();
+
+  for (const [index, op] of edit.ops.entries()) {
+    if (op.op === "add") {
+      const existing = duplicateOf.get(index);
+
+      if (existing !== undefined) skipped.push({ id: existing, reason: duplicateNoteReason });
+
+      continue;
+    }
+
+    if (stale.has(op.id) && !reportedStale.has(op.id)) {
+      reportedStale.add(op.id);
       skipped.push({ id: op.id, reason: staleReason });
     }
   }

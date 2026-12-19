@@ -88,8 +88,12 @@ a non-empty selection, kinds fit, and the canvas keeps at most 400 items. Ops on
 is newer than the request are skipped and reported, so a user who moves a selected item while the
 agent works keeps their move. `src/core/canvasEdit.ts` applies the rest in one write under the
 planning lock, before any planning result, and returns `changed`, `added`, `removed` and
-`skipped`. The change goes into `planning.json` `canvasChanges` (the last 10) with each touched
-item's prior state. Repeating the same ops for the request writes nothing and answers
+`skipped`. The canvas prompt sets the default scope (`src/core/canvasPrompt.ts`): several selected
+items mean arranging them without rewriting, removing or adding, one selected note or loose cut
+means rewriting its text in place, and the request's own words win. An `add` whose trimmed text
+matches a note already on the canvas, and not removed by the same edit, is skipped and reported,
+so repeating a request converges. The change goes into `planning.json` `canvasChanges` (the last
+10) with each touched item's prior state. Repeating the same ops for the request writes nothing and answers
 `replay: true`; different ops are refused. `canvas-undo` on `POST /api/item/planning` restores
 removed items at their original index, reverts changed ones and removes added notes, skipping
 anything changed after the agent's change. A second undo changes nothing.

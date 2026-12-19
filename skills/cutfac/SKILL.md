@@ -301,9 +301,17 @@ draft exists. Leave files untouched when planning, except for requested color ar
 
 When a request has `canvas`, it is about the planning canvas: `list_open_feedback` shows its
 `canvas` selection view (including `missing` and `changedSinceRequest` ids) and `get_item.canvas`
-lays out every item in canvas units (x right, y down, x/y top-left, sizes w/h). Change only the
-selected items unless adding notes (an empty selection means the whole canvas). Keep items at
-least 24 units apart. Send ops in one `resolve_feedback` call with `canvas: {ops: [...]}`:
+lays out every item in canvas units (x right, y down, x/y top-left, sizes w/h). Read
+`get_item.canvas` before acting, and keep scope to the selection: with several items (or a row)
+selected, tidy/arrange means positions, sizes and grouping only, without rewriting note or cut
+text, removing items or adding notes unless the request asks for a label, title or heading. For a
+single selected note or loose cut, a text-like request rewrites that item's text in place without
+moving or resizing it. Explicit wording in the request always wins, and repeating the same request
+must converge: reuse an existing note with the same purpose near the selection by moving or
+rewriting it instead of adding another, and an already tidy layout may need no ops. Change only the
+selected items unless adding notes (an empty selection means the whole canvas; default whole-canvas
+tidying to arranging unless the wording asks for text edits), and keep items at least 24 units
+apart. Send ops in one `resolve_feedback` call with `canvas: {ops: [...]}`:
 `{op:"add", note:{x, y, text, w?, h?}}` adds a note, `{op:"move", id, x, y}`,
 `{op:"resize", id, w, h}` a note, `{op:"write", id, text}` a note's text (at most 4000
 characters), `{op:"cut", id, visual?, line?, purpose?, seconds?}` a loose cut, and

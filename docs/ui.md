@@ -190,6 +190,10 @@ alternatives, and a row's videos stay attached to it.
   meantime, and offers 되돌리기 (Undo) and dismiss. Undo puts the canvas back as it was before the
   change and briefly says so. The request in chat shows the same summary with its own Undo. Under
   reduced motion the outlines appear and disappear without fading.
+- 정리해 줘 keeps to what is selected: with several items or a row selected it arranges positions,
+  sizes and grouping without rewriting text, removing items or adding notes; with one note or loose
+  cut selected it rewrites that item's text in place. Words in the request that say otherwise win.
+  An added note whose text is already on the canvas is skipped, so asking again converges.
 - 시안으로 영상 만들기 and the production dialog's make button show a spinner and 만드는 중… and stay
   disabled while the production request is being placed.
 - Notes are text fields: their text selects and edits normally, also while a request runs.
