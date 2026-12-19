@@ -93,7 +93,7 @@ test("auto frame evaluates the break in the second replay of a shot", () => {
   const source = film([good, bad]);
   const picked = Option.getOrThrow(bestFrame(source, "shot-5", pair));
 
-  expect(picked).toBe(59);
+  expect(picked).toBe(29);
 
   const check = checkShot(source, target(), 5, picked, "auto");
   const orb = check.layers.find((layer) => layer.layer === "orb");

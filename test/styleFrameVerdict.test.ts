@@ -29,13 +29,13 @@ test("a user-chosen representative frame is kept while a later break still repor
 
   const picked = Option.getOrThrow(bestFrame(source, "shot-5", style));
 
-  expect(picked).toBe(59);
+  expect(picked).toBe(29);
 
   const check = checkShot(source, target, 5, picked, "user");
   const orb = check.layers.find((layer) => layer.layer === "orb");
   const crust = check.layers.find((layer) => layer.layer === "crust");
 
-  expect(check.frame).toBe(59);
+  expect(check.frame).toBe(29);
   expect(check.state).toBe("differs");
   expect(orb?.issues).toContain("apart");
   expect(crust?.issues).toContain("apart");
@@ -74,7 +74,7 @@ test("an auto-chosen frame moves to the first frame where a coinciding pair come
 
   const picked = Option.getOrThrow(bestFrame(source, "shot-5", style));
 
-  expect(picked).toBe(59);
+  expect(picked).toBe(52);
 
   const check = checkShot(source, target, 5, picked, "auto");
   const orb = check.layers.find((layer) => layer.layer === "orb");
@@ -90,7 +90,7 @@ test("an auto-chosen frame moves to the first frame where a coinciding pair come
   const agent = checkShot(source, target, 5, picked, "agent");
   const agentOrb = agent.layers.find((layer) => layer.layer === "orb");
 
-  expect(agent.frame).toBe(59);
+  expect(agent.frame).toBe(52);
   expect(agentOrb?.issues).toContain("apart");
   expect(agentOrb?.issues).not.toContain("resized");
   expect(agentOrb?.apartAt).toEqual({ frame: 60, time: 2 });
@@ -342,7 +342,7 @@ test("paired layers match by instance instead of cross product, while different 
   const picked = Option.getOrThrow(bestFrame(overlap, "shot-5", style));
   const check = checkShot(overlap, target, 5, picked, "auto");
 
-  expect(picked).toBe(29);
+  expect(picked).toBe(14);
   expect(check.state).toBe("matches");
 
   const growth = film([
@@ -409,7 +409,7 @@ test("a one-frame timing offset between partners is not apart", () => {
   const picked = Option.getOrThrow(bestFrame(source, "shot-5", style));
   const check = checkShot(source, target, 5, picked, "auto");
 
-  expect(picked).toBe(28);
+  expect(picked).toBe(14);
   expect(check.state).toBe("matches");
   expect(check.layers.every((layer) => layer.issues.length === 0)).toBe(true);
 });
@@ -439,7 +439,7 @@ test("the scan falls back to unambiguous artwork when a late piece has no origin
   const check = checkShot(source, target, 5, picked, "auto");
   const orb = check.layers.find((layer) => layer.layer === "orb");
 
-  expect(picked).toBe(59);
+  expect(picked).toBe(52);
   expect(check.frame).toBe(60);
   expect(check.state).toBe("differs");
   expect(orb?.issues).toContain("resized");

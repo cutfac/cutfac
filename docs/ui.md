@@ -225,9 +225,11 @@ toggle at its right hides it; the choice is stored under `cutfac.storyStrip` and
   cut beside the video: its style frame on the left and the same stage on the right, without
   remounting the player. Esc or the close button closes it. The slider moves the player across the
   planned frames that still play in the film, and the button saves that frame as the
-  representative frame for the style check. Away from the saved frame the label reads "미리보기"
-  and the status hides; at the saved frame one short line says whether the check matches or which
-  layers differ.
+  representative frame for the style check. It opens at the checked frame, else the saved one,
+  else the middle of what still plays, never the cut's last frame. Away from the saved frame the
+  label reads "미리보기" and the status hides; at the saved frame one short line says whether the
+  check matches or how layers differ, in sizes the user can see ("시안 220px → 영상 88px (steam)"),
+  listing two and counting the rest.
 - When video edits break the one cut, one span mapping, the cut stays in the strip as a muted
   segment labelled "N · 영상에서 바뀜" wherever it plays, and cuts no longer in the film show as
   chips at the strip's right end. The production plan dialog shows the same label instead of the

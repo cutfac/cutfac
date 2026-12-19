@@ -52,6 +52,10 @@ export const stripEn = {
   replacedLayer: (layer: string) => `${layer} replaced`,
   movedLayer: (layer: string) => `${layer} moved`,
   resizedLayer: (layer: string) => `${layer} resized`,
+  movedReason: (layer: string, px: number) => `${layer} is ${px}px off`,
+  resizedReason: (layer: string, planned: string, actual: string) =>
+    `style ${planned} → video ${actual} (${layer})`,
+  moreReasons: (count: number) => `+${count} more`,
   apart: (layers: string) => `${layers} no longer aligned`,
   noFrames: "This cut no longer plays in the video.",
   checkMatches: "Production check: same as style frame",

@@ -194,7 +194,7 @@ test("frameInFilm maps planned frames into the right piece after split and retim
   expect(last.local).toBe(44);
 });
 
-test("bestFrame picks the latest frame where layers finish easing into place", () => {
+test("bestFrame picks the middle frame where layers finish easing into place", () => {
   const style = frame([image("orb", 693, 725, 510, 510)]);
 
   const scene: Scene = {
@@ -212,7 +212,41 @@ test("bestFrame picks the latest frame where layers finish easing into place", (
     ],
   };
 
-  expect(Option.getOrThrow(bestFrame(film([scene]), "move", style))).toBe(59);
+  expect(Option.getOrThrow(bestFrame(film([scene]), "move", style))).toBe(55);
+});
+
+test("bestFrame picks the middle of the first contiguous run of best frames", () => {
+  const style = frame([image("orb", 693, 725, 510, 510)]);
+
+  const still: Scene = {
+    id: "still",
+    frames: 90,
+    background: "#101943",
+    layers: [picture("orb", 693, 725, 510, 510)],
+  };
+
+  expect(Option.getOrThrow(bestFrame(film([still]), "still", style))).toBe(44);
+
+  const brief: Scene = {
+    id: "brief",
+    frames: 2,
+    background: "#101943",
+    layers: [picture("orb", 693, 725, 510, 510)],
+  };
+
+  expect(Option.getOrThrow(bestFrame(film([brief]), "brief", style))).toBe(0);
+
+  const gapped: Scene = {
+    id: "gapped",
+    frames: 60,
+    background: "#101943",
+    layers: [
+      picture("orb-early", 693, 725, 510, 510, { until: 20 }),
+      picture("orb-late", 693, 725, 510, 510, { from: 40 }),
+    ],
+  };
+
+  expect(Option.getOrThrow(bestFrame(film([gapped]), "gapped", style))).toBe(9);
 });
 
 test("bestFrame prefers a visible resized layer over hidden or missing frames", () => {
@@ -225,7 +259,7 @@ test("bestFrame prefers a visible resized layer over hidden or missing frames", 
     layers: [picture("orb", 90, 160, 4096, 4096, { from: 1 })],
   };
 
-  expect(Option.getOrThrow(bestFrame(film([hidden], 180, 320), "shot-5", style))).toBe(59);
+  expect(Option.getOrThrow(bestFrame(film([hidden], 180, 320), "shot-5", style))).toBe(30);
 
   const tiny = frame([image("orb", 10, 10, 1, 1, "a")], 180, 320);
 
@@ -250,7 +284,7 @@ test("bestFrame prefers a visible resized layer over hidden or missing frames", 
     320,
   );
 
-  expect(Option.getOrThrow(bestFrame(missing, "shot-5", tiny))).toBe(59);
+  expect(Option.getOrThrow(bestFrame(missing, "shot-5", tiny))).toBe(30);
 });
 
 const it = testEffect(tempWorkspace("style-check"));

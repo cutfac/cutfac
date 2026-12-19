@@ -1,4 +1,4 @@
-import { Match, Option } from "effect";
+import { Option } from "effect";
 import { XIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
@@ -6,14 +6,15 @@ import { Button } from "@/components/ui/button";
 
 import type { Composition } from "../../../../src/core/composition.ts";
 import type { Shot } from "../../../../src/core/storyboard.ts";
-import type { StyleCheckView, ShotCheck } from "../../../../src/core/styleCheckSchema.ts";
+import type { StyleCheckView } from "../../../../src/core/styleCheckSchema.ts";
 import { shotFrameRanges } from "../../../../src/core/styleFrameCheck.ts";
 import type { ItemDetail } from "../../api.ts";
 import { chooseStyleFrame, getStyleCheck } from "../../api/styleCheck.ts";
-import { useMessages, type Messages } from "../../i18n/index.ts";
+import { useMessages } from "../../i18n/index.ts";
 import { frameTime } from "../../lib/cut-map.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { Player } from "../../lib/player.ts";
+import { styleCheckReason } from "../../lib/style-check-reason.ts";
 import { formatTime } from "../../lib/time.ts";
 import { StoryDrawing } from "./story-shot.tsx";
 import { StyleArtwork } from "./style-artwork.tsx";
@@ -95,42 +96,10 @@ function closestFrame(runs: readonly FrameRun[], frame: number): number | undefi
   return best;
 }
 
-function issueText(check: ShotCheck, order: readonly string[], t: Messages["strip"]) {
-  const phrases: string[] = [];
+function middleFrame(runs: readonly FrameRun[]): number | undefined {
+  const total = runLength(runs);
 
-  const add = (phrase: string) => {
-    if (!phrases.includes(phrase)) phrases.push(phrase);
-  };
-
-  const rank = (name: string) => {
-    const index = order.indexOf(name);
-
-    return index === -1 ? order.length : index;
-  };
-
-  for (const layer of check.layers) {
-    for (const issue of layer.issues) {
-      add(
-        Match.value(issue).pipe(
-          Match.when("missing", () => t.missingLayer(layer.layer)),
-          Match.when("hidden", () => t.hiddenLayer(layer.layer)),
-          Match.when("replaced", () => t.replacedLayer(layer.layer)),
-          Match.when("moved", () => t.movedLayer(layer.layer)),
-          Match.when("resized", () => t.resizedLayer(layer.layer)),
-          Match.when("apart", () =>
-            t.apart(
-              [layer.layer, ...(layer.apartFrom ?? [])]
-                .toSorted((a, b) => rank(a) - rank(b))
-                .join("·"),
-            ),
-          ),
-          Match.exhaustive,
-        ),
-      );
-    }
-  }
-
-  return phrases.join(", ");
+  return total === 0 ? undefined : frameAt(runs, Math.floor((total - 1) / 2));
 }
 
 interface CutCompareProps {
@@ -167,12 +136,12 @@ export function CutCompare({
   const openAt = useEffectEvent((next: StyleCheckView | null, initial: boolean) => {
     const saved = next?.saved?.shots.find((entry) => entry.shot === shotId);
     const current = next?.current.find((entry) => entry.shot === shotId);
-    const preferred = saved?.frame ?? current?.frame;
+    const preferred = current?.frame ?? saved?.frame;
 
     const chosen =
       initial || frame === undefined
         ? preferred === undefined
-          ? runs[0]?.from
+          ? middleFrame(runs)
           : closestFrame(runs, preferred)
         : hasFrame(runs, frame)
           ? frame
@@ -271,7 +240,7 @@ export function CutCompare({
         ? t.matches
         : currentShot.state === "changed"
           ? t.changedStatus
-          : issueText(currentShot, order, t) || t.differs;
+          : styleCheckReason(currentShot, order, t) || t.differs;
 
   const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
 

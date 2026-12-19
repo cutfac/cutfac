@@ -385,7 +385,8 @@ export function bestFrame(
   styleFrame: StyleFrame,
 ): Option.Option<number> {
   const context = prepareShot(film, styleFrame);
-  let best: { readonly frame: number; readonly score: FrameScore } | undefined;
+  let best: FrameScore | undefined;
+  let run: { readonly start: number; readonly end: number } | undefined;
 
   for (const frame of plannedFrames(film, shotId)) {
     const placed = frameInFilm(film, shotId, frame);
@@ -393,9 +394,15 @@ export function bestFrame(
     if (Option.isNone(placed)) continue;
     const scene = sceneOf(context, placed.value.scene);
     const score = scoreAt(film, context, scene, placed.value.local);
+    const comparison = best === undefined ? -1 : compareScores(score, best);
 
-    if (best === undefined || compareScores(score, best.score) <= 0) best = { frame, score };
+    if (comparison < 0) {
+      best = score;
+      run = { start: frame, end: frame };
+    } else if (comparison === 0 && run !== undefined && frame === run.end + 1) {
+      run = { start: run.start, end: frame };
+    }
   }
 
-  return best === undefined ? Option.none() : Option.some(best.frame);
+  return run === undefined ? Option.none() : Option.some(Math.floor((run.start + run.end) / 2));
 }

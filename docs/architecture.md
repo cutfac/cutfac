@@ -261,7 +261,8 @@ agent's job.
 
 A production with style frames gets one more check before it is resolved. `check_style_frames`
 compares each framed shot with the live film at a representative frame: the user's choice on the
-board, else the agent's, else the frame where the layers come closest to the plan. Frames count
+board, else the agent's, else the frame where the layers come closest to the plan (the middle of
+the first run of equally close frames, so a still shot never picks its last frame). Frames count
 from the start of the shot as planned, so a split, a speed change or a move keeps the same moment.
 An approved layer is every visible layer with its id or `originId`, or, when none is visible, the
 layer drawn with its approved artwork. The check reports approved layers that are missing, hidden,
