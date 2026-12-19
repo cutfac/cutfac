@@ -281,6 +281,7 @@ export const summaryMd = (
     "",
     "- Non-HDR frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`) frames only check the source barcode.",
     "- SSIM is luma with sliding 8×8 windows, stride 4; PSNR is over rgb24; diff triptychs use 4× absolute RGB difference.",
+    "- Export and reference frames convert YUV to RGB with swscale `flags=full_chroma_int+accurate_rnd` so 4:2:0 chroma interpolation and rounding track the preview canvas; swscale's default upsampling understated PSNR by ~9 dB on testsrc2.",
     `- ${strict ? (failures === 0 ? "Strict result: PASS" : `Strict result: FAIL (${failures} failures)`) : failures === 0 ? "No threshold failures." : `${failures} threshold failures (reported only; use --strict to fail).`}`,
     "- `sourceExpected` is `pictureAt()` in the film timebase. Sources with a different fps than the film (fps24, fps2997) convert by file timestamp, so their decoded barcode can differ from `sourceExpected` by design.",
     "- Flash and fade frames can mask the barcode in the top 64 rows; a full-white flash decodes as 4095.",

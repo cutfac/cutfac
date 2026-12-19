@@ -66,7 +66,7 @@ const extractFrames = Effect.fnUntraced(function* (
     "-i",
     input,
     "-vf",
-    `select='${select}',scale=in_color_matrix=bt709:in_range=tv,format=rgb24`,
+    `select='${select}',scale=in_color_matrix=bt709:in_range=tv:flags=full_chroma_int+accurate_rnd,format=rgb24`,
     "-fps_mode",
     "passthrough",
     "-f",
