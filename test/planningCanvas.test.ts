@@ -169,6 +169,7 @@ it.effect(
 
       const copy = forked.versions.at(-1)!;
       expect(copy.id).not.toBe(base);
+      expect(copy.origin).toBe("copy");
       expect(rowsOf(forked.canvas!).map((row) => row.id)).toEqual([MAIN_ROW]);
 
       const stale = yield* Effect.flip(
@@ -248,6 +249,7 @@ it.effect("a checkpoint advances the row on its base and leaves a forked row on 
     const rows = rowsOf(book.canvas!);
     expect(rows.find((row) => row.id === MAIN_ROW)?.version).toBe(token);
     expect(rows.find((row) => row.id === "row-fork")?.version).toBe(copy.id);
+    expect(book.versions.find((version) => version.id === token)?.origin).toBe("edit");
   }),
 );
 
@@ -287,6 +289,7 @@ it.effect("choosing a version with a saved draft moves its canvas row onto the c
     const picked = yield* changePlanning(item.id, { kind: "select", base, expected: base });
     const copy = picked.versions.at(-1)!;
     expect(copy.id).not.toBe(base);
+    expect(copy.origin).toBe("copy");
     expect(picked.current).toBe(copy.id);
     expect(rowsOf(picked.canvas!).find((row) => row.id === MAIN_ROW)?.version).toBe(copy.id);
   }),
@@ -383,6 +386,7 @@ it.effect("forking with a row creates a copy and a row once", () =>
     const first = yield* changePlanning(item.id, change);
     const copy = first.versions.at(-1)!;
     expect(copy.id).not.toBe(base);
+    expect(copy.origin).toBe("duplicate");
     expect(first.canvas?.items).toEqual([
       { id: MAIN_ROW, kind: "row", x: 0, y: 0, version: base },
       { id: "row-copy", kind: "row", x: 20, y: ROW_STEP, version: copy.id, rev: 2 },

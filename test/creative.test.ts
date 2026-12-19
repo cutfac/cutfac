@@ -6,9 +6,12 @@ import { createItem, getItem } from "../src/core/items.ts";
 import { planContext } from "../src/core/planning.ts";
 import { planComment, replyPlans } from "../src/core/planningResult.ts";
 import type { Feedback } from "../src/core/schema.ts";
+import { creativeEn } from "../web/src/i18n/creative-en.ts";
+import { creativeKo } from "../web/src/i18n/creative-ko.ts";
 import {
   actionFor,
   chatAction,
+  historyLabel,
   previousWork,
   type CreativeRequest,
 } from "../web/src/lib/creative.ts";
@@ -80,6 +83,85 @@ test("brainstorming keeps alternate ideas in history and accepts a new stage onl
     kind: "outline",
     outline: { script: "Just in time" },
   });
+});
+
+test("planning history keeps the origin and parent of a version for its label", () => {
+  const value = { kind: "board" as const, plan };
+
+  const planning = {
+    version: 1 as const,
+    created: "1",
+    versions: [
+      { id: "v1", feedbackId: "f1", index: 0, at: "1", value },
+      {
+        id: "v2",
+        feedbackId: "f2",
+        index: 0,
+        at: "2",
+        parent: "v1",
+        manual: true as const,
+        origin: "duplicate" as const,
+        value,
+      },
+      {
+        id: "v3",
+        feedbackId: "f3",
+        index: 0,
+        at: "3",
+        parent: "v2",
+        manual: true as const,
+        origin: "copy" as const,
+        value,
+      },
+      {
+        id: "v4",
+        feedbackId: "f4",
+        index: 0,
+        at: "4",
+        parent: "v3",
+        manual: true as const,
+        origin: "edit" as const,
+        value,
+      },
+      { id: "v5", feedbackId: "f5", index: 0, at: "5", parent: "v4", manual: true as const, value },
+      { id: "v6", feedbackId: "f6", index: 0, at: "6", origin: "film" as const, value },
+    ],
+    drafts: [],
+  };
+
+  const records = previousWork([], planning);
+  expect(records[1]).toMatchObject({ parent: "v1", origin: "duplicate" });
+  expect(records[0]?.parent).toBeUndefined();
+  expect(records[0]?.origin).toBeUndefined();
+
+  const numbers = new Map(records.map((record, i) => [record.version, i + 1]));
+
+  const labels = (t: typeof creativeEn) =>
+    records.map((record, i) =>
+      historyLabel(
+        record,
+        i + 1,
+        record.parent === undefined ? undefined : numbers.get(record.parent),
+        t,
+      ),
+    );
+
+  expect(labels(creativeKo)).toEqual([
+    "v1 · 스토리보드",
+    "v2 · 줄 복제 (v1에서)",
+    "v3 · 내 수정 사본 (v2에서)",
+    "v4 · 직접 수정 (v3에서)",
+    "v5 · 직접 수정 (v4에서)",
+    "v6 · 영상에서 만든 줄",
+  ]);
+  expect(labels(creativeEn)).toEqual([
+    "v1 · Storyboard",
+    "v2 · Duplicated row (from v1)",
+    "v3 · Copy of my edit (from v2)",
+    "v4 · Direct edit (from v3)",
+    "v5 · Direct edit (from v4)",
+    "v6 · Row from the video",
+  ]);
 });
 
 test("planning chat cannot promote a question or a request to hold production into a render", () => {

@@ -1,6 +1,13 @@
 export const creativeEn = {
   version: (n: number) => `v${n}`,
-  manual: "My edit",
+  fromVersion: (version: string) => `(from ${version})`,
+  origins: {
+    duplicate: "Duplicated row",
+    copy: "Copy of my edit",
+    edit: "Direct edit",
+    film: "Row from the video",
+  },
+  onCanvasRow: "On a canvas row",
   current: "Current",
   currentVersion: "Use this version",
   saved: "Saved to workspace",

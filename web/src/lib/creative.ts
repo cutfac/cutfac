@@ -3,6 +3,7 @@ import { Schema } from "effect";
 import { Outline, type Pitch, type CreativeRequest } from "../../../src/core/creative.ts";
 import { planTitle, priorPlanning, type Planning } from "../../../src/core/planning.ts";
 import type { Feedback } from "../api.ts";
+import type { creativeEn } from "../i18n/creative-en.ts";
 
 export { isPlanning } from "../../../src/core/planningResult.ts";
 
@@ -26,7 +27,33 @@ export function previousWork(entries: readonly Feedback[], planning?: Planning) 
     title: planTitle(v.value),
     version: v.id,
     manual: v.manual === true,
+    ...(v.parent !== undefined && { parent: v.parent }),
+    ...(v.origin !== undefined && { origin: v.origin }),
   }));
+}
+
+type WorkRecord = ReturnType<typeof previousWork>[number];
+
+export function historyLabel(
+  record: WorkRecord,
+  number: number,
+  parent: number | undefined,
+  t: typeof creativeEn,
+) {
+  const from = parent === undefined ? "" : ` ${t.fromVersion(t.version(parent))}`;
+
+  if (record.origin === "film") return `${t.version(number)} · ${t.origins.film}`;
+
+  const label =
+    record.origin !== undefined
+      ? t.origins[record.origin]
+      : record.manual
+        ? t.origins.edit
+        : undefined;
+
+  return label === undefined
+    ? `${t.version(number)} · ${t[record.kind]}`
+    : `${t.version(number)} · ${label}${from}`;
 }
 
 export function actionFor(

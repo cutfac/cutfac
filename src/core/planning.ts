@@ -37,6 +37,10 @@ export type DraftValue = typeof DraftValue.Type;
 
 const id = Schema.NonEmptyString;
 
+export const PlanOrigin = Schema.Literals(["duplicate", "copy", "edit", "film"]);
+
+export type PlanOrigin = typeof PlanOrigin.Type;
+
 export const PlanVersion = Schema.Struct({
   id,
   feedbackId: id,
@@ -44,6 +48,7 @@ export const PlanVersion = Schema.Struct({
   at: Schema.String,
   parent: Schema.optionalKey(id),
   manual: Schema.optionalKey(Schema.Literal(true)),
+  origin: Schema.optionalKey(PlanOrigin),
   value: PlanValue,
 });
 

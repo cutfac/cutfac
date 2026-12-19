@@ -2,7 +2,14 @@ import type { creativeEn } from "./creative-en.ts";
 
 export const creativeKo: typeof creativeEn = {
   version: (n) => `v${n}`,
-  manual: "직접 수정",
+  fromVersion: (version) => `(${version}에서)`,
+  origins: {
+    duplicate: "줄 복제",
+    copy: "내 수정 사본",
+    edit: "직접 수정",
+    film: "영상에서 만든 줄",
+  },
+  onCanvasRow: "캔버스 줄에 있음",
   current: "현재 버전",
   currentVersion: "이 버전 사용",
   saved: "워크스페이스에 저장됨",

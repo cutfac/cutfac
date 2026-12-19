@@ -102,6 +102,11 @@ Each send from the board carries a `requestKey`. `POST /api/item/edit` with a ke
 item, as a top-level request or a follow-up, returns that request and dispatches nothing. Sends
 for one item are serialized, so two identical posts in flight still make one request.
 
+A version the board makes records its `origin`: `duplicate` (줄 복제), `copy` (a version copied
+onto another row), `edit` (a checkpoint of the user's edits) or, later, `film`. Agent versions
+have none. Planning history labels each with its origin and parent ("v8 · 줄 복제 (v7에서)") and
+marks the versions shown on a canvas row.
+
 The board saves partial edits with `POST /api/item/planning`. Each draft names its base
 version and the token the writer saw. Another writer changing that token causes a conflict.
 The author can keep a separate version or reload. A document revision orders incoming saves.

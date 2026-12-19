@@ -1,4 +1,4 @@
-import { CheckIcon, ChevronDownIcon, LayersIcon, PanelsTopLeftIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, LayersIcon, PanelsTopLeftIcon, RowsIcon } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -11,10 +11,11 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 
 import { planTitle, type PlanVersion } from "../../../../src/core/planning.ts";
+import { canvasOf, rowsOf } from "../../../../src/core/planningCanvas.ts";
 import { planComment } from "../../../../src/core/planningResult.ts";
 import type { Feedback, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { previousWork } from "../../lib/creative.ts";
+import { historyLabel, previousWork } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
@@ -40,6 +41,14 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
     [item.doc.feedback, item.planning],
   );
 
+  const rowVersions = useMemo(() => {
+    const planning = item.planning;
+
+    return new Set(
+      planning === undefined ? [] : rowsOf(canvasOf(planning)).map((row) => row.version),
+    );
+  }, [item.planning]);
+
   if (item.planningError)
     return (
       <span
@@ -53,6 +62,8 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
 
   if (!records.length) return null;
 
+  const numbers = new Map(records.map((record, i) => [record.version, i + 1]));
+
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -65,17 +76,30 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
         <ChevronDownIcon />
       </DropdownMenuTrigger>
       <DropdownMenuContent className="w-80">
-        {records.toReversed().map(({ id, index, kind, title, version, manual }, i) => (
-          <DropdownMenuItem key={version} onClick={() => pick({ id, index, version })}>
-            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-              {t.version(records.length - i)} · {manual ? t.manual : t[kind]}
-            </span>
-            <span className="truncate">{title}</span>
-            {version === item.planning?.current && (
-              <CheckIcon className="ml-auto" aria-label={t.current} />
-            )}
-          </DropdownMenuItem>
-        ))}
+        {records.toReversed().map((record, i) => {
+          const number = records.length - i;
+          const parent = record.parent === undefined ? undefined : numbers.get(record.parent);
+
+          return (
+            <DropdownMenuItem
+              key={record.version}
+              onClick={() => pick({ id: record.id, index: record.index, version: record.version })}
+            >
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                {historyLabel(record, number, parent, t)}
+              </span>
+              {rowVersions.has(record.version) && (
+                <span title={t.onCanvasRow} className="inline-flex shrink-0 text-muted-foreground">
+                  <RowsIcon className="size-3" aria-label={t.onCanvasRow} />
+                </span>
+              )}
+              <span className="truncate">{record.title}</span>
+              {record.version === item.planning?.current && (
+                <CheckIcon className="ml-auto" aria-label={t.current} />
+              )}
+            </DropdownMenuItem>
+          );
+        })}
         <DropdownMenuItem onClick={() => pick(null)}>{t.editor}</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

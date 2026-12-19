@@ -73,6 +73,7 @@ const checkpoint = Effect.fn("planning.checkpoint")(function* (
     id: draft.token,
     parent: version.id,
     manual: true,
+    origin: "edit",
     at: yield* nowIso,
     value: draft.value,
   };
@@ -178,6 +179,7 @@ export const changePlanning = Effect.fn("planning.change")(
         ...version,
         id: key,
         manual: true,
+        origin: change.kind === "fork" && forkRow !== undefined ? "duplicate" : "copy",
         parent: version.id,
         at: yield* nowIso,
         value,
