@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
 
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 
 import { mcpLaunch } from "../src/core/agents.ts";
 import { defineVideo } from "../src/core/composition.ts";
-import { saveFilm } from "../src/core/compositionStore.ts";
+import { liveComposition, saveCommand, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit } from "../src/core/edits.ts";
-import { addFeedback, createItem, mutateItem } from "../src/core/items.ts";
+import { fileKey } from "../src/core/fileName.ts";
+import { addFeedback, createItem, getItem, mutateItem } from "../src/core/items.ts";
 import type { Feedback } from "../src/core/schema.ts";
 import { STYLE_CHECK_FILE, styleCheckFolder } from "../src/core/styleCheckSchema.ts";
 import { Workspace } from "../src/core/workspace.ts";
+import { STATE_DIR } from "../src/core/workspaceRoot.ts";
+import { McpRun, guardWrite } from "../src/mcp/runGuard.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer, upToDateAgents } from "./mcpClient.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
@@ -297,6 +300,53 @@ describe("MCP run guard", () => {
           "resolve_feedback",
           { item: id, feedbackId: manual.feedback.id, resolution: "Done" },
           OkResult,
+        );
+      }),
+    30_000,
+  );
+
+  it.live(
+    "a guard that turns false after the lock is taken refuses the compose write under it",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const item = yield* createItem({ title: "Claimed mid-save" });
+        const { feedback } = yield* addFeedback(item.id, { body: "Manual edit" });
+
+        yield* saveFilm(item, defineVideo({ ...film, version: 1 }), undefined);
+
+        const before = yield* liveComposition(item);
+
+        if (Option.isNone(before)) throw new Error("The initial film was not saved");
+
+        const lock = `${STATE_DIR}/compositions/${fileKey(item.id)}.lock`;
+        const tokenless = McpRun.of({ token: Option.none() });
+        let locked = false;
+
+        const guard = Effect.gen(function* () {
+          locked = yield* ws.exists(lock);
+          yield* changeFeedback(item.id, feedback.id, (entry) => ({
+            ...entry,
+            run: boardRun("run-claimed"),
+          }));
+          yield* guardWrite(item.id, feedback.id).pipe(Effect.provideService(McpRun, tokenless));
+        });
+
+        const error = yield* Effect.flip(
+          saveCommand(
+            item.id,
+            volume(feedback.id),
+            before.value.revision,
+            "agent",
+            undefined,
+            guard,
+          ),
+        );
+
+        expect(locked).toBe(true);
+        expect(error.message).toContain(WORKING);
+        expect(Option.getOrThrow(yield* liveComposition(yield* getItem(item.id))).revision).toBe(
+          before.value.revision,
         );
       }),
     30_000,

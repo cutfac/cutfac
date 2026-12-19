@@ -7,7 +7,9 @@ import {
   Effect,
   Option,
   Order,
+  Predicate,
   Ref,
+  Schedule,
 } from "effect";
 
 import { agentBin, agentInvocation } from "./agentCommand.ts";
@@ -29,7 +31,8 @@ import { resolveEdit } from "./edits.ts";
 import { baselineMillis, snapshotAfter } from "./editSnapshots.ts";
 import { pendingVariants } from "./editVariants.ts";
 import { beginEdit, waitingLine, waitingPick } from "./editWaiting.ts";
-import type { CutfacError } from "./errors.ts";
+import { Conflict, type CutfacError } from "./errors.ts";
+import { withItemLock } from "./itemLock.ts";
 import { resolveFeedback, findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
 import { approvedClaudeServers, approvedCodexServers } from "./mcpApprovals.ts";
 import { codexServers } from "./mcpServers.ts";
@@ -193,7 +196,20 @@ const performEdit = Effect.fnUntraced(function* (
   // Before anything can fail, so the board shows the run, and any error, on this request.
   yield* emit({ type: "start", subject: feedbackId, ...pick });
   // Claim the request before preparing material or doing anything that can fail.
-  yield* record({ status: "running" });
+  // Another process (an agent's MCP server) can hold the item's composition lock through a long
+  // style check or publish; wait for it rather than fail the run.
+  yield* withItemLock("composition", { id: itemId }, record({ status: "running" })).pipe(
+    Effect.retry({
+      schedule: Schedule.spaced("100 millis"),
+      times: 600,
+      while: Predicate.isTagged("Conflict"),
+    }),
+    Effect.catchTag("Conflict", () =>
+      Effect.fail(
+        new Conflict({ message: "Another edit is still being saved on this video. Try again." }),
+      ),
+    ),
+  );
   const warnings = yield* (yield* EditMaterial).ready(itemId, feedbackId);
   yield* Effect.forEach(warnings, (warning) => Effect.logWarning(warning), { discard: true });
   // First write of the "before" side, once the material is ready.

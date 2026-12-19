@@ -29,7 +29,7 @@ import { SCENE_HINT } from "../core/sceneRender.ts";
 import { SceneProgress, SceneSpecs } from "../core/sceneSchema.ts";
 import { type Feedback, Region } from "../core/schema.ts";
 import { workOn } from "../plan.ts";
-import { guardWrite } from "./runGuard.ts";
+import { McpRun, guardWrite } from "./runGuard.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
 /**
@@ -234,6 +234,7 @@ export const RenderToolkit = Toolkit.make(Render, Compose);
 export const renderHandlers = RenderToolkit.toLayer(
   Effect.gen(function* () {
     const renders = yield* Renders;
+    const mcpRun = yield* McpRun;
     const run = yield* toolRunner;
 
     return RenderToolkit.of({
@@ -246,6 +247,9 @@ export const renderHandlers = RenderToolkit.toLayer(
               });
             const change = command ?? patch;
 
+            const guard = (target: string | undefined) =>
+              guardWrite(id, target).pipe(Effect.provideService(McpRun, mcpRun));
+
             if (change !== undefined) {
               if (
                 film !== undefined ||
@@ -257,12 +261,17 @@ export const renderHandlers = RenderToolkit.toLayer(
                 });
               yield* workOn(id);
 
-              yield* guardWrite(id, change.feedbackId);
-
               const updated =
                 "kind" in change
-                  ? yield* saveCommand(id, change, revision, "agent")
-                  : yield* savePatch(id, change, revision);
+                  ? yield* saveCommand(
+                      id,
+                      change,
+                      revision,
+                      "agent",
+                      undefined,
+                      guard(change.feedbackId),
+                    )
+                  : yield* savePatch(id, change, revision, guard(change.feedbackId));
 
               return {
                 updated,
@@ -273,18 +282,15 @@ export const renderHandlers = RenderToolkit.toLayer(
 
             const item = yield* getItem(id);
 
-            if (film !== undefined) {
-              yield* workOn(id);
-              yield* guardWrite(id, feedbackId);
-            }
+            if (film !== undefined) yield* workOn(id);
 
             const resizedArtwork =
               film !== undefined && feedbackId !== undefined
-                ? yield* saveProduction(id, film, revision, feedbackId)
+                ? yield* saveProduction(id, film, revision, feedbackId, guard(feedbackId))
                 : [];
 
             if (film !== undefined && feedbackId === undefined)
-              yield* saveFilm(item, film, revision);
+              yield* saveFilm(item, film, revision, undefined, guard(undefined));
 
             const current = yield* liveComposition(item);
 

@@ -27,7 +27,7 @@ import { checkReplacement, editableSource } from "./compositionSource.ts";
 
 export { describeFilm, encodeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
 
-import { Conflict, InvalidRequest } from "./errors.ts";
+import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
 import { byteLength } from "./fileName.ts";
 import { withItemLock } from "./itemLock.ts";
 import { getItem, type Item } from "./items.ts";
@@ -209,10 +209,12 @@ export const saveCommand = Effect.fn("composition.saveCommand")(function* (
   revision: string,
   via: "board" | "agent",
   source?: string,
+  before?: Effect.Effect<void, CutfacError, Workspace>,
 ) {
   return yield* withFilmLock(
     { id },
     Effect.gen(function* () {
+      if (before !== undefined) yield* before;
       const item = yield* getItem(id);
 
       if (source !== undefined) {
@@ -239,14 +241,25 @@ export const saveFilm = (
   film: Composition,
   expected: string | undefined,
   edit?: RevisionEdit,
+  before?: Effect.Effect<void, CutfacError, Workspace>,
 ) =>
   withFilmLock(
     item,
-    writeFilm(item, film, expected, edit).pipe(Effect.map((saved) => saved.revision)),
+    Effect.andThen(
+      before ?? Effect.void,
+      writeFilm(item, film, expected, edit).pipe(Effect.map((saved) => saved.revision)),
+    ),
   );
 
 export const saveProduction = Effect.fn("composition.saveProduction")(
-  function* (id: string, film: Composition, expected: string | undefined, feedbackId: string) {
+  function* (
+    id: string,
+    film: Composition,
+    expected: string | undefined,
+    feedbackId: string,
+    before?: Effect.Effect<void, CutfacError, Workspace>,
+  ) {
+    if (before !== undefined) yield* before;
     const item = yield* getItem(id);
     const request = item.doc.feedback.find((f) => f.id === feedbackId);
 
@@ -271,10 +284,18 @@ export const saveProduction = Effect.fn("composition.saveProduction")(
   (effect, id) => withFilmLock({ id }, effect),
 );
 
-export const savePatch = (id: string, patch: ScenePatch, expected: string) =>
+export const savePatch = (
+  id: string,
+  patch: ScenePatch,
+  expected: string,
+  before?: Effect.Effect<void, CutfacError, Workspace>,
+) =>
   withFilmLock(
     { id },
-    Effect.flatMap(getItem(id), (item) => writeFilm(item, patch, expected)),
+    Effect.andThen(
+      before ?? Effect.void,
+      Effect.flatMap(getItem(id), (item) => writeFilm(item, patch, expected)),
+    ),
   );
 
 export const assertOutput = Effect.fn("composition.assertOutput")(function* (
