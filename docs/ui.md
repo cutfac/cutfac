@@ -233,6 +233,16 @@ alternatives, and a row's videos stay attached to it.
 - Asking for several options for selected cuts ("두 가지 안") gives one version per option, each on
   its own row stacked directly below the source row; the source row keeps its version and items in
   the way move down.
+- With cuts selected on a row whose cuts are scenes of the current video, the floating prompt
+  offers 영상에 적용 next to send. It checks first and says, in plain words, which scenes the cuts
+  replace ("1–2번 컷 → 영상 1–2번 장면 (0:00–0:04)"), how much later scenes move or which start at
+  another time, that music and sound stay where they are, which scenes changed in the video since
+  the row was made, and which cuts can't be placed; those disable 적용 until the user picks again.
+  The check reads the row as it is now, unsaved edits included, and a check that returns after the
+  selection changed is dropped. 적용 sends a production request that changes only those scenes;
+  while it is sent the dialog stays open, and if the video changed since the check it closes, says
+  so and keeps the selection so 영상에 적용 checks again. Its request card shows progress, the
+  compare and Restore like any production, and Restore undoes it in one step.
 
 ## Storyboard strip
 

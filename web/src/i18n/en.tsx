@@ -1,3 +1,4 @@
+import { adoptEn } from "./adopt-en.ts";
 import { approvalEn } from "./approval-en.tsx";
 import { boardEn } from "./board-en.tsx";
 import { canvasChangeEn } from "./canvas-change-en.ts";
@@ -46,6 +47,7 @@ export const en = {
   gallery: galleryEn,
   render: renderEn,
   approval: approvalEn,
+  adopt: adoptEn,
 };
 
 export type Messages = typeof en;

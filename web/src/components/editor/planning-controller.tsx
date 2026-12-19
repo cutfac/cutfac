@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 
+import type { Adoption } from "../../../../src/core/adoptionSchema.ts";
 import type { DraftValue, PlanVersion } from "../../../../src/core/planning.ts";
 import {
   applyCanvasOps,
@@ -18,6 +19,7 @@ import {
 } from "../../../../src/core/planningCanvas.ts";
 import { api, type AgentChoice, type ItemDetail, type ModelSettings } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { adoptBody } from "../../lib/adopt.ts";
 import { actionFor, newestPlanning, type CreativeRequest } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -51,7 +53,7 @@ export function usePlanningController({
   settings,
   busy,
 }: PlanningProps) {
-  const { creative: c, story } = useMessages();
+  const { creative: c, story, adopt: adoptText } = useMessages();
   const session = useEditorSession();
   const [, pick] = useSessionField("storyPick");
   const [sending, setSending] = useSessionField("sending");
@@ -281,7 +283,7 @@ export function usePlanningController({
     else if (page.version && !session.get("storyPick")?.version) show(page.version);
   }
 
-  function act(kind: CreativeRequest["kind"], body: string, row?: string) {
+  function act(kind: CreativeRequest["kind"], body: string, row?: string, adoption?: Adoption) {
     const current = pageRef.current;
 
     const avoid =
@@ -301,7 +303,10 @@ export function usePlanningController({
         ? { ...base, plan: latestPlanRef.current.plan }
         : base;
 
-    const creative = kind === "produce" && row !== undefined ? { ...planned, row } : planned;
+    const withRow = kind === "produce" && row !== undefined ? { ...planned, row } : planned;
+
+    const creative =
+      kind === "produce" && adoption !== undefined ? { ...withRow, adopt: adoption } : withRow;
 
     return submit(body, { creative });
   }
@@ -403,6 +408,30 @@ export function usePlanningController({
     }
   };
 
+  const adopt = async (shots: readonly string[], revision: string) => {
+    if (makingRef.current || session.get("sending")) return false;
+    makingRef.current = true;
+    setMaking(true);
+
+    try {
+      const unique = [...new Set(shots)];
+      const [first, ...rest] = unique;
+
+      if (first === undefined) return false;
+      const placed = await placeActiveRow();
+
+      if (placed === false) return false;
+      const current = pageRef.current;
+      const planShots = current.kind === "board" ? current.plan.shots : [];
+      const adoption: Adoption = { shots: [first, ...rest], revision };
+
+      return await act("produce", adoptBody(planShots, shots, adoptText), placed.row, adoption);
+    } finally {
+      makingRef.current = false;
+      setMaking(false);
+    }
+  };
+
   const close = () => pick(null);
 
   return {
@@ -414,6 +443,7 @@ export function usePlanningController({
     ask,
     act,
     make,
+    adopt,
     making,
     close,
     retry,

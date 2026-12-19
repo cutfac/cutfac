@@ -1,7 +1,7 @@
 import { useViewportStore, type Rect } from "@xyflow/react";
 import { Option } from "effect";
 import { ArrowUpIcon, PaletteIcon, ScanIcon, XIcon } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { startTransition, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -13,15 +13,20 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { sendOnEnter } from "@/lib/utils";
 
+import type { AdoptionPreview } from "../../../../src/core/adoptionSchema.ts";
 import { type AgentChoice } from "../../api.ts";
+import { previewAdoption } from "../../api/adoption.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { ADOPTION_CONFLICT, adoptableCuts } from "../../lib/adopt.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { agentLabel } from "../../lib/models.ts";
-import { errorText } from "../../lib/notify.ts";
+import { errorText, sendFailed } from "../../lib/notify.ts";
 import type { StorySend, StoryState, SubmitStory } from "../../lib/story-machine.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
+import { AdoptDialog } from "./adopt-dialog.tsx";
 import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import { useComposition } from "./composition.tsx";
 import { usePlanning } from "./planning-context.ts";
 
 export function StoryPrompt({
@@ -45,10 +50,46 @@ export function StoryPrompt({
   const view = useCanvasWindow();
   const input = useRef<HTMLTextAreaElement>(null);
   const { selection, items, text, error } = state.context;
-  const { page, canvas } = usePlanning()!;
+  const { page, canvas, item, adopt } = usePlanning()!;
+  const { data: live } = useComposition(item.id);
+
+  const [adoptPreview, setAdoptPreview] = useState<{
+    key: string;
+    preview: AdoptionPreview;
+  }>();
+
+  const [adoptLoading, setAdoptLoading] = useState(false);
+  const [adoptApplying, setAdoptApplying] = useState(false);
   const present = selection !== undefined || items.length > 0;
   const color = selection?.styleFrames === true;
   const shots = page.kind === "board" ? page.plan.shots : [];
+
+  const adoptCuts =
+    page.kind === "board" && page.version !== undefined
+      ? Option.getOrUndefined(adoptableCuts(page.plan.shots, selection, live?.film))
+      : undefined;
+
+  const adoptKey =
+    page.kind === "board" && adoptCuts !== undefined
+      ? JSON.stringify([adoptCuts, page.plan])
+      : undefined;
+
+  const adoptShown =
+    adoptPreview !== undefined && adoptPreview.key === adoptKey ? adoptPreview : undefined;
+
+  const adoptKeyRef = useRef(adoptKey);
+  const adoptSequence = useRef(0);
+
+  useLayoutEffect(() => {
+    adoptKeyRef.current = adoptKey;
+    adoptSequence.current += 1;
+    startTransition(() => {
+      setAdoptLoading(false);
+      setAdoptPreview((current) =>
+        current !== undefined && current.key !== adoptKey ? undefined : current,
+      );
+    });
+  }, [adoptKey]);
 
   const chip =
     items.length > 0 && page.kind === "board"
@@ -97,6 +138,53 @@ export function StoryPrompt({
   };
 
   const close = () => dispatch({ type: "cancel" });
+
+  async function openAdopt() {
+    if (adoptCuts === undefined || adoptLoading || sending || blocked) return;
+
+    if (page.kind !== "board" || page.version === undefined) return;
+    const key = JSON.stringify([adoptCuts, page.plan]);
+    const sequence = adoptSequence.current + 1;
+
+    adoptSequence.current = sequence;
+    setAdoptLoading(true);
+
+    try {
+      const preview = await previewAdoption(item.id, {
+        base: page.version.id,
+        shots: adoptCuts,
+        plan: page.plan,
+      });
+
+      if (adoptSequence.current === sequence && adoptKeyRef.current === key)
+        setAdoptPreview({ key, preview });
+    } catch (cause) {
+      if (adoptSequence.current === sequence) sendFailed(cause);
+    } finally {
+      if (adoptSequence.current === sequence) setAdoptLoading(false);
+    }
+  }
+
+  async function applyAdopt() {
+    if (adoptShown === undefined || adoptApplying) return;
+    const { preview } = adoptShown;
+
+    setAdoptApplying(true);
+
+    try {
+      const sent = await adopt(
+        preview.cuts.map((cut) => cut.shot),
+        preview.revision,
+      );
+
+      if (sent) setAdoptPreview(undefined);
+    } catch (cause) {
+      setAdoptPreview(undefined);
+      sendFailed(errorText(cause) === ADOPTION_CONFLICT ? new Error(t.adopt.stale) : cause);
+    } finally {
+      setAdoptApplying(false);
+    }
+  }
 
   useEffect(() => {
     if ((selection === undefined && items.length === 0) || sending) return;
@@ -208,9 +296,21 @@ export function StoryPrompt({
           <span className="text-xs">
             {agent === "queue" ? t.story.copyMode : agentLabel(agent)}
           </span>
+          {adoptCuts !== undefined && (
+            <InputGroupButton
+              variant="outline"
+              size="sm"
+              className="ml-auto"
+              disabled={sending || blocked || adoptLoading}
+              onClick={() => void openAdopt()}
+            >
+              {adoptLoading && <Spinner />}
+              {t.adopt.action}
+            </InputGroupButton>
+          )}
           <InputGroupButton
             variant="default"
-            className="ml-auto"
+            className={adoptCuts === undefined ? "ml-auto" : undefined}
             size={color ? "sm" : "icon-sm"}
             aria-label={agent === "queue" ? t.composer.queue : color ? colorLabel : t.story.send}
             disabled={!ready}
@@ -233,19 +333,38 @@ export function StoryPrompt({
     </div>
   );
 
-  if (state.context.ends.length) return form;
+  const dialog =
+    adoptShown === undefined ? null : (
+      <AdoptDialog
+        preview={adoptShown.preview}
+        applying={adoptApplying}
+        onApply={() => void applyAdopt()}
+        onClose={() => setAdoptPreview(undefined)}
+      />
+    );
+
+  if (state.context.ends.length)
+    return (
+      <>
+        {form}
+        {dialog}
+      </>
+    );
 
   return (
-    <div
-      className="pointer-events-none absolute inset-y-2 left-(--x) z-10 flex w-[min(22rem,calc(100%-1rem))] flex-col data-[above=true]:flex-col-reverse"
-      data-above={flip}
-      style={{
-        "--x": Math.max(8, Math.min(center - 176, width - 360)) + "px",
-        "--offset": offset + "px",
-      }}
-    >
-      <div className="h-(--offset)" />
-      {form}
-    </div>
+    <>
+      <div
+        className="pointer-events-none absolute inset-y-2 left-(--x) z-10 flex w-[min(22rem,calc(100%-1rem))] flex-col data-[above=true]:flex-col-reverse"
+        data-above={flip}
+        style={{
+          "--x": Math.max(8, Math.min(center - 176, width - 360)) + "px",
+          "--offset": offset + "px",
+        }}
+      >
+        <div className="h-(--offset)" />
+        {form}
+      </div>
+      {dialog}
+    </>
   );
 }

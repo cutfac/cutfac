@@ -1,3 +1,4 @@
+import { adoptKo } from "./adopt-ko.ts";
 import { approvalKo } from "./approval-ko.tsx";
 import { boardKo } from "./board-ko.tsx";
 import { canvasChangeKo } from "./canvas-change-ko.ts";
@@ -44,4 +45,5 @@ export const ko: Messages = {
   gallery: galleryKo,
   render: renderKo,
   approval: approvalKo,
+  adopt: adoptKo,
 };
