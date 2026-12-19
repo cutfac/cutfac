@@ -181,7 +181,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   const fromLabel = fromIndex < 0 ? undefined : cr.version(fromIndex + 1);
 
-  const changed = row === undefined ? [] : rowChanges(row.version);
+  const changed = versionId === undefined ? [] : rowChanges(versionId);
 
   const origin = rowOrigin(version, page.book);
 
@@ -411,9 +411,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
                 : undefined
             }
             onApply={
-              row !== undefined
+              versionId !== undefined
                 ? () => {
-                    adoptRow(row.version);
+                    adoptRow(versionId);
                   }
                 : undefined
             }

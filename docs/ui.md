@@ -245,28 +245,29 @@ alternatives, and a row's videos stay attached to it.
 - With cuts selected on a row whose cuts are scenes of the current video, the floating prompt offers
   영상에 적용 next to send as a filled button, not a grey outline. A canvas row whose plan (unsaved edits
   included) has cuts that differ from what the live video was made from and play in it, ignoring
-  stills, shows 바뀐 컷 N개 영상에 적용 (Apply N changed cut(s) to video) in its header; the production's own
-  base row and rows made from the video don't, and the button is disabled while a production starts,
-  the canvas is busy or locked, or a comparison is open. Applying from a row views that row first,
-  then checks the changed cuts with that row's plan, and confirming applies that row's plan. Both
-  open the same dialog. It checks first and says, in plain words, which scenes the cuts replace
-  ("1–2번 컷 → 영상 1–2번 장면 (0:00–0:04)"), how much later scenes move or which start at another time,
-  that music and sound stay where they are, which scenes changed in the video since the row was
-  made, and which cuts can't be placed; those disable 적용 until the user picks again. It also says
-  the AI will remake the changed cuts in the video and how long that usually takes on this item: the
-  median of its finished production runs in whole minutes, at least 1, preferring runs that applied
-  cuts ("AI가 바뀐 컷을 영상에 다시 만들어요. 지난번엔 약 3분 걸렸어요."); with no finished run it only says it can take a
-  few minutes. The check reads the row as it is now, unsaved edits included, and a check that
-  returns after the selection changed is dropped. 적용 sends a production request that changes only
-  those scenes; while it is sent the dialog stays open, and if the video changed since the check it
-  closes, says so and keeps the selection so 영상에 적용 checks again. Its request card shows progress,
-  the compare and Restore like any production, and Restore undoes it in one step. When an adopt
-  request sent or running during the session finishes and the live film is the one that production
-  made and has its cuts as scenes, the editor selects the first unbroken run of those scenes in film
-  order and plays it on a loop; the other changed cuts stay marked on the timeline. Each request
-  lands once, and one whose video a later production already replaced doesn't. Requests already
-  finished when the item opens leave the editor alone, and a preview of an older version, a caption
-  edit or the open board hold the landing until they close.
+  stills, shows 바뀐 컷 N개 영상에 적용 (Apply N changed cut(s) to video) in its header, and so does the
+  temporary row for a version not yet on the canvas; the production's own base row and rows made
+  from the video don't, and the button is disabled while a production starts, the canvas is busy or
+  locked, or a comparison is open. Applying from a row views that row first, then checks the changed
+  cuts with that row's plan, and confirming applies that row's plan. Both open the same dialog. It
+  checks first and says, in plain words, which scenes the cuts replace ("1–2번 컷 → 영상 1–2번 장면
+  (0:00–0:04)"), how much later scenes move or which start at another time, that music and sound
+  stay where they are, which scenes changed in the video since the row was made, and which cuts
+  can't be placed; those disable 적용 until the user picks again. It also says the AI will remake the
+  changed cuts in the video and how long that usually takes on this item: the median of its finished
+  production runs in whole minutes, at least 1, preferring runs that applied cuts ("AI가 바뀐 컷을 영상에 다시
+  만들어요. 지난번엔 약 3분 걸렸어요."); with no finished run it only says it can take a few minutes. The check
+  reads the row as it is now, unsaved edits included, and a check that returns after the selection
+  changed is dropped. 적용 sends a production request that changes only those scenes; while it is sent
+  the dialog stays open, and if the video changed since the check it closes, says so and keeps the
+  selection so 영상에 적용 checks again. Its request card shows progress, the compare and Restore like
+  any production, and Restore undoes it in one step. When an adopt request sent or running during
+  the session finishes and the live film is the one that production made and has its cuts as scenes,
+  the editor selects the first unbroken run of those scenes in film order and plays it on a loop;
+  the other changed cuts stay marked on the timeline. Each request lands once, and one whose video a
+  later production already replaced doesn't. Requests already finished when the item opens leave the
+  editor alone, and a preview of an older version, a caption edit or the open board hold the landing
+  until they close.
 - The working row is the storyboard version the current plan stands on: the current version when it
   is a storyboard, else its nearest storyboard ancestor, so an AI reply with ideas doesn't take the
   badge away, and no row when there is none. It wears the gold 작업 줄 (Working row) badge, and the
