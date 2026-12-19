@@ -19,6 +19,7 @@ export const creativeKo: typeof creativeEn = {
   fork: "내 수정을 새 버전으로 보관",
   checkpoint: "버전 저장",
   compare: "버전 비교",
+  compareBase: (version) => `${version}의 바탕`,
   draft: "초안",
   selectedVersion: "선택한 기획",
   previousVersion: "이전 버전",

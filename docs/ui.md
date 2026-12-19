@@ -289,6 +289,9 @@ alternatives, and a row's videos stay attached to it.
   follows the card's compact state, hiding with the visual when zoomed out, so filling in a line
   never changes the headline. Cards clip their text to the fixed card height and shorten the visual
   when a line is shown.
+- Comparing versions pairs the viewed version with the version it was built on (its parent) and,
+  when the left side is that parent, labels it v9의 바탕 (what v9 came from), so a parent several
+  numbers back isn't misread as skipping the versions between.
 
 ## Storyboard strip
 

@@ -17,6 +17,7 @@ export const creativeEn = {
   fork: "Keep my edit as a new version",
   checkpoint: "Save version",
   compare: "Compare versions",
+  compareBase: (version: string) => `what ${version} came from`,
   draft: "Draft",
   selectedVersion: "Selected plan",
   previousVersion: "Previous version",

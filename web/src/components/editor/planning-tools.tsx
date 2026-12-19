@@ -295,6 +295,11 @@ function CompareVersions({
               <strong className="truncate text-sm">
                 {i === 1 && right !== version ? t.draft : number(v)}
               </strong>
+              {i === 0 && other.id === version.parent && (
+                <span className="text-xs text-muted-foreground">
+                  {t.compareBase(number(version))}
+                </span>
+              )}
               {i === 1 && right === version && v.id === page.book.current ? (
                 <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                   <CheckIcon className="size-3 text-brand" />
