@@ -20,7 +20,28 @@ export const SketchShot = Schema.Struct({
   purpose: Schema.String,
 });
 
-export const Shot = Schema.Struct({ ...SketchShot.fields, frame: Schema.optionalKey(StyleFrame) });
+const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
+
+/** A frame of the current video standing in for a cut's artwork, on a row made from the film. */
+export const FilmStill = Schema.Struct({
+  src: Schema.String.check(
+    Schema.isPattern(/^history\/compositions\/assets\/[a-f0-9]{64}\.(png|webp|jpg|jpeg)$/u),
+  ),
+  width: Schema.Int.check(Schema.isGreaterThan(0)),
+  height: Schema.Int.check(Schema.isGreaterThan(0)),
+  scene: Schema.NonEmptyString,
+  revision: Schema.NonEmptyString,
+  digest,
+  time: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+export type FilmStill = typeof FilmStill.Type;
+
+export const Shot = Schema.Struct({
+  ...SketchShot.fields,
+  frame: Schema.optionalKey(StyleFrame),
+  still: Schema.optionalKey(FilmStill),
+});
 
 export type Shot = typeof Shot.Type;
 

@@ -127,6 +127,7 @@ export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
 
   for (const { number, visual, layers, ...canvas } of frames) {
     const before = shots[number - 1]!;
+    const { still: _still, ...kept } = before;
 
     const frame = yield* Schema.decodeEffect(StyleFrame)({
       ...canvas,
@@ -145,7 +146,7 @@ export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
       ),
     );
 
-    shots[number - 1] = { ...before, frame, ...(visual && { visual }) };
+    shots[number - 1] = { ...kept, frame, ...(visual && { visual }) };
   }
 
   const result = { ...plan, shots };

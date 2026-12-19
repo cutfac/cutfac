@@ -102,10 +102,11 @@ Each send from the board carries a `requestKey`. `POST /api/item/edit` with a ke
 item, as a top-level request or a follow-up, returns that request and dispatches nothing. Sends
 for one item are serialized, so two identical posts in flight still make one request.
 
-A version the board makes records its `origin`: `duplicate` (줄 복제), `copy` (a version copied
-onto another row), `edit` (a checkpoint of the user's edits) or, later, `film`. Agent versions
-have none. Planning history labels each with its origin and parent ("v8 · 줄 복제 (v7에서)") and
-marks the versions shown on a canvas row.
+A version the board makes records its `origin`: `duplicate` (줄 복제, a copy on a new row), `copy`
+(a draft or edit kept as its own version), `edit` (a checkpoint of the user's edits) or `film` (a
+row made from the video). Agent versions have none and are labelled by their stage. Planning
+history labels board-made versions with their origin and parent ("v8 · 줄 복제 (v7에서)") and marks
+the versions shown on a canvas row.
 
 The board saves partial edits with `POST /api/item/planning`. Each draft names its base
 version and the token the writer saw. Another writer changing that token causes a conflict.
@@ -143,6 +144,18 @@ On production, `compose` with the request ID inserts omitted stacks and accepts 
 the original layers for every piece of the shot, since all pieces share the shot's clip ID
 after a split or retime. The response identifies resized artwork for review. The color preview
 uses the same canvas dimensions, center coordinates and layer order as the timeline.
+
+Once a video exists it is the truth, and its storyboard may drift. To explore again,
+`POST /api/item/film-row` (`src/core/filmRow.ts`) derives a throwaway board version from the live
+film: one cut per scene in film order, the scene id as the cut id, the scene's seconds, the
+production plan's text, and a `still`, a JPEG of the scene at a chosen frame pinned under
+`history/compositions/assets/` with the scene id, composition revision, scene digest and time it
+shows. Stills come from the published MP4 when it matches the live revision, else from rendering
+that frame. The version has `origin: "film"`, and its row and any moves land in the same planning
+write. The revision is checked when the request arrives and again just before that write, so a
+video saved or exported while stills are made refuses the row; a retry with the same row id
+changes nothing. A storyboard revision that changes a cut drops its `still`, and so does a new
+style frame.
 
 ## Opening a video
 

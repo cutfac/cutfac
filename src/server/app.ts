@@ -22,6 +22,7 @@ import { briefRoutes } from "./brief.ts";
 import { compositionRoutes } from "./composition.ts";
 import { editRoutes } from "./edits.ts";
 import { fileRoutes } from "./files.ts";
+import { filmRowRoutes } from "./filmRow.ts";
 import { requestGuard } from "./guard.ts";
 import { historyRoutes } from "./history.ts";
 import { importRoutes } from "./imports.ts";
@@ -82,6 +83,7 @@ export const routes = (options: ServerOptions) => {
     itemRoutes,
     sampleRoutes,
     styleCheckRoutes,
+    filmRowRoutes,
     editRoutes,
     historyRoutes,
     compositionRoutes.pipe(
