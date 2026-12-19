@@ -318,3 +318,25 @@
     scale: 0.94;
   }
 }
+
+/* React Flow's badge stays reachable and legible without competing with the board; it brightens on hover or keyboard focus. */
+.react-flow .react-flow__attribution {
+  background: transparent;
+  font-size: 10px;
+  opacity: 0.6;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .react-flow .react-flow__attribution {
+    transition: opacity 150ms ease-out;
+  }
+}
+
+.react-flow .react-flow__attribution:hover,
+.react-flow .react-flow__attribution:focus-within {
+  opacity: 1;
+}
+
+.react-flow .react-flow__attribution a {
+  color: var(--muted-foreground);
+}
