@@ -26,7 +26,7 @@ import {
 } from "../../api.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import type { EditCommand } from "../../lib/edit-commands.ts";
-import { useSessionField } from "../../lib/editor-session.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { historyTarget, type HistoryPosition } from "../../lib/history-preview.ts";
 import { isHeld, quote, stillOf, versionDays } from "../../lib/history.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -187,6 +187,7 @@ export function useVersionPreview(
   player: Player,
   onMedia: (name: string) => void,
 ) {
+  const session = useEditorSession();
   const [open, setOpen] = useSessionField("history");
   const [previewId, setPreviewId] = useSessionField("previewId");
   const preview = item?.history.versions.find((version) => version.id === previewId);
@@ -215,7 +216,13 @@ export function useVersionPreview(
     toggle: () => (open ? close() : setOpen(true)),
     /** Put the version previewed back with `put`; the player then shows the file, unless it failed. */
     restore: async (put: (version: MediaVersion) => Promise<boolean>) => {
-      if (preview !== undefined && (await put(preview))) show(undefined);
+      if (preview === undefined) return;
+
+      if (!(await put(preview))) return;
+
+      if (session.get("previewId") !== preview.id) return;
+
+      show(undefined);
     },
     /** What the player shows of `media`: the version previewed, or the file. */
     src: (owner: ItemDetail, media: Media) =>

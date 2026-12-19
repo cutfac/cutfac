@@ -107,9 +107,12 @@ export const editorEn = {
     outside: (media?: string) =>
       media === undefined ? "Changed outside a request" : `Changed ${media} outside a request`,
     earlier: "Earlier version",
-    previewing: "Previewing",
     restore: "Restore this version",
     stopPreview: "Back to current",
+  },
+  /** Above the player while a preview locks editing. */
+  preview: {
+    previewing: "Previewing",
   },
   shortcuts: {
     open: "Keyboard shortcuts",
@@ -163,7 +166,11 @@ export const editorEn = {
     sideBySide: "Side by side",
     /** The version the media holds now. */
     inUse: "In use",
-    use: "Use this",
+    /** Replaces the whole video with a version, as the hint under it says. */
+    whole: "Use this whole version",
+    wholeHint: "Your own edits change to this version too.",
+    /** When edits the user made after the request would be replaced by a whole version. */
+    wholeOverwrites: "This also overwrites edits you made after the request.",
     playAll: (time: string) => `Play all from ${time}`,
     part: {
       span: (from: string, until: string, clock: boolean) =>
@@ -171,6 +178,8 @@ export const editorEn = {
       at: (time: string, clock: boolean) => (clock ? time : `${time}s`),
       only: (span: string) => `${span} only`,
       onlyHint: "Take just this part. Your other edits stay.",
+      take: (span: string) => `Take only ${span}`,
+      takeHint: (span: string) => `Only ${span} changes; your other edits stay.`,
       label: (label: string, span?: string) =>
         span === undefined ? `${label} · part only` : `${label} · ${span} only`,
       taking: (label: string, span: string) => `Taking ${span} from “${label}”`,
@@ -185,6 +194,7 @@ export const editorEn = {
       splitApply: (time: string) => `Split at ${time} and apply`,
       apply: "Apply",
       cancel: "Cancel",
+      busy: "Wait for the preview to finish updating.",
       parts: {
         shot: "Shot",
         footage: "Footage",
@@ -199,16 +209,20 @@ export const editorEn = {
         image: "Image",
       },
       blocked: {
-        file: "This version is a file, so only the whole version can be picked.",
-        base: "Cutfac can't tell what this version started from, so only the whole version can be picked.",
-        range: "The requested part can't be found in the video now.",
-        media: "This version is of another video.",
+        file: "This version is a file, so this part can't be taken on its own. Pick the whole version, or ask the agent to change just this part.",
+        base: "Cutfac can't tell what this version started from, so this part can't be taken on its own. Pick the whole version, or ask the agent to change just this part.",
+        range:
+          "The requested part can't be found in the video now. Ask the agent to change just this part.",
+        media: "This version is of another video. Switch to its video or pick the whole version.",
         format:
-          "This version changes the size or frame rate, so only the whole version can be picked.",
-        order: "This version reorders shots in the part, so only the whole version can be picked.",
-        ambiguous: "The same shot appears more than once, so only the whole version can be picked.",
-        invalid: "Part of this version can't be taken.",
-        nothing: "Nothing in this part differs from the version.",
+          "This version changes the size or frame rate, so this part can't be taken on its own. Pick the whole version, or ask the agent to change just this part.",
+        order:
+          "This version reorders shots in the part, so this part can't be taken on its own. Pick the whole version, or ask the agent to change just this part.",
+        ambiguous:
+          "The same shot appears more than once, so this part can't be taken on its own. Pick the whole version, or ask the agent to change just this part.",
+        invalid: "Part of this version can't be taken. Ask the agent to change just this part.",
+        nothing:
+          "Nothing in this part differs from the version. Pick another part or compare the whole version.",
       },
     },
   },

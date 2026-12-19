@@ -1,4 +1,5 @@
 import { Option } from "effect";
+import { RotateCcwIcon } from "lucide-react";
 import { startTransition, useEffect, useMemo, useState } from "react";
 
 import type { DroppedFile } from "@/components/ui/dropzone";
@@ -16,9 +17,10 @@ import { NO_TARGET, withRange, withRegion, withoutRange, type Target } from "../
 import type { BoxAsk } from "./box-prompt.tsx";
 import { CompositionBar } from "./composition.tsx";
 import { CutCompare } from "./cut-compare.tsx";
-import { PreviewBar } from "./history-preview.tsx";
+import { Ago, useVersionNames } from "./history-preview.tsx";
 import type { useVersionPreview } from "./history.tsx";
 import { NoMedia } from "./item-media.tsx";
+import { PreviewBanner, useMergePreview } from "./preview-banner.tsx";
 import { RenderFrame, type RenderView } from "./render-card.tsx";
 import { SampleGuideCard, type SampleGuide } from "./sample-guide.tsx";
 import { SceneStrip } from "./scene-strip.tsx";
@@ -107,8 +109,61 @@ export function EditorStage({
 }: EditorStageProps) {
   const t = useMessages();
   const [compare, setCompare] = useState<{ cut: CompareCut; media: string | undefined }>();
+  const [restoring, setRestoring] = useState<string | undefined>(undefined);
   const preview = versionView.preview;
   const mediaName = media?.name;
+  const nameOf = useVersionNames(item);
+  const mergePreview = useMergePreview();
+  const merge = merging ? mergePreview.view : undefined;
+
+  const banner =
+    preview !== undefined ? (
+      <PreviewBanner
+        previewing={t.preview.previewing}
+        what={
+          <>
+            {nameOf(preview).full} · <Ago at={preview.at} />
+          </>
+        }
+        apply={{
+          label: t.history.restore,
+          icon: <RotateCcwIcon data-icon="inline-start" />,
+          pending: restoring === preview.id,
+          disabled: running || restoring !== undefined,
+          hint: running ? t.history.running : undefined,
+          onClick: () => {
+            if (restoring !== undefined) return;
+            const id = preview.id;
+            setRestoring(id);
+            void versionView
+              .restore((version) => restoreVersion(version))
+              .finally(() => setRestoring((current) => (current === id ? undefined : current)));
+          },
+        }}
+        cancel={{
+          label: t.history.stopPreview,
+          onClick: () => versionView.show(undefined),
+        }}
+      />
+    ) : merge !== undefined ? (
+      <PreviewBanner
+        previewing={t.preview.previewing}
+        what={t.versions.part.label(merge.label, merge.span)}
+        apply={{
+          label: t.versions.part.apply,
+          pending: merge.busy,
+          disabled: merge.busy,
+          hint: merge.busy ? t.versions.part.busy : undefined,
+          onClick: mergePreview.apply,
+        }}
+        cancel={{
+          label: t.versions.part.cancel,
+          disabled: merge.busy,
+          hint: merge.busy ? t.versions.part.busy : undefined,
+          onClick: mergePreview.cancel,
+        }}
+      />
+    ) : undefined;
 
   const production = useMemo(() => {
     const film = live?.film;
@@ -166,17 +221,7 @@ export function EditorStage({
         />
       ) : (
         <>
-          {preview === undefined ? (
-            <SampleGuideCard guide={guide} />
-          ) : (
-            <PreviewBar
-              item={item}
-              version={preview}
-              running={running}
-              onRestore={() => versionView.restore((version) => restoreVersion(version))}
-              onClose={() => versionView.show(undefined)}
-            />
-          )}
+          {banner === undefined ? <SampleGuideCard guide={guide} /> : banner}
           <div className="flex min-h-0 min-w-0 flex-1 gap-3">
             {comparing !== undefined ? (
               <div

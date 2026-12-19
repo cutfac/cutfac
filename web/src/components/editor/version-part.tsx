@@ -7,18 +7,36 @@ import type {
   PartPreview,
 } from "../../../../src/core/variantMergeSchema.ts";
 import type { Feedback, Variant } from "../../api.ts";
+import { useMessages, type Messages } from "../../i18n/index.ts";
 import { type EditorSession, useEditorSession } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
   allSeen,
   knownChoices,
+  secondsText,
   sessionMoved,
   stillOwns,
   type SessionSnapshot,
 } from "../../lib/version-part.ts";
+import { useMergePreviewNotice } from "./preview-banner.tsx";
 import type { RequestActions } from "./request-actions.ts";
 
 type Ready = Extract<PartPreview, { status: "ready" }>;
+
+/** The span a merge preview takes, as the parts panel and the banner name it. */
+export function previewSpan(t: Messages, preview: Ready): string {
+  const fps = preview.film.film.fps;
+  const ranges = preview.changes.length > 0 ? preview.changes : [preview.range];
+
+  return ranges
+    .map((range) => {
+      const start = secondsText(secondsAt(fps, range.from));
+      const end = secondsText(secondsAt(fps, range.until));
+
+      return t.versions.part.span(start.text, end.text, start.clock || end.clock);
+    })
+    .join(", ");
+}
 
 type PartReason = CorePartBlock | "nothing";
 
@@ -73,6 +91,7 @@ export function useVersionPart(
   feedback: Feedback,
   actions: Pick<RequestActions, "film" | "previewPart" | "applyPart">,
 ): VersionPart {
+  const t = useMessages();
   const session = useEditorSession();
   const [state, setState] = useState<PartState>({ status: "idle" });
   const alive = useRef(true);
@@ -439,6 +458,17 @@ export function useVersionPart(
       session.player.seekOnLoad(resume.time);
     } else session.player.seek(resume.time);
   };
+
+  const banner =
+    state.status === "choosing"
+      ? {
+          label: state.variant.label,
+          span: previewSpan(t, state.preview),
+          busy: state.busy,
+        }
+      : undefined;
+
+  useMergePreviewNotice(banner, apply, cancel);
 
   return { state, take, choose, split, apply, cancel, reset };
 }

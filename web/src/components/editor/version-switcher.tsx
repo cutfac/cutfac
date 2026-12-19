@@ -13,6 +13,7 @@ import { ORIGINAL, savedVersions, versionInUse } from "../../lib/requests.ts";
 import { targetOf } from "../../lib/target.ts";
 import { spanText, takenPart } from "../../lib/version-part.ts";
 import { VersionsDialog } from "./compare-dialog.tsx";
+import { replacesLaterEdits } from "./preview-banner.tsx";
 import type { RequestActions } from "./request-actions.ts";
 import { PartPanel } from "./version-part-panel.tsx";
 import { useVersionPart } from "./version-part.tsx";
@@ -66,6 +67,25 @@ export function VersionSwitcher({
 
   const loadingId = part.state.status === "loading" ? part.state.variantId : undefined;
   const partBusy = part.state.status === "choosing" && part.state.busy;
+  const mediaName = feedback.variants?.media ?? feedback.media;
+  const head = mediaName === undefined ? undefined : item.history.heads[mediaName];
+
+  const headVersion =
+    head === undefined
+      ? undefined
+      : item.history.versions.find((entry) => entry.id === head.version);
+
+  const overwrites = replacesLaterEdits(feedback, headVersion?.revision);
+
+  const partial =
+    requestSpan === undefined || item.running
+      ? undefined
+      : {
+          span: requestSpan,
+          disabled: editing || applying !== undefined || loadingId !== undefined || partBusy,
+          hint: loadingId !== undefined || partBusy ? t.versions.part.busy : undefined,
+          take: (variant: Variant) => part.take(variant),
+        };
 
   const select = (choice: Variant | typeof ORIGINAL) => {
     const id = choice === ORIGINAL ? ORIGINAL : choice.id;
@@ -141,7 +161,14 @@ export function VersionSwitcher({
       </ToggleGroup>
       <PartPanel part={part} />
       <div className="flex flex-wrap items-center gap-1.5">
-        <VersionsDialog item={item} feedback={feedback} onOpen={onOpen} onChoose={onChoose} />
+        <VersionsDialog
+          item={item}
+          feedback={feedback}
+          onOpen={onOpen}
+          onChoose={onChoose}
+          partial={partial}
+          overwrites={overwrites}
+        />
         {children}
       </div>
     </div>

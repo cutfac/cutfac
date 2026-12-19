@@ -25,7 +25,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { ORIGINAL, savedVersions, versionInUse, versionsMedia } from "../../lib/requests.ts";
 import { anchorOf, describeTarget, targetOf, type Target } from "../../lib/target.ts";
 import { formatTime } from "../../lib/time.ts";
-import { FilmComparison } from "./film-comparison.tsx";
+import { FilmComparison, type VersionPartial } from "./film-comparison.tsx";
 import { HearButton, PlayTogether, useSideBySide } from "./side-by-side.tsx";
 import type { ChooseVersion } from "./version-switcher.tsx";
 
@@ -207,13 +207,22 @@ interface VersionsDialogProps {
   feedback: Feedback;
   onOpen: () => void;
   onChoose: ChooseVersion;
+  partial?: VersionPartial | undefined;
+  overwrites?: boolean | undefined;
 }
 
 /**
  * The original and the agent's versions of one request side by side, to put one in the video. The
  * one showing now is marked.
  */
-export function VersionsDialog({ item, feedback, onOpen, onChoose }: VersionsDialogProps) {
+export function VersionsDialog({
+  item,
+  feedback,
+  onOpen,
+  onChoose,
+  partial,
+  overwrites = false,
+}: VersionsDialogProps) {
   const t = useMessages();
   const versioned = versionsMedia(feedback);
   const before = feedback.context?.before;
@@ -228,7 +237,16 @@ export function VersionsDialog({ item, feedback, onOpen, onChoose }: VersionsDia
   if (Option.isNone(versioned)) return null;
 
   if (savedVersions(feedback).some((v) => v.revision))
-    return <FilmComparison item={item} feedback={feedback} onOpen={onOpen} onChoose={onChoose} />;
+    return (
+      <FilmComparison
+        item={item}
+        feedback={feedback}
+        onOpen={onOpen}
+        onChoose={onChoose}
+        partial={partial}
+        overwrites={overwrites}
+      />
+    );
 
   const media = versioned.value;
   const kind = kindOf(item, media);
@@ -321,12 +339,17 @@ export function VersionsDialog({ item, feedback, onOpen, onChoose }: VersionsDia
                   {t.versions.inUse}
                 </Button>
               ) : (
-                <DialogClose
-                  render={<Button variant="outline" size="sm" />}
-                  onClick={() => void onChoose(choice)}
-                >
-                  {t.versions.use}
-                </DialogClose>
+                <div className="flex flex-col gap-1">
+                  <DialogClose
+                    render={<Button variant="outline" size="sm" />}
+                    onClick={() => void onChoose(choice)}
+                  >
+                    {t.versions.whole}
+                  </DialogClose>
+                  <p className="text-xs text-pretty text-muted-foreground">
+                    {overwrites ? t.versions.wholeOverwrites : t.versions.wholeHint}
+                  </p>
+                </div>
               )}
             </figure>
           ))}

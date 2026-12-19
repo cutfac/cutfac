@@ -1,8 +1,6 @@
-import { EyeIcon, LayersIcon, RotateCcwIcon } from "lucide-react";
+import { LayersIcon } from "lucide-react";
 import { useEffect, useRef, useState, type RefObject } from "react";
 
-import { Button } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
 import { madeBy } from "../../../../src/core/historySchema.ts";
@@ -133,51 +131,4 @@ export function useVersionNames(item: ItemDetail) {
       madeFor: numberOf(originOf(history, made).feedbackId),
     };
   };
-}
-
-interface PreviewBarProps {
-  item: ItemDetail;
-  version: MediaVersion;
-  running: boolean;
-  /** Put the version back in its file; resolves once it is there. */
-  onRestore: () => Promise<void>;
-  onClose: () => void;
-}
-
-/** Over the player while it shows an earlier version: which one, and putting it back. */
-export function PreviewBar({ item, version, running, onRestore, onClose }: PreviewBarProps) {
-  const t = useMessages();
-  const name = useVersionNames(item)(version);
-  const [restoring, setRestoring] = useState(false);
-
-  return (
-    <div className="flex animate-in items-center gap-2 rounded-2xl bg-brand/10 py-1.5 pr-1.5 pl-3 ring-1 ring-brand/40 fade-in slide-in-from-top-1">
-      <EyeIcon className="size-4 shrink-0 text-brand" />
-      <span className="flex min-w-0 flex-1 items-baseline gap-1.5 text-sm">
-        <span className="shrink-0 font-medium">{t.history.previewing}</span>
-        <span className="truncate text-muted-foreground">
-          {name.full} · <Ago at={version.at} />
-        </span>
-      </span>
-      <Button variant="ghost" size="sm" onClick={onClose}>
-        {t.history.stopPreview}
-      </Button>
-      <Button
-        size="sm"
-        disabled={running || restoring}
-        title={running ? t.history.running : undefined}
-        onClick={() => {
-          setRestoring(true);
-          void onRestore().finally(() => setRestoring(false));
-        }}
-      >
-        {restoring ? (
-          <Spinner data-icon="inline-start" />
-        ) : (
-          <RotateCcwIcon data-icon="inline-start" />
-        )}
-        {t.history.restore}
-      </Button>
-    </div>
-  );
 }

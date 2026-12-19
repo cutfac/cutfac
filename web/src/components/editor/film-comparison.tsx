@@ -36,12 +36,25 @@ interface Choice {
   take: Variant | typeof ORIGINAL;
 }
 
+/** Taking only the request's part of a saved version from the comparison screen. */
+export interface VersionPartial {
+  /** The request's range, already worded, such as `12–15s`. */
+  readonly span: string;
+  readonly disabled: boolean;
+  /** Why taking the part can't run now, shown on hover. */
+  readonly hint?: string | undefined;
+  readonly take: (variant: Variant) => void;
+}
+
 interface Props {
   item: ItemDetail;
   feedback: Feedback;
   onOpen: () => void;
   onChoose: ChooseVersion;
   onApprove?: () => void;
+  partial?: VersionPartial | undefined;
+  /** Whole versions would replace edits the user made after the request. */
+  overwrites?: boolean | undefined;
 }
 
 export function FilmComparison(props: Props) {
@@ -87,7 +100,7 @@ export function FilmComparison(props: Props) {
           t.compare.open
         )}
       </DialogTrigger>
-      <DialogContent className="sm:max-w-6xl">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-6xl">
         <DialogHeader>
           <DialogTitle>{versions ? t.versions.title : t.compare.title}</DialogTitle>
           <DialogDescription>
@@ -109,7 +122,15 @@ const columns = [
   "sm:grid-cols-5",
 ];
 
-function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choices: Choice[] }) {
+function Panes({
+  item,
+  choices,
+  feedback,
+  onChoose,
+  onApprove,
+  partial,
+  overwrites = false,
+}: Props & { choices: Choice[] }) {
   const t = useMessages();
   const [playing, setPlaying] = useState(true);
   const [audible, setAudible] = useState(choices.length > 1 ? 1 : 0);
@@ -218,6 +239,7 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
 
           if (!doc || !player) return null;
           const selected = Option.contains(held, key);
+          const variant = take === ORIGINAL ? undefined : take;
 
           return (
             <figure key={key} className="flex min-w-0 flex-col gap-2">
@@ -246,20 +268,48 @@ function Panes({ item, choices, feedback, onChoose, onApprove }: Props & { choic
                   player={player}
                 />
               </div>
-              {!onApprove &&
-                (selected ? (
-                  <Button variant="soft" size="sm" disabled>
-                    <CheckIcon data-icon="inline-start" />
-                    {t.versions.inUse}
-                  </Button>
-                ) : (
-                  <DialogClose
-                    render={<Button variant="outline" size="sm" />}
-                    onClick={() => void onChoose(take)}
-                  >
-                    {t.versions.use}
-                  </DialogClose>
-                ))}
+              {!onApprove ? (
+                <div className="flex flex-col gap-2">
+                  {selected ? (
+                    <Button variant="soft" size="sm" disabled>
+                      <CheckIcon data-icon="inline-start" />
+                      {t.versions.inUse}
+                    </Button>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <DialogClose
+                        render={<Button variant="outline" size="sm" />}
+                        onClick={() => void onChoose(take)}
+                      >
+                        {t.versions.whole}
+                      </DialogClose>
+                      <p className="text-xs text-pretty text-muted-foreground">
+                        {overwrites ? t.versions.wholeOverwrites : t.versions.wholeHint}
+                      </p>
+                    </div>
+                  )}
+                  {partial !== undefined && variant !== undefined ? (
+                    <div className="flex flex-col gap-1">
+                      <DialogClose
+                        render={
+                          <Button
+                            variant="soft"
+                            size="sm"
+                            disabled={partial.disabled}
+                            title={partial.hint}
+                          />
+                        }
+                        onClick={() => partial.take(variant)}
+                      >
+                        {t.versions.part.take(partial.span)}
+                      </DialogClose>
+                      <p className="text-xs text-pretty text-muted-foreground">
+                        {t.versions.part.takeHint(partial.span)}
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </figure>
           );
         })}

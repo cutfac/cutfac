@@ -1,35 +1,18 @@
 import { Option } from "effect";
 
 import { Button } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 import { secondsAt } from "../../../../src/core/composition.ts";
-import type { PartItem, PartPreview } from "../../../../src/core/variantMergeSchema.ts";
+import type { PartItem } from "../../../../src/core/variantMergeSchema.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { cutInside, secondsText, spanText } from "../../lib/version-part.ts";
-import type { VersionPart } from "./version-part.tsx";
-
-type Ready = Extract<PartPreview, { status: "ready" }>;
+import { previewSpan, type VersionPart } from "./version-part.tsx";
 
 function timeText(t: Messages, seconds: number): string {
   const value = secondsText(seconds);
 
   return t.versions.part.at(value.text, value.clock);
-}
-
-function previewSpan(t: Messages, preview: Ready): string {
-  const fps = preview.film.film.fps;
-  const ranges = preview.changes.length > 0 ? preview.changes : [preview.range];
-
-  return ranges
-    .map((range) => {
-      const start = secondsText(secondsAt(fps, range.from));
-      const end = secondsText(secondsAt(fps, range.until));
-
-      return t.versions.part.span(start.text, end.text, start.clock || end.clock);
-    })
-    .join(", ");
 }
 
 const partName = (t: Messages, item: PartItem) =>
@@ -122,15 +105,6 @@ export function PartPanel({ part }: { part: VersionPart }) {
           </div>
         );
       })}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <Button pill size="xs" disabled={busy} onClick={() => part.apply()}>
-          {busy ? <Spinner data-icon="inline-start" /> : null}
-          {t.versions.part.apply}
-        </Button>
-        <Button variant="ghost" pill size="xs" disabled={busy} onClick={() => part.cancel()}>
-          {t.versions.part.cancel}
-        </Button>
-      </div>
     </div>
   );
 }

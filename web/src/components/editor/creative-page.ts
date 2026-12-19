@@ -14,6 +14,17 @@ import { asksUser } from "../../lib/requests.ts";
 import { liveFor, runView, type LiveRun } from "../../lib/run.ts";
 import { pageFeedback } from "./canvas-data.ts";
 
+export interface StoryPageLocks {
+  readonly editing: boolean;
+  readonly history: boolean;
+  readonly preview: boolean;
+  readonly merging: boolean;
+}
+
+/** Whether an editor lock takes the stage, closing the planning page so its banner shows. */
+export const storyPageBlocked = ({ editing, history, preview, merging }: StoryPageLocks): boolean =>
+  editing || history || preview || merging;
+
 export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked: boolean) {
   const [pick] = useSessionField("storyPick");
   const [drafts] = useSessionField("storyDrafts");

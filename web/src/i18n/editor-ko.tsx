@@ -103,9 +103,11 @@ export const editorKo: EditorMessages = {
     outside: (media) =>
       media === undefined ? "요청 밖에서 바뀜" : `${withParticle(media, "이/가")} 요청 밖에서 바뀜`,
     earlier: "이전 버전",
-    previewing: "미리보는 중",
     restore: "이 버전으로 되돌리기",
     stopPreview: "현재 버전 보기",
+  },
+  preview: {
+    previewing: "미리보는 중",
   },
   shortcuts: {
     open: "키보드 단축키",
@@ -155,13 +157,17 @@ export const editorKo: EditorMessages = {
     original: "원래",
     sideBySide: "나란히 비교",
     inUse: "적용됨",
-    use: "이걸로",
+    whole: "이 버전 전체로 바꾸기",
+    wholeHint: "직접 고친 곳도 이 버전으로 바뀌어요.",
+    wholeOverwrites: "요청 뒤에 직접 고친 곳도 이 버전으로 덮어써요.",
     playAll: (time) => `${time}부터 모두 재생`,
     part: {
       span: (from, until, clock) => (clock ? `${from}–${until}` : `${from}–${until}초`),
       at: (time, clock) => (clock ? time : `${time}초`),
       only: (span) => `${span}만`,
       onlyHint: "이 구간만 가져와요. 나머지 편집은 그대로예요.",
+      take: (span) => `${span}만 가져오기`,
+      takeHint: (span) => `${span}만 바뀌고 나머지 편집은 그대로예요.`,
       label: (label, span) => (span === undefined ? `${label} · 일부만` : `${label} · ${span}만`),
       taking: (label, span) => `‘${label}’에서 ${span} 부분을 가져와요`,
       overlap: "내 편집과 겹치는 곳이 있어요. 고르면 영상에서 바로 보여요.",
@@ -175,6 +181,7 @@ export const editorKo: EditorMessages = {
       splitApply: (time) => `${time}에서 나누고 적용`,
       apply: "적용",
       cancel: "취소",
+      busy: "미리보기를 준비하는 중이에요. 잠시만 기다려 주세요.",
       parts: {
         shot: "샷",
         footage: "영상",
@@ -189,15 +196,19 @@ export const editorKo: EditorMessages = {
         image: "이미지",
       },
       blocked: {
-        file: "파일로 저장된 시안이라 전체만 고를 수 있어요.",
-        base: "이 시안이 어디서 출발했는지 몰라 전체만 고를 수 있어요.",
-        range: "요청한 구간을 지금 영상에서 찾을 수 없어요.",
-        media: "다른 영상의 시안이에요.",
-        format: "화면 크기나 프레임 수가 바뀐 시안이라 전체만 고를 수 있어요.",
-        order: "구간 안에서 샷 순서가 바뀐 시안이라 전체만 고를 수 있어요.",
-        ambiguous: "같은 샷이 여러 번 나와 맞춰 볼 수 없어요. 전체만 고를 수 있어요.",
-        invalid: "이 시안은 일부만 가져올 수 없어요.",
-        nothing: "이 구간에서는 시안과 다른 곳이 없어요.",
+        file: "파일로 저장된 시안이라 이 구간만 가져올 수 없어요. 전체 버전을 고르거나 이 부분만 에이전트에게 요청해 보세요.",
+        base: "이 시안이 어디서 출발했는지 몰라 이 구간만 가져올 수 없어요. 전체 버전을 고르거나 이 부분만 에이전트에게 요청해 보세요.",
+        range: "요청한 구간을 지금 영상에서 찾을 수 없어요. 이 부분만 에이전트에게 요청해 보세요.",
+        media: "다른 영상의 시안이에요. 그 영상으로 바꾸거나 전체 버전을 골라 보세요.",
+        format:
+          "화면 크기나 프레임 수가 바뀐 시안이라 이 구간만 가져올 수 없어요. 전체 버전을 고르거나 이 부분만 에이전트에게 요청해 보세요.",
+        order:
+          "구간 안에서 샷 순서가 바뀐 시안이라 이 구간만 가져올 수 없어요. 전체 버전을 고르거나 이 부분만 에이전트에게 요청해 보세요.",
+        ambiguous:
+          "같은 샷이 여러 번 나와 이 구간만 맞춰 볼 수 없어요. 전체 버전을 고르거나 이 부분만 에이전트에게 요청해 보세요.",
+        invalid: "이 시안은 일부만 가져올 수 없어요. 이 부분만 에이전트에게 요청해 보세요.",
+        nothing:
+          "이 구간에서는 시안과 다른 곳이 없어요. 다른 구간을 고르거나 전체 버전을 비교해 보세요.",
       },
     },
   },
