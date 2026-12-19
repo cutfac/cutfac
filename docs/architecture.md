@@ -193,8 +193,10 @@ with ffmpeg and the skill.
 
 1. **Target.** The user selects a range on the timeline and, optionally, a box on the frame. Both
    are stored on the feedback entry in `item.yaml` (`timecode`, `end`, `region`).
-   A request sent from a cut in the editor's storyboard strip also names that cut (`shot`), and the
-   prompt adds the cut's intent, line, visual, style frame layers and last style check.
+   A request sent from a cut in the editor's storyboard strip also names that cut (`shot`): every
+   cut in a multi-cut range (`rest`), or one piece of a cut that other footage splits (`piece`). The
+   prompt adds each cut's intent, line, visual, style frame layers and last style check, and where
+   the other pieces of a split cut now play.
 2. **Context.** Before the agent starts, the core saves `before.*` (a copy of the media), `clip.mp4`
    (the range, re-encoded frame-accurately), and `frame.png` (the frame with the box drawn) under
    the item's `edits/<feedback id>/`. The prompt names these files, the timecodes, and the original,
