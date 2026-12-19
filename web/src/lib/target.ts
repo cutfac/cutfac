@@ -106,11 +106,18 @@ const sameCut = (target: Target) =>
 
 /** The storyboard cut a request on this target names: none once the range moved off the cut. */
 export const cutRef = (target: Target): Option.Option<ShotRef> =>
-  Option.map(Option.fromUndefinedOr(sameCut(target)), ({ production, shot, number }) => ({
-    production,
-    shot,
-    number,
-  }));
+  Option.map(
+    Option.fromUndefinedOr(sameCut(target)),
+    ({ production, shot, number, rest, piece }) => {
+      const base = { production, shot, number };
+
+      if (rest !== undefined) return { ...base, rest };
+
+      if (piece !== undefined) return { ...base, piece };
+
+      return base;
+    },
+  );
 
 export function withRange(target: Target, from: number, to?: number, fps?: number): Target {
   const a = snap(from, fps);

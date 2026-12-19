@@ -225,7 +225,7 @@ function UserMessage({
             <CrosshairIcon data-icon="inline-start" />
             <span className="tabular-nums">
               {describeRequestTarget(target, feedback.shot, t.target.boxAt, (cut) =>
-                t.strip.cutLabel(cut.number),
+                t.strip.cutsLabel(cut),
               )}
             </span>
           </Button>

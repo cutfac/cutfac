@@ -10,7 +10,16 @@ import { frameInFilm } from "../src/core/styleFrameCheck.ts";
 import type { Feedback } from "../web/src/api.ts";
 import { stripEn } from "../web/src/i18n/strip-en.ts";
 import { stripKo } from "../web/src/i18n/strip-ko.ts";
-import { cutMap, frameTime, productionFor, type CutMapSegment } from "../web/src/lib/cut-map.ts";
+import {
+  canExtend,
+  cutMap,
+  cutsBetween,
+  extendRange,
+  frameTime,
+  pieceOf,
+  productionFor,
+  type CutMapSegment,
+} from "../web/src/lib/cut-map.ts";
 import { readSessions } from "../web/src/lib/editor-snapshot.ts";
 import {
   cutRef,
@@ -218,6 +227,197 @@ describe("cut map", () => {
       { kind: "cut", from: 1, until: 2, number: 2 },
       { kind: "changed", from: 2, until: 3, number: 1 },
     ]);
+  });
+
+  test("pieceOf numbers changed pieces among the same shot in film order and omits cuts and extras", () => {
+    const source = scene("a", 60);
+
+    const film = video([
+      sliceClip(source, 30, 60, "a-late"),
+      scene("b", 30),
+      scene("extra", 30),
+      sliceClip(source, 0, 30, "a-early"),
+    ]);
+
+    const { segments } = cutMap(film, plan("a", "b"));
+
+    expect(segments.map((segment) => segment.kind)).toEqual(["changed", "cut", "extra", "changed"]);
+    expect(pieceOf(segments, 0)).toEqual({ index: 1, count: 2 });
+    expect(pieceOf(segments, 1)).toBeUndefined();
+    expect(pieceOf(segments, 2)).toBeUndefined();
+    expect(pieceOf(segments, 3)).toEqual({ index: 2, count: 2 });
+  });
+
+  test("cutsBetween spans extra footage and changed pieces, naming each cut once in film order", () => {
+    const film = video([
+      scene("a", 30),
+      scene("loose", 30),
+      scene("b-one", 30, { id: "b", from: 0, until: 30 }),
+      scene("c", 30),
+      scene("b-two", 30, { id: "b", from: 0, until: 30 }),
+    ]);
+
+    const { segments } = cutMap(film, plan("a", "b", "c"));
+
+    const forward = cutsBetween(segments, 0, 2);
+
+    expect(forward).toEqual({
+      start: 0,
+      end: 3,
+      first: { shot: "a", number: 1 },
+      rest: [{ shot: "b", number: 2 }],
+    });
+    expect(cutsBetween(segments, 2, 0)).toEqual(forward);
+    expect(pieceOf(segments, 2)).toEqual({ index: 1, count: 2 });
+    expect(cutsBetween(segments, 2, 2)).toEqual({
+      start: 2,
+      end: 3,
+      first: { shot: "b", number: 2 },
+    });
+    expect(cutsBetween(segments, 2, 2)).not.toHaveProperty("rest");
+  });
+
+  test("canExtend follows chained shift clicks by anchor identity in both directions", () => {
+    const film = video([scene("a", 30), scene("b", 30), scene("c", 30), scene("d", 30)]);
+
+    const { segments } = cutMap(film, plan("a", "b", "c", "d"));
+    const anchorB = { production: "prod", shot: "b", from: 1, until: 2 };
+    const anchorC = { production: "prod", shot: "c", from: 2, until: 3 };
+
+    const targetB = {
+      start: 1,
+      end: 2,
+      cut: { production: "prod", shot: "b", number: 2, start: 1, end: 2 },
+    };
+
+    const targetBtoD = {
+      start: 1,
+      end: 4,
+      cut: {
+        production: "prod",
+        shot: "b",
+        number: 2,
+        rest: [
+          { shot: "c", number: 3 },
+          { shot: "d", number: 4 },
+        ],
+        start: 1,
+        end: 4,
+      },
+    };
+
+    expect(canExtend(segments, anchorB, targetB)).toBeTrue();
+    expect(extendRange(segments, anchorB, 3, targetB)).toEqual({
+      start: 1,
+      end: 4,
+      first: { shot: "b", number: 2 },
+      rest: [
+        { shot: "c", number: 3 },
+        { shot: "d", number: 4 },
+      ],
+    });
+    expect(canExtend(segments, anchorB, targetBtoD)).toBeTrue();
+    expect(extendRange(segments, anchorB, 2, targetBtoD)).toEqual({
+      start: 1,
+      end: 3,
+      first: { shot: "b", number: 2 },
+      rest: [{ shot: "c", number: 3 }],
+    });
+
+    const targetC = {
+      start: 2,
+      end: 3,
+      cut: { production: "prod", shot: "c", number: 3, start: 2, end: 3 },
+    };
+
+    const targetAtoC = {
+      start: 0,
+      end: 3,
+      cut: {
+        production: "prod",
+        shot: "a",
+        number: 1,
+        rest: [
+          { shot: "b", number: 2 },
+          { shot: "c", number: 3 },
+        ],
+        start: 0,
+        end: 3,
+      },
+    };
+
+    expect(canExtend(segments, anchorC, targetC)).toBeTrue();
+    expect(extendRange(segments, anchorC, 0, targetC)).toEqual({
+      start: 0,
+      end: 3,
+      first: { shot: "a", number: 1 },
+      rest: [
+        { shot: "b", number: 2 },
+        { shot: "c", number: 3 },
+      ],
+    });
+    expect(canExtend(segments, anchorC, targetAtoC)).toBeTrue();
+    expect(extendRange(segments, anchorC, 3, targetAtoC)).toEqual({
+      start: 2,
+      end: 4,
+      first: { shot: "c", number: 3 },
+      rest: [{ shot: "d", number: 4 }],
+    });
+  });
+
+  test("canExtend rejects a stale anchor after the film drops its segment", () => {
+    const film = video([scene("a", 30), scene("d", 30)]);
+    const { segments } = cutMap(film, plan("a", "d"));
+    const anchor = { production: "prod", shot: "b", from: 1, until: 2 };
+
+    const target = {
+      start: 0,
+      end: 2,
+      cut: {
+        production: "prod",
+        shot: "a",
+        number: 1,
+        rest: [{ shot: "d", number: 2 }],
+        start: 0,
+        end: 2,
+      },
+    };
+
+    expect(canExtend(segments, anchor, target)).toBeFalse();
+    expect(extendRange(segments, anchor, 1, target)).toBeUndefined();
+  });
+
+  test("shift-click between two pieces of one split cut stays a plain piece click", () => {
+    const film = video([
+      scene("b-one", 30, { id: "b", from: 0, until: 30 }),
+      scene("loose", 30),
+      scene("b-two", 30, { id: "b", from: 0, until: 30 }),
+    ]);
+
+    const { segments } = cutMap(film, plan("b"));
+    const anchor = { production: "prod", shot: "b", from: 0, until: 1 };
+
+    const target = {
+      start: 0,
+      end: 1,
+      cut: {
+        production: "prod",
+        shot: "b",
+        number: 1,
+        piece: { index: 1, count: 2 },
+        start: 0,
+        end: 1,
+      },
+    };
+
+    expect(canExtend(segments, anchor, target)).toBeTrue();
+    expect(cutsBetween(segments, 0, 2)).toEqual({
+      start: 0,
+      end: 3,
+      first: { shot: "b", number: 1 },
+    });
+    expect(extendRange(segments, anchor, 2, target)).toBeUndefined();
+    expect(pieceOf(segments, 2)).toEqual({ index: 2, count: 2 });
   });
 
   test("a deleted shot is reported missing instead of vanishing from the map", () => {
@@ -472,6 +672,29 @@ test("a target chip names the selected cut before its range", () => {
       cutKo,
     ),
   ).toBe("5번 컷 · 0:11.0–0:14.0");
+
+  const range = {
+    production: "prod",
+    shot: "a",
+    number: 2,
+    rest: [{ shot: "b", number: 3 }],
+    start: 0,
+    end: 4,
+  };
+
+  const piece = {
+    production: "prod",
+    shot: "c",
+    number: 3,
+    piece: { index: 1, count: 2 },
+  };
+
+  expect(describeTarget({ start: 0, end: 4, cut: range }, boxAt, stripKo.cutsLabel)).toBe(
+    "2–3번 컷 · 0:00.0–0:04.0",
+  );
+  expect(describeRequestTarget({ start: 5, end: 6 }, piece, boxAt, stripKo.cutsLabel)).toBe(
+    "3번 컷 · 조각 1/2 · 0:05.0–0:06.0",
+  );
 });
 
 test("a request names the cut only while the target still spans the cut", () => {

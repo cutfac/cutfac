@@ -5,11 +5,19 @@ import { useEffect, useEffectEvent, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 
 import { secondsAt, totalFrames, type Composition } from "../../../../src/core/composition.ts";
+import { shotsOf } from "../../../../src/core/shotRef.ts";
 import type { Concept, Shot } from "../../../../src/core/storyboard.ts";
 import type { ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { LiveFilm } from "../../lib/composition-clip.ts";
-import { cutMap, productionFor, type CutMapSegment } from "../../lib/cut-map.ts";
+import {
+  cutMap,
+  extendRange,
+  pieceOf,
+  productionFor,
+  type CutAnchor,
+  type CutMapSegment,
+} from "../../lib/cut-map.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { usePlayer, type Player } from "../../lib/player.ts";
 import { readStored, writeStored } from "../../lib/storage.ts";
@@ -116,6 +124,8 @@ function StoryStripView({
     activeSpan(segments, player.getState().time),
   );
 
+  const [anchor, setAnchor] = useState<CutAnchor | undefined>(undefined);
+
   useEffect(() => {
     const update = () => {
       const next = activeSpan(segments, player.getState().time);
@@ -162,19 +172,52 @@ function StoryStripView({
     writeStored(STORAGE_KEY, next ? "on" : "off");
   }
 
-  function selectSegment(segment: CutMapSegment) {
+  function selectSegment(segment: CutMapSegment, index: number, extend: boolean) {
     if (segment.kind === "extra" || segment.shot.id === undefined) return;
+
+    if (extend) {
+      const range = extendRange(segments, anchor, index, target);
+
+      if (range !== undefined) {
+        const cut = {
+          production,
+          shot: range.first.shot,
+          number: range.first.number,
+          start: range.start,
+          end: range.end,
+        };
+
+        retarget({
+          start: range.start,
+          end: range.end,
+          cut: range.rest === undefined ? cut : { ...cut, rest: range.rest },
+        });
+
+        return;
+      }
+    }
+
+    setAnchor({
+      production,
+      shot: segment.shot.id,
+      from: segment.from,
+      until: segment.until,
+    });
+
+    const piece = pieceOf(segments, index);
+
+    const cut = {
+      production,
+      shot: segment.shot.id,
+      number: segment.number,
+      start: segment.from,
+      end: segment.until,
+    };
 
     retarget({
       start: segment.from,
       end: segment.until,
-      cut: {
-        production,
-        shot: segment.shot.id,
-        number: segment.number,
-        start: segment.from,
-        end: segment.until,
-      },
+      cut: piece === undefined ? cut : { ...cut, piece },
     });
   }
 
@@ -244,13 +287,21 @@ function StoryStripView({
 
                 const isActive = active?.from === segment.from && active.until === segment.until;
 
+                const cut = target.cut;
+                const piece = pieceOf(segments, index);
+
                 const isSelected =
-                  target.cut !== undefined &&
-                  target.cut.production === production &&
-                  target.cut.shot === segment.shot.id &&
-                  target.cut.number === segment.number &&
-                  target.start === target.cut.start &&
-                  target.end === target.cut.end;
+                  cut !== undefined &&
+                  cut.production === production &&
+                  target.start === cut.start &&
+                  target.end === cut.end &&
+                  segment.from >= cut.start &&
+                  segment.until <= cut.end &&
+                  shotsOf(cut).some((entry) => entry.shot === segment.shot.id) &&
+                  (cut.piece === undefined ||
+                    (piece !== undefined &&
+                      piece.index === cut.piece.index &&
+                      piece.count === cut.piece.count));
 
                 return (
                   <button
@@ -261,10 +312,10 @@ function StoryStripView({
                       segment.kind === "cut" ? String(segment.number) : t.changedCut(segment.number)
                     }
                     style={position}
-                    onClick={() => selectSegment(segment)}
+                    onClick={(event) => selectSegment(segment, index, event.shiftKey)}
                     onDoubleClick={(event) => {
                       event.preventDefault();
-                      selectSegment(segment);
+                      selectSegment(segment, index, false);
                       compareSegment(segment);
                     }}
                     className={cn(

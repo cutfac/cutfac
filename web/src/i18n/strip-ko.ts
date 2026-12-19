@@ -1,10 +1,12 @@
-import type { stripEn } from "./strip-en.ts";
+import { cutNumbers, type stripEn } from "./strip-en.ts";
 
 export const stripKo: typeof stripEn = {
   strip: "콘티",
   show: "보기",
   hide: "숨기기",
   cutLabel: (n) => `${n}번 컷`,
+  cutsLabel: (cut) =>
+    `${cutNumbers(cut)}번 컷${cut.piece === undefined ? "" : ` · 조각 ${cut.piece.index}/${cut.piece.count}`}`,
   preview: "미리보기",
   changedInVideo: "영상에서 바뀜",
   changedCut: (n) => `${n} · 영상에서 바뀜`,

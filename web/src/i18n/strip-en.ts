@@ -1,8 +1,33 @@
+import { shotsOf, type ShotRef } from "../../../src/core/shotRef.ts";
+
+/** `2–3`, `2, 5`: the cut numbers a reference names, runs joined with a dash. */
+export function cutNumbers(cut: ShotRef) {
+  const numbers = [...new Set(shotsOf(cut).map((entry) => entry.number))].toSorted((a, b) => a - b);
+  const runs: string[] = [];
+  let start = numbers[0]!;
+  let end = start;
+
+  for (const number of numbers.slice(1)) {
+    if (number !== end + 1) {
+      runs.push(start === end ? String(start) : `${start}–${end}`);
+      start = number;
+    }
+
+    end = number;
+  }
+
+  runs.push(start === end ? String(start) : `${start}–${end}`);
+
+  return runs.join(", ");
+}
+
 export const stripEn = {
   strip: "Storyboard",
   show: "Show",
   hide: "Hide",
   cutLabel: (n: number) => `Cut ${n}`,
+  cutsLabel: (cut: ShotRef) =>
+    `${cut.rest === undefined ? "Cut" : "Cuts"} ${cutNumbers(cut)}${cut.piece === undefined ? "" : ` · piece ${cut.piece.index}/${cut.piece.count}`}`,
   preview: "Preview",
   changedInVideo: "Changed in video",
   changedCut: (n: number) => `${n} · Changed in video`,
