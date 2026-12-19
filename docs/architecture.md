@@ -131,7 +131,8 @@ A style frame is optional artwork on a numbered shot. A `storyboard.styleFrames`
 returns `planning.frames`. The studio validates the new item-local image layers, pins their
 contents alongside composition assets, and versions the result without creating a film.
 On production, `compose` with the request ID inserts omitted stacks and accepts motion on
-the original layers. The response identifies resized artwork for review. The color preview
+the original layers for every piece of the shot, since all pieces share the shot's clip ID
+after a split or retime. The response identifies resized artwork for review. The color preview
 uses the same canvas dimensions, center coordinates and layer order as the timeline.
 
 ## Opening a video

@@ -73,57 +73,71 @@ const frame = (src: string) => ({
   layers: [{ id: "hull", src, x: 80, y: 170, width: 90, height: 60 }],
 });
 
+const paintAndProduce = Effect.fnUntraced(function* (retry = false) {
+  const ws = yield* Workspace;
+  const { item, feedbackId, plan, folder } = yield* board();
+  const { id, dir } = item;
+  const src = folder + "/paint.png";
+  const working = dir + "/" + src;
+  yield* ws.mkdir(dir + "/" + folder);
+  yield* runChecked("ffmpeg", [
+    "-v",
+    "error",
+    "-f",
+    "lavfi",
+    "-i",
+    "color=c=red:s=90x60",
+    "-frames:v",
+    "1",
+    "-update",
+    "1",
+    yield* ws.abs(working),
+  ]);
+  const hash = yield* ws.digest(working);
+  const server = yield* mcpServer(ws.root);
+
+  const answer = {
+    item: id,
+    feedbackId,
+    resolution: "Warm paint",
+    planning: { frames: [frame(src)] },
+  };
+
+  yield* server.call("resolve_feedback", answer, ok);
+
+  if (retry) yield* server.call("resolve_feedback", answer, ok);
+
+  const book = yield* readPlanning(item);
+  const chosen = book.versions.at(-1)!;
+
+  if (chosen.value.kind !== "board") throw new Error("Missing board");
+  const painted = chosen.value.plan;
+  yield* ws.remove(working);
+
+  const production = yield* requestEdit(id, {
+    body: "Produce",
+    creative: { kind: "produce", parent: feedbackId, base: chosen.id, plan: painted },
+  });
+
+  return { item, plan, book, server, painted, chosen, hash, production, feedbackId };
+});
+
 live(
   "approved artwork survives deleting the working image and becomes an editable layer only on its own shot",
   () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;
-      const { item, plan, feedbackId, folder } = yield* board();
+
+      const { item, plan, book, server, painted, chosen, hash, production, feedbackId } =
+        yield* paintAndProduce(true);
+
       const { id, dir } = item;
-      const src = folder + "/paint.png";
-      const working = dir + "/" + src;
-      yield* ws.mkdir(dir + "/" + folder);
-      yield* runChecked("ffmpeg", [
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=red:s=90x60",
-        "-frames:v",
-        "1",
-        "-update",
-        "1",
-        yield* ws.abs(working),
-      ]);
-      const hash = yield* ws.digest(working);
-      const server = yield* mcpServer(ws.root);
 
-      const answer = {
-        item: id,
-        feedbackId,
-        resolution: "Warm paint",
-        planning: { frames: [frame(src)] },
-      };
-
-      yield* server.call("resolve_feedback", answer, ok);
-      yield* server.call("resolve_feedback", answer, ok);
-      const book = yield* readPlanning(item);
       expect(book.versions).toHaveLength(2);
-      const chosen = book.versions.at(-1)!;
-
-      if (chosen.value.kind !== "board") throw new Error("Missing board");
-      const painted = chosen.value.plan;
       expect(painted.shots[0]).toEqual(plan.shots[0]);
       expect(painted.shots[1]?.id).toBe(plan.shots[1]?.id);
       expect((yield* getItem(id)).media).toHaveLength(0);
       expect(yield* ws.exists(dir + "/composition.json")).toBe(false);
-      yield* ws.remove(working);
-
-      const production = yield* requestEdit(id, {
-        body: "Produce",
-        creative: { kind: "produce", parent: feedbackId, base: chosen.id, plan: painted },
-      });
 
       const film = {
         version: 1,
@@ -191,6 +205,125 @@ live(
       expect(rejected._tag).toBe("Conflict");
       expect((yield* getItem(id)).doc.feedback.at(-1)?.id).toBe(production.feedback.id);
     }),
+);
+
+live("artwork lands on every split piece of a shot and on renamed pieces", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const { item, server, painted, hash, production } = yield* paintAndProduce();
+    const { id, dir } = item;
+
+    const shotId = painted.shots[1]!.id!;
+
+    const plain = {
+      id: painted.shots[0]!.id!,
+      frames: 60,
+      background: "#ffffff",
+      layers: [],
+    };
+
+    const left = { id: shotId, frames: 30, background: "#ffffff", layers: [] };
+
+    const right = {
+      id: shotId + "-2",
+      frames: 30,
+      clip: { id: shotId, from: 30, until: 60 },
+      background: "#ffffff",
+      layers: [],
+    };
+
+    const film = {
+      version: 1,
+      output: "Harbor.mp4",
+      width: 180,
+      height: 320,
+      fps: { num: 30, den: 1 },
+      scenes: [plain, left, right],
+    };
+
+    const save = { id, feedbackId: production.feedback.id, film };
+    const split = yield* server.call("compose", save, doc);
+    const pieces = split.composition.film.scenes.slice(1);
+    const added = pieces[0]!.layers[0];
+
+    expect(pieces.map((s) => [s.id, s.background])).toEqual([
+      [shotId, "#162031"],
+      [shotId + "-2", "#162031"],
+    ]);
+    expect(pieces[1]!.layers).toEqual(pieces[0]!.layers);
+
+    if (added?.kind !== "image") throw new Error("No approved image");
+    expect(added).toMatchObject({ id: "hull", x: 80, y: 170, width: 90, height: 60 });
+    expect(yield* ws.digest(dir + "/" + added.src)).toBe(hash);
+
+    const renamed = {
+      id: "boat-piece",
+      frames: 60,
+      clip: { id: shotId, from: 0, until: 60 },
+      background: "#ffffff",
+      layers: [],
+    };
+
+    const alone = yield* server.call(
+      "compose",
+      {
+        ...save,
+        revision: split.composition.revision,
+        film: { ...film, scenes: [plain, renamed] },
+      },
+      doc,
+    );
+
+    const piece = alone.composition.film.scenes[1]!;
+
+    expect(piece.id).toBe("boat-piece");
+    expect(piece.background).toBe("#162031");
+    expect(piece.layers).toEqual(pieces[0]!.layers);
+
+    const resizedPiece = {
+      ...piece,
+      id: shotId + "-2",
+      frames: 30,
+      clip: { id: shotId, from: 30, until: 60 },
+      layers: [{ ...added, width: 126 }],
+    };
+
+    const resized = yield* server.call(
+      "compose",
+      {
+        ...save,
+        revision: alone.composition.revision,
+        film: { ...film, scenes: [plain, left, resizedPiece] },
+      },
+      doc,
+    );
+
+    expect(resized.resizedArtwork).toEqual([
+      { shot: shotId, layer: "hull", planned: [90, 60], actual: [126, 60] },
+    ]);
+
+    const rejected = yield* Effect.flip(
+      server.call(
+        "compose",
+        {
+          ...save,
+          revision: resized.composition.revision,
+          film: {
+            ...film,
+            scenes: [
+              plain,
+              left,
+              { ...resizedPiece, layers: [{ ...added, src: "references/other.png" }] },
+            ],
+          },
+        },
+        doc,
+      ),
+    );
+
+    expect(rejected.message).toContain("Use the approved image layers in order");
+    expect(rejected.message).toContain(shotId);
+  }),
 );
 
 it.live(

@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect";
 
+import { clipSpan } from "./clipSlice.ts";
 import { Composition, type Visual } from "./composition.ts";
 import { assetFile, checkSource, pinSource, type FilmFolder } from "./compositionRevision.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
@@ -184,29 +185,31 @@ function withArtwork(layers: readonly Visual[], frame: StyleFrame) {
 }
 
 export function resizedArtwork(film: Composition, plan: Concept) {
-  const scenes = new Map(film.scenes.map((s) => [s.id, s]));
-
   return plan.shots.flatMap(({ id, frame }) => {
     if (id === undefined || frame === undefined) return [];
-    const scene = scenes.get(id);
+    const pieces = film.scenes.filter((s) => clipSpan(s).id === id);
 
     return frame.layers.flatMap((layer) => {
-      const actual = scene?.layers.find((l) => l.id === layer.id);
+      for (const scene of pieces) {
+        const actual = scene.layers.find((l) => l.id === layer.id);
 
-      if (
-        actual?.kind !== "image" ||
-        (actual.width === layer.width && actual.height === layer.height)
-      )
-        return [];
+        if (
+          actual?.kind !== "image" ||
+          (actual.width === layer.width && actual.height === layer.height)
+        )
+          continue;
 
-      return [
-        {
-          shot: id,
-          layer: layer.id,
-          planned: [layer.width, layer.height],
-          actual: [actual.width, actual.height],
-        },
-      ];
+        return [
+          {
+            shot: id,
+            layer: layer.id,
+            planned: [layer.width, layer.height],
+            actual: [actual.width, actual.height],
+          },
+        ];
+      }
+
+      return [];
     });
   });
 }
@@ -231,20 +234,26 @@ export const applyArtwork = Effect.fn("styleFrame.applyArtwork")(function* (
       return yield* invalid(
         "Use the storyboard canvas size " + frame.width + " × " + frame.height + ".",
       );
-    const index = scenes.findIndex((s) => s.id === shot.id);
-    const scene = scenes[index];
 
-    if (scene === undefined)
+    const pieces = film.scenes.flatMap((scene, index) =>
+      clipSpan(scene).id === shot.id ? [index] : [],
+    );
+
+    if (pieces.length === 0)
       return yield* invalid("Keep the approved storyboard shot ID " + shot.id + " in the film.");
-    const layers = withArtwork(scene.layers, frame);
 
-    if (layers === undefined)
-      return yield* invalid(
-        "Use the approved image layers in order with their original IDs and paths, or omit them all to insert them automatically in shot " +
-          shot.id +
-          ".",
-      );
-    scenes[index] = { ...scene, background: frame.background, layers };
+    for (const index of pieces) {
+      const scene = scenes[index]!;
+      const layers = withArtwork(scene.layers, frame);
+
+      if (layers === undefined)
+        return yield* invalid(
+          "Use the approved image layers in order with their original IDs and paths, or omit them all to insert them automatically in shot " +
+            shot.id +
+            ".",
+        );
+      scenes[index] = { ...scene, background: frame.background, layers };
+    }
   }
 
   return yield* Schema.decodeEffect(Composition)({ ...film, scenes }).pipe(
