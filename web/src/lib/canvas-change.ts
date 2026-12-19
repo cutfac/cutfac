@@ -1,6 +1,7 @@
 import { Option } from "effect";
 
 import type { CanvasChangeRecord } from "../../../src/core/canvasChange.ts";
+import type { Planning } from "../../../src/core/planning.ts";
 import type { PlanningCanvas } from "../../../src/core/planningCanvas.ts";
 import type { Feedback } from "../../../src/core/schema.ts";
 
@@ -152,8 +153,71 @@ export function skippedCounts(record: Pick<CanvasChangeRecord, "skipped">) {
   return { stale: record.skipped.length - repeated, repeated };
 }
 
+export interface PillSnapshot {
+  readonly current: string | undefined;
+  readonly drafts: ReadonlyArray<{ readonly base: string; readonly value: string }>;
+  readonly versions: ReadonlyArray<string>;
+}
+
+export function pillSnapshot(book: Planning): PillSnapshot {
+  return {
+    current: book.current,
+    drafts: book.drafts.map((draft) => ({
+      base: draft.base,
+      value: JSON.stringify(draft.value),
+    })),
+    versions: book.versions.map((version) => version.id),
+  };
+}
+
+function sameRequestCurrent(
+  book: Planning,
+  snapshot: PillSnapshot,
+  record: CanvasChangeRecord,
+): string | undefined {
+  const current = book.current;
+
+  if (current === undefined || current === snapshot.current) return undefined;
+
+  if (snapshot.versions.includes(current)) return undefined;
+
+  const version = book.versions.find((entry) => entry.id === current);
+
+  return version?.feedbackId === record.feedback ? current : undefined;
+}
+
+export function advanceSnapshot(
+  snapshot: PillSnapshot,
+  record: CanvasChangeRecord,
+  book: Planning,
+): PillSnapshot {
+  const known = new Set(snapshot.versions);
+
+  const added = book.versions.flatMap((version) =>
+    !known.has(version.id) && version.feedbackId === record.feedback ? [version.id] : [],
+  );
+
+  const advanced = sameRequestCurrent(book, snapshot, record);
+
+  if (added.length === 0 && advanced === undefined) return snapshot;
+
+  return {
+    ...snapshot,
+    current: advanced ?? snapshot.current,
+    versions: [...snapshot.versions, ...added],
+  };
+}
+
+function draftsChanged(before: PillSnapshot["drafts"], after: Planning["drafts"]): boolean {
+  if (before.length !== after.length) return true;
+  const saved = new Map(before.map((draft) => [draft.base, draft.value]));
+
+  return after.some((draft) => saved.get(draft.base) !== JSON.stringify(draft.value));
+}
+
 export interface PillOutdatedContext {
-  readonly versions: ReadonlyArray<{ readonly id: string; readonly feedbackId: string }>;
+  readonly book: Planning;
+  readonly snapshot: PillSnapshot;
   readonly userEdited: boolean;
 }
 
@@ -161,16 +225,30 @@ export function pillOutdated(
   record: CanvasChangeRecord,
   feedback: readonly Feedback[],
   canvas: PlanningCanvas,
-  { versions, userEdited }: PillOutdatedContext,
+  { book, snapshot, userEdited }: PillOutdatedContext,
 ): boolean {
   if (userEdited) return true;
+
+  if (book.current !== snapshot.current && sameRequestCurrent(book, snapshot, record) === undefined)
+    return true;
+
+  if (draftsChanged(snapshot.drafts, book.drafts)) return true;
+
+  const known = new Set(snapshot.versions);
+
+  if (
+    book.versions.some(
+      (version) => !known.has(version.id) && version.feedbackId !== record.feedback,
+    )
+  )
+    return true;
 
   const index = feedback.findIndex((entry) => entry.id === record.feedback);
 
   if (index !== -1 && feedback.slice(index + 1).some((entry) => entry.at > record.at)) return true;
 
   const undone = record.undone?.revision;
-  const versionFeedback = new Map(versions.map((version) => [version.id, version.feedbackId]));
+  const versionFeedback = new Map(book.versions.map((version) => [version.id, version.feedbackId]));
 
   const followUp = canvas.items.reduce<number | undefined>((lowest, item) => {
     if (item.kind !== "row" || versionFeedback.get(item.version) !== record.feedback) return lowest;

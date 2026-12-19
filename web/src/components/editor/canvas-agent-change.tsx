@@ -1,7 +1,7 @@
 import { Panel, ViewportPortal, useOptionsStore } from "@xyflow/react";
 import { Option } from "effect";
 import { Undo2Icon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -13,12 +13,15 @@ import { canvasOf } from "../../../../src/core/planningCanvas.ts";
 import { api } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import {
+  advanceSnapshot,
   canvasChangeSeenFor,
   latestCanvasChangeEvent,
   pillOutdated,
+  pillSnapshot,
   skippedCounts,
   type CanvasChangeCounts,
   type CanvasChangeSeenStore,
+  type PillSnapshot,
 } from "../../lib/canvas-change.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { canvasUserOps, subscribeCanvasUserOps } from "./canvas-ops.ts";
@@ -45,6 +48,7 @@ type Pill =
       readonly record: CanvasChangeRecord;
       readonly counts: CanvasChangeCounts;
       readonly userOps: number;
+      readonly snapshot: PillSnapshot;
     }
   | { readonly kind: "undone"; readonly skipped: number };
 
@@ -115,6 +119,11 @@ export function CanvasAgentChange() {
 
   const [undoing, setUndoing] = useState(false);
   const { highlight, pill } = transient;
+  const bookRef = useRef(page.book);
+
+  useLayoutEffect(() => {
+    bookRef.current = page.book;
+  }, [page.book]);
 
   useEffect(() => {
     const result = canvasChangeSeenFor(seenByItem, itemKey, changes);
@@ -145,6 +154,7 @@ export function CanvasAgentChange() {
           record: event.record,
           counts: event.counts,
           userOps: canvasUserOps(item.id),
+          snapshot: pillSnapshot(bookRef.current),
         },
       }));
 
@@ -218,13 +228,32 @@ export function CanvasAgentChange() {
       ? (changes?.findLast((entry) => entry.feedback === pill.record.feedback) ?? pill.record)
       : undefined;
 
+  const snapshot =
+    pill?.kind === "apply" && record !== undefined
+      ? advanceSnapshot(pill.snapshot, record, page.book)
+      : undefined;
+
   const outdated =
     pill?.kind === "apply" &&
     record !== undefined &&
+    snapshot !== undefined &&
     pillOutdated(record, item.doc.feedback, canvas, {
-      versions: page.book.versions,
+      book: page.book,
+      snapshot,
       userEdited: userOps > pill.userOps,
     });
+
+  useEffect(() => {
+    if (pill?.kind !== "apply" || snapshot === undefined || snapshot === pill.snapshot) return;
+
+    setTransient(itemKey, (current) =>
+      current.pill?.kind === "apply" &&
+      current.pill.record.feedback === pill.record.feedback &&
+      current.pill.snapshot !== snapshot
+        ? { ...current, pill: { ...current.pill, snapshot } }
+        : current,
+    );
+  }, [itemKey, pill, snapshot]);
 
   useEffect(() => {
     if (pill?.kind !== "apply" || !outdated) return;

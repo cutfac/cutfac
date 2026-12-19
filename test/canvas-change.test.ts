@@ -1,13 +1,16 @@
 import { expect, test } from "bun:test";
 
 import type { CanvasChangeRecord } from "../src/core/canvasChange.ts";
+import type { Planning } from "../src/core/planning.ts";
 import type { CanvasItem, PlanningCanvas } from "../src/core/planningCanvas.ts";
 import type { Feedback } from "../src/core/schema.ts";
 import {
+  advanceSnapshot,
   canvasChangeCounts,
   canvasChangeSeenFor,
   canvasChangeSkipped,
   pillOutdated,
+  pillSnapshot,
   skippedCounts,
   type CanvasChangeSeenStore,
 } from "../web/src/lib/canvas-change.ts";
@@ -195,7 +198,39 @@ const row = (id: string, version: string, rev?: number): CanvasItem => ({
 
 const canvasWith = (...items: readonly CanvasItem[]): PlanningCanvas => ({ items });
 
-const pillContext = { versions: [], userEdited: false };
+const draftShot = {
+  id: "s1",
+  sketch: "open",
+  visual: "Platform",
+  line: "Go",
+  purpose: "Opening",
+  seconds: 2,
+};
+
+const draftPlan = { title: "Plan", why: "Waiting", shots: [draftShot] };
+
+const bookWith = (overrides: Partial<Planning> = {}): Planning => ({
+  version: 1,
+  created: "2026-01-01T00:00:00.000Z",
+  versions: [],
+  drafts: [],
+  ...overrides,
+});
+
+const version = (id: string, feedbackId: string): Planning["versions"][number] => ({
+  id,
+  feedbackId,
+  index: 0,
+  at: "2026-01-01T00:00:00.000Z",
+  value: { kind: "board", plan: draftPlan },
+});
+
+const pillContext = (book: Planning, snapshot = pillSnapshot(book), userEdited = false) => ({
+  book,
+  snapshot,
+  userEdited,
+  versions: book.versions,
+});
 
 test("the apply pill goes stale when a later request is sent after the change", () => {
   const applied = record({ feedback: "f1", revision: 2, at: "2026-01-01T00:00:10.000Z" });
@@ -203,9 +238,10 @@ test("the apply pill goes stale when a later request is sent after the change", 
   const earlier = request("f0", "2026-01-01T00:00:00.000Z");
   const current = request("f1", "2026-01-01T00:00:05.000Z");
   const later = request("f2", "2026-01-01T00:00:11.000Z");
+  const context = pillContext(bookWith());
 
-  expect(pillOutdated(applied, [earlier, current], canvas, pillContext)).toBe(false);
-  expect(pillOutdated(applied, [earlier, current, later], canvas, pillContext)).toBe(true);
+  expect(pillOutdated(applied, [earlier, current], canvas, context)).toBe(false);
+  expect(pillOutdated(applied, [earlier, current, later], canvas, context)).toBe(true);
 });
 
 test("a request queued before the change does not stale the pill", () => {
@@ -214,24 +250,138 @@ test("a request queued before the change does not stale the pill", () => {
   const current = request("f1", "2026-01-01T00:00:05.000Z");
   const queued = request("f2", "2026-01-01T00:00:08.000Z");
 
-  expect(pillOutdated(applied, [current, queued], canvas, pillContext)).toBe(false);
+  expect(pillOutdated(applied, [current, queued], canvas, pillContext(bookWith()))).toBe(false);
 });
 
 test("the apply pill goes stale when the canvas has an unrelated edit", () => {
   const applied = record({ feedback: "f1", revision: 5 });
   const feedback = [request("f1", "2026-01-01T00:00:00.000Z")];
+  const context = pillContext(bookWith());
 
-  expect(pillOutdated(applied, feedback, canvasWith(note("a", 5)), pillContext)).toBe(false);
-  expect(pillOutdated(applied, feedback, canvasWith(note("a", 6)), pillContext)).toBe(true);
+  expect(pillOutdated(applied, feedback, canvasWith(note("a", 5)), context)).toBe(false);
+  expect(pillOutdated(applied, feedback, canvasWith(note("a", 6)), context)).toBe(true);
 });
 
 test("planning follow-up rows and shifts for the same request do not stale the pill", () => {
   const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
   const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
-  const versions = [{ id: "v2", feedbackId: "f1" }];
+  const before = bookWith({ current: "v1", versions: [version("v1", "f1")] });
+
+  const after = bookWith({
+    current: "v1",
+    versions: [version("v1", "f1"), version("v2", "f1")],
+  });
+
   const canvas = canvasWith(note("a", 6), row("row-v2", "v2", 6));
 
-  expect(pillOutdated(applied, feedback, canvas, { versions, userEdited: false })).toBe(false);
+  expect(pillOutdated(applied, feedback, canvas, pillContext(after, pillSnapshot(before)))).toBe(
+    false,
+  );
+});
+
+test("a version added for another request closes the pill", () => {
+  const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
+  const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
+  const before = bookWith({ current: "v1", versions: [version("v1", "f1")] });
+
+  const after = bookWith({
+    current: "v1",
+    versions: [version("v1", "f1"), version("v2", "f2")],
+  });
+
+  const canvas = canvasWith(note("a", 5));
+
+  expect(pillOutdated(applied, feedback, canvas, pillContext(after, pillSnapshot(before)))).toBe(
+    true,
+  );
+});
+
+test("switching the working version closes the pill", () => {
+  const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
+  const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
+  const versions = [version("v1", "f1"), version("v2", "f1")];
+  const before = bookWith({ current: "v1", versions });
+  const after = bookWith({ current: "v2", versions });
+  const canvas = canvasWith(note("a", 5));
+
+  expect(pillOutdated(applied, feedback, canvas, pillContext(after, pillSnapshot(before)))).toBe(
+    true,
+  );
+});
+
+test("the same request's version advance keeps the pill, and a later user switch closes it", () => {
+  const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
+  const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
+  const canvas = canvasWith(note("a", 5));
+  const intermediate = bookWith({ current: "v1", versions: [version("v1", "f0")] });
+  const snapshot = pillSnapshot(intermediate);
+
+  const advanced = bookWith({
+    current: "v2",
+    versions: [version("v1", "f0"), version("v2", "f1"), version("v3", "f1")],
+  });
+
+  expect(pillOutdated(applied, feedback, canvas, pillContext(intermediate, snapshot))).toBe(false);
+  expect(pillOutdated(applied, feedback, canvas, pillContext(advanced, snapshot))).toBe(false);
+
+  const folded = advanceSnapshot(snapshot, applied, advanced);
+
+  expect(folded).toEqual({ current: "v2", drafts: [], versions: ["v1", "v2", "v3"] });
+
+  const switched = bookWith({ ...advanced, current: "v3" });
+
+  expect(pillOutdated(applied, feedback, canvas, pillContext(switched, folded))).toBe(true);
+});
+
+test("a storyboard draft edit after the agent change closes the pill", () => {
+  const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
+  const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
+  const canvas = canvasWith(note("a", 5));
+  const before = bookWith({ current: "v1", versions: [version("v1", "f1")] });
+  const snapshot = pillSnapshot(before);
+
+  const edited = bookWith({
+    current: "v1",
+    versions: [version("v1", "f1")],
+    drafts: [
+      {
+        base: "v1",
+        token: "draft-1",
+        value: {
+          kind: "board",
+          plan: { ...draftPlan, shots: [{ ...draftShot, line: "Edited" }] },
+        },
+      },
+    ],
+  });
+
+  expect(pillOutdated(applied, feedback, canvas, pillContext(before, snapshot))).toBe(false);
+  expect(pillOutdated(applied, feedback, canvas, pillContext(edited, snapshot))).toBe(true);
+});
+
+test("a draft value edit counts even when its base and token stay the same", () => {
+  const applied = record({ feedback: "f1", revision: 5, at: "2026-01-01T00:00:10.000Z" });
+  const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
+  const canvas = canvasWith(note("a", 5));
+
+  const before = bookWith({
+    drafts: [{ base: "v1", token: "t1", value: { kind: "board", plan: draftPlan } }],
+  });
+
+  const snapshot = pillSnapshot(before);
+
+  const after = bookWith({
+    drafts: [
+      {
+        base: "v1",
+        token: "t1",
+        value: { kind: "board", plan: { ...draftPlan, title: "Renamed" } },
+      },
+    ],
+  });
+
+  expect(pillOutdated(applied, feedback, canvas, pillContext(before, snapshot))).toBe(false);
+  expect(pillOutdated(applied, feedback, canvas, pillContext(after, snapshot))).toBe(true);
 });
 
 test("a user canvas op after the change stales the pill", () => {
@@ -239,7 +389,9 @@ test("a user canvas op after the change stales the pill", () => {
   const feedback = [request("f1", "2026-01-01T00:00:05.000Z")];
   const canvas = canvasWith(note("a", 5));
 
-  expect(pillOutdated(applied, feedback, canvas, { versions: [], userEdited: true })).toBe(true);
+  expect(pillOutdated(applied, feedback, canvas, pillContext(bookWith(), undefined, true))).toBe(
+    true,
+  );
 });
 
 test("items restored by the undo do not count as unrelated edits", () => {
@@ -251,9 +403,10 @@ test("items restored by the undo do not count as unrelated edits", () => {
   };
 
   const feedback = [request("f1", "2026-01-01T00:00:00.000Z")];
+  const context = pillContext(bookWith());
 
-  expect(pillOutdated(undone, feedback, canvasWith(note("a", 6)), pillContext)).toBe(false);
-  expect(pillOutdated(undone, feedback, canvasWith(note("a", 7)), pillContext)).toBe(true);
+  expect(pillOutdated(undone, feedback, canvasWith(note("a", 6)), context)).toBe(false);
+  expect(pillOutdated(undone, feedback, canvasWith(note("a", 7)), context)).toBe(true);
 });
 
 test("skipped counts separate stale items from repeated notes", () => {

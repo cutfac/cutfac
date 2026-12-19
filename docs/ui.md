@@ -190,11 +190,12 @@ alternatives, and a row's videos stay attached to it.
   A pill at the bottom of the canvas says how many places changed, how many it skipped because the
   user changed them in the meantime, and how many notes it didn't add again because they were
   already there, and offers 되돌리기 (Undo) and dismiss. It clears for good once a request sent
-  after the change or the user's own canvas edit makes it stale; the agent's own follow-up rows and
-  a request queued before the change don't. Undo puts the canvas back as it was before the change
-  and briefly says so. The request in chat keeps the same summary with its own Undo. A change that
-  applied nothing, such as a note that was already there, shows no pill and no Undo. Under reduced
-  motion the outlines appear and disappear without fading.
+  after the change, the user's own canvas edit, a storyboard draft edit, a switched working version
+  or a version from another request makes it stale; the agent's own follow-up rows and versions
+  for the same request, and a request queued before the change, don't. Undo puts the canvas back
+  as it was before the change and briefly says so. The request in chat keeps the same summary with
+  its own Undo. A change that applied nothing, such as a note that was already there, shows no pill
+  and no Undo. Under reduced motion the outlines appear and disappear without fading.
 - Canvas items that appear after the canvas has opened, such as agent alternatives or a new film
   row, bring themselves into view when their center is outside the visible view, never zooming in
   past the current zoom. The pan waits while the user drags, marquee-selects or types in a canvas
