@@ -75,7 +75,7 @@ const ResolveFeedback = tool("resolve_feedback", {
     canvas: Schema.optional(
       CanvasEdit.annotate(
         describe(
-          "Canvas ops for a request with canvas: applied in one step and before planning. Change only the selected items unless adding notes. Repeating the same ops is safe.",
+          "Canvas ops for a request with canvas: applied in one step and before planning. Change only the selected items unless adding notes. Repeating the same ops is safe. An added note whose text is already on the canvas is skipped.",
         ),
       ),
     ),

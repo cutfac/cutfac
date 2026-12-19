@@ -316,10 +316,11 @@ apart. Send ops in one `resolve_feedback` call with `canvas: {ops: [...]}`:
 `{op:"resize", id, w, h}` a note, `{op:"write", id, text}` a note's text (at most 4000
 characters), `{op:"cut", id, visual?, line?, purpose?, seconds?}` a loose cut, and
 `{op:"remove", id}` a note, reference or loose cut (never a row). The user can undo in one
-step, and items changed after the request are skipped, so mention skipped items in the
-resolution. If nothing on the canvas should change (for example the user asked a question),
-leave out `canvas` and just resolve with your answer. A request may combine a storyboard revision
-with canvas ops; if it is only about arranging, leave out `planning`.
+step. Check `canvas.skipped` in the `resolve_feedback` result and mention each skipped op with
+its reason (a note already on the canvas, or the user changed it after asking). If nothing on the
+canvas should change (for example the user asked a question), leave out `canvas` and just resolve
+with your answer. A request may combine a storyboard revision with canvas ops; if it is only
+about arranging, leave out `planning`.
 
 For `creative.kind` of `produce`, the selected shots take precedence over the earlier script.
 For a full editable film pass the production `feedbackId` alongside `film` to `compose`. Where

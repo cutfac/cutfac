@@ -75,7 +75,7 @@ export function canvasInstructions(
     opsLine,
     convergeLine,
     nothingChanges,
-    `Send everything in one resolve_feedback call with canvas: {ops: [...]} and a short resolution in ${language}, mentioning any items skipped because the user changed them after asking. The user can undo it in one step.`,
+    `Send everything in one resolve_feedback call with canvas: {ops: [...]} and a short resolution in ${language}. Check canvas.skipped in the resolve_feedback result and mention each skipped op with its reason (a note already on the canvas, or the user changed it after asking). The user can undo it in one step.`,
     ...(storyboard
       ? [
           "If the request is only about arranging, leave out planning; the selected cuts stay as they are.",
@@ -88,7 +88,7 @@ export function canvasInstructions(
 /** A short canvas note for chat on the canvas page with the whole canvas selected. */
 export function creativeCanvasParagraph(selection: CanvasSelectionView) {
   return [
-    'Canvas: the request targets the whole canvas. Read get_item.canvas for the layout. You may answer with planning as today, with canvas ops in resolve_feedback.canvas ({op:"add", note:{x, y, text, w?, h?}}, {op:"move", id, x, y}, {op:"resize", id, w, h}, {op:"write", id, text}, {op:"cut", id, visual?, line?, purpose?, seconds?}, {op:"remove", id}; x right, y down, x/y top-left, sizes w/h, keep items at least 24 units apart), or both in one call. Default scope is arranging: change positions, sizes and grouping only, and rewrite note or cut text only when the request asks for it; explicit wording wins. Repeating the same request must converge: move or rewrite an existing note with the same purpose near the selection instead of adding another, and an already tidy layout may need no ops. Items the user changed after asking are skipped; mention them in the resolution. The user can undo it in one step. If nothing on the canvas should change (for example the user asked a question), leave out canvas and just resolve with your answer.',
+    'Canvas: the request targets the whole canvas. Read get_item.canvas for the layout. You may answer with planning as today, with canvas ops in resolve_feedback.canvas ({op:"add", note:{x, y, text, w?, h?}}, {op:"move", id, x, y}, {op:"resize", id, w, h}, {op:"write", id, text}, {op:"cut", id, visual?, line?, purpose?, seconds?}, {op:"remove", id}; x right, y down, x/y top-left, sizes w/h, keep items at least 24 units apart), or both in one call. Default scope is arranging: change positions, sizes and grouping only, and rewrite note or cut text only when the request asks for it; explicit wording wins. Repeating the same request must converge: move or rewrite an existing note with the same purpose near the selection instead of adding another, and an already tidy layout may need no ops. Check canvas.skipped in the resolve_feedback result and mention each skipped op with its reason (a note already on the canvas, or the user changed it after asking). The user can undo it in one step. If nothing on the canvas should change (for example the user asked a question), leave out canvas and just resolve with your answer.',
     ...selectionWarnings(selection),
   ];
 }

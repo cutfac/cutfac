@@ -69,3 +69,14 @@ test("whole-canvas chat states the arranging default and convergence", () => {
   expect(prompt).toContain("Default scope is arranging");
   expect(prompt).toContain("Repeating the same request must converge");
 });
+
+test("the prompt asks the agent to report each skipped op with its reason", () => {
+  const prompt = instructions(selection([note("a")]));
+  const chat = creativeCanvasParagraph({ ...selection([]), whole: true }).join("\n");
+
+  for (const text of [prompt, chat]) {
+    expect(text).toContain("canvas.skipped");
+    expect(text).toContain("a note already on the canvas");
+    expect(text).toContain("the user changed it after asking");
+  }
+});
