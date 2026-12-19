@@ -269,7 +269,10 @@ alternatives, and a row's videos stay attached to it.
   the viewed row's header says "v9의 수정 1개가 이 줄엔 없어요" ("1 edit from v9 isn't in this row"), counting
   edited fields rather than cuts, with 가져오기 (Bring over), which copies only those missing text edits
   into the viewed row and keeps its seconds, stills, sketches and frames. A row that already has
-  those edits, or that changed the same field itself, reports nothing missing.
+  those edits, or that changed the same field itself, reports nothing missing. The badges, the
+  notice and the buttons scale with the row title when zoomed out, sit right after the title so
+  totals, version labels and controls clip before they do, and work in pan mode; the notice reads in
+  brand gold at the size of the row's other header text.
 - While a board-page request can be sent, the composer keeps a quiet line naming the row it builds
   on: the viewed row's version and plan title ("v11 · 영상에서 가져온 콘티 기준" / "Based on v11 · …"),
   truncated when long. Requests build on the viewed row, so the line says which row that is.

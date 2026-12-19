@@ -6,7 +6,10 @@ import { cn } from "@/lib/utils";
 
 import type { CanvasRow } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { ROW_TITLE_FONT } from "./canvas-board.ts";
 import { ProductionChips } from "./canvas-productions.tsx";
+
+const MAX_ACTION_SCALE = 2.2;
 
 export interface RowHeaderProps {
   readonly kind: "active" | "inactive" | "temp";
@@ -52,6 +55,7 @@ export function CanvasRowHeader({
   onApply,
 }: RowHeaderProps) {
   const { canvas: c, creative: cr, story: s } = useMessages();
+  const scale = Math.min(MAX_ACTION_SCALE, titleFont / ROW_TITLE_FONT);
 
   return (
     <header className="flex h-16 shrink-0 items-center gap-1.5 overflow-hidden px-3 text-xs text-muted-foreground">
@@ -72,69 +76,79 @@ export function CanvasRowHeader({
       <span
         style={titleScaled ? { "--row-title-font": `${titleFont}px` } : undefined}
         className={cn(
-          "min-w-0 flex-1 truncate font-medium text-foreground",
+          "min-w-12 flex-1 truncate font-medium text-foreground",
           titleScaled ? "text-(length:--row-title-font) leading-tight" : "text-sm",
         )}
         title={kind === "inactive" ? c.openRow : title}
       >
         {title}
       </span>
-      {originBadge !== undefined && (
-        <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5" title={originBadge}>
-          {originBadge}
-        </span>
-      )}
-      {kind === "temp" && (
-        <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
-      )}
-      {working && (
-        <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium text-brand">
-          {cr.current}
-        </span>
-      )}
-      {viewing && <span className="shrink-0">{c.viewing}</span>}
-      {missing !== undefined && (
-        <span className="flex shrink-0 items-center gap-1">
-          {c.missingEdits(missing.count, missing.fromLabel)}
+      <div
+        // React Flow's no-drag marker; the row drags only by its grip.
+        // oxlint-disable-next-line shadcn/no-unknown-classes -- React Flow marker class
+        className="nodrag flex shrink-0 zoom-(--row-action-zoom) items-center gap-1.5 nopan"
+        style={scale > 1 ? { "--row-action-zoom": `${scale}` } : undefined}
+        onPointerDown={(event) => event.stopPropagation()}
+      >
+        {originBadge !== undefined && (
+          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5" title={originBadge}>
+            {originBadge}
+          </span>
+        )}
+        {kind === "temp" && (
+          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
+        )}
+        {working && (
+          <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium text-brand">
+            {cr.current}
+          </span>
+        )}
+        {viewing && <span className="shrink-0">{c.viewing}</span>}
+        {missing !== undefined && (
+          <span className="flex shrink-0 items-center gap-1">
+            <span className="text-sm font-medium whitespace-nowrap text-brand">
+              {c.missingEdits(missing.count, missing.fromLabel)}
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={actionsDisabled}
+              onClick={(event) => {
+                event.stopPropagation();
+                onBringOver();
+              }}
+            >
+              {c.bringOver}
+            </Button>
+          </span>
+        )}
+        {viewing && onSelectWorking !== undefined && (
           <Button
             size="xs"
             variant="outline"
             disabled={actionsDisabled}
             onClick={(event) => {
               event.stopPropagation();
-              onBringOver();
+              onSelectWorking();
             }}
           >
-            {c.bringOver}
+            {cr.currentVersion}
           </Button>
-        </span>
-      )}
-      {viewing && onSelectWorking !== undefined && (
-        <Button
-          size="xs"
-          variant="outline"
-          disabled={actionsDisabled}
-          onClick={(event) => {
-            event.stopPropagation();
-            onSelectWorking();
-          }}
-        >
-          {cr.currentVersion}
-        </Button>
-      )}
-      {onApply !== undefined && changed > 0 && (
-        <Button
-          size="sm"
-          variant="default"
-          disabled={actionsDisabled}
-          onClick={(event) => {
-            event.stopPropagation();
-            onApply();
-          }}
-        >
-          {c.applyRowChanges(changed)}
-        </Button>
-      )}
+        )}
+        {onApply !== undefined && changed > 0 && (
+          <Button
+            size="sm"
+            variant="default"
+            disabled={actionsDisabled}
+            onClick={(event) => {
+              event.stopPropagation();
+              onApply();
+            }}
+          >
+            {c.applyRowChanges(changed)}
+          </Button>
+        )}
+      </div>
       <span className="shrink-0 tabular-nums">
         {total}
         {s.seconds} · {shotCount}
