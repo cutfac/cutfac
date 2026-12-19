@@ -2,6 +2,7 @@ import { Option } from "effect";
 
 import type { PartItem } from "../../../src/core/variantMergeSchema.ts";
 import type { Feedback } from "../api.ts";
+import type { Messages } from "../i18n/index.ts";
 
 type PartSide = PartItem["choice"];
 
@@ -33,6 +34,13 @@ export function secondsText(seconds: number): SecondsText {
     text: `${minutes}:${String(whole).padStart(2, "0")}${fraction === 0 ? "" : `.${fraction}`}`,
     clock: true,
   };
+}
+
+export function spanText(t: Messages, from: number, until: number): string {
+  const start = secondsText(from);
+  const end = secondsText(until);
+
+  return t.versions.part.span(start.text, end.text, start.clock || end.clock);
 }
 
 /** The first cut strictly inside an edge item's current range. */

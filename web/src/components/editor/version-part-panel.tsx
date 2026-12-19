@@ -7,19 +7,12 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { secondsAt } from "../../../../src/core/composition.ts";
 import type { PartItem, PartPreview } from "../../../../src/core/variantMergeSchema.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
-import { cutInside, secondsText } from "../../lib/version-part.ts";
+import { cutInside, secondsText, spanText } from "../../lib/version-part.ts";
 import type { VersionPart } from "./version-part.tsx";
 
 type Ready = Extract<PartPreview, { status: "ready" }>;
 
-export function spanText(t: Messages, from: number, until: number): string {
-  const start = secondsText(from);
-  const end = secondsText(until);
-
-  return t.versions.part.span(start.text, end.text, start.clock || end.clock);
-}
-
-export function timeText(t: Messages, seconds: number): string {
+function timeText(t: Messages, seconds: number): string {
   const value = secondsText(seconds);
 
   return t.versions.part.at(value.text, value.clock);

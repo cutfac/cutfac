@@ -11,10 +11,10 @@ import { useMessages } from "../../i18n/index.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { ORIGINAL, savedVersions, versionInUse } from "../../lib/requests.ts";
 import { targetOf } from "../../lib/target.ts";
-import { takenPart } from "../../lib/version-part.ts";
+import { spanText, takenPart } from "../../lib/version-part.ts";
 import { VersionsDialog } from "./compare-dialog.tsx";
 import type { RequestActions } from "./request-actions.ts";
-import { PartPanel, spanText } from "./version-part-panel.tsx";
+import { PartPanel } from "./version-part-panel.tsx";
 import { useVersionPart } from "./version-part.tsx";
 
 /** Put a version in the media, or the original back; resolves once it is there. */
