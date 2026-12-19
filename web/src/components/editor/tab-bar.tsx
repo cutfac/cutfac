@@ -224,9 +224,9 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
               data-tab={id}
               {...(isActive ? { "data-active": "" } : {})}
               className={cn(
-                "group relative flex h-7 min-w-24 shrink grow-0 basis-42 rounded-2xl text-muted-foreground transition-colors focus-within:bg-muted/50 focus-within:text-foreground hover:bg-muted/50 hover:text-foreground [&>span]:flex [&>span]:min-w-0 [&>span]:flex-1",
+                "group relative flex h-7 min-w-24 shrink grow-0 basis-42 rounded-2xl border border-border bg-muted/35 text-muted-foreground transition-colors focus-within:bg-muted/65 focus-within:text-foreground hover:bg-muted/65 hover:text-foreground [&>span]:flex [&>span]:min-w-0 [&>span]:flex-1",
                 isActive &&
-                  "bg-muted text-foreground focus-within:bg-muted focus-within:text-foreground hover:bg-muted hover:text-foreground",
+                  "border-foreground/15 bg-muted text-foreground shadow-sm focus-within:bg-muted focus-within:text-foreground hover:bg-muted hover:text-foreground",
                 separator &&
                   "before:pointer-events-none before:absolute before:inset-y-2 before:-left-px before:w-px before:bg-border group-focus-within:before:opacity-0 group-hover:before:opacity-0",
               )}
