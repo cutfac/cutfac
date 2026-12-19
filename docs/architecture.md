@@ -186,7 +186,10 @@ base row (`creative.base`) and rows made from the video offer none. The row acti
 previews those cuts with the row's plan, and opens the same dialog as the cut prompt, hosted inside
 the canvas window so a detached canvas shows it there. Its estimate of how long applying takes is
 the median of the item's finished production runs in whole minutes, at least 1, preferring runs with
-`creative.adopt`.
+`creative.adopt`. On finish, when the live film is the one that production made (the head of its
+production lineage), the editor selects the first unbroken run of the adopted scenes in film order
+(`adoptedSpan`) and loops it, once per request sent or running in the session, waiting while the
+board is open or an edit is in progress (`use-adopt-landing.ts`).
 
 Accepting the request, starting its run and saving its film each refuse a stale revision
 ("The video changed since you checked. Check the cuts again.") or a blocked cut; at save time

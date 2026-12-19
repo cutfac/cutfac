@@ -1,7 +1,7 @@
 import { Option, Schema } from "effect";
 
 import type { AdoptionPreview } from "../../../src/core/adoptionSchema.ts";
-import type { Composition } from "../../../src/core/composition.ts";
+import { secondsAt, timeline, type Composition } from "../../../src/core/composition.ts";
 import type { PlanVersion } from "../../../src/core/planning.ts";
 import { Shot, type Concept } from "../../../src/core/storyboard.ts";
 import type { adoptEn } from "../i18n/adopt-en.ts";
@@ -231,6 +231,41 @@ export function rowChangedCuts({ lineage, version, row, film }: RowChangeInput):
   if (creative.base === version.id || version.origin === "film") return [];
 
   return changedFrom(baselineShots(lineage), row, film);
+}
+
+export interface AdoptedSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * The span in seconds of the first contiguous run of `shots` as scenes of `film`, in film order.
+ * None when any shot is not a scene of the film, or when no shot is given.
+ */
+export function adoptedSpan(
+  film: Composition,
+  shots: readonly string[],
+): Option.Option<AdoptedSpan> {
+  if (shots.length === 0) return Option.none();
+  const wanted = new Set(shots);
+  const entries = timeline(film);
+  const picked = entries.filter((entry) => wanted.has(entry.scene.id));
+
+  if (picked.length !== wanted.size) return Option.none();
+  const startIndex = entries.findIndex((entry) => wanted.has(entry.scene.id));
+
+  if (startIndex < 0) return Option.none();
+  let endIndex = startIndex;
+
+  while (endIndex + 1 < entries.length && wanted.has(entries[endIndex + 1]!.scene.id))
+    endIndex += 1;
+  const first = entries[startIndex]!;
+  const last = entries[endIndex]!;
+
+  return Option.some({
+    start: secondsAt(film.fps, first.from),
+    end: secondsAt(film.fps, last.until),
+  });
 }
 
 export interface ProductionTiming {

@@ -33,6 +33,7 @@ import { useSampleGuide } from "../components/editor/sample-guide.tsx";
 import { ShortcutsDialog } from "../components/editor/shortcuts.tsx";
 import { StoryStage } from "../components/editor/storyboard.tsx";
 import { ItemDir } from "../components/editor/style-artwork.tsx";
+import { useAdoptLanding } from "../components/editor/use-adopt-landing.ts";
 import { useEditorPlayback } from "../components/editor/use-editor-playback.ts";
 import { useSelection } from "../components/editor/use-selection.ts";
 import { useAgentStatuses, useLive, useModelPicks } from "../hooks.ts";
@@ -111,6 +112,18 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
       merging,
     }),
   );
+
+  useAdoptLanding({
+    item,
+    film,
+    previewing: preview !== undefined || merging,
+    editing: editing || page !== undefined,
+    player,
+    media,
+    setMediaName,
+    point,
+    setLoop,
+  });
 
   useEffect(() => () => clearAdopt(id), [id]);
 

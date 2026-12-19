@@ -23,6 +23,7 @@ import {
   adoptableCuts,
   adoptSummary,
   adoptWarnings,
+  adoptedSpan,
   changedCuts,
   rowChangedCuts,
 } from "../web/src/lib/adopt.ts";
@@ -609,6 +610,33 @@ describe("the film baseline across several productions", () => {
         film: live,
       }),
     ).toEqual([]);
+  });
+});
+
+describe("the span of the adopted scenes in a film", () => {
+  const live = film("s1", "s2", "s3");
+  const longer = film("s1", "s2", "s3", "s4", "s5", "s6");
+
+  test("covers the first contiguous run of adopted scenes in film order", () => {
+    expect(Option.getOrUndefined(adoptedSpan(live, ["s2"]))).toEqual({ start: 1, end: 2 });
+    expect(Option.getOrUndefined(adoptedSpan(live, ["s3", "s1"]))).toEqual({ start: 0, end: 1 });
+    expect(Option.getOrUndefined(adoptedSpan(longer, ["s2", "s6"]))).toEqual({
+      start: 1,
+      end: 2,
+    });
+    expect(Option.getOrUndefined(adoptedSpan(longer, ["s1", "s2"]))).toEqual({
+      start: 0,
+      end: 2,
+    });
+    expect(Option.getOrUndefined(adoptedSpan(longer, ["s6", "s3", "s2"]))).toEqual({
+      start: 1,
+      end: 3,
+    });
+  });
+
+  test("needs every adopted cut to be a scene of the film", () => {
+    expect(Option.getOrUndefined(adoptedSpan(live, ["s2", "missing"]))).toBeUndefined();
+    expect(Option.getOrUndefined(adoptedSpan(live, []))).toBeUndefined();
   });
 });
 

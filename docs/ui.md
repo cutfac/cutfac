@@ -260,7 +260,13 @@ alternatives, and a row's videos stay attached to it.
   returns after the selection changed is dropped. 적용 sends a production request that changes only
   those scenes; while it is sent the dialog stays open, and if the video changed since the check it
   closes, says so and keeps the selection so 영상에 적용 checks again. Its request card shows progress,
-  the compare and Restore like any production, and Restore undoes it in one step.
+  the compare and Restore like any production, and Restore undoes it in one step. When an adopt
+  request sent or running during the session finishes and the live film is the one that production
+  made and has its cuts as scenes, the editor selects the first unbroken run of those scenes in film
+  order and plays it on a loop; the other changed cuts stay marked on the timeline. Each request
+  lands once, and one whose video a later production already replaced doesn't. Requests already
+  finished when the item opens leave the editor alone, and a preview of an older version, a caption
+  edit or the open board hold the landing until they close.
 - The row on the current version wears the gold 작업 줄 (Working row) badge. The row being viewed that
   isn't the working row shows a quiet 보는 중 (Viewing) label and a 작업 줄로 쓰기 (Make working row) button,
   the same words as the planning bar's button; when that row has an unsaved draft, the button saves
