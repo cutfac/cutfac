@@ -1,6 +1,8 @@
 import { Option } from "effect";
 
 import type { CanvasChangeRecord } from "../../../src/core/canvasChange.ts";
+import type { PlanningCanvas } from "../../../src/core/planningCanvas.ts";
+import type { Feedback } from "../../../src/core/schema.ts";
 
 export interface CanvasChangeCounts {
   readonly added: number;
@@ -136,4 +138,18 @@ export function latestCanvasChangeEvent(
   events: readonly CanvasChangeEvent[],
 ): Option.Option<CanvasChangeEvent> {
   return Option.fromUndefinedOr(events.at(-1));
+}
+
+export function pillOutdated(
+  record: CanvasChangeRecord,
+  feedback: readonly Feedback[],
+  canvas: PlanningCanvas,
+): boolean {
+  const index = feedback.findIndex((entry) => entry.id === record.feedback);
+
+  if (index !== -1 && index < feedback.length - 1) return true;
+
+  const undone = record.undone?.revision;
+
+  return canvas.items.some((item) => (item.rev ?? 0) > record.revision && item.rev !== undone);
 }

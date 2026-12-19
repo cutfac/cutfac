@@ -9,18 +9,21 @@ import { cn } from "@/lib/utils";
 
 import type { CanvasChangeRecord } from "../../../../src/core/canvasChange.ts";
 import { canvasLayout } from "../../../../src/core/canvasLayout.ts";
+import { canvasOf } from "../../../../src/core/planningCanvas.ts";
 import { api } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import {
   canvasChangeSeenFor,
   latestCanvasChangeEvent,
+  pillOutdated,
   type CanvasChangeCounts,
   type CanvasChangeSeenStore,
 } from "../../lib/canvas-change.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
 
-const HIGHLIGHT_MS = 2000;
+const HIGHLIGHT_GRACE_MS = 600;
 
 const FADE_MS = 500;
 
@@ -45,6 +48,7 @@ type Pill =
 export function CanvasAgentChange() {
   const t = useMessages().canvasChange;
   const { page, item, writer } = usePlanning()!;
+  const view = useCanvasWindow();
   const changes = page.book.canvasChanges;
   const itemKey = `${item.id}:${item.doc.created ?? ""}`;
   const [highlight, setHighlight] = useState<Highlight>();
@@ -53,7 +57,6 @@ export function CanvasAgentChange() {
   const nextKey = useRef(0);
 
   const timers = useRef<{
-    fade?: ReturnType<typeof setTimeout>;
     clear?: ReturnType<typeof setTimeout>;
     done?: ReturnType<typeof setTimeout>;
   }>({});
@@ -66,18 +69,8 @@ export function CanvasAgentChange() {
     const event = latest.value;
     const key = nextKey.current++;
 
-    clearTimeout(timers.current.fade);
     clearTimeout(timers.current.clear);
     setHighlight({ key, ids: event.ids, fading: false });
-    timers.current.fade = setTimeout(
-      () =>
-        setHighlight((current) => (current?.key === key ? { ...current, fading: true } : current)),
-      HIGHLIGHT_MS - FADE_MS,
-    );
-    timers.current.clear = setTimeout(
-      () => setHighlight((current) => (current?.key === key ? undefined : current)),
-      HIGHLIGHT_MS,
-    );
 
     if (event.kind === "apply") {
       clearTimeout(timers.current.done);
@@ -96,14 +89,60 @@ export function CanvasAgentChange() {
     );
   }, [changes, itemKey]);
 
+  useEffect(() => {
+    if (highlight === undefined || highlight.fading) return;
+    const key = highlight.key;
+    let waiting = true;
+
+    const grace = setTimeout(() => {
+      waiting = false;
+    }, HIGHLIGHT_GRACE_MS);
+
+    const dismiss = () => {
+      if (waiting) return;
+
+      if (view.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        setHighlight((current) => (current?.key === key ? undefined : current));
+
+        return;
+      }
+
+      setHighlight((current) => (current?.key === key ? { ...current, fading: true } : current));
+      clearTimeout(timers.current.clear);
+      timers.current.clear = setTimeout(
+        () => setHighlight((current) => (current?.key === key ? undefined : current)),
+        FADE_MS,
+      );
+    };
+
+    view.addEventListener("pointerdown", dismiss, true);
+    view.addEventListener("wheel", dismiss, { capture: true, passive: true });
+    view.addEventListener("keydown", dismiss, true);
+
+    return () => {
+      clearTimeout(grace);
+      view.removeEventListener("pointerdown", dismiss, true);
+      view.removeEventListener("wheel", dismiss, true);
+      view.removeEventListener("keydown", dismiss, true);
+    };
+  }, [highlight, view]);
+
   useEffect(
     () => () => {
-      clearTimeout(timers.current.fade);
       clearTimeout(timers.current.clear);
       clearTimeout(timers.current.done);
     },
     [],
   );
+
+  const canvas = useMemo(() => canvasOf(page.book), [page.book]);
+
+  const record =
+    pill?.kind === "apply"
+      ? (changes?.findLast((entry) => entry.feedback === pill.record.feedback) ?? pill.record)
+      : undefined;
+
+  const pillOutOfDate = record !== undefined && pillOutdated(record, item.doc.feedback, canvas);
 
   const layout = useMemo(() => canvasLayout(page.book), [page.book]);
 
@@ -154,7 +193,7 @@ export function CanvasAgentChange() {
           ))}
         </ViewportPortal>
       ) : null}
-      {pill === undefined ? null : (
+      {pill === undefined || pillOutOfDate ? null : (
         <Panel position="bottom-center" className="pointer-events-none">
           <div className="pointer-events-auto flex items-center gap-1.5 rounded-full border bg-background py-1 pr-1 pl-3.5 text-xs shadow-md">
             {pill.kind === "apply" ? (

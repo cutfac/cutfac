@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 
 import type { CanvasChangeRecord } from "../src/core/canvasChange.ts";
+import type { PlanningCanvas } from "../src/core/planningCanvas.ts";
+import type { Feedback } from "../src/core/schema.ts";
 import {
   canvasChangeCounts,
   canvasChangeSeenFor,
   canvasChangeSkipped,
+  pillOutdated,
   type CanvasChangeSeenStore,
 } from "../web/src/lib/canvas-change.ts";
 
@@ -161,4 +164,53 @@ test("seen state outlives a remount and a fresh window seeds nothing", () => {
   expect(events[0]?.kind).toBe("apply");
   expect(events[0]?.ids).toEqual(["added", "changed"]);
   expect(canvasChangeSeenFor(new Map(), key, [old, added]).events).toEqual([]);
+});
+
+const request = (id: string, at: string): Feedback => ({
+  id,
+  at,
+  body: id,
+  author: "you",
+  status: "open",
+});
+
+const canvasWith = (...items: ReadonlyArray<{ id: string; rev?: number }>): PlanningCanvas => ({
+  items: items.map(({ id, rev }) => ({
+    id,
+    kind: "note",
+    x: 0,
+    y: 0,
+    text: id,
+    ...(rev !== undefined && { rev }),
+  })),
+});
+
+test("the apply pill goes stale when a newer request is sent", () => {
+  const applied = record({ feedback: "f1", revision: 2 });
+  const canvas = canvasWith({ id: "a", rev: 2 });
+
+  expect(pillOutdated(applied, [request("f0", "1"), request("f1", "2")], canvas)).toBe(false);
+  expect(pillOutdated(applied, [request("f1", "2"), request("f2", "3")], canvas)).toBe(true);
+});
+
+test("the apply pill goes stale when the canvas has an unrelated edit", () => {
+  const applied = record({ feedback: "f1", revision: 5 });
+  const feedback = [request("f1", "1")];
+
+  expect(pillOutdated(applied, feedback, canvasWith({ id: "a", rev: 5 }))).toBe(false);
+  expect(pillOutdated(applied, feedback, canvasWith({ id: "a", rev: 6 }))).toBe(true);
+});
+
+test("items restored by the undo do not count as unrelated edits", () => {
+  const applied = record({ feedback: "f1", revision: 5 });
+
+  const undone: CanvasChangeRecord = {
+    ...applied,
+    undone: { revision: 6, at: "2026-01-01T00:00:05.000Z", skipped: [] },
+  };
+
+  const feedback = [request("f1", "1")];
+
+  expect(pillOutdated(undone, feedback, canvasWith({ id: "a", rev: 6 }))).toBe(false);
+  expect(pillOutdated(undone, feedback, canvasWith({ id: "a", rev: 7 }))).toBe(true);
 });
