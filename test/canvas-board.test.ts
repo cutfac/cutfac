@@ -20,6 +20,7 @@ import {
   NOTE_LABEL_FONT,
   NOTE_LABEL_MIN_SCREEN_FONT,
   NOTE_MIN_SCREEN_FONT,
+  newItemsToFrame,
   placeFreeItem,
   readableFontSize,
   ROW_PAD,
@@ -29,6 +30,8 @@ import {
   rowSize,
   temporaryRowPlace,
   viewportCenter,
+  visibleRect,
+  type SizedItem,
 } from "../web/src/components/editor/canvas-board.ts";
 
 test("row frames fit every cut in one horizontal line so the last cut is never clipped", () => {
@@ -230,6 +233,76 @@ test("a new reference avoids a row and items already sitting in the nearest free
 
   expect(place).not.toEqual(nearest);
   expect(occupied.every((existing) => !overlaps(rect, existing))).toBe(true);
+});
+
+test("a new note crowded out of every nearby spot still lands inside the viewport", () => {
+  const note = defaultItemSize("note");
+  const viewport = { x: 0, y: 0, zoom: 1 };
+  const view = { width: 800, height: 600 };
+  const center = viewportCenter(viewport, view.width, view.height, note);
+  const stepX = note.width + 24;
+  const stepY = note.height + 24;
+  const occupied: Box[] = [];
+
+  for (let dx = -13; dx <= 13; dx++) {
+    for (let dy = -13; dy <= 13; dy++) {
+      occupied.push({ x: center.x + dx * stepX, y: center.y + dy * stepY, ...note });
+    }
+  }
+
+  const place = placeFreeItem(viewport, view, note, occupied);
+  const rect = { ...place, ...note };
+
+  expect(rect.x).toBeGreaterThanOrEqual(0);
+  expect(rect.y).toBeGreaterThanOrEqual(0);
+  expect(rect.x + rect.width).toBeLessThanOrEqual(view.width);
+  expect(rect.y + rect.height).toBeLessThanOrEqual(view.height);
+});
+
+test("only new items whose center is outside the visible view need framing", () => {
+  const visible = { x: 0, y: 0, width: 800, height: 600 };
+
+  const items: SizedItem[] = [
+    { id: "row:row-1", x: 0, y: 0, width: 400, height: 392 },
+    { id: "row:row-2", x: 1000, y: 0, width: 400, height: 392 },
+    { id: "free:note-1", x: 100, y: 100, width: 240, height: 176 },
+    { id: "free:note-2", x: 700, y: 100, width: 240, height: 176 },
+    { id: "free:note-3", x: 650, y: 500, width: 240, height: 176 },
+  ];
+
+  const previous = new Set(["row:row-1", "free:gone"]);
+
+  expect(newItemsToFrame(previous, items, visible)).toEqual(["row:row-2", "free:note-2"]);
+});
+
+test("a new note in a fractional, zoomed view lands on whole coordinates inside the view", () => {
+  const note = defaultItemSize("note");
+  const viewport = { x: -100.75, y: -50.25, zoom: 1.25 };
+  const view = { width: 950, height: 900 };
+
+  const occupied: Box[] = [
+    { x: 0, y: 0, width: 550, height: 900 },
+    { x: 2000, y: 300, width: 240, height: 176 },
+  ];
+
+  const place = placeFreeItem(viewport, view, note, occupied);
+  const visible = visibleRect(viewport, view);
+
+  expect(place).toEqual({ x: 600, y: 312 });
+  expect(place.x).toBeGreaterThanOrEqual(visible.x);
+  expect(place.x + note.width).toBeLessThanOrEqual(visible.x + visible.width);
+  expect(place.y).toBeGreaterThanOrEqual(visible.y);
+  expect(place.y + note.height).toBeLessThanOrEqual(visible.y + visible.height);
+  expect(occupied.every((rect) => !overlaps({ ...place, ...note }, rect))).toBe(true);
+});
+
+test("the visible flow rect covers the viewport at its pan and zoom", () => {
+  expect(visibleRect({ x: -200, y: -100, zoom: 2 }, { width: 800, height: 600 })).toEqual({
+    x: 100,
+    y: 50,
+    width: 400,
+    height: 300,
+  });
 });
 
 test("a running request locks only cut drags while a layout-locking mode locks every move", () => {

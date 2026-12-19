@@ -19,6 +19,7 @@ import {
   reorderIndex,
   temporaryRowPlace,
 } from "./canvas-board.ts";
+import { useFrameNewItems } from "./canvas-framing.ts";
 import { freeTypes } from "./canvas-free.tsx";
 import type { CanvasFlowNode } from "./canvas-nodes.ts";
 import { rowTypes } from "./canvas-row.tsx";
@@ -82,6 +83,8 @@ export function CanvasFlow({
 
   const [drag, setDrag] = useState<{ id: string; position: { x: number; y: number } }>();
   const planRef = useRef(plan);
+
+  useFrameNewItems(nodes);
 
   useLayoutEffect(() => {
     planRef.current = plan;

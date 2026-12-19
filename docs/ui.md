@@ -195,6 +195,12 @@ alternatives, and a row's videos stay attached to it.
   and briefly says so. The request in chat keeps the same summary with its own Undo. A change that
   applied nothing, such as a note that was already there, shows no pill and no Undo. Under reduced
   motion the outlines appear and disappear without fading.
+- Canvas items that appear after the canvas has opened, such as agent alternatives or a new film
+  row, bring themselves into view when their center is outside the visible view, never zooming in
+  past the current zoom. The pan waits while the user drags, marquee-selects or types in a canvas
+  field and lands when that drag or typing ends, and leaves a new item the user added in view alone;
+  a duplicated row keeps its own framing of both rows. Under reduced motion the view jumps instead
+  of panning.
 - 정리해 줘 keeps to what is selected: with several items or a row selected it arranges positions,
   sizes and grouping without rewriting text, removing items or adding notes; with one note or loose
   cut selected it rewrites that item's text in place. Words in the request that say otherwise win.
@@ -213,7 +219,8 @@ alternatives, and a row's videos stay attached to it.
   into a toolbar above the row that keeps its screen size and shows while the row is pointed at,
   selected or holds keyboard focus, and while the pointer is on the toolbar. Pressing its padding
   or a disabled button neither starts a marquee nor clears the selection.
-- New notes and references land in free space near the view, clear of rows and other items. A
+- New notes and references land in free space inside the visible view, clear of rows and other
+  items; when the view has no free spot, they land at its center even if they overlap something. A
   duplicated row lands directly below its source, items in its way (also one overlapping the
   source's bottom edge) move clear of it in one step, and the view frames both rows. Retrying a
   duplicate whose copy already reached the canvas leaves that copy where it is.

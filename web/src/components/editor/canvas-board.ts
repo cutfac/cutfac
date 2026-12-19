@@ -12,7 +12,7 @@ import {
   rowSize,
   type Size,
 } from "../../../../src/core/canvasLayout.ts";
-import type { Place, Rect } from "../../../../src/core/canvasPlace.ts";
+import type { Place, Rect, SizedItem } from "../../../../src/core/canvasPlace.ts";
 
 export {
   CUT_GAP,
@@ -217,6 +217,30 @@ export function viewportCenter(
   };
 }
 
+export function visibleRect(
+  viewport: { readonly x: number; readonly y: number; readonly zoom: number },
+  viewportSize: Size,
+): Rect {
+  const zoom = viewport.zoom > 0 ? viewport.zoom : 1;
+
+  return {
+    x: -viewport.x / zoom,
+    y: -viewport.y / zoom,
+    width: viewportSize.width / zoom,
+    height: viewportSize.height / zoom,
+  };
+}
+
+export function newItemsToFrame(
+  seen: ReadonlySet<string>,
+  items: ReadonlyArray<SizedItem>,
+  visible: Rect,
+): string[] {
+  return items.flatMap((item) =>
+    !seen.has(item.id) && !centerInside(visible, item) ? [item.id] : [],
+  );
+}
+
 function intersects(place: Place, size: Size, rect: Rect, gap: number) {
   return (
     place.x < rect.x + rect.width + gap &&
@@ -230,6 +254,18 @@ function placeFree(place: Place, size: Size, occupied: ReadonlyArray<Rect>, gap:
   return occupied.every((rect) => !intersects(place, size, rect, gap));
 }
 
+function roundIntoView(place: Place, size: Size, visible: Rect): Place {
+  const minX = Math.ceil(Math.min(visible.x, visible.x + visible.width - size.width));
+  const maxX = Math.floor(Math.max(visible.x, visible.x + visible.width - size.width));
+  const minY = Math.ceil(Math.min(visible.y, visible.y + visible.height - size.height));
+  const maxY = Math.floor(Math.max(visible.y, visible.y + visible.height - size.height));
+
+  return {
+    x: clamp(Math.round(place.x), minX, maxX),
+    y: clamp(Math.round(place.y), minY, maxY),
+  };
+}
+
 export function placeFreeItem(
   viewport: { readonly x: number; readonly y: number; readonly zoom: number },
   viewportSize: Size,
@@ -237,6 +273,7 @@ export function placeFreeItem(
   occupied: ReadonlyArray<Rect>,
   gap = 24,
 ): Place {
+  const visible = visibleRect(viewport, viewportSize);
   const center = viewportCenter(viewport, viewportSize.width, viewportSize.height, size);
   const base = { x: Math.round(center.x), y: Math.round(center.y) };
   const candidates: Place[] = [base];
@@ -281,17 +318,18 @@ export function placeFreeItem(
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const candidate of candidates) {
-    if (!placeFree(candidate, size, occupied, gap)) continue;
-    const distance = (candidate.x - base.x) ** 2 + (candidate.y - base.y) ** 2;
+    const place = roundIntoView(candidate, size, visible);
+
+    if (!contains(visible, { ...place, ...size })) continue;
+
+    if (!placeFree(place, size, occupied, gap)) continue;
+    const distance = (place.x - base.x) ** 2 + (place.y - base.y) ** 2;
 
     if (distance < bestDistance) {
-      best = candidate;
+      best = place;
       bestDistance = distance;
     }
   }
 
-  if (best !== undefined) return best;
-  const lowest = occupied.reduce((y, rect) => Math.max(y, rect.y + rect.height), 0);
-
-  return { x: base.x, y: lowest + gap };
+  return best ?? base;
 }
