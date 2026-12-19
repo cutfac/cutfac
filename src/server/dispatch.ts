@@ -1,8 +1,8 @@
 import { Effect, Option } from "effect";
 
 import { RunRegistry } from "../core/agentRun.ts";
+import { acceptEdit, steerEdit } from "../core/editAccept.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
-import { acceptEdit, steerEdit } from "../core/edits.ts";
 import { leftLine, waitingLine, waitingPick } from "../core/editWaiting.ts";
 import { findFeedback, getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";

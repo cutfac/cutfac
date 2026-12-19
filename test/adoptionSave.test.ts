@@ -10,7 +10,7 @@ import {
   savePatch,
   saveProduction,
 } from "../src/core/compositionStore.ts";
-import { acceptEdit } from "../src/core/edits.ts";
+import { acceptEdit } from "../src/core/editAccept.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { writePlanning } from "../src/core/planningStore.ts";
 import { filmOf, frameOf, artSrc, scene, shotOf } from "./adoptionFixtures.ts";

@@ -7,8 +7,8 @@ import { type Composition, defineVideo } from "../src/core/composition.ts";
 import { exportComposition, exportPlan } from "../src/core/compositionExport.ts";
 import { revisionFile } from "../src/core/compositionRevision.ts";
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
+import { acceptEdit, steerEdit } from "../src/core/editAccept.ts";
 import { EditMaterial, prepareMaterial } from "../src/core/editMaterial.ts";
-import { acceptEdit, steerEdit } from "../src/core/edits.ts";
 import { beginEdit, cancelWaiting } from "../src/core/editWaiting.ts";
 import {
   addFeedback,

@@ -4,7 +4,7 @@ import { Effect, Layer, Option, Schema } from "effect";
 
 import type { Composition, Scene } from "../src/core/composition.ts";
 import { liveComposition, saveFilm, saveProduction } from "../src/core/compositionStore.ts";
-import { acceptEdit } from "../src/core/edits.ts";
+import { acceptEdit } from "../src/core/editAccept.ts";
 import { createItem } from "../src/core/items.ts";
 import { checkStyleFrames, styleCheckNeeded } from "../src/core/styleCheckStore.ts";
 import { Workspace } from "../src/core/workspace.ts";

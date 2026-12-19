@@ -2,15 +2,10 @@ import { describe, expect } from "bun:test";
 
 import { Effect } from "effect";
 
+import { acceptEdit } from "../src/core/editAccept.ts";
 import { editDir } from "../src/core/editFiles.ts";
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
-import {
-  acceptEdit,
-  approveEdit,
-  resolveEdit,
-  resolveEditWithCanvas,
-  requestEdit,
-} from "../src/core/edits.ts";
+import { approveEdit, resolveEdit, resolveEditWithCanvas, requestEdit } from "../src/core/edits.ts";
 import { beginEdit } from "../src/core/editWaiting.ts";
 import { InvalidRequest } from "../src/core/errors.ts";
 import { readHistory } from "../src/core/historyStore.ts";
