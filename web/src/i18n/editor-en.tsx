@@ -231,7 +231,7 @@ export const editorEn = {
     timeHint: "Enter seconds or minutes and seconds (0:12.5).",
     startTime: "Start",
     endTime: "End",
-    seekTime: "Mark this time",
+    seekTime: "Select this point only",
     selectRange: "Select range",
     outsideCaption: "Select a range within this caption.",
     invalidTime: "Enter a time in the video. The end must come after the start.",
@@ -243,7 +243,7 @@ export const editorEn = {
     unmute: "Unmute",
     loop: "Loop the selection",
     loopHint: "Play the selection over and over",
-    hint: "Drag on the timeline to select a part · drag on the video to mark an area",
+    hint: "Click the timeline to jump · drag to select a part · drag on the video to mark an area",
   },
   target: {
     /** Follows a range in a selection's summary: `0:01.0–0:02.0 · box at 0:04.0`. */

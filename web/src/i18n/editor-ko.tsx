@@ -217,7 +217,7 @@ export const editorKo: EditorMessages = {
     timeHint: "12.5초는 12.5 또는 0:12.5로 입력하세요.",
     startTime: "시작",
     endTime: "끝",
-    seekTime: "이 시점 표시",
+    seekTime: "이 시점만 선택",
     selectRange: "구간 선택",
     outsideCaption: "자막이 나오는 시간 안에서 구간을 선택하세요.",
     invalidTime: "영상 안의 시간을 입력하세요. 끝은 시작보다 뒤여야 해요.",
@@ -229,7 +229,7 @@ export const editorKo: EditorMessages = {
     unmute: "소리 켜기",
     loop: "선택 구간 반복",
     loopHint: "선택 구간을 계속 반복 재생",
-    hint: "타임라인을 드래그해 구간 선택 · 영상 위를 드래그해 영역 표시",
+    hint: "타임라인을 클릭해 이동 · 드래그해 구간 선택 · 영상 위를 드래그해 영역 표시",
   },
   target: {
     boxAt: (time) => `${time} 박스`,
