@@ -172,9 +172,11 @@ export function CompositionBar({ doc, error, player, clips, onSelect, onFilm, lo
         </div>
         <RangeActions clips={clips} />
       </>
+    ) : locked ? (
+      <div className="min-h-7" />
     ) : null;
 
-  if (edit) return <CaptionEditor doc={doc} edit={edit} onFilm={onFilm} />;
+  if (edit && !locked) return <CaptionEditor doc={doc} edit={edit} onFilm={onFilm} />;
   const { film, changes, published } = doc;
 
   return (
