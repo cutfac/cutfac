@@ -12,7 +12,12 @@ import {
   WrenchIcon,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useSyncExternalStore, type ReactNode } from "react";
+import {
+  useEffect,
+  useSyncExternalStore,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
 
 import { FeedbackDialog } from "@/components/feedback-dialog";
 import { ItemMenu } from "@/components/item-menu";
@@ -61,6 +66,7 @@ import type { EditorSessions } from "../lib/editor-sessions.ts";
 import { tabMark, type TabMark } from "../lib/editor-tabs.ts";
 import { openNewVideo } from "../lib/firstVideo.ts";
 import { archiveItems, moveItems } from "../lib/items.ts";
+import { handleLinkClick } from "../lib/link-click.ts";
 import { failureSeen } from "../lib/render-seen.ts";
 import { attention, inProgress } from "../lib/work.ts";
 
@@ -88,6 +94,8 @@ interface LinkRowProps {
   markLabel?: string | undefined;
   /** What a right click on the row offers, as a context menu's content. */
   menu?: ReactNode;
+  /** Opens the row's video as a background tab, when there is a tab strip to put it in. */
+  onBackground?: (() => void) | undefined;
   children: ReactNode;
 }
 
@@ -101,11 +109,22 @@ function LinkRow({
   mark = Option.none(),
   markLabel,
   menu,
+  onBackground,
   children,
 }: LinkRowProps) {
   const t = useMessages();
   const { setOpenMobile } = useSidebar();
   const markValue = Option.getOrUndefined(mark);
+
+  const open = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    handleLinkClick(event, {
+      openInBackground: onBackground,
+      navigate: () => {
+        location.hash = to;
+      },
+      close: () => setOpenMobile(false),
+    });
+  };
 
   const row = (
     <>
@@ -118,7 +137,11 @@ function LinkRow({
             href={to}
             title={title}
             aria-current={active ? "page" : undefined}
-            onClick={() => setOpenMobile(false)}
+            onClick={open}
+            onAuxClick={open}
+            onMouseDown={(event) => {
+              if (event.button === 1) event.preventDefault();
+            }}
           />
         }
       >
@@ -296,6 +319,11 @@ export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: App
                         title={t.nav.videoTitle(video.title, t.status[video.status], state)}
                         mark={tabMark(work)}
                         markLabel={state}
+                        onBackground={
+                          editing === undefined
+                            ? undefined
+                            : () => sessions.openInBackground(video.id)
+                        }
                         menu={
                           <ItemMenu
                             items={[video]}

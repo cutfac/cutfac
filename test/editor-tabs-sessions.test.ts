@@ -193,6 +193,43 @@ describe("EditorSessions tabs", () => {
     expect(sessions.open("news/edits/scenes/abcdef12/2")).not.toBe(second);
   });
 
+  test("opening a video as a background tab adds it to the strip and saves it, without leaving the current one", async () => {
+    const { sessions, written } = saving();
+    const current = editor(sessions, "late");
+    let told = 0;
+
+    sessions.subscribe(() => {
+      told += 1;
+    });
+
+    sessions.openInBackground("profile");
+    await Promise.resolve();
+
+    expect(sessions.tabs().ids).toEqual(["late", "profile"]);
+    expect(told).toBe(1);
+    expect(JSON.parse(written.json).tabs).toEqual(["late", "profile"]);
+    expect(sessions.open("late")).toBe(current);
+  });
+
+  test("a background tab never evicts the video the user is still on", () => {
+    const sessions = new EditorSessions();
+
+    sessions.markBusy(new Set());
+    let active = editor(sessions, "v1");
+
+    for (let i = 2; i <= MAX_TABS; i++) active = editor(sessions, `v${i}`);
+
+    for (let i = MAX_TABS + 1; i < MAX_TABS * 2; i++) sessions.openInBackground(`v${i}`);
+
+    expect(sessions.tabs().ids).toContain(`v${MAX_TABS}`);
+
+    sessions.openInBackground(`v${MAX_TABS * 2}`);
+
+    expect(sessions.tabs().ids).toContain(`v${MAX_TABS}`);
+    expect(sessions.tabs().ids).not.toContain(`v${MAX_TABS + 1}`);
+    expect(sessions.open(`v${MAX_TABS}`)).toBe(active);
+  });
+
   test("tabs return the same reference until a tab changes", () => {
     const sessions = new EditorSessions();
 

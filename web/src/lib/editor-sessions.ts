@@ -30,6 +30,7 @@ export class EditorSessions {
   #drafts: ReadonlySet<string> = new Set();
   #busy: Option.Option<ReadonlySet<string>> = Option.none();
   #trimOwed = false;
+  #active: string | undefined;
   #tabs: OpenTabs = NO_TABS;
   readonly #views = new Map<string, EditorSnapshot>();
   #queued = false;
@@ -70,6 +71,7 @@ export class EditorSessions {
   }
 
   #keep = (id: string) =>
+    id === this.#active ||
     Option.match(this.#busy, {
       onNone: () => true,
       onSome: (busy) => busy.has(id) || [...this.#drafts].some((route) => videoId(route) === id),
@@ -141,6 +143,7 @@ export class EditorSessions {
   }
 
   activate(route: string) {
+    this.#active = videoId(route);
     const view = this.#views.get(route);
 
     if (view) {
@@ -155,6 +158,19 @@ export class EditorSessions {
     const evicted = this.#tabs.ids.filter((id) => !next.ids.includes(id));
 
     for (const id of evicted) this.#leave(id);
+    this.#setTabs(next);
+  }
+
+  /** Opens a video as a tab without going to it, as a modified click on a link does in a browser. */
+  openInBackground(route: string) {
+    const next = openTab(this.#tabs, route, this.#keep);
+
+    if (next === this.#tabs) return;
+
+    for (const id of this.#tabs.ids.filter((existing) => !next.ids.includes(existing)))
+      this.#leave(id);
+
+    if (Option.isNone(this.#busy)) this.#trimOwed = true;
     this.#setTabs(next);
   }
 
