@@ -197,7 +197,7 @@ function UserMessage({
   children,
 }: {
   item: ItemDetail;
-  feedback: FollowUp & Pick<Feedback, "canvas" | "creative" | "shot" | "storyboard">;
+  feedback: FollowUp & Pick<Feedback, "canvas" | "creative" | "shot" | "storyboard" | "variants">;
   number?: number;
   actions: RequestActions;
   waiting?: { edit: () => void; cancel: () => void } | undefined;
@@ -242,6 +242,7 @@ function UserMessage({
         {children ?? (
           <SentMessage
             body={feedback.body}
+            versions={feedback.variants?.wanted}
             reuse={waiting ? undefined : actions.reuse}
             actions={
               <>
@@ -305,14 +306,22 @@ function Waiting({
   const t = useMessages();
   const waiting = Option.fromUndefinedOr(feedback.waiting);
   const agent = agentTitle(waiting, t);
+  const wanted = feedback.variants?.wanted;
 
   return (
     <>
       <MessageHeader>{answerer(waiting, feedback, statuses, t)}</MessageHeader>
-      <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
-        <HourglassIcon className="size-3.5 shrink-0" />
-        {t.chat.waiting(agent, ahead)}
-      </p>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
+          <HourglassIcon className="size-3.5 shrink-0" />
+          {t.chat.waiting(agent, ahead)}
+        </p>
+        {wanted !== undefined && wanted > 1 ? (
+          <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+            {t.chat.versionsRequested(wanted)}
+          </span>
+        ) : null}
+      </div>
       <div className="flex flex-wrap items-center gap-1.5">
         <Button variant="soft" pill size="xs" onClick={onReword}>
           <PencilIcon data-icon="inline-start" />

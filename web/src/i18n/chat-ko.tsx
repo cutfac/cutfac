@@ -23,6 +23,7 @@ export const chatKo: ChatMessages = {
     newTitle: "첫 버전을 요청하세요",
     newBody: "원하는 영상을 아래에 설명하면 에이전트가 첫 버전을 만들어요.",
     showTarget: "영상에서 이 부분 보기",
+    versionsRequested: (count) => `버전 ${count}개 요청`,
     newMedia: "새 미디어",
     working: "작업하는 중…",
     compacting: "대화를 압축하는 중…",

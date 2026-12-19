@@ -24,6 +24,8 @@ export const chatEn = {
     newTitle: "Ask for a first cut",
     newBody: "Describe the video you want below and the agent will make a first cut.",
     showTarget: "Show this part on the video",
+    /** How many takes a sent request asked for, beside its message and while it waits. */
+    versionsRequested: (count: number) => (count === 1 ? "1 version" : `${count} versions`),
     newMedia: "New media",
     working: "Working on it…",
     compacting: "Compacting the conversation…",

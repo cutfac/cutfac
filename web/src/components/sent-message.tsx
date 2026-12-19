@@ -81,10 +81,13 @@ function openMenu(event: KeyboardEvent<HTMLElement>) {
 
 export function SentMessage({
   body,
+  versions,
   reuse,
   actions,
 }: {
   body: string;
+  /** How many takes the request asked for, when it asked for more than one. */
+  versions?: number | undefined;
   reuse?: ReuseMessage | undefined;
   actions?: ReactNode;
 }) {
@@ -113,6 +116,11 @@ export function SentMessage({
         >
           <p className="whitespace-pre-wrap">{body}</p>
         </BubbleContent>
+        {versions !== undefined && versions > 1 ? (
+          <span className="self-end text-xs font-medium text-muted-foreground tabular-nums">
+            {t.chat.versionsRequested(versions)}
+          </span>
+        ) : null}
       </Bubble>
       <ContextMenuContent>
         {selection !== "" && selection !== body ? (
