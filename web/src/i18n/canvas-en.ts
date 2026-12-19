@@ -20,6 +20,7 @@ export const canvasEn = {
       ? `1 edit from ${version} isn't in this row`
       : `${count} edits from ${version} aren't in this row`,
   bringOver: "Bring over",
+  applyRowChanges: (count: number) => `Apply ${count} changed cut(s) to video`,
   video: "Video",
   openVideo: "Open video",
   onlyCut: "You can take a cut out only when the row has more than one.",

@@ -1,6 +1,10 @@
 export const adoptEn = {
   action: "Apply to video",
   title: "Apply to video",
+  remake: (minutes: number | undefined) =>
+    minutes === undefined
+      ? "The AI will remake the changed cuts in the video. It can take a few minutes."
+      : `The AI will remake the changed cuts in the video. Last time it took about ${minutes} min.`,
   summary: (cuts: string, scenes: string, time: string, multiple: boolean) =>
     `${multiple ? "Cuts" : "Cut"} ${cuts} → film ${multiple ? "scenes" : "scene"} ${scenes} (${time})`,
   apply: "Apply",

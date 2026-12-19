@@ -26,6 +26,7 @@ import { sendFailed } from "../../lib/notify.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
 import type { OnRun } from "../../lib/run.ts";
 import type { Concept } from "../../lib/storyboard.ts";
+import { BoardRowAdopt, noAdoptRow, noRowChanges } from "./adopt-flow.tsx";
 import { attachedReferences } from "./attachments.tsx";
 import { temporaryRowPlace, type RowPlace } from "./canvas-board.ts";
 import { rowPlaceIn, rowPlan } from "./canvas-data.ts";
@@ -435,6 +436,8 @@ export function usePlanningController({
   const close = () => pick(null);
 
   return {
+    rowChanges: noRowChanges,
+    adoptRow: noAdoptRow,
     page,
     agent,
     disabled,
@@ -479,5 +482,13 @@ export function PlanningProvider({
 }) {
   const planning = usePlanningController(options);
 
-  return <PlanningContext value={planning}>{children}</PlanningContext>;
+  return (
+    <PlanningContext value={planning}>
+      {options.page.kind === "board" ? (
+        <BoardRowAdopt planning={planning}>{children}</BoardRowAdopt>
+      ) : (
+        children
+      )}
+    </PlanningContext>
+  );
 }

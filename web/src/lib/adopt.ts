@@ -1,9 +1,11 @@
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 
 import type { AdoptionPreview } from "../../../src/core/adoptionSchema.ts";
 import type { Composition } from "../../../src/core/composition.ts";
-import type { Shot } from "../../../src/core/storyboard.ts";
+import type { PlanVersion } from "../../../src/core/planning.ts";
+import { Shot, type Concept } from "../../../src/core/storyboard.ts";
 import type { adoptEn } from "../i18n/adopt-en.ts";
+import type { Production } from "./cut-lineage.ts";
 import { formatTime } from "./time.ts";
 
 export type AdoptMessages = typeof adoptEn;
@@ -136,6 +138,150 @@ export function adoptWarnings(preview: AdoptionPreview, t: AdoptMessages): strin
   if (pieces.length > 0) lines.push(t.pieces(ranges(pieces), new Set(pieces).size > 1));
 
   return lines;
+}
+
+const sameShot = Schema.toEquivalence(Shot);
+
+function withoutStill(shot: Shot): Shot {
+  const { still: _, ...rest } = shot;
+
+  return rest;
+}
+
+function baselineShots(lineage: readonly Production[]): ReadonlyMap<string, Shot> {
+  const shots = new Map<string, Shot>();
+
+  for (const { feedback, plan } of lineage.toReversed()) {
+    const creative = feedback.creative;
+
+    if (creative?.kind !== "produce") continue;
+    const adopted = creative.adopt?.shots;
+
+    if (adopted === undefined) {
+      shots.clear();
+
+      for (const shot of plan.shots) if (shot.id !== undefined) shots.set(shot.id, shot);
+
+      continue;
+    }
+
+    const picked = new Set(adopted);
+
+    for (const shot of plan.shots)
+      if (shot.id !== undefined && picked.has(shot.id)) shots.set(shot.id, shot);
+  }
+
+  return shots;
+}
+
+function changedFrom(
+  base: ReadonlyMap<string, Shot>,
+  row: Concept,
+  film: Composition,
+): readonly string[] {
+  const scenes = new Set(film.scenes.map((scene) => scene.id));
+  const changed: string[] = [];
+
+  for (const shot of row.shots) {
+    if (shot.id === undefined || !scenes.has(shot.id)) continue;
+    const original = base.get(shot.id);
+
+    if (original !== undefined && !sameShot(withoutStill(shot), withoutStill(original)))
+      changed.push(shot.id);
+  }
+
+  return changed;
+}
+
+/**
+ * Shot ids in `row` whose shot differs from the same-id shot of a full `production` plan
+ * (ignoring `still`) and that play as scenes of `film`, in row order.
+ */
+export function changedCuts(
+  production: Concept,
+  row: Concept,
+  film: Composition,
+): readonly string[] {
+  const base = new Map(
+    production.shots.flatMap((shot) => (shot.id === undefined ? [] : [[shot.id, shot] as const])),
+  );
+
+  return changedFrom(base, row, film);
+}
+
+export interface RowChangeInput {
+  readonly lineage: readonly Production[];
+  readonly version: Pick<PlanVersion, "id" | "origin"> | undefined;
+  readonly row: Concept | undefined;
+  readonly film: Composition | undefined;
+}
+
+/**
+ * Which cuts of a row's plan differ from what the film was made from: the lineage folded oldest
+ * to newest, where a full production replaces every shot and an adopt production overrides only
+ * its adopted cuts.
+ */
+export function rowChangedCuts({ lineage, version, row, film }: RowChangeInput): readonly string[] {
+  const creative = lineage[0]?.feedback.creative;
+
+  if (creative?.kind !== "produce") return [];
+
+  if (version === undefined || row === undefined || film === undefined) return [];
+
+  if (creative.base === version.id || version.origin === "film") return [];
+
+  return changedFrom(baselineShots(lineage), row, film);
+}
+
+export interface ProductionTiming {
+  readonly creative?:
+    | {
+        readonly kind?: string | undefined;
+        readonly adopt?: unknown;
+      }
+    | undefined;
+  readonly run?:
+    | {
+        readonly status?: string | undefined;
+        readonly startedAt?: string | undefined;
+        readonly finishedAt?: string | undefined;
+      }
+    | undefined;
+}
+
+/**
+ * How many minutes a finished production run on this item usually took, rounded to a whole minute
+ * and at least 1. Adopt runs are preferred when there are any. None when no run finished.
+ */
+export function adoptEstimate(entries: readonly ProductionTiming[]): Option.Option<number> {
+  const runs: number[] = [];
+  const adoptRuns: number[] = [];
+
+  for (const entry of entries) {
+    const { creative, run } = entry;
+
+    if (creative?.kind !== "produce" || run?.status !== "done") continue;
+
+    if (run.startedAt === undefined || run.finishedAt === undefined) continue;
+    const started = Date.parse(run.startedAt);
+    const finished = Date.parse(run.finishedAt);
+
+    if (!Number.isFinite(started) || !Number.isFinite(finished) || finished < started) continue;
+    const minutes = (finished - started) / 60_000;
+
+    (creative.adopt === undefined ? runs : adoptRuns).push(minutes);
+  }
+
+  const sample = adoptRuns.length > 0 ? adoptRuns : runs;
+
+  if (sample.length === 0) return Option.none();
+  sample.sort((a, b) => a - b);
+  const middle = Math.floor(sample.length / 2);
+
+  const median =
+    sample.length % 2 === 1 ? sample[middle]! : (sample[middle - 1]! + sample[middle]!) / 2;
+
+  return Option.some(Math.max(1, Math.round(median)));
 }
 
 /** The request shown in chat for applying these cuts to the video. */

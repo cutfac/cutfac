@@ -82,6 +82,8 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     forking,
     making,
     disabled,
+    rowChanges,
+    adoptRow,
     recentRowId,
   } = usePlanning()!;
 
@@ -172,6 +174,8 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     missing === undefined ? -1 : page.book.versions.findIndex((v) => v.id === missing.from.id);
 
   const fromLabel = fromIndex < 0 ? undefined : cr.version(fromIndex + 1);
+
+  const changed = row === undefined ? [] : rowChanges(row.version);
 
   function bringOver() {
     if (workingId === undefined || rowTarget === undefined) return;
@@ -404,6 +408,19 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
                 }}
               >
                 {cr.currentVersion}
+              </Button>
+            )}
+            {row !== undefined && changed.length > 0 && (
+              <Button
+                size="sm"
+                variant="default"
+                disabled={making || disabled || locked}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  adoptRow(row.version);
+                }}
+              >
+                {c.applyRowChanges(changed.length)}
               </Button>
             )}
             <span className="shrink-0 tabular-nums">

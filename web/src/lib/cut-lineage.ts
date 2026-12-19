@@ -70,12 +70,11 @@ function neighborStart(
   return before.slice(0, first).findLast((candidate) => candidate.media === media);
 }
 
-function lineageProduction(
+function lineageVersions(
   history: HistoryDoc,
   media: string,
   head: MediaVersion,
-  candidates: ReadonlySet<string>,
-): string | undefined {
+): readonly MediaVersion[] {
   const versions = history.versions;
   const applied = history.entries.slice(0, history.cursor);
 
@@ -83,14 +82,13 @@ function lineageProduction(
     versions.find((version) => version.id === id && version.media === media);
 
   const seen = new Set<string>();
+  const walked: MediaVersion[] = [];
 
   let current: MediaVersion | undefined = head;
 
   while (current !== undefined && !seen.has(current.id)) {
     const { id, source }: MediaVersion = current;
-    const made = madeByVersion(versions, current)?.feedbackId;
-
-    if (made !== undefined && candidates.has(made)) return made;
+    walked.push(current);
     seen.add(id);
 
     const entry = applied.findLast(
@@ -128,6 +126,21 @@ function lineageProduction(
     const parent: MediaVersion | undefined = versionOf(source) ?? restored;
 
     current = parent;
+  }
+
+  return walked;
+}
+
+function lineageProduction(
+  history: HistoryDoc,
+  media: string,
+  head: MediaVersion,
+  candidates: ReadonlySet<string>,
+): string | undefined {
+  for (const version of lineageVersions(history, media, head)) {
+    const made = madeByVersion(history.versions, version)?.feedbackId;
+
+    if (made !== undefined && candidates.has(made)) return made;
   }
 
   return undefined;
@@ -204,6 +217,54 @@ export function productionFor(
   const made = candidates.filter(({ feedback: entry }) => madeFilm(entry.id));
 
   return Option.fromUndefinedOr(made.at(-1));
+}
+
+function productionCandidates(feedback: readonly Feedback[]): ReadonlyMap<string, Production> {
+  const found = new Map<string, Production>();
+
+  for (const entry of feedback) {
+    const creative = entry.creative;
+
+    if (creative?.kind !== "produce" || creative.plan === undefined) continue;
+    found.set(entry.id, { feedback: entry, plan: creative.plan });
+  }
+
+  return found;
+}
+
+/**
+ * The productions whose versions lie on the film head's lineage, newest first: through edits,
+ * edit requests and restores, past a restore-before's feedback and never undone versions. Unlike
+ * `productionFor`, coverage doesn't choose between them. Falls back to `productionFor` when the
+ * lineage holds no production.
+ */
+export function productionLineage(
+  feedback: readonly Feedback[],
+  history: HistoryDoc,
+  film: Composition,
+): readonly Production[] {
+  const candidates = productionCandidates(feedback);
+  const head = headOf(history, film.output);
+  const chain: Production[] = [];
+  const seen = new Set<string>();
+
+  if (head !== undefined) {
+    for (const version of lineageVersions(history, film.output, head)) {
+      const made = madeByVersion(history.versions, version)?.feedbackId;
+
+      if (made === undefined || seen.has(made)) continue;
+      const production = candidates.get(made);
+
+      if (production === undefined) continue;
+      seen.add(made);
+      chain.push(production);
+    }
+  }
+
+  if (chain.length > 0) return chain;
+  const fallback = Option.getOrUndefined(productionFor(feedback, history, film));
+
+  return fallback === undefined ? [] : [fallback];
 }
 
 /** Whether `production` is the production whose plan made this film. */

@@ -19,6 +19,7 @@ export const canvasKo: typeof canvasEn = {
   viewing: "보는 중",
   missingEdits: (count, version) => `${version}의 수정 ${count}개가 이 줄엔 없어요`,
   bringOver: "가져오기",
+  applyRowChanges: (count) => `바뀐 컷 ${count}개 영상에 적용`,
   video: "영상",
   openVideo: "영상 열기",
   onlyCut: "줄에서 꺼내기는 컷이 두 개 이상일 때만 돼요",

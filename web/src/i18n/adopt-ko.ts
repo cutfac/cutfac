@@ -4,6 +4,10 @@ import type { adoptEn } from "./adopt-en.ts";
 export const adoptKo: typeof adoptEn = {
   action: "영상에 적용",
   title: "영상에 적용",
+  remake: (minutes) =>
+    minutes === undefined
+      ? "AI가 바뀐 컷을 영상에 다시 만들어요. 몇 분 걸릴 수 있어요."
+      : `AI가 바뀐 컷을 영상에 다시 만들어요. 지난번엔 약 ${minutes}분 걸렸어요.`,
   summary: (cuts, scenes, time) => `${cuts}번 컷 → 영상 ${scenes}번 장면 (${time})`,
   apply: "적용",
   cancel: "취소",

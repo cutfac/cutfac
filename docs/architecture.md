@@ -177,6 +177,17 @@ the frame grid (`round(seconds × fps)` against the scene's frames), so an uncha
 nothing, and every later scene whose start changes is listed even when the total length stays
 the same.
 
+A row's changed cuts are those shots of its plan (draft included) that differ from the same-id shot
+the film was made from, ignoring `still`, and whose id is a scene of the live film. The film's
+baseline folds the production lineage (`productionLineage`, newest first) from oldest to newest: a
+full production replaces every shot with its plan's shots, and an adopt production overrides only
+its adopted cuts (`creative.adopt.shots`); a shot no production sets doesn't count. The production's
+base row (`creative.base`) and rows made from the video offer none. The row action views the row,
+previews those cuts with the row's plan, and opens the same dialog as the cut prompt, hosted inside
+the canvas window so a detached canvas shows it there. Its estimate of how long applying takes is
+the median of the item's finished production runs in whole minutes, at least 1, preferring runs with
+`creative.adopt`.
+
 Accepting the request, starting its run and saving its film each refuse a stale revision
 ("The video changed since you checked. Check the cuts again.") or a blocked cut; at save time
 the live revision may also be one this request saved earlier. While it is open, patches,

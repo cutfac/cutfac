@@ -17,11 +17,13 @@ import { useCanvasWindow } from "./canvas-window.tsx";
 
 export function AdoptDialog({
   preview,
+  minutes,
   applying,
   onApply,
   onClose,
 }: {
   preview: AdoptionPreview;
+  minutes?: number | undefined;
   applying: boolean;
   onApply: () => void;
   onClose: () => void;
@@ -43,6 +45,7 @@ export function AdoptDialog({
         <DialogHeader>
           <DialogTitle>{t.title}</DialogTitle>
           {summary !== "" && <DialogDescription>{summary}</DialogDescription>}
+          <p className="text-sm text-muted-foreground select-text">{t.remake(minutes)}</p>
         </DialogHeader>
         {warnings.length > 0 && (
           <ul className="grid list-disc gap-1 pl-4 text-sm select-text">

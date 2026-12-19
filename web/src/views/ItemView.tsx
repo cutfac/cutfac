@@ -9,6 +9,7 @@ import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
 import { api, onAgentRun, type RunMessage, type WorkspaceInfo } from "../api.ts";
+import { clearAdopt } from "../components/editor/adopt-flow.tsx";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
   detachEverywhere,
@@ -110,6 +111,8 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
       merging,
     }),
   );
+
+  useEffect(() => () => clearAdopt(id), [id]);
 
   const running = item !== undefined && (item.running || run.status === "running");
 

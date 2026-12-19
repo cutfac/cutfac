@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 
 import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { AdoptDialogHost } from "./adopt-flow.tsx";
 import { CanvasHost, useDetachedCanvas } from "./canvas-window.tsx";
 import { EditorDock, type EditorDockProps } from "./dock.tsx";
 import { PlanningProvider, type PlanningProps } from "./planning-controller.tsx";
@@ -126,7 +127,10 @@ function PlanningDock({
       <PlanningProvider key={page.key} options={planning}>
         <StoryProvider>
           <div className="@container/desk relative flex min-h-0 min-w-0 flex-1 gap-3 px-4 pt-1 pb-3">
-            <CanvasHost child={child}>{stage}</CanvasHost>
+            <CanvasHost child={child}>
+              {stage}
+              <AdoptDialogHost />
+            </CanvasHost>
             <section
               aria-label={t.askAgent}
               ref={panel}
