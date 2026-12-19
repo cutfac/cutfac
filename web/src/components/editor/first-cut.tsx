@@ -13,6 +13,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { draftStatus, draftStill, runStart, shotsOf } from "../../lib/first-cut.ts";
 import { renderShare, spanTime } from "../../lib/render.ts";
 import { askingOf, type LiveRun } from "../../lib/run.ts";
+import { shotHeadline } from "../../lib/shot-text.ts";
 import { useNow, type RenderView } from "./render-card.tsx";
 import { RenderImage } from "./render-image.tsx";
 import { SceneThumbnail } from "./scene-strip.tsx";
@@ -135,6 +136,8 @@ function ScenePlan({
           {plan.shots.map((shot, i) => {
             const scene = current ? track.scenes[i] : undefined;
 
+            const heading = shotHeadline(shot);
+
             return (
               <li key={i} className="grid min-w-0 content-start gap-1">
                 <div
@@ -158,9 +161,14 @@ function ScenePlan({
                     {i + 1}
                   </span>
                 </div>
-                <p className="line-clamp-2 text-xs" title={shot.visual}>
-                  {shot.line || shot.purpose || shot.visual}
+                <p className="line-clamp-2 text-xs" title={heading}>
+                  {heading}
                 </p>
+                {shot.line.trim() !== "" && (
+                  <p className="line-clamp-2 text-xs text-muted-foreground" title={shot.line}>
+                    {shot.line.trim()}
+                  </p>
+                )}
               </li>
             );
           })}

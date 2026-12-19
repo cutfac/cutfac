@@ -278,6 +278,12 @@ alternatives, and a row's videos stay attached to it.
   Option A") by its option index; film rows keep their stored title. Inactive rows show each cut
   card's number (01) and duration in its header, and use the row's title in the card and its open
   label.
+- A cut card's headline is its purpose (what the beat reveals), falling back to the visual when the
+  purpose is blank. A cut's line shows below the headline in muted text when it isn't empty, in the
+  canvas card, the storyboard compare and preview cards, and the first-cut plan; on a canvas card it
+  follows the card's compact state, hiding with the visual when zoomed out, so filling in a line
+  never changes the headline. Cards clip their text to the fixed card height and shorten the visual
+  when a line is shown.
 
 ## Storyboard strip
 

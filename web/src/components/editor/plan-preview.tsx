@@ -7,6 +7,7 @@ import { planTitle } from "../../../../src/core/planning.ts";
 import type { PlanValue } from "../../../../src/core/planningResult.ts";
 import type { StoryboardEdit } from "../../../../src/core/storyboard.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { shotHeadline } from "../../lib/shot-text.ts";
 import { compareShots, timeline, type Beat, type Concept } from "../../lib/storyboard.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
 import { StyleArtwork } from "./style-artwork.tsx";
@@ -37,6 +38,7 @@ function ShotCard({
       </div>
     );
   const { shot, start, end } = beat;
+  const heading = shotHeadline(shot);
 
   return (
     <div className={style(edited)}>
@@ -61,9 +63,9 @@ function ShotCard({
           shot.sketch
         )}
       </div>
-      {(shot.line || shot.purpose) && <p className="font-medium">{shot.line || shot.purpose}</p>}
-      <p className="mt-1 text-muted-foreground">{shot.visual}</p>
-      {shot.line && shot.purpose && <p className="text-xs text-muted-foreground">{shot.purpose}</p>}
+      <p className="font-medium">{heading}</p>
+      {shot.line.trim() !== "" && <p className="mt-1 text-muted-foreground">{shot.line.trim()}</p>}
+      {heading !== shot.visual && <p className="mt-1 text-muted-foreground">{shot.visual}</p>}
       {action}
     </div>
   );

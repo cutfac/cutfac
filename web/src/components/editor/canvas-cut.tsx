@@ -1,6 +1,7 @@
 import { cn } from "@/lib/utils";
 
 import { useMessages } from "../../i18n/index.ts";
+import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { StoryDrawing } from "./story-shot.tsx";
 
@@ -18,7 +19,8 @@ export function ReadOnlyCut({
   className?: string;
 }) {
   const s = useMessages().story;
-  const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
+  const heading = shotHeadline(shot);
+  const hasLine = shot.line.trim() !== "";
   const picture = shot.still ?? shot.frame;
   const portrait = picture !== undefined && picture.width < picture.height;
   const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
@@ -26,7 +28,7 @@ export function ReadOnlyCut({
   return (
     <article
       className={cn(
-        "flex size-full min-h-0 flex-col rounded-3xl border bg-card p-3 text-card-foreground shadow-sm",
+        "flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card p-3 text-card-foreground shadow-sm",
         className,
       )}
     >
@@ -66,8 +68,19 @@ export function ReadOnlyCut({
           <p className="line-clamp-2 text-base leading-5 font-semibold" title={heading}>
             {heading}
           </p>
+          {hasLine && (
+            <p className="line-clamp-2 text-sm text-muted-foreground" title={shot.line}>
+              {shot.line.trim()}
+            </p>
+          )}
           {heading !== shot.visual && (
-            <p className="line-clamp-3 text-sm text-muted-foreground" title={shot.visual}>
+            <p
+              className={cn(
+                "text-sm text-muted-foreground",
+                hasLine ? "line-clamp-2" : "line-clamp-3",
+              )}
+              title={shot.visual}
+            >
               {shot.visual}
             </p>
           )}

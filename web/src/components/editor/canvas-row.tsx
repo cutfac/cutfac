@@ -7,7 +7,7 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import { Option } from "effect";
-import { CopyIcon, GripVerticalIcon, Trash2Icon } from "lucide-react";
+import { CopyIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -34,7 +34,7 @@ import {
 } from "./canvas-board.ts";
 import { ReadOnlyCut } from "./canvas-cut.tsx";
 import { rowPlan } from "./canvas-data.ts";
-import { ProductionChips } from "./canvas-productions.tsx";
+import { CanvasRowHeader } from "./canvas-row-header.tsx";
 import type { CreativePage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 
@@ -67,7 +67,6 @@ function sizedCanvasItems(canvas: PlanningCanvas, page: CreativePage): SizedItem
 
 function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const messages = useMessages();
-  const s = messages.story;
   const c = messages.canvas;
   const cr = messages.creative;
 
@@ -165,7 +164,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const viewing = active && !working;
   const recent = row !== undefined && row.id === recentRowId;
   const workingId = page.book.current;
-  const viewedPlan = kind === "active" && page.kind === "board" ? page.plan : plan;
+  const viewedPlan = kind !== "inactive" && page.kind === "board" ? page.plan : plan;
 
   const rowTarget =
     viewing && versionId !== undefined && viewedPlan !== undefined
@@ -377,98 +376,43 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             recent && !selected && "border-selection ring-2 ring-selection/60",
           )}
         >
-          <header className="flex h-16 shrink-0 items-center gap-1.5 overflow-hidden px-3 text-xs text-muted-foreground">
-            {row !== undefined && (
-              <span
-                data-canvas-grip
-                title={canDrag ? c.drag : undefined}
-                className={cn(
-                  "shrink-0 p-1",
-                  canDrag
-                    ? "cursor-grab text-muted-foreground active:cursor-grabbing"
-                    : "cursor-default text-muted-foreground/35",
-                )}
-              >
-                <GripVerticalIcon className="size-4" />
-              </span>
-            )}
-            <span
-              style={titleScaled ? { "--row-title-font": `${titleFont}px` } : undefined}
-              className={cn(
-                "min-w-0 flex-1 truncate font-medium text-foreground",
-                titleScaled ? "text-(length:--row-title-font) leading-tight" : "text-sm",
-              )}
-              title={kind === "inactive" ? c.openRow : title}
-            >
-              {title}
-            </span>
-            {originBadge !== undefined && (
-              <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5" title={originBadge}>
-                {originBadge}
-              </span>
-            )}
-            {kind === "temp" && (
-              <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
-            )}
-            {working && (
-              <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium text-brand">
-                {cr.current}
-              </span>
-            )}
-            {viewing && <span className="shrink-0">{c.viewing}</span>}
-            {missing !== undefined && fromLabel !== undefined && (
-              <span className="flex shrink-0 items-center gap-1">
-                {c.missingEdits(missing.shots.length, fromLabel)}
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={locked || disabled || making}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    bringOver();
-                  }}
-                >
-                  {c.bringOver}
-                </Button>
-              </span>
-            )}
-            {viewing && versionId !== undefined && (
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={locked || disabled || making}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void select("select", versionId);
-                }}
-              >
-                {cr.currentVersion}
-              </Button>
-            )}
-            {row !== undefined && changed.length > 0 && (
-              <Button
-                size="sm"
-                variant="default"
-                disabled={making || disabled || locked}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  adoptRow(row.version);
-                }}
-              >
-                {c.applyRowChanges(changed.length)}
-              </Button>
-            )}
-            <span className="shrink-0 tabular-nums">
-              {total}
-              {s.seconds} · {shots.length}
-              {s.shots}
-            </span>
-            {versionLabel !== undefined && (
-              <span className="shrink-0 tabular-nums">{versionLabel}</span>
-            )}
-            {row !== undefined && <ProductionChips row={row} />}
-            {!toolbar && controls}
-          </header>
+          <CanvasRowHeader
+            kind={kind}
+            row={row}
+            title={title}
+            titleFont={titleFont}
+            titleScaled={titleScaled}
+            canDrag={canDrag}
+            working={working}
+            viewing={viewing}
+            versionLabel={versionLabel}
+            originBadge={originBadge}
+            total={total}
+            shotCount={shots.length}
+            missing={
+              missing !== undefined && fromLabel !== undefined
+                ? { count: missing.shots.length, fromLabel }
+                : undefined
+            }
+            changed={changed.length}
+            actionsDisabled={locked || disabled || making}
+            controls={toolbar ? undefined : controls}
+            onBringOver={bringOver}
+            onSelectWorking={
+              viewing && versionId !== undefined
+                ? () => {
+                    void select("select", versionId);
+                  }
+                : undefined
+            }
+            onApply={
+              row !== undefined
+                ? () => {
+                    adoptRow(row.version);
+                  }
+                : undefined
+            }
+          />
           {kind === "inactive" && (
             <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
               {beats.map(({ shot, number, start, end }) => (

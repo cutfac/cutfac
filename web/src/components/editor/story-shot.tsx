@@ -19,6 +19,7 @@ import { fileUrl } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { Box } from "../../lib/box.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
+import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
@@ -103,7 +104,8 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   const small = useViewportStore((s) => s.transform[2] < 0.43);
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked, canDrag } = data;
-  const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
+  const heading = shotHeadline(shot);
+  const hasLine = shot.line.trim() !== "";
   const picture = shot.still ?? shot.frame;
   const portrait = picture !== undefined && picture.width < picture.height;
   const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
@@ -245,7 +247,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
           ))}
         </div>
       ) : (
-        <div className={cn("flex min-h-0 flex-1 gap-2", !portrait && "flex-col")}>
+        <div className={cn("flex min-h-0 flex-1 gap-2 overflow-hidden", !portrait && "flex-col")}>
           <div
             className={cn(
               "@container-size flex shrink-0 items-center justify-center",
@@ -290,11 +292,22 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
             >
               {heading}
             </p>
+            {!compact && hasLine && (
+              <p className="line-clamp-2 text-sm text-muted-foreground" title={shot.line}>
+                {shot.line.trim()}
+              </p>
+            )}
             {!compact && heading !== shot.visual && (
               <p
                 className={cn(
                   "text-sm text-muted-foreground",
-                  portrait ? "line-clamp-7" : "line-clamp-4",
+                  hasLine
+                    ? portrait
+                      ? "line-clamp-4"
+                      : "line-clamp-2"
+                    : portrait
+                      ? "line-clamp-7"
+                      : "line-clamp-4",
                 )}
                 title={shot.visual}
               >
