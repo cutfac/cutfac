@@ -45,6 +45,7 @@ export function Toolbar({
   live,
   running,
   editing,
+  locked,
   planning,
   agent,
   asking,
@@ -60,6 +61,7 @@ export function Toolbar({
   live: LiveFilm | undefined;
   running: boolean;
   editing: boolean;
+  locked: boolean;
   planning: boolean;
   agent: LiveRun["agent"];
   /** What the agent waits on the user for: a tool it asks to use, or its questions. */
@@ -124,7 +126,7 @@ export function Toolbar({
                 variant="ghost"
                 size="icon-sm"
                 aria-label={t.history.undo}
-                disabled={editing || running || Option.isNone(undoable(item.history))}
+                disabled={editing || locked || running || Option.isNone(undoable(item.history))}
                 onMouseDown={keepFocus}
                 onClick={() => onEdit("undo")}
               >
@@ -136,7 +138,7 @@ export function Toolbar({
                 variant="ghost"
                 size="icon-sm"
                 aria-label={t.history.redo}
-                disabled={editing || running || Option.isNone(redoable(item.history))}
+                disabled={editing || locked || running || Option.isNone(redoable(item.history))}
                 onMouseDown={keepFocus}
                 onClick={() => onEdit("redo")}
               >
@@ -148,7 +150,7 @@ export function Toolbar({
                 variant="ghost"
                 size="icon-sm"
                 aria-label={t.history.title}
-                disabled={editing && !versions}
+                disabled={(editing || locked) && !versions}
                 aria-expanded={versions}
                 onMouseDown={keepFocus}
                 onClick={onVersions}
@@ -172,7 +174,7 @@ export function Toolbar({
             <Button
               variant="outline"
               size="sm"
-              disabled={download.busy || (!!live && running)}
+              disabled={locked || download.busy || (!!live && running)}
               onClick={() => {
                 download.start({
                   title: item.doc.title,

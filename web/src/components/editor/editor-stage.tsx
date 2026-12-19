@@ -143,7 +143,8 @@ export function EditorStage({
   return (
     <>
       <CompositionBar
-        doc={preview || merging ? undefined : live}
+        doc={preview ? undefined : live}
+        locked={merging}
         clips={clips}
         error={filmError}
         onFilm={onFilm}

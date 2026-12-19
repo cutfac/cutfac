@@ -235,7 +235,8 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
         <Toolbar
           live={filmError ? undefined : live}
           item={item}
-          editing={inEditor || preview !== undefined || merging}
+          editing={inEditor || preview !== undefined}
+          locked={merging}
           planning={!!page}
           media={inEditor || !download ? undefined : `${item.dir}/${download.name}`}
           running={running}

@@ -65,7 +65,7 @@ export function PartPanel({ part }: { part: VersionPart }) {
       <p>{t.versions.part.taking(state.variant.label, span)}</p>
       {preview.items.length > 0 ? (
         <p className="text-xs text-muted-foreground">
-          {conflict ? t.versions.part.overlap : t.versions.part.beyond}
+          {conflict ? t.versions.part.overlap : t.versions.part.pick}
         </p>
       ) : null}
       {state.note === "changed" ? (

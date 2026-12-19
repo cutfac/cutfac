@@ -34,9 +34,10 @@ import { formatEdge } from "../../lib/time.ts";
 interface CaptionProps {
   doc: LiveFilm;
   player: Player;
+  disabled: boolean;
 }
 
-export function CaptionMenu({ doc, player }: CaptionProps) {
+export function CaptionMenu({ doc, player, disabled }: CaptionProps) {
   const [time, setTime] = useState<number>();
   const [target] = useSessionField("target");
   const session = useEditorSession();
@@ -54,7 +55,9 @@ export function CaptionMenu({ doc, player }: CaptionProps) {
         }
       }}
     >
-      <DropdownMenuTrigger render={<Button variant="soft" size="xs" title={t.editCaption} />}>
+      <DropdownMenuTrigger
+        render={<Button variant="soft" size="xs" title={t.editCaption} disabled={disabled} />}
+      >
         <TypeIcon data-icon="inline-start" />
         {t.captions}
       </DropdownMenuTrigger>

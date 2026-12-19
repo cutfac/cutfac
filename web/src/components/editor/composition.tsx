@@ -135,9 +135,10 @@ interface BarProps {
   error: string | undefined;
   player: Player;
   onSelect: (start: number, end: number) => void;
+  locked: boolean;
 }
 
-export function CompositionBar({ doc, error, player, clips, onSelect, onFilm }: BarProps) {
+export function CompositionBar({ doc, error, player, clips, onSelect, onFilm, locked }: BarProps) {
   const t = useMessages().render;
   const [edit] = useSessionField("caption");
   const [target, setTarget] = useSessionField("target");
@@ -156,7 +157,7 @@ export function CompositionBar({ doc, error, player, clips, onSelect, onFilm }: 
     return (
       <div className="flex items-center gap-2 text-xs">
         <span role="alert">{t.lostSelection}</span>
-        <Button size="xs" variant="soft" onClick={() => setTarget({})}>
+        <Button size="xs" variant="soft" disabled={locked} onClick={() => setTarget({})}>
           {t.clearSelection}
         </Button>
       </div>
@@ -196,6 +197,7 @@ export function CompositionBar({ doc, error, player, clips, onSelect, onFilm }: 
                 variant="ghost"
                 aria-label={t.reviewRange(label)}
                 title={t.reviewRange(label)}
+                disabled={locked}
                 onClick={() => onSelect(start, end)}
               >
                 <PlayIcon data-icon="inline-start" />
@@ -206,7 +208,7 @@ export function CompositionBar({ doc, error, player, clips, onSelect, onFilm }: 
         </div>
         <SplitButton clips={clips} />
         <LayerMenu doc={doc} clips={clips} player={player} />
-        <CaptionMenu doc={doc} player={player} />
+        <CaptionMenu doc={doc} player={player} disabled={locked} />
       </div>
       <RangeActions clips={clips} />
     </>
