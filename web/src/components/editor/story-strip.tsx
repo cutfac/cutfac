@@ -24,6 +24,7 @@ import { readStored, writeStored } from "../../lib/storage.ts";
 import { clampUnit, percent, type Target } from "../../lib/target.ts";
 import type { TimelineWindow } from "../../lib/timeline-window.ts";
 import { FilmRowButton } from "./film-row-button.tsx";
+import { PlanningEntryButton } from "./planning-entry.tsx";
 import { StoryDrawing } from "./story-shot.tsx";
 import { stripSegmentLabel } from "./story-strip-labels.ts";
 
@@ -280,6 +281,7 @@ function StoryStripView({
           ))}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1">
+          <PlanningEntryButton item={item} size="xs" variant="ghost" />
           <FilmRowButton
             item={item}
             live={live}

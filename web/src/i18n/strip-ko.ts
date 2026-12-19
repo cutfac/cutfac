@@ -14,6 +14,8 @@ export const stripKo: typeof stripEn = {
   multiSelectHint: "⇧클릭으로 여러 컷 선택",
   openOnCanvas: "캔버스에서 보기",
   openOnCanvasTip: "이 영상을 만든 기획을 열고 이 컷을 골라 둬요",
+  planningCanvas: "기획 캔버스",
+  planningCanvasTip: "작업 줄이 있는 기획 캔버스를 열어요",
   preview: "미리보기",
   changedInVideo: "영상에서 바뀜",
   changedCut: (n) => `${n} · 영상에서 바뀜`,

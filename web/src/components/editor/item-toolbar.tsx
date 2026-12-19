@@ -25,6 +25,7 @@ import { agentTitle } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { LiveRun } from "../../lib/run.ts";
 import { Hint, keepFocus } from "./hint.tsx";
+import { PlanningEntryButton } from "./planning-entry.tsx";
 import { CreativeHistory } from "./storyboard.tsx";
 
 /**
@@ -95,6 +96,14 @@ export function Toolbar({
   return (
     <div className="flex shrink-0 items-center gap-2">
       <CreativeHistory item={item} />
+      {!planning && (
+        <PlanningEntryButton
+          item={item}
+          variant="quiet"
+          labelClassName="@max-5xl/title:sr-only"
+          blocked={editing || locked || versions}
+        />
+      )}
       {running && askingText !== undefined ? (
         <Hint label={askingText}>
           <Badge variant="outline" aria-label={askingText}>

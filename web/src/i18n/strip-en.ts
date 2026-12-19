@@ -35,6 +35,8 @@ export const stripEn = {
   multiSelectHint: "Shift-click to select several cuts",
   openOnCanvas: "View on canvas",
   openOnCanvasTip: "Open the plan that made this video, with these cuts selected",
+  planningCanvas: "Planning canvas",
+  planningCanvasTip: "Open the storyboard canvas on the working row",
   preview: "Preview",
   changedInVideo: "Changed in video",
   changedCut: (n: number) => `${n} · Changed in video`,
