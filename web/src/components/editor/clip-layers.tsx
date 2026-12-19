@@ -212,7 +212,7 @@ export function LayerHandles({
       return;
     }
 
-    markCause("drag");
+    markCause("drag", e.timeStamp);
     const result = previewCommand(base, change);
 
     if (Result.isFailure(result)) {
