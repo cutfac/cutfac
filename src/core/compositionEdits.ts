@@ -71,7 +71,7 @@ export const returnToSelectionInLock = Effect.fnUntraced(function* (
 
   if (f.variants?.saved.some((v) => v.revision === live.value.revision) !== true)
     return yield* new Conflict({
-      message: "A different edit is open. Save it as a version before comparing.",
+      message: "A different edit is open. Save it as a version (or undo it) before comparing.",
     });
   const ws = yield* Workspace;
   const output = `${item.dir}/${live.value.film.output}`;

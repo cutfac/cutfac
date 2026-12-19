@@ -59,6 +59,15 @@ export const variantSave = (
   return { name, live: film?.film.output === name ? film : undefined };
 };
 
+/** The request's versions as `id "label"`, for a message that says which one is valid. */
+export const versionChoices = (f: Feedback) => {
+  const saved = f.variants?.saved ?? [];
+
+  return saved.length === 0
+    ? "There are no versions yet; versions come from save_variant."
+    : `Valid versions: ${saved.map((v) => `${v.id} "${v.label}"`).join(", ")}.`;
+};
+
 /**
  * Save the media as it is now as one version of a request, for the user to compare with the
  * others and pick from. Saving again under the same label replaces that version.

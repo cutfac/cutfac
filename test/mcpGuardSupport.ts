@@ -69,7 +69,8 @@ export const changeFeedback = (
     }),
   );
 
-export const ENDED = "This run has ended, so Cutfac did not save this change.";
+export const ENDED =
+  "This run has ended (the user stopped or restarted it on the board), so Cutfac did not save this change. Stop working on this request and end your reply; don't retry.";
 
 export const WAITING =
   "This request is waiting for the board's agent. Leave it, or cancel it on the board first.";

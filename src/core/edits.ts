@@ -9,7 +9,7 @@ import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { keptFile, itemRel, variantCodeDir } from "./editFiles.ts";
 import { prepareMaterial } from "./editMaterial.ts";
 import { snapshotAfter } from "./editSnapshots.ts";
-import { hasVersions, markKept, pendingVariants } from "./editVariants.ts";
+import { hasVersions, markKept, pendingVariants, versionChoices } from "./editVariants.ts";
 import { type CutfacError, InvalidRequest } from "./errors.ts";
 import { recordMedia } from "./historyMedia.ts";
 import { withItemLock } from "./itemLock.ts";
@@ -219,13 +219,17 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
   const f = yield* findFeedback(item, feedbackId);
 
   if (!hasVersions(f)) {
-    return yield* new InvalidRequest({ message: `No versions to pick from on ${feedbackId}` });
+    return yield* new InvalidRequest({
+      message: `No versions to pick from on ${feedbackId}. ${versionChoices(f)}`,
+    });
   }
 
   const chosen = f.variants.saved.find((v) => v.id === variantId);
 
   if (chosen === undefined) {
-    return yield* new InvalidRequest({ message: `No version ${variantId} on ${feedbackId}` });
+    return yield* new InvalidRequest({
+      message: `No version ${variantId} on ${feedbackId}. ${versionChoices(f)}`,
+    });
   }
 
   if (

@@ -13,7 +13,8 @@ export class McpRun extends Context.Service<McpRun, { readonly token: Option.Opt
     Layer.succeed(McpRun, McpRun.of({ token }));
 }
 
-const ENDED = "This run has ended, so Cutfac did not save this change.";
+const ENDED =
+  "This run has ended (the user stopped or restarted it on the board), so Cutfac did not save this change. Stop working on this request and end your reply; don't retry.";
 
 const checkRun = Effect.fnUntraced(function* () {
   const { token } = yield* McpRun;

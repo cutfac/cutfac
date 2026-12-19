@@ -13,7 +13,7 @@ import { describeFilm, openRevision, revisionFile } from "./compositionRevision.
 import { requestSelection } from "./compositionSelection.ts";
 import { liveComposition, saveFilmInLock, withFilmLock } from "./compositionStore.ts";
 import { showsBaseline, snapshotAfter } from "./editSnapshots.ts";
-import { markKept } from "./editVariants.ts";
+import { markKept, versionChoices } from "./editVariants.ts";
 import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
 import { findFeedback, getItem } from "./items.ts";
 import {
@@ -118,7 +118,9 @@ export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")
   const chosen = variants?.saved.find((variant) => variant.id === variantId);
 
   if (chosen === undefined) {
-    return yield* new InvalidRequest({ message: `No version ${variantId} on ${feedbackId}` });
+    return yield* new InvalidRequest({
+      message: `No version ${variantId} on ${feedbackId}. ${versionChoices(f)}`,
+    });
   }
 
   const variantRevision = chosen.revision;
@@ -135,7 +137,7 @@ export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")
   if (returnsToSelection && liveNow !== undefined && liveNow.revision !== baseline) {
     if (f.variants?.saved.some((v) => v.revision === liveNow.revision) !== true)
       return yield* new Conflict({
-        message: "A different edit is open. Save it as a version before comparing.",
+        message: "A different edit is open. Save it as a version (or undo it) before comparing.",
       });
 
     current = baseline === undefined ? undefined : yield* openRevision(item, baseline);
@@ -315,7 +317,9 @@ export const applyVariantMerge = Effect.fn("variantApply.applyVariantMerge")(fun
   const chosen = f.variants?.saved.find((variant) => variant.id === variantId);
 
   if (chosen === undefined)
-    return yield* new InvalidRequest({ message: `No version ${variantId} on ${feedbackId}` });
+    return yield* new InvalidRequest({
+      message: `No version ${variantId} on ${feedbackId}. ${versionChoices(f)}`,
+    });
 
   const part = {
     start: secondsAt(preview.film.film.fps, preview.range.from),
