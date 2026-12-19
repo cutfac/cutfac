@@ -50,6 +50,8 @@ export const renderEn = {
   invalid: "Cannot update the preview. Check composition.json.",
   reviewRange: (range: string) => `Review changes at ${range}`,
   exporting: "Exporting",
+  saved: (name: string) => `Saved ${name}`,
+  shownInFinder: "Shown in Finder",
   stages: { preparing: "Prepare", frames: "Frames", encoding: "Encode" },
   frames: (done: number, total: number) => `${done}/${total} frames`,
   elapsed: (time: string) => `${time} elapsed`,

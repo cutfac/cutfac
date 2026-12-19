@@ -1,10 +1,12 @@
 import { Schema } from "effect";
 import { useSyncExternalStore } from "react";
+import { toast } from "sonner";
 
 import { frameAt, LiveComposition, totalFrames } from "../../../src/core/composition.ts";
 import { fileUrl, q, request, send } from "../api/client.ts";
 import type { ItemSummary } from "../api/items.ts";
 import { desktop } from "../desktop.ts";
+import { messages } from "../i18n/index.ts";
 import { exportName } from "./exportName.ts";
 import { sendFailed } from "./notify.ts";
 
@@ -38,10 +40,22 @@ interface ExportTarget {
   onSaved?: (output: string) => void;
 }
 
+/** Confirms the finished save under the name offered for it; the app already shows the saved copy. */
+function confirmSaved(name: string) {
+  const text = messages().render;
+
+  if (desktop) toast.success(text.saved(name), { description: text.shownInFinder });
+  else toast.success(text.saved(name));
+}
+
 async function save(id: string, { title, media, source, onSaved }: ExportTarget) {
   if ("path" in source) {
-    if (await downloadFile(source.path, exportName(title, source.path, media.length > 1)))
+    const name = exportName(title, source.path, media.length > 1);
+
+    if (await downloadFile(source.path, name)) {
+      confirmSaved(name);
       onSaved?.(source.path);
+    }
 
     return;
   }
@@ -68,7 +82,10 @@ async function save(id: string, { title, media, source, onSaved }: ExportTarget)
     media.some((m) => m.name !== film.output),
   );
 
-  if (!(await downloadFile(file, name)) || !onSaved) return;
+  if (!(await downloadFile(file, name))) return;
+  confirmSaved(name);
+
+  if (!onSaved) return;
   const current = await request(Schema.NullOr(LiveComposition), endpoint);
 
   if (current?.published && current.revision === revision) onSaved(film.output);
