@@ -204,3 +204,126 @@ live(
     }),
   15000,
 );
+
+const pcm = Effect.fnUntraced(function* (input: string, file: string, channels: number) {
+  const ws = yield* Workspace;
+  const raw = yield* ws.abs(file);
+  yield* runChecked("ffmpeg", [
+    "-y",
+    "-v",
+    "error",
+    "-i",
+    input,
+    "-vn",
+    "-ar",
+    "48000",
+    "-ac",
+    String(channels),
+    "-f",
+    "f32le",
+    raw,
+  ]);
+  const bytes = yield* ws.peekBytes(raw, 48000 * 4 * 4);
+
+  return new Float32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.length / 4));
+});
+
+const levelDb = (samples: Float32Array, channels: number, channel: number) => {
+  const first = 12000;
+  const last = 36000;
+  let sum = 0;
+
+  for (let i = first; i < last; i++) {
+    const value = samples[i * channels + channel] ?? 0;
+
+    sum += value * value;
+  }
+
+  return 10 * Math.log10(sum / (last - first));
+};
+
+live(
+  "a mono source exports at unity on both stereo channels and a stereo source keeps its channels",
+  () =>
+    Effect.gen(function* () {
+      const item = yield* createItem({ title: "Channel levels" });
+      const ws = yield* Workspace;
+
+      const generate = Effect.fnUntraced(function* (src: string, audio: string, channels: number) {
+        yield* runChecked("ffmpeg", [
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=160x90:r=30:d=1",
+          "-f",
+          "lavfi",
+          "-i",
+          audio,
+          "-map",
+          "0:v:0",
+          "-map",
+          "1:a:0",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-r",
+          "30",
+          "-bf",
+          "0",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "-ar",
+          "48000",
+          "-ac",
+          String(channels),
+          "-t",
+          "1",
+          "-movflags",
+          "+faststart",
+          yield* ws.abs(`${item.dir}/${src}`),
+        ]);
+      });
+
+      yield* generate("mono.mp4", "sine=f=440:r=48000:d=1", 1);
+      yield* generate(
+        "stereo.mp4",
+        "aevalsrc=0.4*sin(2*PI*440*t)|0.2*sin(2*PI*660*t):s=48000:d=1",
+        2,
+      );
+
+      const exportOf = Effect.fnUntraced(function* (src: string, file: string) {
+        const film = {
+          ...cut([]),
+          scenes: [{ id: "clip", frames: 24, background: "#000000", video: { src }, layers: [] }],
+        };
+
+        const clip = yield* publish(item, film);
+
+        return yield* pcm(yield* ws.abs(clip.output), file, 2);
+      });
+
+      const monoSource = yield* pcm(yield* ws.abs(`${item.dir}/mono.mp4`), "mono-src.raw", 1);
+      const monoExport = yield* exportOf("mono.mp4", "mono-out.raw");
+      const monoDb = levelDb(monoSource, 1, 0);
+
+      expect(Math.abs(levelDb(monoExport, 2, 0) - monoDb)).toBeLessThan(0.2);
+      expect(Math.abs(levelDb(monoExport, 2, 1) - monoDb)).toBeLessThan(0.2);
+
+      const stereoSource = yield* pcm(yield* ws.abs(`${item.dir}/stereo.mp4`), "stereo-src.raw", 2);
+      const stereoExport = yield* exportOf("stereo.mp4", "stereo-out.raw");
+
+      expect(Math.abs(levelDb(stereoExport, 2, 0) - levelDb(stereoSource, 2, 0))).toBeLessThan(0.2);
+      expect(Math.abs(levelDb(stereoExport, 2, 1) - levelDb(stereoSource, 2, 1))).toBeLessThan(0.2);
+      expect(Math.abs(levelDb(stereoExport, 2, 0) - levelDb(stereoExport, 2, 1))).toBeGreaterThan(
+        4,
+      );
+    }),
+  15000,
+);

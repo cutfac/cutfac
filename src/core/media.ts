@@ -65,6 +65,7 @@ export interface MediaProbe {
   readonly height: number;
   readonly fps: number;
   readonly hasAudio: boolean;
+  readonly audioChannels?: number | undefined;
   readonly videoCodec?: string | undefined;
   readonly audioCodec?: string | undefined;
   readonly videoStart?: number | undefined;
@@ -76,6 +77,7 @@ const FfprobeStream = Schema.Struct({
   codec_name: Schema.optionalKey(Schema.String),
   width: Schema.optionalKey(Schema.Finite),
   height: Schema.optionalKey(Schema.Finite),
+  channels: Schema.optionalKey(Schema.Finite),
   avg_frame_rate: Schema.optionalKey(Schema.String),
   r_frame_rate: Schema.optionalKey(Schema.String),
   start_time: Schema.optionalKey(Schema.String),
@@ -129,6 +131,7 @@ export function parseProbe(json: FfprobeOutput): MediaProbe {
     height: video?.height ?? 0,
     fps: parseRate(video?.avg_frame_rate ?? video?.r_frame_rate),
     hasAudio: audio !== undefined,
+    audioChannels: audio?.channels,
     videoCodec: video?.codec_name,
     audioCodec: audio?.codec_name,
     videoStart: video?.start_time === undefined ? undefined : finiteOr(video.start_time, 0),

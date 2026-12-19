@@ -12,6 +12,7 @@ import {
   type Frames,
 } from "./composition.ts";
 import type { Assets, Part } from "./compositionEncode.ts";
+import { probeSource } from "./compositionSource.ts";
 import { ffmpeg, mediaOptions } from "./media.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -127,6 +128,7 @@ export const encodeAudio = Effect.fn("composition.encodeAudio")(function* (
 
     for (const cue of track) {
       const { start, delay, count, path, volume, speed } = cue;
+      const { audioChannels } = yield* probeSource(path, cue.digest);
 
       const tempo =
         speed === 1
@@ -151,8 +153,9 @@ export const encodeAudio = Effect.fn("composition.encodeAudio")(function* (
       );
       const out = `[a${i}]`;
       const trim = unseeked ? `,atrim=start_sample=${start},asetpts=PTS-STARTPTS` : "";
+      const upmix = audioChannels === 1 ? "pan=stereo|c0=c0|c1=c0," : "";
       graph.push(
-        `[${i}:a:0]aresample=48000:async=1:first_pts=0:min_hard_comp=0.005${trim},aformat=sample_fmts=fltp:channel_layouts=stereo,${tempo}volume=${volume},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N/SR/TB${out}`,
+        `[${i}:a:0]aresample=48000:async=1:first_pts=0:min_hard_comp=0.005${trim},${upmix}aformat=sample_fmts=fltp:channel_layouts=stereo,${tempo}volume=${volume},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N/SR/TB${out}`,
       );
       labels.push(out);
       cursor = delay + count;
