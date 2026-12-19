@@ -53,7 +53,8 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
   const state = runView(feedback.run, live, item.running);
   const result = hasResult(item, feedback, state.running);
   const open = feedback.status === "open" && feedback.decision === undefined;
-  const offer = runOffer(open, state, result);
+  const asks = asksUser(item, feedback, state);
+  const offer = runOffer(feedback, state, result, asks);
   const material = materialState(feedback, open);
 
   const versions =
@@ -61,7 +62,6 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
 
   const planned = versions.length > 0;
   const replied = planned || Option.isSome(closingReply(state.steps, state.reply).reply);
-  const asks = asksUser(item, feedback, state);
 
   const planReply =
     planned ||

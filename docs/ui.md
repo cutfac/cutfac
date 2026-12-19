@@ -197,7 +197,8 @@ alternatives, and a row's videos stay attached to it.
   cut selected it rewrites that item's text in place. Words in the request that say otherwise win.
   An added note whose text is already on the canvas is skipped, so asking again converges.
 - 시안으로 영상 만들기 and the production dialog's make button show a spinner and 만드는 중… and stay
-  disabled while the production request is being placed.
+  disabled while the production request is being placed. An open production whose run finished
+  without a film or a question offers 다시 요청 on its request card.
 - Notes are text fields: their text selects and edits normally, also while a request runs. 메모
   adds a note and puts the caret in it, also when the canvas has its own window.
 - Zoomed out, note text, note labels and row titles keep a readable screen size instead of

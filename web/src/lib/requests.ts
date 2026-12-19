@@ -203,15 +203,23 @@ export function chatPrompt(
 
 /**
  * How the chat offers to run an open request: to send it, when nothing ran it yet; to run it
- * again, after a run that failed or was stopped; or not at all, while it runs, after a run that
- * finished, or once its result came in, which the user's own agent can also bring.
+ * again, after a run that failed or was stopped, or after a production run that finished without
+ * a result or a question; or not at all while it runs, after any other finished run, or once its
+ * result came in, which the user's own agent can also bring.
  */
 export function runOffer(
-  open: boolean,
+  feedback: Pick<Feedback, "status" | "decision" | "creative">,
   run: Pick<RunView, "status" | "running">,
   result: boolean,
+  asks: boolean,
 ): Option.Option<"send" | "retry"> {
-  if (!open || result || run.running || Option.contains(run.status, "done")) return Option.none();
+  const open = feedback.status === "open" && feedback.decision === undefined;
+
+  if (!open || result || run.running) return Option.none();
+
+  if (Option.contains(run.status, "done")) {
+    return feedback.creative?.kind === "produce" && !asks ? Option.some("retry") : Option.none();
+  }
 
   return Option.some(Option.isNone(run.status) ? "send" : "retry");
 }

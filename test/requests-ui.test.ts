@@ -21,7 +21,7 @@ import {
   versionsOf,
   waitingLine,
 } from "../web/src/lib/requests.ts";
-import { NO_RUN, reduceRun, runView } from "../web/src/lib/run.ts";
+import { NO_RUN, reduceRun, runView, type RunView } from "../web/src/lib/run.ts";
 import { at, itemWith, live, request, saved } from "./boardRequests.ts";
 
 describe("the next message in a chat", () => {
@@ -293,31 +293,44 @@ describe("asksUser", () => {
 });
 
 describe("runOffer", () => {
-  const idle = { status: Option.none(), running: false };
+  const idle: Pick<RunView, "status" | "running"> = { status: Option.none(), running: false };
+  const done: Pick<RunView, "status" | "running"> = { status: Option.some("done"), running: false };
+  const open = request("a", 1);
+  const closed = request("c", 2, { status: "resolved" });
+  const produce = request("p", 3, { creative: { kind: "produce" } });
 
   test("offers to send a request nothing ran yet, and to run a halted one again", () => {
-    expect(runOffer(true, idle, false)).toEqual(Option.some("send"));
-    expect(runOffer(true, { status: Option.some("failed"), running: false }, false)).toEqual(
+    expect(runOffer(open, idle, false, false)).toEqual(Option.some("send"));
+    expect(runOffer(open, { status: Option.some("failed"), running: false }, false, false)).toEqual(
       Option.some("retry"),
     );
-    expect(runOffer(true, { status: Option.some("stopped"), running: false }, false)).toEqual(
-      Option.some("retry"),
-    );
+    expect(
+      runOffer(open, { status: Option.some("stopped"), running: false }, false, false),
+    ).toEqual(Option.some("retry"));
   });
 
   test("offers nothing while it runs, after it finished, or once it is closed", () => {
-    expect(runOffer(true, { status: Option.some("running"), running: true }, false)).toEqual(
+    expect(runOffer(open, { status: Option.some("running"), running: true }, false, false)).toEqual(
       Option.none(),
     );
-    expect(runOffer(true, { status: Option.some("done"), running: false }, false)).toEqual(
+    expect(runOffer(open, done, false, false)).toEqual(Option.none());
+    expect(runOffer(closed, idle, false, false)).toEqual(Option.none());
+  });
+
+  test("offers an open production request again when its finished run saved no result and asked nothing", () => {
+    expect(runOffer(produce, done, false, false)).toEqual(Option.some("retry"));
+    expect(runOffer(produce, done, false, true)).toEqual(Option.none());
+    expect(runOffer(produce, done, true, false)).toEqual(Option.none());
+    expect(runOffer(produce, { ...done, running: true }, false, false)).toEqual(Option.none());
+    expect(runOffer({ ...produce, status: "resolved" }, done, false, false)).toEqual(Option.none());
+    expect(runOffer({ ...produce, decision: "approved" }, done, false, false)).toEqual(
       Option.none(),
     );
-    expect(runOffer(false, idle, false)).toEqual(Option.none());
   });
 
   test("offers nothing once a result came in, from the user's own agent too", () => {
-    expect(runOffer(true, idle, true)).toEqual(Option.none());
-    expect(runOffer(true, { status: Option.some("failed"), running: false }, true)).toEqual(
+    expect(runOffer(open, idle, true, false)).toEqual(Option.none());
+    expect(runOffer(open, { status: Option.some("failed"), running: false }, true, false)).toEqual(
       Option.none(),
     );
   });
