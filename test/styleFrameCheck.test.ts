@@ -247,6 +247,43 @@ test("bestFrame picks the middle of the first contiguous run of best frames", ()
   };
 
   expect(Option.getOrThrow(bestFrame(film([gapped]), "gapped", style))).toBe(9);
+
+  const broken = film([
+    {
+      id: "broken-a",
+      frames: 20,
+      clip: { id: "broken", from: 0, until: 20 },
+      background: "#101943",
+      layers: [picture("orb", 693, 725, 510, 510)],
+    },
+    {
+      id: "broken-b",
+      frames: 20,
+      clip: { id: "broken", from: 40, until: 60 },
+      background: "#101943",
+      layers: [picture("orb", 693, 725, 510, 510)],
+    },
+  ]);
+
+  expect(Option.getOrThrow(bestFrame(broken, "broken", style))).toBe(9);
+
+  const long: Scene = {
+    id: "long",
+    frames: 960,
+    background: "#101943",
+    layers: [picture("orb", 693, 725, 510, 510)],
+  };
+
+  expect(Option.getOrThrow(bestFrame(film([long]), "long", style))).toBe(478);
+
+  const longer: Scene = {
+    id: "longer",
+    frames: 1200,
+    background: "#101943",
+    layers: [picture("orb", 693, 725, 510, 510)],
+  };
+
+  expect(Option.getOrThrow(bestFrame(film([longer]), "longer", style))).toBe(598);
 });
 
 test("bestFrame prefers a visible resized layer over hidden or missing frames", () => {

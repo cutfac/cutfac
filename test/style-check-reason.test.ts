@@ -71,6 +71,36 @@ test("a moved layer reads as the rounded distance between centers", () => {
   expect(styleCheckReason(nudged, ["steam"], stripKo)).toBe("steam 위치 4px 어긋남");
 });
 
+test("a multi-instance layer only shows numbers the stored actual supports", () => {
+  const moved = checkOf([
+    {
+      layer: "orb",
+      planned: box(693, 725, 510, 510),
+      actual: box(793, 725, 510, 510),
+      issues: ["moved", "resized"],
+    },
+  ]);
+
+  expect(styleCheckReason(moved, ["orb"], stripKo)).toBe("orb 위치 100px 어긋남, orb 크기 다름");
+  expect(styleCheckReason(moved, ["orb"], stripEn)).toBe("orb is 100px off, orb resized");
+
+  const resized = checkOf([
+    {
+      layer: "orb",
+      planned: box(693, 725, 510, 510),
+      actual: box(693, 725, 720, 720),
+      issues: ["moved", "resized"],
+    },
+  ]);
+
+  expect(styleCheckReason(resized, ["orb"], stripKo)).toBe(
+    "orb 위치 다름, 시안 510px → 영상 720px (orb)",
+  );
+  expect(styleCheckReason(resized, ["orb"], stripEn)).toBe(
+    "orb moved, style 510px → video 720px (orb)",
+  );
+});
+
 test("several differences keep the first two reasons and count the rest", () => {
   const layers: ShotCheck["layers"] = [
     { layer: "orb", planned: box(10, 10, 20, 20), issues: ["missing"] },

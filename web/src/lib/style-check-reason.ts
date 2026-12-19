@@ -46,20 +46,21 @@ export function styleCheckReason(check: ShotCheck, order: readonly string[], t: 
           Match.when("missing", () => t.missingLayer(layer.layer)),
           Match.when("hidden", () => t.hiddenLayer(layer.layer)),
           Match.when("replaced", () => t.replacedLayer(layer.layer)),
-          Match.when("moved", () =>
-            layer.actual === undefined
-              ? t.movedLayer(layer.layer)
-              : t.movedReason(layer.layer, centerDistance(layer.planned, layer.actual)),
-          ),
+          Match.when("moved", () => {
+            if (layer.actual === undefined) return t.movedLayer(layer.layer);
+            const distance = centerDistance(layer.planned, layer.actual);
+
+            return distance > 0 ? t.movedReason(layer.layer, distance) : t.movedLayer(layer.layer);
+          }),
           Match.when("resized", () => {
             if (layer.actual === undefined) return t.resizedLayer(layer.layer);
             const detailed = aspectChanged(layer.planned, layer.actual);
+            const planned = sizeText(layer.planned, detailed);
+            const actual = sizeText(layer.actual, detailed);
 
-            return t.resizedReason(
-              layer.layer,
-              sizeText(layer.planned, detailed),
-              sizeText(layer.actual, detailed),
-            );
+            return planned === actual
+              ? t.resizedLayer(layer.layer)
+              : t.resizedReason(layer.layer, planned, actual);
           }),
           Match.when("apart", () =>
             t.apart(

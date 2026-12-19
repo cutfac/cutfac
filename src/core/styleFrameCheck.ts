@@ -303,6 +303,20 @@ function compareScores(a: FrameScore, b: FrameScore) {
   return a.geometry - b.geometry;
 }
 
+function continuousSpans(film: Composition, shotId: string) {
+  const merged: Array<{ from: number; until: number }> = [];
+
+  for (const span of shotFrameRanges(film, shotId)) {
+    const last = merged.at(-1);
+
+    if (last !== undefined && span.from <= last.until)
+      last.until = Math.max(last.until, span.until);
+    else merged.push({ from: span.from, until: span.until });
+  }
+
+  return merged;
+}
+
 function plannedFrames(film: Composition, shotId: string): number[] {
   const spans = shotFrameRanges(film, shotId);
   const total = spans.reduce((count, span) => count + (span.until - span.from), 0);
@@ -385,24 +399,36 @@ export function bestFrame(
   styleFrame: StyleFrame,
 ): Option.Option<number> {
   const context = prepareShot(film, styleFrame);
+  const frames = plannedFrames(film, shotId);
+  const spans = continuousSpans(film, shotId);
   let best: FrameScore | undefined;
-  let run: { readonly start: number; readonly end: number } | undefined;
+  let run: { readonly start: number; readonly end: number; readonly span: number } | undefined;
 
-  for (const frame of plannedFrames(film, shotId)) {
+  for (const [index, frame] of frames.entries()) {
     const placed = frameInFilm(film, shotId, frame);
 
     if (Option.isNone(placed)) continue;
     const scene = sceneOf(context, placed.value.scene);
     const score = scoreAt(film, context, scene, placed.value.local);
     const comparison = best === undefined ? -1 : compareScores(score, best);
+    const span = spans.findIndex((range) => frame >= range.from && frame < range.until);
 
     if (comparison < 0) {
       best = score;
-      run = { start: frame, end: frame };
-    } else if (comparison === 0 && run !== undefined && frame === run.end + 1) {
-      run = { start: run.start, end: frame };
+      run = { start: index, end: index, span };
+    } else if (
+      comparison === 0 &&
+      run !== undefined &&
+      index === run.end + 1 &&
+      span === run.span
+    ) {
+      run = { start: run.start, end: index, span };
     }
   }
 
-  return run === undefined ? Option.none() : Option.some(Math.floor((run.start + run.end) / 2));
+  if (run === undefined) return Option.none();
+
+  const middle = frames[Math.floor((run.start + run.end) / 2)];
+
+  return middle === undefined ? Option.none() : Option.some(middle);
 }
