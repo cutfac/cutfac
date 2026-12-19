@@ -7,7 +7,14 @@ import { Conflict, InvalidRequest } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
 import { findFeedback, getItem, type Item } from "./items.ts";
 import { asVersion, latestVersion, type PlanVersion, type PlanningChange } from "./planning.ts";
-import { advanceRows, applyCanvasOps, canvasOf, derivedRows, placeRows } from "./planningCanvas.ts";
+import {
+  advanceRows,
+  applyCanvasOps,
+  canvasOf,
+  derivedRows,
+  placeRows,
+  workingRow,
+} from "./planningCanvas.ts";
 import { planningDetail, readPlanning, writePlanning } from "./planningFile.ts";
 import { checkpoint, versionOf } from "./planningProduction.ts";
 import {
@@ -150,6 +157,7 @@ export const changePlanning = Effect.fn("planning.change")(
         versions: [...book.versions, copy],
         ...(change.kind === "select" && { current: key }),
         ...(change.kind === "select" &&
+          version.value.kind === "board" &&
           book.canvas !== undefined && { canvas: advanceRows(book.canvas, version.id, key) }),
       });
     }
@@ -244,10 +252,13 @@ const recordPlanning = (save: boolean) =>
       const boards = versions.length > 0 && versions.every((v) => v.value.kind === "board");
       const multi = versions.length > 1 && boards;
       const pending = book.drafts.some((d) => d.base === base && d.value.kind !== "ideas");
-      const advance = book.current === undefined || (book.current === base && !pending);
+
+      const advance =
+        book.current === undefined ||
+        ((book.current === base || workingRow(book) === base) && !pending);
 
       const advanced =
-        base !== undefined && !pending && !multi && book.canvas !== undefined
+        boards && base !== undefined && !pending && !multi && book.canvas !== undefined
           ? advanceRows(book.canvas, base, versions[0]!.id)
           : book.canvas;
 

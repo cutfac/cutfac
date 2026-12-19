@@ -318,6 +318,77 @@ it.effect("an agent revision advances the row on its base", () =>
   }),
 );
 
+it.effect(
+  "an ideas reply to a board-based request leaves the canvas row on its board version",
+  () =>
+    Effect.gen(function* () {
+      const { item, parent, base } = yield* openBoard();
+      yield* changePlanning(item.id, {
+        kind: "canvas",
+        ops: [{ op: "add", item: note("canvas") }],
+      });
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Two alternative openings",
+        creative: { kind: "ideas", parent, base },
+      });
+
+      const resolved = yield* resolveEdit(item.id, feedback.id, "Ideas", undefined, {
+        ideas: [{ title: "Open on the sign", premise: "p", hook: "h", why: "w", seconds: 4 }],
+      });
+
+      const book = yield* readPlanning(resolved);
+      const result = book.versions.at(-1)!;
+      expect(result.value.kind).toBe("ideas");
+      expect(book.current).toBe(result.id);
+      const rows = rowsOf(book.canvas!);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.version).toBe(base);
+    }),
+);
+
+it.effect(
+  "a board result based on the working row becomes current and advances its row after an ideas reply",
+  () =>
+    Effect.gen(function* () {
+      const { item, parent, base, plan } = yield* openBoard();
+      yield* changePlanning(item.id, {
+        kind: "canvas",
+        ops: [{ op: "add", item: note("canvas") }],
+      });
+
+      const ideas = yield* requestEdit(item.id, {
+        body: "Two alternative openings",
+        creative: { kind: "ideas", parent, base },
+      });
+
+      const withIdeas = yield* resolveEdit(item.id, ideas.feedback.id, "Ideas", undefined, {
+        ideas: [{ title: "Open on the sign", premise: "p", hook: "h", why: "w", seconds: 4 }],
+      });
+
+      const ideasBook = yield* readPlanning(withIdeas);
+      expect(ideasBook.current).not.toBe(base);
+      expect(rowsOf(ideasBook.canvas!)[0]?.version).toBe(base);
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Change the opening",
+        storyboard: { parent, base, plan, selected: [1] },
+      });
+
+      const resolved = yield* resolveEdit(item.id, feedback.id, "New first line", undefined, {
+        changes: [{ ...frame, number: 1, id: plan.shots[0]!.id!, line: "Wait" }],
+      });
+
+      const book = yield* readPlanning(resolved);
+      const result = book.versions.at(-1)!;
+      expect(result.value.kind).toBe("board");
+      expect(book.current).toBe(result.id);
+      const rows = rowsOf(book.canvas!);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.version).toBe(result.id);
+    }),
+);
+
 it.effect("a late agent result leaves a row on its base while a draft is pending", () =>
   Effect.gen(function* () {
     const { item, parent, base, plan } = yield* openBoard();

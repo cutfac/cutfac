@@ -138,6 +138,24 @@ export interface CanvasRefusal {
 const isBoard = (versions: ReadonlyArray<VersionLike>, version: string) =>
   versions.some((v) => v.id === version && v.value.kind === "board");
 
+export function workingRow(book: BookLike): string | undefined {
+  const seen = new Set<string>();
+  let next = book.current;
+
+  while (next !== undefined && !seen.has(next)) {
+    seen.add(next);
+    const version = book.versions.find((entry) => entry.id === next);
+
+    if (version === undefined) return undefined;
+
+    if (version.value.kind === "board") return version.id;
+
+    next = version.parent;
+  }
+
+  return undefined;
+}
+
 export function canvasOf(book: BookLike): PlanningCanvas {
   if (book.canvas !== undefined) return book.canvas;
   const current = book.versions.find((v) => v.id === book.current && v.value.kind === "board");

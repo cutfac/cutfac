@@ -160,6 +160,12 @@ refuses the row; a retry with the same row id changes nothing. A storyboard revi
 cut drops its `still`, and so does a new style frame. In an alternative, a cut whose `visual`,
 `sketch` or `drawing` changed also drops its `frame`; a single revision keeps it.
 
+The working row (`workingRow`) is the storyboard the current version stands on: the current version
+when it is a storyboard, else its nearest storyboard ancestor. A single result for a request based
+on the current version or on the working row becomes the current version, and the canvas rows that
+showed its base move to it only when the result is a storyboard, so an ideas or outline answer
+leaves the rows on their storyboards.
+
 A storyboard revision may also return `alternatives`, two to four complete change sets for the
 selected cuts. Each may carry a `title` (fallback "<source title> · n"). Each becomes a version on
 its own row stacked below the source row, or below the temporary row when the source isn't on the
