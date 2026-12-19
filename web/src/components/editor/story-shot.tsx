@@ -8,19 +8,22 @@ import {
   PlusIcon,
   Trash2Icon,
 } from "lucide-react";
+import { use } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
+import { fileUrl } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { Box } from "../../lib/box.ts";
+import { useEditorSession } from "../../lib/editor-session.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
 import { AreaMark } from "./stage-marks.tsx";
-import { StyleArtwork } from "./style-artwork.tsx";
+import { ItemDir, StyleArtwork } from "./style-artwork.tsx";
 
 const symbols = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -53,7 +56,26 @@ export type ShotNode = Node<
   "shot"
 >;
 
+function useItemDir() {
+  const fromView = use(ItemDir);
+  const fromSession = useEditorSession().item?.dir;
+
+  return fromView ?? fromSession;
+}
+
 export function StoryDrawing({ shot }: { shot: Shot }) {
+  const dir = useItemDir();
+
+  if (shot.still && dir !== undefined)
+    return (
+      <img
+        src={fileUrl(`${dir}/${shot.still.src}`)}
+        alt={shot.visual}
+        draggable={false}
+        className="size-full object-cover"
+      />
+    );
+
   if (shot.frame) return <StyleArtwork frame={shot.frame} title={shot.visual} />;
 
   return (
@@ -82,8 +104,9 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked, canDrag } = data;
   const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
-  const portrait = !!shot.frame && shot.frame.width < shot.frame.height;
-  const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
+  const picture = shot.still ?? shot.frame;
+  const portrait = picture !== undefined && picture.width < picture.height;
+  const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
 
   return (
     <article

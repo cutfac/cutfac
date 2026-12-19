@@ -23,6 +23,7 @@ import { usePlayer, type Player } from "../../lib/player.ts";
 import { readStored, writeStored } from "../../lib/storage.ts";
 import { clampUnit, percent, type Target } from "../../lib/target.ts";
 import type { TimelineWindow } from "../../lib/timeline-window.ts";
+import { FilmRowButton } from "./film-row-button.tsx";
 import { StoryDrawing } from "./story-shot.tsx";
 
 const STORAGE_KEY = "cutfac.storyStrip";
@@ -47,9 +48,20 @@ interface StoryStripProps {
   target: Target;
   retarget: (next: Target) => void;
   onCompare: (cut: CompareCut) => void;
+  setItem: (item: ItemDetail) => void;
+  busy: boolean;
 }
 
-export function StoryStrip({ item, live, player, target, retarget, onCompare }: StoryStripProps) {
+export function StoryStrip({
+  item,
+  live,
+  player,
+  target,
+  retarget,
+  onCompare,
+  setItem,
+  busy,
+}: StoryStripProps) {
   const film = live?.film;
 
   const production = useMemo(
@@ -60,10 +72,14 @@ export function StoryStrip({ item, live, player, target, retarget, onCompare }: 
 
   const found = Option.getOrUndefined(production);
 
-  if (film === undefined || found === undefined) return null;
+  if (film === undefined || live === undefined || found === undefined) return null;
 
   return (
     <StoryStripView
+      item={item}
+      live={live}
+      busy={busy}
+      setItem={setItem}
       film={film}
       production={found.feedback.id}
       plan={found.plan}
@@ -94,6 +110,10 @@ function activeSpan(segments: readonly CutMapSegment[], time: number) {
 }
 
 function StoryStripView({
+  item,
+  live,
+  busy,
+  setItem,
   film,
   production,
   plan,
@@ -102,6 +122,10 @@ function StoryStripView({
   retarget,
   onCompare,
 }: {
+  item: ItemDetail;
+  live: LiveFilm;
+  busy: boolean;
+  setItem: (item: ItemDetail) => void;
   film: Composition;
   production: string;
   plan: Concept;
@@ -244,17 +268,31 @@ function StoryStripView({
             </span>
           ))}
         </div>
-        <button
-          type="button"
-          aria-expanded={shown}
-          aria-label={shown ? t.hide : t.show}
-          title={shown ? t.hide : t.show}
-          onClick={toggle}
-          className="ml-auto flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1 text-xs text-muted-foreground outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-selection"
-        >
-          {shown ? <ChevronDownIcon className="size-3" /> : <ChevronRightIcon className="size-3" />}
-          {shown ? t.hide : t.show}
-        </button>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          <FilmRowButton
+            item={item}
+            live={live}
+            busy={busy}
+            setItem={setItem}
+            size="xs"
+            variant="ghost"
+          />
+          <button
+            type="button"
+            aria-expanded={shown}
+            aria-label={shown ? t.hide : t.show}
+            title={shown ? t.hide : t.show}
+            onClick={toggle}
+            className="flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1 text-xs text-muted-foreground outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-selection"
+          >
+            {shown ? (
+              <ChevronDownIcon className="size-3" />
+            ) : (
+              <ChevronRightIcon className="size-3" />
+            )}
+            {shown ? t.hide : t.show}
+          </button>
+        </div>
       </div>
       {shown ? (
         <div className="relative h-8 overflow-hidden rounded-2xl bg-muted">

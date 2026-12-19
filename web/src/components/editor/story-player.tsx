@@ -120,7 +120,8 @@ export function StoryPlayer({
 
   if (!beat) return null;
   const { shot, number, start, end } = beat;
-  const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
+  const picture = shot.frame && isolate ? shot.frame : (shot.still ?? shot.frame);
+  const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
 
   return (
     <div className="@container/player absolute inset-0 grid grid-rows-[minmax(0,1fr)_auto] gap-3 bg-card p-4">

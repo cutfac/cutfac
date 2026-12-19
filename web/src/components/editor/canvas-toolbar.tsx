@@ -33,6 +33,7 @@ import {
 } from "./canvas-board.ts";
 import { rowPlan } from "./canvas-data.ts";
 import { CanvasExit } from "./canvas-window.tsx";
+import { FilmRowButton } from "./film-row-button.tsx";
 import { usePlanning } from "./planning-context.ts";
 
 interface Props {
@@ -82,7 +83,17 @@ export function CanvasToolbar({
   const c = useMessages().creative;
   const labels = useMessages().canvas;
   const { composer } = useMessages();
-  const { sendOps, references, canvas, page, making, requestNoteFocus } = usePlanning()!;
+
+  const {
+    sendOps,
+    references,
+    canvas,
+    page,
+    making,
+    item: detail,
+    requestNoteFocus,
+  } = usePlanning()!;
+
   const flow = useReactFlow();
   const width = useViewportStore((s) => s.width);
   const height = useViewportStore((s) => s.height);
@@ -210,6 +221,7 @@ export function CanvasToolbar({
           )}
         </DropdownMenuContent>
       </DropdownMenu>
+      <FilmRowButton item={detail} />
       <Button
         size="sm"
         variant={styleFrames ? "secondary" : "outline"}

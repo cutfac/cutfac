@@ -5,8 +5,9 @@ import { StoryDrawing } from "./story-shot.tsx";
 
 export function ReadOnlyCut({ shot, className }: { shot: Shot; className?: string }) {
   const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
-  const portrait = !!shot.frame && shot.frame.width < shot.frame.height;
-  const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
+  const picture = shot.still ?? shot.frame;
+  const portrait = picture !== undefined && picture.width < picture.height;
+  const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
 
   return (
     <article

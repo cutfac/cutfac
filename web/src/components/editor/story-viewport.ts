@@ -16,6 +16,19 @@ export const rememberViewport = (itemId: string, viewport: Viewport) => {
   viewports.set(itemId, viewport);
 };
 
+const focusRows = new Map<string, string>();
+
+/** Ask the next canvas open of `itemId` to frame `node` once. */
+export const focusRowOnOpen = (itemId: string, node: string) => {
+  focusRows.set(itemId, node);
+};
+
+export const focusedRow = (itemId: string) => focusRows.get(itemId);
+
+export const clearFocusedRow = (itemId: string, node: string) => {
+  if (focusRows.get(itemId) === node) focusRows.delete(itemId);
+};
+
 export function useStoryViewport(
   shots: ShotNode[],
   canvasNodeIds: readonly string[],

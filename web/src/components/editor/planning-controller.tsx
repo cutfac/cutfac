@@ -160,6 +160,13 @@ export function usePlanningController({
     recentTimer.current = setTimeout(() => setRecentRowId(undefined), 1600);
   }
 
+  async function settledBook() {
+    await waitForOps();
+    await writer.flush();
+
+    return latestBookRef.current;
+  }
+
   async function forkRow(row: CanvasRow, place: RowPlace): Promise<RowPlace | undefined> {
     if (forkingRef.current || session.get("sending")) return undefined;
     forkingRef.current = true;
@@ -415,6 +422,8 @@ export function usePlanningController({
     references: item.references,
     canvas,
     sendOps,
+    waitForOps,
+    settledBook,
     forkRow,
     forking,
     recentRowId,

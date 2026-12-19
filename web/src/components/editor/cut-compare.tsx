@@ -242,7 +242,8 @@ export function CutCompare({
           ? t.changedStatus
           : styleCheckReason(currentShot, order, t) || t.differs;
 
-  const ratio = shot.frame ? shot.frame.width / shot.frame.height : 15 / 8;
+  const picture = shot.frame ?? shot.still;
+  const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
 
   async function save() {
     if (frame === undefined || shot.id === undefined || saving) return;

@@ -1,5 +1,5 @@
 import { Background, ReactFlow, useReactFlow, type OnNodeDrag } from "@xyflow/react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { rowsOf } from "../../../../src/core/planningCanvas.ts";
@@ -24,7 +24,13 @@ import type { CanvasFlowNode } from "./canvas-nodes.ts";
 import { rowTypes } from "./canvas-row.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { shotTypes } from "./story-shot.tsx";
-import { overview as fit, rememberViewport, savedViewport } from "./story-viewport.ts";
+import {
+  clearFocusedRow,
+  focusedRow,
+  overview as fit,
+  rememberViewport,
+  savedViewport,
+} from "./story-viewport.ts";
 
 const nodeTypes = { ...shotTypes, ...rowTypes, ...freeTypes };
 
@@ -67,12 +73,25 @@ export function CanvasFlow({
   const { canvas, page, sendOps, writer } = usePlanning()!;
   const flow = useReactFlow<CanvasFlowNode>();
   const [initial] = useState(() => savedViewport(itemId));
+
+  const [focus] = useState(() => {
+    const node = focusedRow(itemId);
+
+    return node === undefined ? undefined : { node, options: { ...fit, nodes: [{ id: node }] } };
+  });
+
   const [drag, setDrag] = useState<{ id: string; position: { x: number; y: number } }>();
   const planRef = useRef(plan);
 
   useLayoutEffect(() => {
     planRef.current = plan;
   }, [plan]);
+
+  useEffect(() => {
+    if (focus === undefined) return;
+
+    clearFocusedRow(itemId, focus.node);
+  }, [itemId, focus]);
 
   function currentPlan() {
     return session.get("storyDrafts").get(page.key) ?? planRef.current;
@@ -278,9 +297,9 @@ export function CanvasFlow({
       panActivationKeyCode={null}
       panOnDrag={pan || panButtons}
       zoomOnDoubleClick={false}
-      fitView={initial === undefined}
-      fitViewOptions={fit}
-      {...(initial !== undefined && { defaultViewport: initial })}
+      fitView={focus !== undefined || initial === undefined}
+      fitViewOptions={focus === undefined ? fit : focus.options}
+      {...(focus === undefined && initial !== undefined && { defaultViewport: initial })}
       minZoom={0.12}
       maxZoom={2.5}
       onMoveEnd={(_, viewport) => rememberViewport(itemId, viewport)}

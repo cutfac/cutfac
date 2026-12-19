@@ -218,6 +218,15 @@ alternatives, and a row's videos stay attached to it.
 - Removing a row from the canvas keeps its versions in planning history. A version that is not on
   any row, such as one opened from history or a pending edit, waits in a temporary row above the
   canvas until it is placed.
+- 영상에서 새 줄 (in the canvas toolbar, and in the storyboard strip's header) makes a throwaway row
+  from the current video: one cut per scene, each showing a still of that scene (the style check's
+  representative frame, else the scene's middle) with the production plan's text, marked "(1/2)"
+  for split parts and named by its caption or "N번 장면" for a scene the plan didn't have. It lands
+  below the production's row, opens as the active row and the canvas frames it. The video doesn't
+  change until cuts are applied. Without a saved video or a production behind it, or while a video
+  edit is still being saved, the button is disabled and its title says why. If the video changed
+  in the meantime it says "영상이 바뀌었어요. 줄을 다시 만들어 주세요." and the next click uses the new
+  video.
 
 ## Storyboard strip
 
