@@ -206,6 +206,7 @@ alternatives, and a row's videos stay attached to it.
 - New notes and references land in free space near the view, clear of rows and other items. A
   duplicated row lands directly below its source, items in its way move down in one step, and the
   view frames both rows.
+- A cut's 크게 보기 has a close button in its top-right corner as well as Esc.
 - Removing a row from the canvas keeps its versions in planning history. A version that is not on
   any row, such as one opened from history or a pending edit, waits in a temporary row above the
   canvas until it is placed.

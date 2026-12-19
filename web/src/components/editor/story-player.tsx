@@ -1,6 +1,8 @@
+import { XIcon } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { SelectionArea } from "@/components/selection-area";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 import { useMessages } from "../../i18n/index.ts";
@@ -122,6 +124,16 @@ export function StoryPlayer({
 
   return (
     <div className="@container/player absolute inset-0 grid grid-rows-[minmax(0,1fr)_auto] gap-3 bg-card p-4">
+      <Button
+        size="icon-sm"
+        variant="ghost"
+        className="absolute top-3 right-3 z-10"
+        aria-label={t.close}
+        title={t.close}
+        onClick={() => dispatch({ type: "cancel" })}
+      >
+        <XIcon />
+      </Button>
       <div
         className={cn(
           "mx-auto grid w-full items-center gap-4 overflow-y-auto @3xl:grid-rows-1 @3xl:gap-8",
