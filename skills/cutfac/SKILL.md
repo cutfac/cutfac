@@ -295,7 +295,15 @@ draft exists. Leave files untouched when planning, except for requested color ar
   and position for full-canvas images. Reuse pinned src paths from the approved board for shared
   backgrounds and subjects. Keep text separate. Leave the film and earlier artwork untouched.
 - For other `storyboard.selected` requests send `changes` with one complete shot per selected number.
-  Keep each shot ID and leave every other shot out. A region uses fractions of that sketch.
+  Keep each shot ID and leave every other shot out. A region uses fractions of that sketch. When
+  the user asks for several options ("두 가지 안", "options"), send
+  `alternatives: [{changes: [...]}, ...]` instead: 2 to 4 entries (2 when the count is unclear),
+  each a complete `changes` for the same selected numbers and a distinct take. Never send both.
+  Each option becomes its own row below the source row.
+- A cut with `still` comes from a row made from the current video: its id is the film scene id
+  and `still` is a frame showing how that scene looks now. Treat it as reference, not as artwork
+  to copy. Changing a cut drops its `still`. Nothing changes the video until the user applies
+  picked cuts.
 - For `auto` or `conversation` choose the result that fits the request. Only produce media for
   an explicit production request.
 
@@ -335,6 +343,17 @@ When a shot is reported changed, it no longer plays as one continuous part of th
 example split around another scene, reordered or missing); restore the scene with that shot id
 as one continuous part, because a `note` never excuses a changed cut. Pass a `note` for intended
 motion; the user's representative frame choice on the board wins.
+
+A `produce` request with `creative.adopt: {shots, revision}` applies only those cuts to the current
+film; the user already checked the preview for that revision. Read the live film first (`compose`
+with the item id and no film). Rebuild only the scenes whose ids are in `adopt.shots` to match
+those cuts (visual, line, purpose, seconds). Keep every other scene, the music, all audio, the
+width, height and fps, and the scene ids and order exactly as they are: `compose` refuses a film
+that changes anything else. Compose the whole film with `film` and this production `feedbackId`;
+patches and commands are refused while it is open. Render, review the changed range, run
+`check_style_frames` if adopted cuts have style frames (only those are checked), then resolve. If
+`compose` says the video changed since the user checked, don't work around it: resolve and say the
+cuts need checking again.
 
 ## References in an item's chat
 
