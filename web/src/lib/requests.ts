@@ -8,8 +8,15 @@ import { liveFor, runView, type LiveRun, type RunView } from "./run.ts";
 import { targetOf } from "./target.ts";
 
 /** The item's requests in the order they were made, which is how the chat numbers them. */
-export const inOrder = (item: ItemDetail) =>
+export const inOrder = (item: Pick<ItemDetail, "doc">) =>
   item.doc.feedback.toSorted((a, b) => a.at.localeCompare(b.at));
+
+/** A request's number in the chat, counting from 1 in the order they were made. */
+export function requestNumber(item: Pick<ItemDetail, "doc">, id: string): number | undefined {
+  const index = inOrder(item).findIndex((feedback) => feedback.id === id);
+
+  return index < 0 ? undefined : index + 1;
+}
 
 export const isWaiting = (feedback: Feedback) =>
   feedback.waiting !== undefined && feedback.status === "open";

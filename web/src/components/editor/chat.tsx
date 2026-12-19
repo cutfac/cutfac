@@ -41,7 +41,14 @@ import { useEditorSession } from "../../lib/editor-session.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { trackLocalSave } from "../../lib/paint-timing.ts";
-import { chatPrompt, inOrder, linePaused, savedVersions, waitingLine } from "../../lib/requests.ts";
+import {
+  chatPrompt,
+  inOrder,
+  linePaused,
+  requestNumber,
+  savedVersions,
+  waitingLine,
+} from "../../lib/requests.ts";
 import { liveFor, type LiveRun, type OnRun } from "../../lib/run.ts";
 import { targetOf, type Target } from "../../lib/target.ts";
 import { Composer, type ComposerProps, editInput, sendRequest } from "./composer.tsx";
@@ -133,7 +140,11 @@ export function Chat({
       api.runEdit(item.id, feedback.id, runner, picks[runner]).catch(sendFailed);
     },
     copy: (feedback) => {
-      api.editPrompt(item.id, feedback.id).then(({ prompt }) => copyPrompt(prompt), sendFailed);
+      copyPrompt(
+        requestNumber(item, feedback.id),
+        api.editPrompt(item.id, feedback.id).then(({ prompt }) => prompt),
+        sendFailed,
+      );
     },
     stop: () => {
       api.stopEdit(item.id).catch(sendFailed);

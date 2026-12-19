@@ -107,8 +107,14 @@ export const composerEn = {
       answer: "Write your answer to the agent…",
       new: "Describe the video you want…",
     },
-    promptCopied: "Prompt copied. Paste it into Claude Code, Codex, or OpenCode in this workspace.",
-    promptReady: "The prompt is ready to copy",
+    promptCopied: (request: number | undefined) =>
+      request === undefined
+        ? "Prompt copied. Paste it into Claude Code, Codex, or OpenCode in this workspace."
+        : `Request #${request} prompt copied. Paste it into Claude Code, Codex, or OpenCode in this workspace.`,
+    promptReady: (request: number | undefined) =>
+      request === undefined
+        ? "The prompt is ready to copy"
+        : `Request #${request} prompt is ready to copy`,
     clear: "Clear the selection",
     request: "Edit request",
     recommend: "What would you recommend, and why?",

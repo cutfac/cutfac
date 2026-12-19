@@ -15,6 +15,7 @@ import {
   MAX_VARIANTS as BOARD_MAX_VARIANTS,
   ORIGINAL,
   pinsOn,
+  requestNumber,
   runOffer,
   versionInUse,
   versionsMedia,
@@ -141,6 +142,15 @@ describe("the request line", () => {
 
     expect(requests.map((feedback) => feedback.id)).toEqual(["a", "b", "c", "d"]);
     expect(waitingLine(requests).map((feedback) => feedback.id)).toEqual(["b", "c"]);
+  });
+
+  test("names each request by the number the chat gives it, whatever order they are stored in", () => {
+    const item = itemWith([request("c", 3), request("a", 1), request("b", 2)]);
+
+    expect(requestNumber(item, "a")).toBe(1);
+    expect(requestNumber(item, "b")).toBe(2);
+    expect(requestNumber(item, "c")).toBe(3);
+    expect(requestNumber(item, "missing")).toBeUndefined();
   });
 
   test("is paused only when requests wait and nothing is about to take them", () => {

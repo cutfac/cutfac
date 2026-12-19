@@ -30,7 +30,7 @@ import { useFollowUp } from "../../lib/follow-up.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { errorText, sendFailed } from "../../lib/notify.ts";
-import type { ChatPrompt } from "../../lib/requests.ts";
+import { requestNumber, type ChatPrompt } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
 import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
@@ -159,8 +159,9 @@ export async function postRequest(item: ItemDetail, input: EditInput): Promise<E
   for (const warning of receipt.warnings) toast.warning(warning);
 
   if (receipt.sent === "queue") {
-    void api.editPrompt(item.id, receipt.feedbackId).then(
-      ({ prompt }) => copyPrompt(prompt),
+    copyPrompt(
+      requestNumber(receipt.item, receipt.feedbackId),
+      api.editPrompt(item.id, receipt.feedbackId).then(({ prompt }) => prompt),
       (cause) => toast.error(errorText(cause)),
     );
   }
