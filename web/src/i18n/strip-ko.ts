@@ -1,17 +1,23 @@
 import { cutNumbers, type stripEn } from "./strip-en.ts";
 
+const piece = (part: { readonly index: number; readonly count: number }) =>
+  `조각 ${part.index}/${part.count}`;
+
 export const stripKo: typeof stripEn = {
   strip: "콘티",
   show: "보기",
   hide: "숨기기",
   cutLabel: (n) => `${n}번 컷`,
   cutsLabel: (cut) =>
-    `${cutNumbers(cut)}번 컷${cut.piece === undefined ? "" : ` · 조각 ${cut.piece.index}/${cut.piece.count}`}`,
+    `${cutNumbers(cut)}번 컷${cut.piece === undefined ? "" : ` · ${piece(cut.piece)}`}`,
+  piece,
+  multiSelectHint: "⇧클릭으로 여러 컷 선택",
   openOnCanvas: "캔버스에서 보기",
   openOnCanvasTip: "이 영상을 만든 기획을 열고 이 컷을 골라 둬요",
   preview: "미리보기",
   changedInVideo: "영상에서 바뀜",
   changedCut: (n) => `${n} · 영상에서 바뀜`,
+  changedPiece: (n, part) => `${n} · ${piece(part)}`,
   missingCut: (n) => `${n} · 영상에 없음`,
   changedTip: "영상이 바뀌면서 이 컷이 콘티와 이어지지 않아요. 시안과 영상을 여기서 비교해 보세요.",
   missingTip: "이 컷은 영상에 더 이상 없어요.",

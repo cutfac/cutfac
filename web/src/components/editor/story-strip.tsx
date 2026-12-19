@@ -25,6 +25,7 @@ import { clampUnit, percent, type Target } from "../../lib/target.ts";
 import type { TimelineWindow } from "../../lib/timeline-window.ts";
 import { FilmRowButton } from "./film-row-button.tsx";
 import { StoryDrawing } from "./story-shot.tsx";
+import { stripSegmentLabel } from "./story-strip-labels.ts";
 
 const STORAGE_KEY = "cutfac.storyStrip";
 
@@ -314,14 +315,9 @@ function StoryStripView({
                     />
                   );
 
-                const line = [segment.shot.line.trim(), segment.shot.purpose.trim()]
-                  .filter(Boolean)
-                  .join("\n");
+                const label = stripSegmentLabel(segments, index, t);
 
-                const title =
-                  segment.kind === "changed"
-                    ? `${t.changedInVideo}\n${line || segment.shot.visual}`
-                    : line || segment.shot.visual;
+                if (label === undefined) return null;
 
                 const isActive = active?.from === segment.from && active.until === segment.until;
 
@@ -345,10 +341,8 @@ function StoryStripView({
                   <button
                     key={`${segment.kind}-${segment.number}-${segment.from}-${index}`}
                     type="button"
-                    title={title}
-                    aria-label={
-                      segment.kind === "cut" ? String(segment.number) : t.changedCut(segment.number)
-                    }
+                    title={label.title}
+                    aria-label={label.ariaLabel}
                     style={position}
                     onClick={(event) => selectSegment(segment, index, event.shiftKey)}
                     onDoubleClick={(event) => {
@@ -373,7 +367,7 @@ function StoryStripView({
                         <span className="shrink-0 font-medium tabular-nums">{segment.number}</span>
                       </>
                     ) : (
-                      <span className="truncate font-medium">{t.changedCut(segment.number)}</span>
+                      <span className="truncate font-medium">{label.label}</span>
                     )}
                   </button>
                 );

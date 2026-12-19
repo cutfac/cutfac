@@ -21,18 +21,25 @@ export function cutNumbers(cut: ShotRef) {
   return runs.join(", ");
 }
 
+const piece = (part: { readonly index: number; readonly count: number }) =>
+  `piece ${part.index}/${part.count}`;
+
 export const stripEn = {
   strip: "Storyboard",
   show: "Show",
   hide: "Hide",
   cutLabel: (n: number) => `Cut ${n}`,
   cutsLabel: (cut: ShotRef) =>
-    `${cut.rest === undefined ? "Cut" : "Cuts"} ${cutNumbers(cut)}${cut.piece === undefined ? "" : ` · piece ${cut.piece.index}/${cut.piece.count}`}`,
+    `${cut.rest === undefined ? "Cut" : "Cuts"} ${cutNumbers(cut)}${cut.piece === undefined ? "" : ` · ${piece(cut.piece)}`}`,
+  piece,
+  multiSelectHint: "Shift-click to select several cuts",
   openOnCanvas: "View on canvas",
   openOnCanvasTip: "Open the plan that made this video, with these cuts selected",
   preview: "Preview",
   changedInVideo: "Changed in video",
   changedCut: (n: number) => `${n} · Changed in video`,
+  changedPiece: (n: number, part: { readonly index: number; readonly count: number }) =>
+    `${n} · ${piece(part)}`,
   missingCut: (n: number) => `${n} · Not in video`,
   changedTip: "This cut no longer plays as one continuous part of the video.",
   missingTip: "This cut is no longer in the video.",
