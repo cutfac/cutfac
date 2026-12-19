@@ -263,6 +263,13 @@ alternatives, and a row's videos stay attached to it.
 - While a board-page request can be sent, the composer keeps a quiet line naming the row it builds
   on: the viewed row's version and plan title ("v11 · 영상에서 가져온 콘티 기준" / "Based on v11 · …"),
   truncated when long. Requests build on the viewed row, so the line says which row that is.
+- A row's header badges where it came from, with its source version when it has one: 영상에서 · v7에서
+  (From video · from v7), 사본 · v7에서 (Copy · from v7), 내 수정 · v7에서 (My edit · from v7), or AI 대안 ·
+  v7에서 (AI option · from v7). A duplicated row whose title still matches its parent's reads "<title>
+  · 사본" ("· copy"), and an AI option whose title matches its parent's reads "<title> · 안 A" ("·
+  Option A") by its option index; film rows keep their stored title. Inactive rows show each cut
+  card's number (01) and duration in its header, and use the row's title in the card and its open
+  label.
 
 ## Storyboard strip
 

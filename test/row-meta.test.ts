@@ -4,7 +4,7 @@ import { Option } from "effect";
 
 import type { PlanVersion, Planning } from "../src/core/planning.ts";
 import type { Concept, FilmStill, Shot } from "../src/core/storyboard.ts";
-import { carryEdits, missingEdits } from "../web/src/lib/row-meta.ts";
+import { carryEdits, missingEdits, rowOrigin, rowTitle } from "../web/src/lib/row-meta.ts";
 
 const shot = (id: string, line = "", more: Partial<Shot> = {}): Shot => ({
   id,
@@ -153,4 +153,128 @@ test("a row descended from the working row reports no missing edits", () => {
       missingEdits(withChild, "v9", { version: "child", plan: plan("아무거나", childShots) }),
     ),
   ).toBeUndefined();
+});
+
+const labels = { copy: "사본", option: (letter: string) => `안 ${letter}` };
+
+test("a duplicated row title says copy only while it keeps its parent's title", () => {
+  const parent = board("v7", { plan: plan("달을 빌려 가는 가게", baseShots) });
+
+  const copy = board("copy", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    parent: "v7",
+    manual: true,
+    origin: "duplicate",
+  });
+
+  const renamed = board("renamed", {
+    plan: plan("다른 제목", baseShots),
+    parent: "v7",
+    manual: true,
+    origin: "duplicate",
+  });
+
+  const book = bookOf([parent, copy, renamed], "v7");
+
+  expect(rowTitle(copy, book, labels)).toBe("달을 빌려 가는 가게 · 사본");
+  expect(rowTitle(renamed, book, labels)).toBe("다른 제목");
+});
+
+test("an AI alternative names its option letter when it keeps the parent's title", () => {
+  const parent = board("v7", { plan: plan("달을 빌려 가는 가게", baseShots) });
+
+  const option = (id: string, index: number, title: string) =>
+    board(id, {
+      plan: plan(title, baseShots),
+      feedbackId: "f-alt",
+      index,
+      parent: "v7",
+    });
+
+  const optionA = option("alt-0", 0, "달을 빌려 가는 가게");
+
+  const optionB = option("alt-1", 1, "달을 빌려 가는 가게");
+
+  const own = option("alt-2", 2, "빈 간판");
+  const book = bookOf([parent, optionA, optionB, own], "v7");
+
+  expect(rowTitle(optionA, book, labels)).toBe("달을 빌려 가는 가게 · 안 A");
+  expect(rowTitle(optionB, book, labels)).toBe("달을 빌려 가는 가게 · 안 B");
+  expect(rowTitle(own, book, labels)).toBe("빈 간판");
+});
+
+test("a film row keeps its stored title", () => {
+  const parent = board("v7", { plan: plan("달을 빌려 가는 가게", baseShots) });
+
+  const film = board("v10", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    parent: "v7",
+    manual: true,
+    origin: "film",
+  });
+
+  expect(rowTitle(film, bookOf([parent, film], "v7"), labels)).toBe("달을 빌려 가는 가게");
+});
+
+test("row origins tell film, duplicates, manual edits and AI options apart", () => {
+  const parent = board("v7", { plan: plan("달을 빌려 가는 가게", baseShots), feedbackId: "f7" });
+
+  const film = board("film", {
+    plan: plan("영상", baseShots),
+    parent: "v7",
+    manual: true,
+    origin: "film",
+  });
+
+  const duplicate = board("dup", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    parent: "v7",
+    manual: true,
+    origin: "duplicate",
+  });
+
+  const edit = board("edit", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    parent: "v7",
+    manual: true,
+    origin: "edit",
+  });
+
+  const copy = board("copy", {
+    plan: plan("달을 빌려 가는 가게", baseShots),
+    parent: "v7",
+    manual: true,
+    origin: "copy",
+  });
+
+  const one = board("one", {
+    plan: plan("단일 대안", baseShots),
+    feedbackId: "f-one",
+    parent: "v7",
+  });
+
+  const optionA = board("alt-a", {
+    plan: plan("대안 하나", baseShots),
+    feedbackId: "f-two",
+    index: 0,
+    parent: "v7",
+  });
+
+  const optionB = board("alt-b", {
+    plan: plan("대안 둘", baseShots),
+    feedbackId: "f-two",
+    index: 1,
+    parent: "v7",
+  });
+
+  const book = bookOf([parent, film, duplicate, edit, copy, one, optionA, optionB], "v7");
+
+  expect(rowOrigin(undefined, book)).toBeUndefined();
+  expect(rowOrigin(film, book)).toBe("film");
+  expect(rowOrigin(duplicate, book)).toBe("duplicate");
+  expect(rowOrigin(edit, book)).toBe("edit");
+  expect(rowOrigin(copy, book)).toBe("edit");
+  expect(rowOrigin(one, book)).toBeUndefined();
+  expect(rowOrigin(optionA, book)).toBe("option");
+  expect(rowOrigin(optionB, book)).toBe("option");
 });

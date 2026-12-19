@@ -19,7 +19,7 @@ import {
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { carryEdits, missingEdits } from "../../lib/row-meta.ts";
+import { carryEdits, missingEdits, rowOrigin, rowTitle } from "../../lib/row-meta.ts";
 import { timeline, type Concept } from "../../lib/storyboard.ts";
 import {
   DUPLICATE_GAP,
@@ -152,6 +152,13 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const versionIndex =
     versionId === undefined ? -1 : page.book.versions.findIndex((v) => v.id === versionId);
 
+  const version =
+    versionIndex >= 0
+      ? page.book.versions[versionIndex]
+      : page.version?.id === versionId
+        ? page.version
+        : undefined;
+
   const versionLabel = versionIndex >= 0 ? cr.version(versionIndex + 1) : undefined;
   const canRemove = row !== undefined && rowsOf(canvas).length > 1;
   const active = kind !== "inactive";
@@ -177,6 +184,31 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   const changed = row === undefined ? [] : rowChanges(row.version);
 
+  const origin = rowOrigin(version, page.book);
+
+  const parentIndex =
+    version?.parent === undefined
+      ? -1
+      : page.book.versions.findIndex((entry) => entry.id === version.parent);
+
+  const parentLabel = parentIndex >= 0 ? cr.version(parentIndex + 1) : undefined;
+
+  const originBadge =
+    origin === undefined
+      ? undefined
+      : parentLabel === undefined
+        ? c.origins[origin]
+        : `${c.origins[origin]} · ${c.originFrom(parentLabel)}`;
+
+  const titleVersion =
+    version !== undefined && plan !== undefined && version.value.kind === "board"
+      ? { ...version, value: { kind: "board" as const, plan } }
+      : version;
+
+  const title =
+    rowTitle(titleVersion, page.book, { copy: c.rowCopy, option: c.rowOption }) ||
+    (plan?.title ?? "");
+
   function bringOver() {
     if (workingId === undefined || rowTarget === undefined) return;
     const carried = Option.getOrUndefined(carryEdits(page.book, workingId, rowTarget));
@@ -187,9 +219,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const open =
     kind === "inactive" && row !== undefined
       ? () => {
-          const version = page.book.versions.find((v) => v.id === row.version);
+          const target = page.book.versions.find((v) => v.id === row.version);
 
-          if (version !== undefined) show(version);
+          if (target !== undefined) show(target);
         }
       : undefined;
 
@@ -307,8 +339,6 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     </>
   );
 
-  const title = plan?.title ?? "";
-
   return (
     <>
       <div
@@ -372,6 +402,11 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             >
               {title}
             </span>
+            {originBadge !== undefined && (
+              <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5" title={originBadge}>
+                {originBadge}
+              </span>
+            )}
             {kind === "temp" && (
               <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
             )}
@@ -436,9 +471,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
           </header>
           {kind === "inactive" && (
             <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
-              {shots.map((shot, i) => (
-                <div key={shot.id ?? i} className="h-[312px] w-[266px] shrink-0">
-                  <ReadOnlyCut shot={shot} />
+              {beats.map(({ shot, number, start, end }) => (
+                <div key={shot.id ?? number} className="h-[312px] w-[266px] shrink-0">
+                  <ReadOnlyCut shot={shot} number={number} start={start} end={end} />
                 </div>
               ))}
             </div>

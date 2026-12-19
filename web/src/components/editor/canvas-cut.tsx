@@ -1,9 +1,23 @@
 import { cn } from "@/lib/utils";
 
+import { useMessages } from "../../i18n/index.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { StoryDrawing } from "./story-shot.tsx";
 
-export function ReadOnlyCut({ shot, className }: { shot: Shot; className?: string }) {
+export function ReadOnlyCut({
+  shot,
+  number,
+  start,
+  end,
+  className,
+}: {
+  shot: Shot;
+  number?: number;
+  start?: number;
+  end?: number;
+  className?: string;
+}) {
+  const s = useMessages().story;
   const heading = shot.line.trim() || shot.purpose.trim() || shot.visual;
   const picture = shot.still ?? shot.frame;
   const portrait = picture !== undefined && picture.width < picture.height;
@@ -16,6 +30,19 @@ export function ReadOnlyCut({ shot, className }: { shot: Shot; className?: strin
         className,
       )}
     >
+      {number !== undefined && (
+        <header className="mb-2 flex items-center gap-2 text-xs tabular-nums">
+          <span className="rounded-lg bg-muted px-2 py-1 font-semibold">
+            {String(number).padStart(2, "0")}
+          </span>
+          {start !== undefined && end !== undefined && (
+            <span className="mr-auto text-muted-foreground" title={start + "–" + end + s.seconds}>
+              {start}–{end}
+              {s.seconds}
+            </span>
+          )}
+        </header>
+      )}
       <div className={cn("flex min-h-0 flex-1 gap-2", !portrait && "flex-col")}>
         <div
           className={cn(

@@ -1,6 +1,6 @@
 import { Option } from "effect";
 
-import type { PlanVersion, Planning } from "../../../src/core/planning.ts";
+import { planTitle, type PlanVersion, type Planning } from "../../../src/core/planning.ts";
 import type { Concept, Shot } from "../../../src/core/storyboard.ts";
 
 type Book = Pick<Planning, "versions">;
@@ -173,4 +173,69 @@ export function carryEdits(book: Book, working: string, row: RowTarget): Option.
       };
     }),
   });
+}
+
+export type RowOrigin = "film" | "duplicate" | "edit" | "option";
+
+export interface RowTitleLabels {
+  readonly copy: string;
+  readonly option: (letter: string) => string;
+}
+
+export function rowOrigin(version: PlanVersion | undefined, book: Book): RowOrigin | undefined {
+  if (version === undefined) return undefined;
+
+  if (version.origin === "film") return "film";
+
+  if (version.origin === "duplicate") return "duplicate";
+
+  if (version.manual === true || version.origin === "edit" || version.origin === "copy")
+    return "edit";
+
+  const boards = book.versions.filter(
+    (entry) =>
+      entry.feedbackId === version.feedbackId &&
+      entry.value.kind === "board" &&
+      entry.manual !== true,
+  );
+
+  return boards.length > 1 ? "option" : undefined;
+}
+
+const optionLetter = (index: number) => {
+  let n = index;
+  let letter = "";
+
+  do {
+    letter = String.fromCharCode(65 + (n % 26)) + letter;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+
+  return letter;
+};
+
+export function rowTitle(
+  version: PlanVersion | undefined,
+  book: Book,
+  labels: RowTitleLabels,
+): string {
+  if (version === undefined) return "";
+  const title = planTitle(version.value);
+
+  const parent =
+    version.parent === undefined
+      ? undefined
+      : book.versions.find((entry) => entry.id === version.parent);
+
+  const parentTitle = parent === undefined ? undefined : planTitle(parent.value);
+
+  if (version.origin === "film") return title;
+
+  if (version.origin === "duplicate")
+    return parentTitle === title ? `${title} · ${labels.copy}` : title;
+
+  if (rowOrigin(version, book) === "option" && parentTitle === title)
+    return `${title} · ${labels.option(optionLetter(version.index))}`;
+
+  return title;
 }
