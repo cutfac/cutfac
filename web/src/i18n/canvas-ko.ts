@@ -28,7 +28,7 @@ export const canvasKo: typeof canvasEn = {
   filmRowNoProduction: "이 영상을 만든 스토리보드 기획이 없어요.",
   filmRowBusy: "진행 중인 편집을 마친 뒤에 만들어 주세요.",
   filmRowChanged: "영상이 바뀌었어요. 줄을 다시 만들어 주세요.",
-  filmRowName: "영상에서 새 줄",
+  filmRowName: "영상에서 가져온 콘티",
   filmRowWhyText: "지금 영상의 장면마다 컷을 하나씩 만들었어요.",
   sceneName: (n) => `${n}번 장면`,
   selection: {
