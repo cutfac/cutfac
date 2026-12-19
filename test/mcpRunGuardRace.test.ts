@@ -14,6 +14,7 @@ import { STYLE_CHECK_FILE, styleCheckFolder } from "../src/core/styleCheckSchema
 import { checkStyleFrames } from "../src/core/styleCheckStore.ts";
 import { applyVariantMerge, previewVariantMerge } from "../src/core/variantApply.ts";
 import { Workspace, type WorkspaceService } from "../src/core/workspace.ts";
+import { ComposeMemory } from "../src/mcp/composeMemory.ts";
 import { EditsToolkit, editsHandlers } from "../src/mcp/edits.ts";
 import { McpRun } from "../src/mcp/runGuard.ts";
 import { testEffect } from "./effect.ts";
@@ -339,6 +340,7 @@ describe("MCP run guard race", () => {
                   FetchHttpClient.layer,
                   Layer.succeed(Workspace, wrapped),
                   McpRun.layer(Option.none()),
+                  ComposeMemory.layer,
                 ),
               ),
             ),

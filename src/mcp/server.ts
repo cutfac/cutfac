@@ -4,6 +4,7 @@ import { McpProtocol, McpServer, Toolkit } from "effect/ai";
 import { version } from "../../package.json" with { type: "json" };
 import { SERVER_NAME } from "../core/agents.ts";
 import { BriefToolkit, briefHandlers } from "./brief.ts";
+import { ComposeMemory } from "./composeMemory.ts";
 import { EditsToolkit, editsHandlers } from "./edits.ts";
 import { FeedbackPrompt, FeedbackToolkit, feedbackHandlers } from "./feedback.ts";
 import { FormatsToolkit, formatsHandlers } from "./formats.ts";
@@ -21,7 +22,7 @@ const INSTRUCTIONS =
   "Cutfac workspace tools. Start with workspace_overview and act on its notices first. Items, learned sources, and formats are folders on disk; " +
   "keep source material in the item's references/ folder. Use add_video_reference to download a linked video. Downloads, questions and analysis alone leave the current cut untouched. " +
   "Planning requests can start without a brief or topic. Return ideas, an outline, concepts, selected changes or alternatives in resolve_feedback.planning and leave media alone. For production from a plan, pass feedbackId alongside film to compose and preserve shot IDs as scene IDs where possible. " +
-  "Use compose for live, editable films. To publish one, call render with composition set to its revision. " +
+  "Use compose for live, editable films. Save variant takes with save_variant; it uses the revision your last compose returned and fails only if someone else edited in between, so compose again before saving. To take only part of a version, compose that range into the current film with patch or command. To publish one, call render with composition set to its revision. " +
   "For requested edits, write output into the item's absDir with [9x16]-style filename prefixes, render through the render tool so the user sees progress, then call verify_item and review_media. " +
   "Read brief.md and about.md (their paths are in workspace_overview) before writing copy; when the user changes what the videos are for or where they go, save it with update_brief. Resolve each open feedback entry after addressing it. " +
   "Formats are templates: to turn a link into one, follow the cutfac skill's import steps, then call check_format until it is ready. " +
@@ -64,6 +65,7 @@ export const mcpLayer = Layer.mergeAll(McpServer.toolkit(CutfacToolkit), Feedbac
       styleCheckHandlers,
     ),
   ),
+  Layer.provide(ComposeMemory.layer),
   Layer.provide(
     McpServer.layerStdio({
       name: SERVER_NAME,

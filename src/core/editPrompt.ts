@@ -257,7 +257,7 @@ const targetLines = Effect.fnUntraced(function* (
 
     return [
       ...files,
-      "This item has composition.json. Call compose with id to read the live film. For edits on its output, use that film and stable layer IDs. The attached frame and up to six seconds of clip show the marked revision. Use the latest selections returned by compose, even if earlier edits moved the shot. If this request is in unavailableSelections, ask the user to mark it again. Prefer command { kind, feedbackId, range, ... } for replace, speed, volume, delete, trim, move, resize or text. Use the global frame range. For other focused changes use patch { feedbackId, range, scenes }. Include only changed scenes, in full, with their original IDs and lengths. Use updated.revision next. To change overall timing or structure, send the complete film with the current revision. For variants, save_variant captures the current draft directly. Only render a full MP4 for a requested deliverable. Keep assets immutable.",
+      "This item has composition.json. Call compose with id to read the live film. For edits on its output, use that film and stable layer IDs. The attached frame and up to six seconds of clip show the marked revision. Use the latest selections returned by compose, even if earlier edits moved the shot. If this request is in unavailableSelections, ask the user to mark it again. Prefer command { kind, feedbackId, range, ... } for replace, speed, volume, delete, trim, move, resize or text. Use the global frame range. For other focused changes use patch { feedbackId, range, scenes }. Include only changed scenes, in full, with their original IDs and lengths. Use updated.revision next. To change overall timing or structure, send the complete film with the current revision. For variants, compose each take and call save_variant; it saves the revision your last compose returned. Only render a full MP4 for a requested deliverable. Keep assets immutable.",
     ];
   }
 
@@ -273,7 +273,7 @@ const versionLines = (wanted: number, language: string) =>
     ? [
         "",
         `The user asked for ${wanted} versions to compare side by side and pick from. Make ${wanted} clearly different takes on the request, not small tweaks of one.`,
-        `Start every take from the same original. For an editable film use compose for each take and pass the revision compose returned to save_variant, otherwise render to the same media name. Check the result and call save_variant with this feedback id and a few words in ${language} on how it differs. Reusing a label replaces that take.`,
+        `Start every take from the same original. For an editable film use compose for each take, then call save_variant (it saves the revision your last compose returned unless you pass revision), otherwise render to the same media name. Check the result and call save_variant with this feedback id and a few words in ${language} on how it differs. Reusing a label replaces that take.`,
         "Call resolve_feedback once, after the last version. The board then puts the media back as it was until the user picks one.",
         "",
       ]

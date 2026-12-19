@@ -3,16 +3,18 @@ import { Toolkit } from "effect/ai";
 
 import { CanvasApplied, CanvasEdit } from "../core/canvasChange.ts";
 import { canvasSelection, CanvasSelectionView } from "../core/canvasLayout.ts";
+import { liveComposition } from "../core/compositionStore.ts";
 import { resolveEditWithCanvas } from "../core/edits.ts";
-import { saveVariant } from "../core/editVariants.ts";
+import { saveVariant, variantSave } from "../core/editVariants.ts";
 import { InvalidRequest } from "../core/errors.ts";
-import { getItem, openFeedback } from "../core/items.ts";
+import { findFeedback, getItem, openFeedback } from "../core/items.ts";
 import { PlanningResult } from "../core/planningResult.ts";
 import { readPlanning } from "../core/planningStore.ts";
 import { Feedback, Variant } from "../core/schema.ts";
 import { styleCheckNeeded } from "../core/styleCheckStore.ts";
 import { Workspace } from "../core/workspace.ts";
 import { workOn } from "../plan.ts";
+import { ComposeMemory } from "./composeMemory.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
 import { AbsDir, Id, Ok, describe, tool, toolRunner } from "./tool.ts";
 
@@ -86,7 +88,8 @@ const ResolveFeedback = tool("resolve_feedback", {
 const SaveVariant = tool("save_variant", {
   description:
     "Save the media file as it is now as one version of an edit request, for the user to compare side by side and pick from on the board. " +
-    "For a live composition save each take with compose first, pass the revision compose returned, and skip the MP4. For file-based edits render each version over the same file name, " +
+    "For a live composition save each take with compose first, and skip the MP4. revision is optional: without it, Cutfac uses the revision your last compose returned for this item and fails only if someone else edited the film in between; call compose again and remake the take then. " +
+    "For file-based edits render each version over the same file name, " +
     "then save it with a few words on how it differs. Saving under a label already used replaces that version. Call resolve_feedback once, after the last.",
   parameters: Schema.Struct({
     item: Id,
@@ -102,7 +105,7 @@ const SaveVariant = tool("save_variant", {
     revision: Schema.optional(
       Schema.String.annotate(
         describe(
-          "for a live composition, required: the composition.revision your last compose returned for this take",
+          "for a live composition, optional: the revision to save; defaults to the revision your last compose returned for this item",
         ),
       ),
     ),
@@ -120,6 +123,7 @@ export const editsHandlers = EditsToolkit.toLayer(
   Effect.gen(function* () {
     const ws = yield* Workspace;
     const mcpRun = yield* McpRun;
+    const memory = yield* ComposeMemory;
     const run = yield* toolRunner;
 
     const itemAbs = (id: string) => ws.abs(`${ws.config.paths.items}/${id}`);
@@ -181,12 +185,29 @@ export const editsHandlers = EditsToolkit.toLayer(
           Effect.gen(function* () {
             yield* workOn(item);
 
+            const expected = revision ?? Option.getOrUndefined(yield* memory.last(item));
+
+            if (expected === undefined) {
+              const target = yield* getItem(item);
+              const f = yield* findFeedback(target, feedbackId);
+              const film = Option.getOrUndefined(yield* liveComposition(target));
+              const { live } = variantSave(target, f, media, film);
+
+              if (live !== undefined) {
+                yield* guard(item, feedbackId);
+
+                return yield* new InvalidRequest({
+                  message: "Call compose with the item id first, make the take, then save it.",
+                });
+              }
+            }
+
             const { variant, saved, wanted } = yield* saveVariant(
               item,
               feedbackId,
               label,
               media,
-              revision,
+              expected,
               guard(item, feedbackId),
             );
 

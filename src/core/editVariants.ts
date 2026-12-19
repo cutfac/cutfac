@@ -1,5 +1,6 @@
 import { Effect, Option } from "effect";
 
+import type { LiveComposition } from "./composition.ts";
 import { rememberRevision } from "./compositionRevision.ts";
 import { liveComposition } from "./compositionStore.ts";
 import { saveCodeTo } from "./editCode.ts";
@@ -45,6 +46,19 @@ export const awaitsDecision = (f: Feedback) =>
 const variantMedia = (item: Item, f: Feedback) =>
   f.variants?.media ?? f.media ?? (item.media.length === 1 ? item.media[0]?.name : undefined);
 
+/** The media a saved version is of, and the live film it captures when that is the film's output. */
+export const variantSave = (
+  item: Item,
+  f: Feedback,
+  mediaName: string | undefined,
+  film: LiveComposition | undefined,
+) => {
+  const name =
+    mediaName ?? f.variants?.media ?? f.media ?? film?.film.output ?? variantMedia(item, f);
+
+  return { name, live: film?.film.output === name ? film : undefined };
+};
+
 /**
  * Save the media as it is now as one version of a request, for the user to compare with the
  * others and pick from. Saving again under the same label replaces that version.
@@ -63,11 +77,7 @@ export const saveVariant = Effect.fn("edits.saveVariant")(
     const item = yield* getItem(id);
     const f = yield* findFeedback(item, feedbackId);
     const film = Option.getOrUndefined(yield* liveComposition(item));
-
-    const name =
-      mediaName ?? f.variants?.media ?? f.media ?? film?.film.output ?? variantMedia(item, f);
-
-    const live = film?.film.output === name ? film : undefined;
+    const { name, live } = variantSave(item, f, mediaName, film);
     const fixed = f.variants?.media ?? f.media;
     const title = label.trim();
     const saved = f.variants?.saved ?? [];

@@ -30,6 +30,7 @@ import { SCENE_HINT } from "../core/sceneRender.ts";
 import { SceneProgress, SceneSpecs } from "../core/sceneSchema.ts";
 import { type Feedback, Region } from "../core/schema.ts";
 import { workOn } from "../plan.ts";
+import { ComposeMemory } from "./composeMemory.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
@@ -247,6 +248,7 @@ export const renderHandlers = RenderToolkit.toLayer(
   Effect.gen(function* () {
     const renders = yield* Renders;
     const mcpRun = yield* McpRun;
+    const memory = yield* ComposeMemory;
     const run = yield* toolRunner;
 
     return RenderToolkit.of({
@@ -285,6 +287,8 @@ export const renderHandlers = RenderToolkit.toLayer(
                     )
                   : yield* savePatch(id, change, revision, guard(change.feedbackId));
 
+              yield* memory.remember(id, updated.revision);
+
               return {
                 updated,
                 selections: [],
@@ -305,6 +309,8 @@ export const renderHandlers = RenderToolkit.toLayer(
               yield* saveFilm(item, film, revision, undefined, guard(undefined));
 
             const current = yield* liveComposition(item);
+
+            if (Option.isSome(current)) yield* memory.remember(id, current.value.revision);
 
             const targets = Option.isSome(current)
               ? editSelections(item, current.value)
