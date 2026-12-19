@@ -15,6 +15,9 @@ import type { Assets, Part } from "./compositionEncode.ts";
 import { ffmpeg, mediaOptions } from "./media.ts";
 import { Workspace } from "./workspace.ts";
 
+/** Input seeking near the start drops the first AAC frame (up to 2048 samples at 24 kHz). */
+const TRIM_AFTER_DECODE = 2048;
+
 interface Cue {
   readonly path: string;
   readonly digest: string;
@@ -90,7 +93,7 @@ export function soundtrack(
   const tracks = [music, clips, voices].filter((lane) => lane.length > 0);
 
   const identity = {
-    clock: "pts-48k-v2",
+    clock: "pts-48k-v3",
     total,
     tracks: tracks.map((lane) =>
       lane.map(({ digest, volume, start, delay, count, speed }) => ({
@@ -137,18 +140,19 @@ export const encodeAudio = Effect.fn("composition.encodeAudio")(function* (
         labels.push(`[gap${i}]`);
       }
 
+      const unseeked = start < TRIM_AFTER_DECODE;
       args.push(
         ...mediaOptions,
-        "-ss",
-        String(start / 48000),
+        ...(unseeked ? [] : ["-ss", String(start / 48000)]),
         "-t",
-        String((count * speed) / 48000 + 0.05),
+        String(((unseeked ? start : 0) + count * speed) / 48000 + 0.05),
         "-i",
         path,
       );
       const out = `[a${i}]`;
+      const trim = unseeked ? `,atrim=start_sample=${start},asetpts=PTS-STARTPTS` : "";
       graph.push(
-        `[${i}:a:0]aresample=48000:async=1:first_pts=0:min_hard_comp=0.005,aformat=sample_fmts=fltp:channel_layouts=stereo,${tempo}volume=${volume},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N/SR/TB${out}`,
+        `[${i}:a:0]aresample=48000:async=1:first_pts=0:min_hard_comp=0.005${trim},aformat=sample_fmts=fltp:channel_layouts=stereo,${tempo}volume=${volume},apad=whole_len=${count},atrim=end_sample=${count},asetpts=N/SR/TB${out}`,
       );
       labels.push(out);
       cursor = delay + count;
