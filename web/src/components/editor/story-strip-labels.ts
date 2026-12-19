@@ -20,8 +20,9 @@ export function stripSegmentLabel(
   if (segment === undefined || segment.kind === "extra" || segment.shot.id === undefined)
     return undefined;
 
-  const line = [segment.shot.line.trim(), segment.shot.purpose.trim()].filter(Boolean).join("\n");
-  const description = line || segment.shot.visual;
+  const description =
+    [segment.shot.purpose.trim(), segment.shot.line.trim()].filter(Boolean).join("\n") ||
+    segment.shot.visual;
 
   if (segment.kind === "changed") {
     const piece = pieceOf(segments, index);

@@ -114,4 +114,20 @@ describe("story strip items", () => {
     expect(firstPiece?.title).toContain("영상에서 바뀜 · 조각 1/2");
     expect(secondPiece?.title).toContain("영상에서 바뀜 · 조각 2/2");
   });
+
+  test("a cut's hover title starts with its purpose when it has both purpose and line", () => {
+    const segments: CutMapSegment[] = [
+      {
+        kind: "cut",
+        from: 0,
+        until: 1,
+        number: 1,
+        shot: { ...shot("s1"), purpose: "Opening", line: "Hello" },
+      },
+    ];
+
+    expect(
+      stripSegmentLabel(segments, 0, stripEn)?.title.startsWith("Opening\nHello\n"),
+    ).toBeTrue();
+  });
 });

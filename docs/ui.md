@@ -294,7 +294,10 @@ toggle at its right hides it; the choice is stored under `cutfac.storyStrip` and
   version or merging).
 - Clicking a cut selects its span. A request sent while that span is unchanged names the cut, so
   the agent gets the cut's plan with it, and the selection chip and the sent request read
-  "5번 컷 · 0:11.0–0:14.0". Changing the range drops the cut.
+  "5번 컷 · 0:11.0–0:14.0". Changing the range drops the cut. When the selected cut has a style
+  frame, the strip's header shows a small labeled button next to the cut chips, "5번 컷 시안 비교"
+  ("Compare cut 5"), which opens the comparison without changing the selection. A cut's hover
+  title shows its purpose first, then its line (or its visual when both are empty).
 - Double-clicking a cut with a style frame, or pressing B while the playhead is in one, opens the
   cut beside the video: its style frame on the left and the same stage on the right, without
   remounting the player. Esc or the close button closes it. The slider moves the player across the

@@ -27,6 +27,7 @@ import { FilmRowButton } from "./film-row-button.tsx";
 import { PlanningEntryButton } from "./planning-entry.tsx";
 import { StoryDrawing } from "./story-shot.tsx";
 import { stripSegmentLabel } from "./story-strip-labels.ts";
+import { StripCompareButton } from "./strip-compare-button.tsx";
 
 const STORAGE_KEY = "cutfac.storyStrip";
 
@@ -265,6 +266,28 @@ function StoryStripView({
     onCompare({ production, number: segment.number, shot: segment.shot });
   }
 
+  function isSelectedAt(index: number, segment: CutMapSegment) {
+    if (segment.kind === "extra" || segment.shot.id === undefined) return false;
+
+    const cut = target.cut;
+
+    if (cut === undefined) return false;
+    const piece = pieceOf(segments, index);
+
+    return (
+      cut.production === production &&
+      target.start === cut.start &&
+      target.end === cut.end &&
+      segment.from >= cut.start &&
+      segment.until <= cut.end &&
+      shotsOf(cut).some((entry) => entry.shot === segment.shot.id) &&
+      (cut.piece === undefined ||
+        (piece !== undefined && piece.index === cut.piece.index && piece.count === cut.piece.count))
+    );
+  }
+
+  const selected = segments.find((segment, index) => isSelectedAt(index, segment));
+
   return (
     <section aria-label={t.strip} className="flex min-w-0 shrink-0 flex-col gap-1 select-none">
       <div className="flex min-h-5 min-w-0 items-center gap-2 text-xs">
@@ -280,8 +303,18 @@ function StoryStripView({
             </span>
           ))}
         </div>
+        {selected !== undefined &&
+        selected.kind !== "extra" &&
+        selected.shot.frame !== undefined ? (
+          <StripCompareButton number={selected.number} compare={() => compareSegment(selected)} />
+        ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          <PlanningEntryButton item={item} size="xs" variant="ghost" />
+          <PlanningEntryButton
+            item={item}
+            size="xs"
+            variant="ghost"
+            blocked={editing || merging || previewing}
+          />
           <FilmRowButton
             item={item}
             live={live}
@@ -334,22 +367,7 @@ function StoryStripView({
                 if (label === undefined) return null;
 
                 const isActive = active?.from === segment.from && active.until === segment.until;
-
-                const cut = target.cut;
-                const piece = pieceOf(segments, index);
-
-                const isSelected =
-                  cut !== undefined &&
-                  cut.production === production &&
-                  target.start === cut.start &&
-                  target.end === cut.end &&
-                  segment.from >= cut.start &&
-                  segment.until <= cut.end &&
-                  shotsOf(cut).some((entry) => entry.shot === segment.shot.id) &&
-                  (cut.piece === undefined ||
-                    (piece !== undefined &&
-                      piece.index === cut.piece.index &&
-                      piece.count === cut.piece.count));
+                const isSelected = isSelectedAt(index, segment);
 
                 return (
                   <button

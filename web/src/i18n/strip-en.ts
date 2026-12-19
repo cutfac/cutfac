@@ -46,6 +46,8 @@ export const stripEn = {
   changedTip: "This cut no longer plays as one continuous part of the video.",
   missingTip: "This cut is no longer in the video.",
   compareShortcut: "Compare the storyboard cut under the playhead",
+  compareCut: (n: number) => `Compare cut ${n}`,
+  compareCutTip: (n: number) => `Compare cut ${n} with its style frame`,
   compareTitle: (n: number) => `Cut ${n} · Style frame`,
   close: "Close comparison",
   frameRange: "Planned frame",
