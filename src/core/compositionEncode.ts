@@ -152,10 +152,10 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
     const clock =
       speed === 1
         ? "setpts=PTS-STARTPTS"
-        : `setpts=ceil((PTS-STARTPTS-${fraction})/${speed}-0.0000001),fps=${rate}:start_time=0:round=near,trim=end_frame=${count}`;
+        : `setpts=ceil((PTS-STARTPTS-${fraction})/${speed}-0.0000001),fps=${rate}:start_time=0:round=up,trim=end_frame=${count}`;
 
     graph.push(
-      `[0:v:0]fps=${rate}${head}:round=near,tpad=stop_mode=clone:stop=${at - seek + needed},trim=start_pts=${at}:end_pts=${at + needed},${clock},scale=${film.width}:${film.height}:force_original_aspect_ratio=increase:flags=bicubic:${outputColors},crop=${film.width}:${film.height},setsar=1${label(0)}`,
+      `[0:v:0]fps=${rate}${head}:round=up,tpad=stop_mode=clone:stop=${at - seek + needed},trim=start_pts=${at}:end_pts=${at + needed},${clock},scale=${film.width}:${film.height}:force_original_aspect_ratio=increase:flags=bicubic:${outputColors},crop=${film.width}:${film.height},setsar=1${label(0)}`,
     );
   }
 

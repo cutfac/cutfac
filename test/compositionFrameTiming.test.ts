@@ -127,3 +127,103 @@ live(
     }),
   15000,
 );
+
+const luma = Effect.fnUntraced(function* (
+  input: string,
+  file: string,
+  frames?: ReadonlyArray<number>,
+) {
+  const ws = yield* Workspace;
+  const raw = yield* ws.abs(file);
+
+  const select =
+    frames === undefined ? "" : `select='${frames.map((n) => `eq(n,${n})`).join("+")}',`;
+
+  yield* runChecked("ffmpeg", [
+    "-y",
+    "-v",
+    "error",
+    "-i",
+    input,
+    "-vf",
+    `${select}scale=1:1`,
+    ...(frames === undefined ? [] : ["-fps_mode", "passthrough"]),
+    "-pix_fmt",
+    "gray",
+    "-f",
+    "rawvideo",
+    raw,
+  ]);
+
+  return [...(yield* ws.peekBytes(raw, 4096))];
+});
+
+const nearestFrame = (value: number, reference: ReadonlyArray<number>) =>
+  reference.reduce(
+    (best, sample, index) =>
+      Math.abs(sample - value) < Math.abs((reference[best] ?? 0) - value) ? index : best,
+    0,
+  );
+
+const ramp = (rate: string, seconds: number) => [
+  "-v",
+  "error",
+  "-f",
+  "lavfi",
+  "-i",
+  `color=c=black:s=160x90:r=${rate}:d=${seconds}`,
+  "-vf",
+  "format=yuv420p,geq=lum='16+4*N':cb=128:cr=128",
+  "-c:v",
+  "libx264",
+  "-bf",
+  "0",
+];
+
+live(
+  "a 24 fps source in a 30 fps film exports the frame on screen at each film time",
+  () =>
+    Effect.gen(function* () {
+      const item = yield* createItem({ title: "Rate 24" });
+      const ws = yield* Workspace;
+      const src = "ramp24.mp4";
+      yield* runChecked("ffmpeg", [...ramp("24", 2), yield* ws.abs(`${item.dir}/${src}`)]);
+
+      const film = {
+        ...cut([]),
+        scenes: [{ id: "clip", frames: 32, background: "#000000", video: { src }, layers: [] }],
+      };
+
+      const clip = yield* publish(item, film);
+      const reference = yield* luma(yield* ws.abs(`${item.dir}/${src}`), "ramp24.raw");
+      const shown = yield* luma(yield* ws.abs(clip.output), "out24.raw", [1, 6, 31]);
+
+      expect(shown.map((value) => nearestFrame(value, reference))).toEqual([0, 4, 24]);
+    }),
+  15000,
+);
+
+live(
+  "a 29.97 fps source with a film-frame offset exports the frame on screen at each film time",
+  () =>
+    Effect.gen(function* () {
+      const item = yield* createItem({ title: "Rate 29.97" });
+      const ws = yield* Workspace;
+      const src = "ramp2997.mp4";
+      yield* runChecked("ffmpeg", [...ramp("30000/1001", 2), yield* ws.abs(`${item.dir}/${src}`)]);
+
+      const film = {
+        ...cut([]),
+        scenes: [
+          { id: "clip", frames: 4, background: "#000000", video: { src, offset: 7 }, layers: [] },
+        ],
+      };
+
+      const clip = yield* publish(item, film);
+      const reference = yield* luma(yield* ws.abs(`${item.dir}/${src}`), "ramp2997.raw");
+      const shown = yield* luma(yield* ws.abs(clip.output), "out2997.raw", [0, 1, 2, 3]);
+
+      expect(shown.map((value) => nearestFrame(value, reference))).toEqual([6, 7, 8, 9]);
+    }),
+  15000,
+);
