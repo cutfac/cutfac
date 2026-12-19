@@ -1,60 +1,22 @@
-import { useSyncExternalStore } from "react";
-
 import { positionAfter } from "../../../src/core/clipSelection.ts";
 import type { Composition } from "../../../src/core/composition.ts";
 import { cancelCause, markCause } from "./paint-timing.ts";
+import { originAt, playbackStart, stepClock } from "./playerClock.ts";
+import {
+  INITIAL,
+  clamp,
+  type Loop,
+  type PlayerState,
+  type Resume,
+  type ScrubDisplay,
+} from "./playerState.ts";
+import { bindVideo, pathOf, readVideoState, seekVideo } from "./playerVideo.ts";
 
-export interface ScrubDisplay {
-  show(time: number): boolean;
-  seek(time: number): boolean;
-  prefetch?(time: number): void;
-  release(): void;
-}
+export type { Loop, PlayerState, ScrubDisplay } from "./playerState.ts";
 
-// Chromium truncates native seeks to microseconds and can show the previous frame at a cut.
-export function seekVideo(video: HTMLVideoElement, time: number) {
-  const inside = time > 0 ? time + 0.00001 : 0;
-  const at = Number.isFinite(video.duration) ? Math.min(video.duration, inside) : inside;
+export { usePlayer, useWaitingForFrame } from "./playerHooks.ts";
 
-  if (Math.abs(video.currentTime - at) > 0.000002) video.currentTime = at;
-}
-
-export interface PlayerState {
-  readonly time: number;
-  readonly duration: number;
-  /** Once the first frame is available or the file failed, other media work can start. */
-  readonly settledSrc: string | undefined;
-  readonly paused: boolean;
-  readonly muted: boolean;
-  /** Width over height of the frame, once the video's metadata has loaded. */
-  readonly ratio: number | undefined;
-}
-
-/** A stretch of the video that plays over and over, so a selection can be watched as a whole. */
-export interface Loop {
-  readonly start: number;
-  readonly end: number;
-}
-
-/** Where a reloaded file picks up: agents rewrite media in place, and the playhead should stay. */
-interface Resume {
-  readonly path: string;
-  readonly time: number;
-}
-
-const INITIAL: PlayerState = {
-  time: 0,
-  duration: 0,
-  settledSrc: undefined,
-  paused: true,
-  muted: false,
-  ratio: undefined,
-};
-
-/** The file a URL points at, without the `?v=` that busts the cache after an agent rewrites it. */
-const pathOf = (url: string) => url.split("?")[0] ?? url;
-
-const clamp = (value: number, max: number) => Math.min(Math.max(0, value), max);
+export { seekVideo } from "./playerVideo.ts";
 
 /**
  * The editor's one `<video>`, as a store the stage, timeline and transport all read. While it
@@ -155,32 +117,20 @@ export class Player {
 
     if (video.readyState >= video.HAVE_CURRENT_DATA || video.error) settled();
 
-    video.addEventListener("loadedmetadata", onMetadata);
-    video.addEventListener("loadeddata", settled);
-    video.addEventListener("error", settled);
-    video.addEventListener("durationchange", onTime);
-    video.addEventListener("play", onPlay);
-    video.addEventListener("pause", onStop);
-    video.addEventListener("ended", onStop);
-    video.addEventListener("timeupdate", onTime);
-    video.addEventListener("seeked", onTime);
-    video.addEventListener("emptied", reset);
-    video.addEventListener("volumechange", onTime);
+    const unbind = bindVideo(video, {
+      metadata: onMetadata,
+      data: settled,
+      error: settled,
+      time: onTime,
+      play: onPlay,
+      stop: onStop,
+      reset,
+    });
 
     return () => {
       if (this.#frame) cancelAnimationFrame(this.#frame);
       this.#resume = { path: pathOf(video.currentSrc), time: this.#state.time };
-      video.removeEventListener("loadedmetadata", onMetadata);
-      video.removeEventListener("loadeddata", settled);
-      video.removeEventListener("error", settled);
-      video.removeEventListener("durationchange", onTime);
-      video.removeEventListener("play", onPlay);
-      video.removeEventListener("pause", onStop);
-      video.removeEventListener("ended", onStop);
-      video.removeEventListener("timeupdate", onTime);
-      video.removeEventListener("seeked", onTime);
-      video.removeEventListener("emptied", reset);
-      video.removeEventListener("volumechange", onTime);
+      unbind();
 
       if (this.#video === video) {
         this.#video = undefined;
@@ -224,7 +174,7 @@ export class Player {
     );
 
     this.#cue = undefined;
-    this.#origin = performance.now() - time * 1000;
+    this.#origin = originAt(performance.now(), time);
     this.#set({ ...this.#state, duration, time, ratio });
 
     if (this.#playOnLoad) {
@@ -238,12 +188,9 @@ export class Player {
 
     if (this.#composition) {
       const { time, duration } = this.#state;
-      const loop = this.#loop;
+      const at = playbackStart(time, duration, this.#loop);
 
-      const at =
-        loop && (time < loop.start || time >= loop.end) ? loop.start : time >= duration ? 0 : time;
-
-      this.#origin = performance.now() - at * 1000;
+      this.#origin = originAt(performance.now(), at);
       this.#set({ ...this.#state, time: at, paused: false });
       this.#tick();
 
@@ -331,7 +278,7 @@ export class Player {
       const at = clamp(time, this.#state.duration);
 
       if (this.#state.paused && !this.#scrubbing && at !== this.#state.time) markCause("seek");
-      this.#origin = performance.now() - at * 1000;
+      this.#origin = originAt(performance.now(), at);
       this.#set({ ...this.#state, time: at });
 
       return;
@@ -401,27 +348,21 @@ export class Player {
     if (this.#frame) cancelAnimationFrame(this.#frame);
 
     if (this.#composition) {
-      const { duration } = this.#state;
-      const elapsed = (now - this.#origin) / 1000;
-      const audio = this.#audioTime?.();
+      const step = stepClock({
+        now,
+        origin: this.#origin,
+        time: this.#state.time,
+        period: this.#period,
+        duration: this.#state.duration,
+        loop: this.#loop,
+        audio: this.#audioTime?.(),
+      });
 
-      const drift = audio === undefined ? 0 : audio - elapsed;
-
-      // Media clocks advance in blocks. Keep the display cadence while correcting drift.
-      if (Math.abs(drift) > 0.008 && Math.abs(drift) < 0.2) {
-        this.#origin -= Math.max(-2, Math.min(2, drift * 140));
-      }
-
-      const measured = Math.max(this.#state.time, (now - this.#origin) / 1000);
-      const expected = this.#state.time + this.#period;
-      // Near one refresh per frame, absorb fractional display jitter without accumulating drift.
-      const time = Math.abs(expected - measured) < this.#period / 3 ? expected : measured;
-      const loop = this.#loop;
-
-      if (loop && loop.start < duration && time >= Math.min(duration, loop.end)) {
-        this.seek(loop.start);
+      if (step.kind === "loop") {
+        this.seek(step.loopStart);
       } else {
-        this.#set({ ...this.#state, time: Math.min(time, duration), paused: time >= duration });
+        this.#origin = step.origin;
+        this.#set({ ...this.#state, time: step.time, paused: step.paused });
       }
 
       if (!this.#state.paused) this.#frame = requestAnimationFrame((stamp) => this.#tick(stamp));
@@ -442,27 +383,14 @@ export class Player {
 
     if (video === undefined) return;
 
-    const loop = this.#loop;
-
-    if (loop !== undefined && !video.paused && video.currentTime >= loop.end) {
-      seekVideo(video, loop.start);
-    }
-
-    const ratio = video.videoHeight > 0 ? video.videoWidth / video.videoHeight : undefined;
-
-    this.#set({
-      time:
-        this.#preview ||
-        this.#scrubbing ||
-        (video.paused && Math.abs(video.currentTime - this.#state.time) < 0.00002)
-          ? this.#state.time
-          : video.currentTime,
-      settledSrc: reset ? undefined : this.#state.settledSrc,
-      duration: Number.isFinite(video.duration) ? video.duration : 0,
-      paused: video.paused,
-      muted: video.muted,
-      ratio,
-    });
+    this.#set(
+      readVideoState(video, this.#state, {
+        preview: this.#preview,
+        scrubbing: this.#scrubbing,
+        reset,
+        loop: this.#loop,
+      }),
+    );
   }
 
   #set(next: PlayerState) {
@@ -483,19 +411,4 @@ export class Player {
 
     for (const listener of this.#listeners) listener();
   }
-}
-
-/**
- * Read one value from the player. `select` must return a primitive, so a component re-renders
- * only when that value changes rather than on every frame.
- */
-export function usePlayer<T extends number | boolean | undefined>(
-  player: Player,
-  select: (state: PlayerState) => T,
-): T {
-  return useSyncExternalStore(player.subscribe, () => select(player.getState()));
-}
-
-export function useWaitingForFrame(player: Player, src: string | undefined) {
-  return usePlayer(player, (state) => src !== undefined && state.settledSrc !== src);
 }
