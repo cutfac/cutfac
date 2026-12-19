@@ -149,7 +149,8 @@ export function CompositionBar({
   locked,
   past = false,
 }: BarProps) {
-  const t = useMessages().render;
+  const messages = useMessages();
+  const t = messages.render;
   const [edit] = useSessionField("caption");
   const [target, setTarget] = useSessionField("target");
 
@@ -188,6 +189,7 @@ export function CompositionBar({
 
   if (edit && !locked) return <CaptionEditor doc={doc} edit={edit} onFilm={onFilm} />;
   const { film, changes, published } = doc;
+  const ranges = reviewRanges(changes);
 
   return (
     <>
@@ -198,8 +200,11 @@ export function CompositionBar({
             {clips.pending ? t.saving : published ? t.ready : t.live}
           </output>
         )}
+        {ranges.length > 0 ? (
+          <span className="shrink-0 text-muted-foreground">{messages.chat.changedRanges}</span>
+        ) : null}
         <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
-          {reviewRanges(changes).map(({ from, until }) => {
+          {ranges.map(({ from, until }) => {
             const start = secondsAt(film.fps, from);
             const end = secondsAt(film.fps, until);
             const label = `${formatEdge(start)} – ${formatEdge(end)}`;

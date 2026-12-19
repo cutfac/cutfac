@@ -26,6 +26,8 @@ export const chatEn = {
     showTarget: "Show this part on the video",
     /** How many takes a sent request asked for, beside its message and while it waits. */
     versionsRequested: (count: number) => (count === 1 ? "1 version" : `${count} versions`),
+    /** Names the changed-range chips on the preview bar, so they aren't read as a selection. */
+    changedRanges: "Changed",
     newMedia: "New media",
     working: "Working on it…",
     compacting: "Compacting the conversation…",
