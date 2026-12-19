@@ -21,6 +21,7 @@ import type { Format } from "./library.ts";
 import { mediaKind } from "./media.ts";
 import { planContext } from "./planning.ts";
 import { readPlanning } from "./planningStore.ts";
+import { savedFilmLines } from "./productionPrompt.ts";
 import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
 import { SCENE_HINT } from "./sceneRender.ts";
@@ -469,6 +470,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
       ),
     ),
     ...(f.creative !== undefined ? creativeInstructions(f.creative, writtenIn) : []),
+    ...(yield* savedFilmLines(item, f)),
     ...(f.storyboard?.styleFrames === true
       ? styleFrameInstructions(
           f.storyboard,

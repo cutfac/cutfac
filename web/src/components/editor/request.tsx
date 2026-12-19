@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { ClipboardCopyIcon, CrosshairIcon, HourglassIcon, PencilIcon, XIcon } from "lucide-react";
+import { CrosshairIcon, HourglassIcon, PencilIcon, XIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { SentMessage } from "@/components/sent-message";
@@ -11,11 +11,10 @@ import { Textarea } from "@/components/ui/textarea";
 import { sendOnEnter } from "@/lib/utils";
 
 import { api, type AgentStatus, type Feedback, type FollowUp, type ItemDetail } from "../../api.ts";
-import { agentInstalled, href } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
-import { canvasChangeCounts, canvasChangeSkipped } from "../../lib/canvas-change.ts";
+import { canvasChangeCounts, skippedCounts } from "../../lib/canvas-change.ts";
 import { isPlanning, newestPlanning } from "../../lib/creative.ts";
-import { AGENTS, agentTitle, answerer } from "../../lib/models.ts";
+import { agentTitle, answerer } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
   asksUser,
@@ -31,6 +30,7 @@ import { SentAttachments } from "./attachments.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { ProductionPlan } from "./production-plan.tsx";
 import type { RequestActions } from "./request-actions.ts";
+import { RequestOffer } from "./request-offer.tsx";
 import { namedFile, Outcome, Result } from "./request-outcome.tsx";
 import { RunReport } from "./run-report.tsx";
 import { Storyboard } from "./storyboard.tsx";
@@ -45,16 +45,30 @@ interface RequestProps {
   /** The streamed run, when the latest run on this item is about this request. */
   live: Option.Option<LiveRun>;
   statuses: ReadonlyArray<AgentStatus> | undefined;
+  /** Another run on the item is live, a request waits in line, or a request is being sent. */
+  busy: boolean;
+  /** The user accepts what the request already made, marking it resolved. */
+  onResolve: (feedback: Feedback) => void;
   actions: RequestActions;
 }
 
-export function Request({ item, feedback, number, ahead, live, statuses, actions }: RequestProps) {
+export function Request({
+  item,
+  feedback,
+  number,
+  ahead,
+  live,
+  statuses,
+  busy,
+  onResolve,
+  actions,
+}: RequestProps) {
   const [rewording, setRewording] = useState(false);
   const state = runView(feedback.run, live, item.running);
   const result = hasResult(item, feedback, state.running);
   const open = feedback.status === "open" && feedback.decision === undefined;
   const asks = asksUser(item, feedback, state);
-  const offer = runOffer(feedback, state, result, asks);
+  const offer = runOffer(feedback, state, result, asks, item.history, busy);
   const material = materialState(feedback, open);
 
   const versions =
@@ -70,7 +84,6 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
       isPlanning(feedback) &&
       Option.contains(state.status, "done"));
 
-  const t = useMessages();
   const positions = Option.getOrUndefined(live)?.followUpAt;
   const edit = () => setRewording(true);
   const cancel = () => actions.cancel(feedback);
@@ -140,17 +153,13 @@ export function Request({ item, feedback, number, ahead, live, statuses, actions
               {feedback.canvas === undefined ? null : (
                 <CanvasChangeLine item={item} feedback={feedback} onItem={actions.onItem} />
               )}
-              {Option.contains(offer, "send") ? (
-                <p className="text-sm text-muted-foreground">{t.chat.notSent}</p>
-              ) : null}
-              {Option.isNone(offer) ? null : (
-                <RunActions
-                  feedback={feedback}
-                  statuses={statuses}
-                  retry={offer.value === "retry"}
-                  actions={actions}
-                />
-              )}
+              <RequestOffer
+                feedback={feedback}
+                statuses={statuses}
+                offer={offer}
+                onResolve={onResolve}
+                actions={actions}
+              />
             </>
           ) : (
             <Waiting
@@ -279,49 +288,6 @@ function UserMessage({
   );
 }
 
-function RunActions({
-  feedback,
-  statuses,
-  retry,
-  actions,
-}: {
-  feedback: Feedback;
-  statuses: ReadonlyArray<AgentStatus> | undefined;
-  retry: boolean;
-  actions: RequestActions;
-}) {
-  const none =
-    statuses !== undefined && !AGENTS.some(({ agent }) => agentInstalled(statuses, agent));
-
-  const t = useMessages();
-
-  return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      {AGENTS.map(({ agent, label }) => (
-        <Button
-          key={agent}
-          variant="soft"
-          pill
-          size="xs"
-          disabled={!agentInstalled(statuses, agent)}
-          onClick={() => actions.run(feedback, agent)}
-        >
-          {retry ? t.chat.retryWith(label) : t.chat.runWith(label)}
-        </Button>
-      ))}
-      <Button variant="ghost" pill size="xs" onClick={() => actions.copy(feedback)}>
-        <ClipboardCopyIcon data-icon="inline-start" />
-        {t.chat.copyPrompt}
-      </Button>
-      {none ? (
-        <a href={href("setup")} className="text-xs text-muted-foreground underline">
-          {t.chat.connectAgent}
-        </a>
-      ) : null}
-    </div>
-  );
-}
-
 /** A request lined up behind the item's run: it can still be changed or taken back. */
 function Waiting({
   feedback,
@@ -421,7 +387,8 @@ function CanvasChangeLine({
   feedback: Feedback;
   onItem: (item: ItemDetail) => void;
 }) {
-  const t = useMessages().canvasChange;
+  const messages = useMessages();
+  const t = messages.canvasChange;
   const planning = usePlanning();
   const [undoing, setUndoing] = useState(false);
   const record = item.planning?.canvasChanges?.findLast((entry) => entry.feedback === feedback.id);
@@ -430,8 +397,10 @@ function CanvasChangeLine({
 
   const counts = canvasChangeCounts(record);
   const total = counts.added + counts.changed + counts.removed;
-  const skipped = canvasChangeSkipped(record);
+  const { stale, repeated } = skippedCounts(record);
   const undone = record.undone !== undefined;
+
+  if (total === 0 && stale === 0 && repeated === 0) return null;
 
   async function undo() {
     if (undoing || undone) return;
@@ -454,16 +423,18 @@ function CanvasChangeLine({
 
   return (
     <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-      <span className="tabular-nums">{t.requestChanged(total)}</span>
-      {skipped > 0 ? <span className="tabular-nums">{t.skippedCount(skipped)}</span> : null}
-      {undone ? (
-        <span>{t.undoneShort}</span>
-      ) : (
+      {total > 0 ? <span className="tabular-nums">{t.requestChanged(total)}</span> : null}
+      {stale > 0 ? <span className="tabular-nums">{t.skippedCount(stale)}</span> : null}
+      {repeated > 0 ? (
+        <span className="tabular-nums">{messages.chat.repeatedNotes(repeated)}</span>
+      ) : null}
+      {total > 0 && undone ? <span>{t.undoneShort}</span> : null}
+      {total > 0 && !undone ? (
         <Button variant="ghost" pill size="xs" disabled={undoing} onClick={() => void undo()}>
           {undoing ? <Spinner data-icon="inline-start" /> : null}
           {t.undo}
         </Button>
-      )}
+      ) : null}
     </div>
   );
 }

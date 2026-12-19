@@ -25,11 +25,13 @@ import { TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { Composition } from "../../../../src/core/composition.ts";
 import {
   api,
+  ItemDetail,
+  q,
+  send,
   type AgentChoice,
   type AgentStatus,
   type Feedback,
   type FollowUp,
-  type ItemDetail,
   type Media,
 } from "../../api.ts";
 import { approvalsApi } from "../../approvalsApi.ts";
@@ -96,6 +98,7 @@ export function Chat({
   const requests = inOrder(item);
   const line = waitingLine(requests);
   const running = item.running || run.status === "running";
+  const busy = running || line.length > 0 || run.sending !== undefined;
 
   /** How many requests run before a waiting one, counting the run going now. */
   const aheadOf = (feedback: Feedback) => {
@@ -107,6 +110,13 @@ export function Chat({
   const point = (target: Target, name?: string) => {
     onRetarget(target, name);
     inputRef.current?.focus();
+  };
+
+  const resolve = (feedback: Feedback) => {
+    send(ItemDetail, "POST", `/api/item/feedback/resolve${q(item.id)}`, {
+      feedbackId: feedback.id,
+      resolution: t.chat.doneAsIsResolution,
+    }).then(onItem, sendFailed);
   };
 
   const actions: RequestActions = {
@@ -240,6 +250,8 @@ export function Chat({
                       ahead={aheadOf(feedback)}
                       live={liveFor(run, feedback)}
                       statuses={statuses}
+                      busy={busy}
+                      onResolve={resolve}
                       actions={actions}
                     />
                   </MessageScrollerItem>

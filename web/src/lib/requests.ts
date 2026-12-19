@@ -2,7 +2,7 @@ import { Option } from "effect";
 
 import type { Composition } from "../../../src/core/composition.ts";
 import { suggestedPrompt } from "../../../src/core/editReply.ts";
-import type { Feedback, ItemDetail, Variant } from "../api.ts";
+import type { Feedback, HistoryDoc, ItemDetail, Variant } from "../api.ts";
 import { replyBlocks } from "./replyBlocks.ts";
 import { liveFor, runView, type LiveRun, type RunView } from "./run.ts";
 import { targetOf } from "./target.ts";
@@ -204,24 +204,38 @@ export function chatPrompt(
 /**
  * How the chat offers to run an open request: to send it, when nothing ran it yet; to run it
  * again, after a run that failed or was stopped, or after a production run that finished without
- * a result or a question; or not at all while it runs, after any other finished run, or once its
- * result came in, which the user's own agent can also bring.
+ * a result or a question (to finish, when its film is already saved); or not at all while it runs,
+ * after any other finished run, or once its result came in, which the user's own agent can bring.
+ * No retry or finish is offered while another run is live, a request waits, or a send is on its
+ * way.
  */
 export function runOffer(
-  feedback: Pick<Feedback, "status" | "decision" | "creative">,
+  feedback: Pick<Feedback, "id" | "status" | "decision" | "creative">,
   run: Pick<RunView, "status" | "running">,
   result: boolean,
   asks: boolean,
-): Option.Option<"send" | "retry"> {
+  history: Pick<HistoryDoc, "versions">,
+  busy: boolean,
+): Option.Option<"send" | "retry" | "finish"> {
   const open = feedback.status === "open" && feedback.decision === undefined;
 
   if (!open || result || run.running) return Option.none();
 
   if (Option.contains(run.status, "done")) {
-    return feedback.creative?.kind === "produce" && !asks ? Option.some("retry") : Option.none();
+    if (feedback.creative?.kind !== "produce" || asks || busy) return Option.none();
+
+    const saved = history.versions.some(
+      (version) =>
+        version.feedbackId === feedback.id &&
+        (version.cause === "edit" || version.cause === "original"),
+    );
+
+    return Option.some(saved ? "finish" : "retry");
   }
 
-  return Option.some(Option.isNone(run.status) ? "send" : "retry");
+  if (Option.isNone(run.status)) return Option.some("send");
+
+  return busy ? Option.none() : Option.some("retry");
 }
 
 /** Where a request still in play stands, as its pin on the frame shows it. */

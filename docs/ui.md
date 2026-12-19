@@ -201,7 +201,11 @@ alternatives, and a row's videos stay attached to it.
   An added note whose text is already on the canvas is skipped, so asking again converges.
 - 시안으로 영상 만들기 and the production dialog's make button show a spinner and 만드는 중… and stay
   disabled while the production request is being placed. An open production whose run finished
-  without a film or a question offers 다시 요청 on its request card.
+  without a film or a question offers "Claude로 다시 시도" on its request card. One whose run already
+  saved the film says "영상은 저장됐지만 요청이 아직 열려 있어요" and offers "Claude로 마무리", which
+  reruns it to check the saved film (and its style frames) and resolve, and 이대로 완료, which
+  resolves it as is. Neither offer shows while another run, a waiting request or a send is in
+  progress on the item.
 - Notes are text fields: their text selects and edits normally, also while a request runs. 메모
   adds a note and puts the caret in it, also when the canvas has its own window.
 - Zoomed out, note text, note labels and row titles keep a readable screen size instead of
