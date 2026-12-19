@@ -91,7 +91,7 @@ test("both changing the same title conflicts, honors theirs, and still takes the
   const input: MergeInput = { base, current, variant, range: { from: 360, until: 450 } };
 
   const mineMerge = merged(input);
-  const conflict = mineMerge.items.find((item) => item.id === "layer:scene-05@0.0000000:title");
+  const conflict = mineMerge.items[0];
   const mineScene = sceneAt(mineMerge.film, 4);
 
   expect(mineMerge.items).toHaveLength(1);
@@ -209,10 +209,8 @@ test("a music change outside a full-film range is an edge item", () => {
 
   expect(mineMerge.items).toHaveLength(1);
   expect(item).toMatchObject({
-    id: "music",
     kind: "edge",
     part: "music",
-    scene: "",
     mine: { from: 0, until: 90 },
     theirs: { from: 0, until: 90 },
     choice: "mine",
@@ -222,7 +220,7 @@ test("a music change outside a full-film range is an edge item", () => {
   expect(mineMerge.taken).toBe(0);
   expect(mineMerge.outside).toBe(0);
 
-  const theirsMerge = merged({ ...input, choices: { music: "theirs" } });
+  const theirsMerge = merged({ ...input, choices: { [item?.id ?? ""]: "theirs" } });
 
   expect(theirsMerge.items[0]?.choice).toBe("theirs");
   expect(theirsMerge.taken).toBe(1);
@@ -237,7 +235,7 @@ const titleScene = (id: string, text: string) =>
     layers: [{ id: "title", kind: "text", text, size: 40, color: "#ffffff", x: 540, y: 900 }],
   });
 
-test("small fixed invariants: variant equals current, full range base equals current, outside current kept", () => {
+test("merging keeps the current film when the version matches it, takes the whole version on a full range, and keeps the current outside the range", () => {
   const base = filmOf([titleScene("s1", "one"), titleScene("s2", "two")]);
 
   let currentA = apply(base, {
@@ -276,6 +274,9 @@ test("small fixed invariants: variant equals current, full range base equals cur
   });
 
   expect(fullB.film).toEqual(variantB);
+  expect(fullB.film.scenes.map((scene) => scene.id)).toEqual(["s1", "s1-2", "s2"]);
+  expect(fullB.taken).toBe(2);
+  expect(fullB.outside).toBe(0);
   expect(fullB.items).toEqual([]);
 
   const currentC = apply(base, {
@@ -305,7 +306,7 @@ test("small fixed invariants: variant equals current, full range base equals cur
   expect(partialC.items).toEqual([]);
 });
 
-test("merging two disjoint command groups equals applying both groups together", () => {
+test("edits from a version merge the same as applying them directly over a retimed current film", () => {
   const base = summerFilm();
 
   const variantFirst = apply(

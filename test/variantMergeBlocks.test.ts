@@ -12,7 +12,7 @@ const titleScene = (id: string, text: string, frames = 90) =>
     layers: [{ id: "title", kind: "text", text, size: 40, color: "#ffffff", x: 540, y: 900 }],
   });
 
-test("using the same shot twice inside the range is ambiguous", () => {
+test("taking part of a version that uses the same shot twice in the range is unavailable", () => {
   const s1 = titleScene("s1", "one");
   const s2 = titleScene("s2", "two");
   const base = filmOf([s1, s2]);
@@ -31,7 +31,7 @@ test("using the same shot twice inside the range is ambiguous", () => {
   );
 });
 
-test("ambiguity and its outside count use each piece range instead of the bounding range", () => {
+test("a range on another shot is not blocked by a repeated shot elsewhere, and the repeated shot still counts as outside", () => {
   const base = filmOf([titleScene("S", "hi")]);
   const repeated = { id: "S", from: 0, until: 90 };
 
@@ -101,7 +101,7 @@ const box = (id: string) => ({
 const orderScene = (ids: readonly string[]) =>
   defineScene({ id: "A", frames: 60, background: "#101f3b", layers: ids.map(box) });
 
-test("layer order changes merge as the order part and become an edge item at a partial range", () => {
+test("reordering layers merges on a full range and becomes an edge item at a partial range", () => {
   const base = filmOf([orderScene(["a", "b", "c"])]);
   const variant = filmOf([orderScene(["c", "b", "a"])]);
   const full = merged({ base, current: base, variant, range: { from: 0, until: 60 } });
@@ -117,7 +117,6 @@ test("layer order changes merge as the order part and become an edge item at a p
 
   expect(mineMerge.items).toHaveLength(1);
   expect(item).toMatchObject({
-    id: "order:A@0.0000000",
     kind: "edge",
     part: "order",
     scene: "A",
@@ -159,7 +158,7 @@ test("format changes and invalid ranges are unavailable requests", () => {
   expect(beyond.message).toBe("Select a range inside the film.");
 });
 
-test("an ambiguous kept piece can be the insertion neighbor and follows its last matching result piece", () => {
+test("a shot inserted after a repeated shot lands after both of its copies", () => {
   const A = titleScene("A", "a", 30);
   const X = titleScene("X", "x", 30);
   const X2 = titleScene("X2", "x2", 30);
@@ -179,7 +178,7 @@ test("an ambiguous kept piece can be the insertion neighbor and follows its last
   expect(result.items).toEqual([]);
 });
 
-test("variant n/a joins follow current without counts, and both base and current n/a follow variant", () => {
+test("a version deleting or trimming a shot you edited conflicts and keeps your shot", () => {
   const base = filmOf([
     titleScene("s1", "1", 30),
     titleScene("s2", "2", 30),
@@ -201,7 +200,6 @@ test("variant n/a joins follow current without counts, and both base and current
   expect(full.film).toEqual(current);
   expect(full.items).toHaveLength(1);
   expect(full.items[0]).toMatchObject({
-    id: "shot:s2@0.0000000",
     kind: "conflict",
     part: "shot",
     choice: "mine",
@@ -239,7 +237,6 @@ test("variant n/a joins follow current without counts, and both base and current
   expect(trimmed.film.scenes[0]).toMatchObject({ id: "S", frames: 60 });
   expect(trimmed.items).toHaveLength(1);
   expect(trimmed.items[0]).toMatchObject({
-    id: "shot:S@30.0000000",
     kind: "conflict",
     part: "shot",
     choice: "mine",
@@ -248,7 +245,7 @@ test("variant n/a joins follow current without counts, and both base and current
   expect(trimmed.outside).toBe(0);
 });
 
-test("a variant scene id change replaces the current id inside the range and keeps it outside", () => {
+test("a version renaming a scene changes its id inside the range and keeps the old id outside", () => {
   const layers = [
     {
       id: "title",

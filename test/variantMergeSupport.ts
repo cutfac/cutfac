@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 
-import { Result } from "effect";
+import { Effect, Option, Result } from "effect";
 
 import { applyClipCommand, type ClipCommand } from "../src/core/clipCommands.ts";
 import {
@@ -10,6 +10,9 @@ import {
   type Composition,
 } from "../src/core/composition.ts";
 import type { Scene, Visual } from "../src/core/compositionScene.ts";
+import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
+import { readHistory } from "../src/core/historyStore.ts";
+import { getItem } from "../src/core/items.ts";
 import { mergeVariant, type Merge, type MergeInput } from "../src/core/variantMerge.ts";
 
 const titles = [
@@ -149,6 +152,60 @@ export function filmOf(scenes: readonly Scene[], music?: Composition["music"]): 
 
 export const apply = (film: Composition, command: ClipCommand): Composition =>
   Result.getOrThrow(applyClipCommand(film, command));
+
+export const smallFilm = (second: string, first = "first"): Composition =>
+  defineVideo({
+    version: 1,
+    width: 160,
+    height: 90,
+    fps: { num: 30, den: 1 },
+    output: "Master.mp4",
+    scenes: [
+      defineScene({
+        id: "scene-01",
+        frames: 30,
+        background: "#111111",
+        layers: [
+          { id: "title", kind: "text", text: first, color: "#ffffff", x: 80, y: 45, size: 16 },
+        ],
+      }),
+      defineScene({
+        id: "scene-02",
+        frames: 30,
+        background: "#222222",
+        layers: [
+          { id: "title", kind: "text", text: second, color: "#ffffff", x: 80, y: 45, size: 16 },
+        ],
+      }),
+    ],
+  });
+
+export const saveLive = (id: string, film: Composition) =>
+  Effect.gen(function* () {
+    const item = yield* getItem(id);
+    const before = yield* liveComposition(item);
+
+    return yield* saveFilm(
+      item,
+      film,
+      Option.getOrUndefined(Option.map(before, (doc) => doc.revision)),
+    );
+  });
+
+export const liveOf = (id: string) =>
+  Effect.gen(function* () {
+    const item = yield* getItem(id);
+
+    return Option.getOrThrow(yield* liveComposition(item));
+  });
+
+export const historyCount = (id: string) =>
+  Effect.gen(function* () {
+    const item = yield* getItem(id);
+    const history = yield* readHistory(item);
+
+    return history.entries.length;
+  });
 
 export function merged(input: MergeInput): Merge {
   const result = mergeVariant(input);

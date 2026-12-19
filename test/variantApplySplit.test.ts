@@ -1,21 +1,20 @@
 import { expect } from "bun:test";
 
-import { Effect, Option, Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import { type Composition, defineScene, defineVideo, sources } from "../src/core/composition.ts";
 import type { Visual } from "../src/core/compositionScene.ts";
-import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
+import { saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
 import { redo, undo } from "../src/core/history.ts";
-import { readHistory } from "../src/core/historyStore.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { applyVariantMerge, previewVariantMerge } from "../src/core/variantApply.ts";
 import { PartPreview } from "../src/core/variantMergeSchema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { tempWorkspace } from "./support.ts";
-import { apply } from "./variantMergeSupport.ts";
+import { apply, historyCount, liveOf, saveLive } from "./variantMergeSupport.ts";
 
 const it = testEffect(tempWorkspace());
 
@@ -100,33 +99,6 @@ const retimedFilm = (video: string): Composition =>
         layers: [],
       }),
     ],
-  });
-
-const saveLive = (id: string, film: Composition) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-    const before = yield* liveComposition(item);
-
-    return yield* saveFilm(
-      item,
-      film,
-      Option.getOrUndefined(Option.map(before, (doc) => doc.revision)),
-    );
-  });
-
-const liveOf = (id: string) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-
-    return Option.getOrThrow(yield* liveComposition(item));
-  });
-
-const historyCount = (id: string) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-    const history = yield* readHistory(item);
-
-    return history.entries.length;
   });
 
 const feedbackOf = (id: string, feedbackId: string) =>
@@ -412,64 +384,66 @@ it.live("a cut that cannot divide a retimed shot is not offered or saved", () =>
   }),
 );
 
-it.live("already-cut edges and music-only edges make no cuts and split changes nothing", () =>
-  Effect.gen(function* () {
-    const cutCurrent = apply(diaryFilm({ video: "a.mp4", manual: true }), {
-      kind: "split",
-      at: 315,
-    });
+it.live(
+  "splitting does nothing when the range is already cut there or only the music spans the boundary",
+  () =>
+    Effect.gen(function* () {
+      const cutCurrent = apply(diaryFilm({ video: "a.mp4", manual: true }), {
+        kind: "split",
+        at: 315,
+      });
 
-    const alreadyCut = yield* variantSetup({
-      title: "Already cut",
-      base: diaryFilm({ video: "a.mp4" }),
-      variant: diaryFilm({ video: "b.mp4" }),
-      current: cutCurrent,
-      timecode: 9,
-      end: 10.5,
-    });
+      const alreadyCut = yield* variantSetup({
+        title: "Already cut",
+        base: diaryFilm({ video: "a.mp4" }),
+        variant: diaryFilm({ video: "b.mp4" }),
+        current: cutCurrent,
+        timecode: 9,
+        end: 10.5,
+      });
 
-    const plainCut = yield* previewVariantMerge(
-      alreadyCut.id,
-      alreadyCut.feedbackId,
-      alreadyCut.variant.id,
-    );
+      const plainCut = yield* previewVariantMerge(
+        alreadyCut.id,
+        alreadyCut.feedbackId,
+        alreadyCut.variant.id,
+      );
 
-    expect(plainCut.status).toBe("ready");
+      expect(plainCut.status).toBe("ready");
 
-    if (plainCut.status !== "ready") return;
+      if (plainCut.status !== "ready") return;
 
-    expect(plainCut.items).toEqual([]);
-    expect(plainCut.cuts).toEqual([]);
-    expect(
-      yield* previewVariantMerge(alreadyCut.id, alreadyCut.feedbackId, alreadyCut.variant.id, {
-        split: true,
-      }),
-    ).toEqual(plainCut);
+      expect(plainCut.items).toEqual([]);
+      expect(plainCut.cuts).toEqual([]);
+      expect(
+        yield* previewVariantMerge(alreadyCut.id, alreadyCut.feedbackId, alreadyCut.variant.id, {
+          split: true,
+        }),
+      ).toEqual(plainCut);
 
-    const music = yield* variantSetup({
-      title: "Music edge",
-      base: diaryFilm({ music: 0.4 }),
-      variant: diaryFilm({ music: 0.2 }),
-      current: diaryFilm({ music: 0.4, manual: true }),
-      timecode: 9,
-      end: 10.5,
-    });
+      const music = yield* variantSetup({
+        title: "Music edge",
+        base: diaryFilm({ music: 0.4 }),
+        variant: diaryFilm({ music: 0.2 }),
+        current: diaryFilm({ music: 0.4, manual: true }),
+        timecode: 9,
+        end: 10.5,
+      });
 
-    const plainMusic = yield* previewVariantMerge(music.id, music.feedbackId, music.variant.id);
+      const plainMusic = yield* previewVariantMerge(music.id, music.feedbackId, music.variant.id);
 
-    expect(plainMusic.status).toBe("ready");
+      expect(plainMusic.status).toBe("ready");
 
-    if (plainMusic.status !== "ready") return;
+      if (plainMusic.status !== "ready") return;
 
-    expect(plainMusic.items).toHaveLength(1);
-    expect(plainMusic.items[0]).toMatchObject({
-      kind: "edge",
-      part: "music",
-      mine: { from: 0, until: 900 },
-    });
-    expect(plainMusic.cuts).toEqual([]);
-    expect(
-      yield* previewVariantMerge(music.id, music.feedbackId, music.variant.id, { split: true }),
-    ).toEqual(plainMusic);
-  }),
+      expect(plainMusic.items).toHaveLength(1);
+      expect(plainMusic.items[0]).toMatchObject({
+        kind: "edge",
+        part: "music",
+        mine: { from: 0, until: 900 },
+      });
+      expect(plainMusic.cuts).toEqual([]);
+      expect(
+        yield* previewVariantMerge(music.id, music.feedbackId, music.variant.id, { split: true }),
+      ).toEqual(plainMusic);
+    }),
 );

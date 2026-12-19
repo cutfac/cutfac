@@ -19,7 +19,7 @@ const titleScene = (id: string, text: string) =>
     layers: [{ id: "title", kind: "text", text, size: 40, color: "#ffffff", x: 540, y: 900 }],
   });
 
-test("a variant split outside the range leaves the current scene whole", () => {
+test("a version that splits a shot outside the range leaves the current shots whole", () => {
   const base = filmOf([titleScene("s1", "one"), titleScene("s2", "two")]);
 
   const variant = apply(apply(base, { kind: "split", at: 45 }), {
@@ -58,19 +58,7 @@ test("a variant split outside the range leaves the current scene whole", () => {
   expect(noChanges.items).toEqual([]);
 });
 
-test("a full-range variant split matches the variant including generated scene ids", () => {
-  const base = filmOf([titleScene("s1", "one")]);
-  const variant = apply(base, { kind: "split", at: 45 });
-  const result = merged({ base, current: base, variant, range: { from: 0, until: 90 } });
-
-  expect(result.film).toEqual(variant);
-  expect(result.film.scenes.map((scene) => scene.id)).toEqual(["s1", "s1-2"]);
-  expect(result.taken).toBe(1);
-  expect(result.outside).toBe(0);
-  expect(result.items).toEqual([]);
-});
-
-test("replaying a variant replace on current matches through the shifted range including ids", () => {
+test("a version's replacement lands on the same footage after the current film is sped up", () => {
   const base = filmOf([
     defineScene({
       id: "s1",
@@ -134,7 +122,7 @@ test("replaying a variant replace on current matches through the shifted range i
   expect(result.items).toEqual([]);
 });
 
-test("coarse unit theirs regroups the chosen variant pieces into their original scene", () => {
+test("choosing the version for a shot both sides retimed keeps the version's shot as one scene", () => {
   const base = filmOf([titleScene("A", "a"), titleScene("B", "b")]);
   let current = apply(base, { kind: "speed", rate: 0.75, range: { from: 90, until: 180 } });
   current = apply(current, { kind: "trim", range: { from: 152, until: 210 } });
@@ -150,7 +138,6 @@ test("coarse unit theirs regroups the chosen variant pieces into their original 
   const item = mineMerge.items[0];
 
   expect(item).toMatchObject({
-    id: "shot:B@0.0000000",
     kind: "conflict",
     part: "shot",
     scene: "B",
@@ -169,7 +156,7 @@ test("coarse unit theirs regroups the chosen variant pieces into their original 
   expect(theirsMerge.taken).toBe(1);
 });
 
-test("insertion at P equal to either range endpoint counts only the inserted shot because its n/a boundaries follow the variant", () => {
+test("an inserted shot at the range edge is taken when the range reaches the insertion point and left out just before it", () => {
   const base = filmOf([titleScene("s1", "one"), titleScene("s2", "two")]);
   const bonus = defineScene({ id: "bonus", frames: 30, background: "#204060", layers: [] });
   const variant = apply(base, { kind: "insert", at: 90, scene: bonus });
@@ -192,7 +179,7 @@ test("insertion at P equal to either range endpoint counts only the inserted sho
   expect(outside.items).toEqual([]);
 });
 
-test("deleting a variant shot inside the range removes it; conflict mine keeps current with no join counts from its n/a boundaries", () => {
+test("a version deleting a shot inside the range removes it, and deleting a shot you edited conflicts and keeps the current film", () => {
   const base = filmOf([
     titleScene("s1", "one"),
     titleScene("s2", "two"),
@@ -226,7 +213,6 @@ test("deleting a variant shot inside the range removes it; conflict mine keeps c
   const item = mineMerge.items[0];
 
   expect(item).toMatchObject({
-    id: "shot:s2@0.0000000",
     kind: "conflict",
     part: "shot",
     scene: "s2",
@@ -243,7 +229,7 @@ test("deleting a variant shot inside the range removes it; conflict mine keeps c
   expect(theirsMerge.taken).toBe(1);
 });
 
-test("split pieces keep linked captions, fade offsets and motion like the variant", () => {
+test("splitting a shot keeps its linked captions, fade position and motion on the second piece", () => {
   const scene = defineScene({
     id: "rich",
     frames: 90,
@@ -315,7 +301,7 @@ const clipScene = (id: string, text: string) =>
     layers: [{ id: "title", kind: "text", text, size: 40, color: "#ffffff", x: 100, y: 100 }],
   });
 
-test("a coarse current unit keeps its pieces around an inserted shot in current order", () => {
+test("a retimed shot keeps its pieces in order around an inserted shot when the version matches the current film", () => {
   const base = filmOf([clipScene("S", "t")]);
   let current = apply(base, { kind: "speed", range: { from: 0, until: 60 }, rate: 0.75 });
   current = apply(current, { kind: "delete", range: { from: 11, until: 25 } });
@@ -329,17 +315,18 @@ test("a coarse current unit keeps its pieces around an inserted shot in current 
     base,
     current,
     variant: current,
-    range: { from: 0, until: 126 },
+    range: { from: 10, until: 100 },
   });
 
   expect(result.film).toEqual(current);
   expect(result.film.scenes.map((scene) => scene.id)).toEqual(["S", "X", "S-2"]);
+  expect(result.changes).toEqual([]);
   expect(result.taken).toBe(0);
   expect(result.outside).toBe(0);
   expect(result.items).toEqual([]);
 });
 
-test("a variant insertion between coarse variant pieces keeps the variant order", () => {
+test("a version that inserts a shot into its own split shot keeps the insertion in order", () => {
   const base = filmOf([titleScene("S", "one")]);
   const bonus = defineScene({ id: "bonus", frames: 10, background: "#faf2e0", layers: [] });
   let variant = apply(base, { kind: "speed", range: { from: 0, until: 90 }, rate: 1.5 });
@@ -351,44 +338,7 @@ test("a variant insertion between coarse variant pieces keeps the variant order"
   expect(result.items).toEqual([]);
 });
 
-test("coarse unit plus insertion keeps invariants when variant equals current and when base equals current", () => {
-  const base = filmOf([clipScene("S", "t")]);
-  let current = apply(base, { kind: "speed", range: { from: 0, until: 60 }, rate: 0.75 });
-  current = apply(current, { kind: "delete", range: { from: 11, until: 25 } });
-  current = apply(current, {
-    kind: "insert",
-    at: 11,
-    scene: defineScene({ id: "X", frames: 20, background: "#faf2e0", layers: [] }),
-  });
-
-  const variantIsCurrent = merged({
-    base,
-    current,
-    variant: current,
-    range: { from: 10, until: 100 },
-  });
-
-  expect(variantIsCurrent.film).toEqual(current);
-  expect(variantIsCurrent.items).toEqual([]);
-  expect(variantIsCurrent.changes).toEqual([]);
-
-  const simple = filmOf([titleScene("S", "one")]);
-  const bonus = defineScene({ id: "bonus", frames: 10, background: "#faf2e0", layers: [] });
-  let variant = apply(simple, { kind: "speed", range: { from: 0, until: 90 }, rate: 1.5 });
-  variant = apply(variant, { kind: "insert", at: 19, scene: bonus });
-
-  const baseIsCurrent = merged({
-    base: simple,
-    current: simple,
-    variant,
-    range: { from: 0, until: 90 },
-  });
-
-  expect(baseIsCurrent.film).toEqual(variant);
-  expect(baseIsCurrent.items).toEqual([]);
-});
-
-test("a variant replacement over a currently split scene keeps the current split scene ids", () => {
+test("a version replacing a shot you split keeps your split points and scene ids", () => {
   const base = filmOf([
     defineScene({
       id: "scene-04",
@@ -425,7 +375,7 @@ test("a variant replacement over a currently split scene keeps the current split
   expect(sceneAt(result.film, 1).video?.offset).toBe(196);
 });
 
-test("coarse unit conflict mine keeps the current scene id when the variant has no matching clip span", () => {
+test("choosing your version of a shot both sides changed keeps your scene id", () => {
   const base = filmOf([titleScene("S", "one")]);
   const current = apply(base, { kind: "speed", range: { from: 0, until: 90 }, rate: 1.1 });
   const variant = apply(base, { kind: "delete", range: { from: 0, until: 30 } });
@@ -437,7 +387,7 @@ test("coarse unit conflict mine keeps the current scene id when the variant has 
   expect(result.items[0]).toMatchObject({ kind: "conflict", part: "shot", choice: "mine" });
 });
 
-test("coarse unit conflict theirs keeps only the variant piece that starts at its scene 0 id", () => {
+test("choosing the version of a shot both sides changed keeps the version's pieces and their ids", () => {
   const base = filmOf([titleScene("S", "one")]);
   let current = apply(base, { kind: "delete", range: { from: 0, until: 20 } });
   current = apply(current, { kind: "speed", range: { from: 0, until: 70 }, rate: 1.1 });

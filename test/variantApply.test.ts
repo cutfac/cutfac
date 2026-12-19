@@ -1,50 +1,22 @@
 import { expect } from "bun:test";
 
-import { Effect, Option } from "effect";
+import { Effect } from "effect";
 
 import { type Composition, defineScene, defineVideo } from "../src/core/composition.ts";
 import { revisionFile } from "../src/core/compositionRevision.ts";
-import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { pickVariant, requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
 import { Conflict } from "../src/core/errors.ts";
 import { redo, undo } from "../src/core/history.ts";
-import { readHistory } from "../src/core/historyStore.ts";
 import { createItem, getItem, mutateItem } from "../src/core/items.ts";
 import type { Variant } from "../src/core/schema.ts";
 import { applyVariantMerge, previewVariantMerge } from "../src/core/variantApply.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { tempWorkspace } from "./support.ts";
+import { historyCount, liveOf, saveLive, smallFilm } from "./variantMergeSupport.ts";
 
 const it = testEffect(tempWorkspace());
-
-const saveLive = (id: string, film: Composition) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-    const before = yield* liveComposition(item);
-
-    return yield* saveFilm(
-      item,
-      film,
-      Option.getOrUndefined(Option.map(before, (doc) => doc.revision)),
-    );
-  });
-
-const liveOf = (id: string) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-
-    return Option.getOrThrow(yield* liveComposition(item));
-  });
-
-const historyCount = (id: string) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-    const history = yield* readHistory(item);
-
-    return history.entries.length;
-  });
 
 const sceneOf = (film: Composition, sceneId: string) =>
   film.scenes.find((scene) => scene.id === sceneId);
@@ -137,33 +109,6 @@ const manualScene09 = (film: Composition): Composition => ({
   ),
 });
 
-const smallFilm = (second: string, first = "first"): Composition =>
-  defineVideo({
-    version: 1,
-    width: 160,
-    height: 90,
-    fps: { num: 30, den: 1 },
-    output: "Master.mp4",
-    scenes: [
-      defineScene({
-        id: "scene-01",
-        frames: 30,
-        background: "#111111",
-        layers: [
-          { id: "title", kind: "text", text: first, color: "#ffffff", x: 80, y: 45, size: 16 },
-        ],
-      }),
-      defineScene({
-        id: "scene-02",
-        frames: 30,
-        background: "#222222",
-        layers: [
-          { id: "title", kind: "text", text: second, color: "#ffffff", x: 80, y: 45, size: 16 },
-        ],
-      }),
-    ],
-  });
-
 const smallSetup = Effect.fnUntraced(function* (title: string) {
   const item = yield* createItem({ title });
   const base = smallFilm("base");
@@ -194,7 +139,7 @@ const smallSetup = Effect.fnUntraced(function* (title: string) {
 });
 
 it.live(
-  "part of a summer diary take keeps a later manual edit while the whole pick still overwrites it",
+  "taking part of a summer diary version keeps a later manual edit while picking the whole version overwrites it",
   () =>
     Effect.gen(function* () {
       const item = yield* createItem({ title: "여름 일기" });

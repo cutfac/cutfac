@@ -1,9 +1,9 @@
 import { expect } from "bun:test";
 
-import { Effect, Option } from "effect";
+import { Effect } from "effect";
 
 import { type Composition, defineScene, defineVideo } from "../src/core/composition.ts";
-import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
+import { saveFilm } from "../src/core/compositionStore.ts";
 import { pickVariant, requestEdit, resolveEdit, restoreBefore } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
 import { redo, restoreVersion, undo } from "../src/core/history.ts";
@@ -13,35 +13,9 @@ import { applyVariantMerge, previewVariantMerge } from "../src/core/variantApply
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { tempWorkspace } from "./support.ts";
+import { liveOf, saveLive, smallFilm } from "./variantMergeSupport.ts";
 
 const it = testEffect(tempWorkspace());
-
-const smallFilm = (second: string, first = "first"): Composition =>
-  defineVideo({
-    version: 1,
-    width: 160,
-    height: 90,
-    fps: { num: 30, den: 1 },
-    output: "Master.mp4",
-    scenes: [
-      defineScene({
-        id: "scene-01",
-        frames: 30,
-        background: "#111111",
-        layers: [
-          { id: "title", kind: "text", text: first, color: "#ffffff", x: 80, y: 45, size: 16 },
-        ],
-      }),
-      defineScene({
-        id: "scene-02",
-        frames: 30,
-        background: "#222222",
-        layers: [
-          { id: "title", kind: "text", text: second, color: "#ffffff", x: 80, y: 45, size: 16 },
-        ],
-      }),
-    ],
-  });
 
 const sourcedFilm = (second: string, first = "first"): Composition =>
   defineVideo({
@@ -69,25 +43,6 @@ const sourcedFilm = (second: string, first = "first"): Composition =>
         ],
       }),
     ],
-  });
-
-const saveLive = (id: string, film: Composition) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-    const before = yield* liveComposition(item);
-
-    return yield* saveFilm(
-      item,
-      film,
-      Option.getOrUndefined(Option.map(before, (doc) => doc.revision)),
-    );
-  });
-
-const liveOf = (id: string) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-
-    return Option.getOrThrow(yield* liveComposition(item));
   });
 
 const partialSetup = Effect.fnUntraced(function* (title: string) {

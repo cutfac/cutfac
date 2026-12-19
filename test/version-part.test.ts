@@ -53,7 +53,7 @@ describe("secondsText", () => {
 });
 
 describe("cutInside", () => {
-  test("finds the first cut strictly inside an edge item's current range", () => {
+  test("offers the first split point strictly inside a boundary item's current range", () => {
     const edge = item("cover", { mine: { from: 300, until: 450 } });
 
     expect(cutInside(edge, [300, 330, 360, 450])).toEqual(Option.some(330));
@@ -69,7 +69,7 @@ describe("cutInside", () => {
   });
 });
 
-test("knownChoices drops choices for items no longer in the list", () => {
+test("choices for items no longer in the preview are dropped", () => {
   const items = [item("a"), item("b")];
 
   expect(knownChoices({ a: "theirs", b: "mine", gone: "theirs" }, items)).toEqual({
@@ -78,7 +78,7 @@ test("knownChoices drops choices for items no longer in the list", () => {
   });
 });
 
-test("allSeen accepts only lists whose ids were all already seen", () => {
+test("a new preview counts as the same comparison only while every item was already shown", () => {
   const before = [item("a"), item("b")];
 
   expect(allSeen(before, [item("b")])).toBe(true);
@@ -86,7 +86,7 @@ test("allSeen accepts only lists whose ids were all already seen", () => {
   expect(allSeen(before, [item("b"), item("c")])).toBe(false);
 });
 
-test("stillOwns matches the exact film object, not an equal one", () => {
+test("a preview only releases the film object it put in the session, not an equal copy", () => {
   const film = { revision: "rev" };
 
   expect(stillOwns(film, film)).toBe(true);
@@ -104,7 +104,7 @@ test("sessionMoved notices a media, history preview, or saved revision change", 
   expect(sessionMoved(snapshot, { ...snapshot, revision: "r2" })).toBe(true);
 });
 
-test("takenPart reports a part only while a combined result is in use", () => {
+test("a picked take shows its part only while a combined result is in use", () => {
   expect(takenPart(feedback({ saved: [] }))).toEqual(Option.none());
   expect(takenPart(feedback({ saved: [], part: { start: 12, end: 15 } }))).toEqual(Option.none());
   expect(takenPart(feedback({ saved: [], combined: "rev" }))).toEqual(Option.some("unknown"));

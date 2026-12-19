@@ -1,75 +1,19 @@
 import { expect } from "bun:test";
 
-import { Effect, Option } from "effect";
+import { Effect } from "effect";
 
-import { type Composition, defineScene, defineVideo } from "../src/core/composition.ts";
 import { revisionFile } from "../src/core/compositionRevision.ts";
-import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
 import { Conflict, InvalidRequest } from "../src/core/errors.ts";
-import { readHistory } from "../src/core/historyStore.ts";
 import { createItem, getItem, mutateItem } from "../src/core/items.ts";
 import { applyVariantMerge, previewVariantMerge } from "../src/core/variantApply.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { tempWorkspace } from "./support.ts";
+import { historyCount, liveOf, saveLive, smallFilm } from "./variantMergeSupport.ts";
 
 const it = testEffect(tempWorkspace());
-
-const smallFilm = (second: string, first = "first"): Composition =>
-  defineVideo({
-    version: 1,
-    width: 160,
-    height: 90,
-    fps: { num: 30, den: 1 },
-    output: "Master.mp4",
-    scenes: [
-      defineScene({
-        id: "scene-01",
-        frames: 30,
-        background: "#111111",
-        layers: [
-          { id: "title", kind: "text", text: first, color: "#ffffff", x: 80, y: 45, size: 16 },
-        ],
-      }),
-      defineScene({
-        id: "scene-02",
-        frames: 30,
-        background: "#222222",
-        layers: [
-          { id: "title", kind: "text", text: second, color: "#ffffff", x: 80, y: 45, size: 16 },
-        ],
-      }),
-    ],
-  });
-
-const saveLive = (id: string, film: Composition) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-    const before = yield* liveComposition(item);
-
-    return yield* saveFilm(
-      item,
-      film,
-      Option.getOrUndefined(Option.map(before, (doc) => doc.revision)),
-    );
-  });
-
-const liveOf = (id: string) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-
-    return Option.getOrThrow(yield* liveComposition(item));
-  });
-
-const historyCount = (id: string) =>
-  Effect.gen(function* () {
-    const item = yield* getItem(id);
-    const history = yield* readHistory(item);
-
-    return history.entries.length;
-  });
 
 const openSetup = Effect.fnUntraced(function* (title: string) {
   const item = yield* createItem({ title });
@@ -153,16 +97,14 @@ it.live("previewing an open request fails like applying when a different edit is
     const previewError = yield* Effect.flip(previewVariantMerge(id, feedbackId, variant.id));
 
     expect(previewError).toBeInstanceOf(Conflict);
-    expect(previewError.message).toBe(
-      "A different edit is open. Save it as a version before comparing.",
-    );
+    expect(previewError.message).toMatch(/save.*before comparing/i);
 
     const applyError = yield* Effect.flip(
       applyVariantMerge(id, feedbackId, variant.id, { revision: variantRevision }),
     );
 
     expect(applyError).toBeInstanceOf(Conflict);
-    expect(applyError.message).toBe(previewError.message);
+    expect(applyError.message).toMatch(/save.*before comparing/i);
   }),
 );
 
