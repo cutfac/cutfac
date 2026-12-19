@@ -15,6 +15,7 @@ import {
   type Target,
 } from "../../lib/target.ts";
 import { formatEdge, formatTime } from "../../lib/time.ts";
+import { rulerLabels, rulerTicks } from "../../lib/timeline-ruler.ts";
 import { cutTimes, timeOnTrack, type TimelineWindow } from "../../lib/timeline-window.ts";
 import type { Preview } from "../../lib/video-preview.ts";
 import { PinBadge } from "./pin.tsx";
@@ -142,7 +143,7 @@ export function Timeline({
   if (duration <= 0) {
     return (
       <div className="flex flex-col gap-1">
-        <div className="h-3" />
+        <div className="h-6" />
         <div className="relative h-14 overflow-hidden rounded-2xl bg-muted">{strip}</div>
       </div>
     );
@@ -361,34 +362,54 @@ function BoxMarker({ at, region }: { at: string; region: Region }) {
   );
 }
 
-/** Whole seconds between ruler ticks: the smallest step that keeps them about 30 across. */
-const TICK_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
-
-/** Taller ticks on round seconds a few minor ticks apart, so a glance gives the scale. */
-const MAJOR_STEPS = [0.25, 0.5, 1, 5, 10, 30, 60, 300, 600];
-
-/** A thin strip of ticks above the frames; dragging it moves the playhead without selecting. */
+/** A strip of time labels and ticks above the frames; dragging it moves the playhead without selecting. */
 function Ruler({ view }: { view: TimelineWindow }) {
+  const ruler = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
   const duration = view.end - view.start;
-  const step = TICK_STEPS.find((candidate) => duration / candidate <= 30) ?? duration / 30;
-  const major = MAJOR_STEPS.find((candidate) => candidate >= step * 4) ?? step * 5;
-  const first = Math.ceil(view.start / step);
 
-  const ticks = Array.from(
-    { length: Math.floor(view.end / step) - first + 1 },
-    (_, index) => (first + index) * step,
-  );
+  useLayoutEffect(() => {
+    const node = ruler.current;
+
+    if (node === null) return;
+
+    const measure = () => setWidth(node.clientWidth);
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+
+    return () => observer.disconnect();
+  }, []);
+
+  const ticks = rulerTicks(view);
+  const labels = rulerLabels(view, width);
 
   return (
-    <div data-grip="" className="relative h-3 cursor-ew-resize overflow-clip">
-      {ticks.map((at) => (
+    <div ref={ruler} data-grip="" className="relative h-6 cursor-ew-resize overflow-clip">
+      {ticks.map(({ at, major }) => (
         <div
           key={at}
           style={{ "--at": percent(clampUnit((at - view.start) / duration)) }}
-          data-major={at % major === 0}
+          data-major={major}
           className="pointer-events-none absolute bottom-0 left-(--at) h-1 w-px -translate-x-1/2 bg-muted-foreground/40 data-[major=true]:h-2 data-[major=true]:bg-muted-foreground/70"
         />
       ))}
+      {labels.map(({ at, text }) => {
+        const fraction = clampUnit((at - view.start) / duration);
+
+        return (
+          <span
+            key={at}
+            aria-hidden="true"
+            style={{ "--at": percent(fraction) }}
+            data-edge={fraction < 0.06 ? "start" : fraction > 0.94 ? "end" : "mid"}
+            className="pointer-events-none absolute bottom-2.5 left-(--at) -translate-x-1/2 text-xs leading-none text-muted-foreground tabular-nums data-[edge=end]:-translate-x-full data-[edge=start]:translate-x-0"
+          >
+            {text}
+          </span>
+        );
+      })}
     </div>
   );
 }
