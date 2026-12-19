@@ -7,7 +7,7 @@ import { changedRanges, timeline, type Caption } from "../src/core/composition.t
 import { addCaption, captionsAt, editCaption, withCaption } from "../web/src/lib/caption-edit.ts";
 import { BitmapCache, CompositionImages } from "../web/src/lib/composition-images.ts";
 import type { LiveFilm } from "../web/src/lib/composition-preview.ts";
-import { EditorSessions } from "../web/src/lib/editor-session.ts";
+import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import { withRange } from "../web/src/lib/target.ts";
 import { reviewRanges } from "../web/src/lib/timeline-window.ts";
 

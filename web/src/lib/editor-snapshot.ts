@@ -2,6 +2,7 @@ import { Option, Schema } from "effect";
 
 import { Caption, FrameRange, LiveComposition } from "../../../src/core/composition.ts";
 import { DraftPlan, DraftOutline } from "../../../src/core/planning.ts";
+import { videoId } from "../../../src/core/sceneSchema.ts";
 import { MAX_VARIANTS } from "../../../src/core/schema.ts";
 import { ShotRef } from "../../../src/core/shotRef.ts";
 import { StorySelection } from "../../../src/core/storyboard.ts";
@@ -133,19 +134,32 @@ const decode = Schema.decodeUnknownOption(
       version: Schema.Literal(1),
       workspace: Schema.String,
       items: Schema.Array(Schema.Unknown),
+      tabs: Schema.optional(Schema.Array(Schema.String)),
     }),
   ),
 );
 
 const restore = Schema.decodeUnknownOption(snapshot);
 
-export function readSessions(workspace: string, json: string | null) {
-  if (!json) return [];
+const readEnvelope = (workspace: string, json: string | null) => {
+  if (!json) return Option.none();
   const saved = decode(json);
 
-  if (Option.isNone(saved) || saved.value.workspace !== workspace) return [];
+  return Option.isSome(saved) && saved.value.workspace === workspace ? saved : Option.none();
+};
 
-  return saved.value.items.flatMap((item) => Option.toArray(restore(item)));
+export function readSessions(workspace: string, json: string | null) {
+  const saved = readEnvelope(workspace, json);
+
+  return Option.isNone(saved)
+    ? []
+    : saved.value.items.flatMap((item) => Option.toArray(restore(item)));
+}
+
+export function readTabs(workspace: string, json: string | null): ReadonlyArray<string> {
+  const saved = readEnvelope(workspace, json);
+
+  return Option.isNone(saved) ? [] : (saved.value.tabs ?? []);
 }
 
 export function hasDraft(item: EditorSnapshot) {
@@ -161,9 +175,16 @@ export function hasDraft(item: EditorSnapshot) {
   );
 }
 
-export function writeSessions(workspace: string, items: EditorSnapshot[]) {
-  const recent = items.slice(-48);
-  const drafts = items.slice(0, -48).filter(hasDraft);
+export function writeSessions(
+  workspace: string,
+  items: EditorSnapshot[],
+  tabs: ReadonlyArray<string> = [],
+) {
+  const open = new Set(tabs);
 
-  return JSON.stringify({ version: 1, workspace, items: [...drafts, ...recent] });
+  const kept = items.filter(
+    (item, at) => at >= items.length - 48 || hasDraft(item) || open.has(videoId(item.id)),
+  );
+
+  return JSON.stringify({ version: 1, workspace, items: kept, tabs });
 }

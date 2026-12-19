@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import {
   ArrowRightIcon,
   TargetIcon,
@@ -40,7 +41,7 @@ import {
 } from "@/components/ui/sidebar-menu";
 import { useSidebar } from "@/components/ui/sidebar-provider";
 import { UpdateCard } from "@/components/update-card";
-import { workDot, workText } from "@/components/work-state";
+import { TabMarkIcon, workText } from "@/components/work-state";
 import { WorkspaceMenu } from "@/components/workspace-menu";
 
 import { videoId } from "../../../src/core/sceneSchema.ts";
@@ -56,7 +57,8 @@ import {
   useMessages,
 } from "../i18n/index.ts";
 import { APP_KEYS } from "../lib/app-commands.ts";
-import type { EditorSessions } from "../lib/editor-session.ts";
+import type { EditorSessions } from "../lib/editor-sessions.ts";
+import { tabMark, type TabMark } from "../lib/editor-tabs.ts";
 import { openNewVideo } from "../lib/firstVideo.ts";
 import { archiveItems, moveItems } from "../lib/items.ts";
 import { failureSeen } from "../lib/render-seen.ts";
@@ -80,10 +82,10 @@ interface LinkRowProps {
   title?: string | undefined;
   /** How many videos wait for the user there, at the row's right edge; nothing when zero. */
   badge?: number | undefined;
-  /** What waits for the user there, or goes on, as a dot at the row's right edge read out as this. */
-  dot?: string | undefined;
-  /** The dot's color; the sidebar's text color unless said. */
-  dotTone?: string | undefined;
+  /** Where the item stands, as a mark at the row's right edge; none when it stays quiet. */
+  mark?: Option.Option<TabMark> | undefined;
+  /** What the mark says, read out for screen readers. */
+  markLabel?: string | undefined;
   /** What a right click on the row offers, as a context menu's content. */
   menu?: ReactNode;
   children: ReactNode;
@@ -96,13 +98,14 @@ function LinkRow({
   tooltip,
   title,
   badge,
-  dot,
-  dotTone = "bg-sidebar-foreground",
+  mark = Option.none(),
+  markLabel,
   menu,
   children,
 }: LinkRowProps) {
   const t = useMessages();
   const { setOpenMobile } = useSidebar();
+  const markValue = Option.getOrUndefined(mark);
 
   const row = (
     <>
@@ -124,12 +127,10 @@ function LinkRow({
       {badge ? (
         <SidebarMenuBadge aria-label={t.nav.waiting(badge)}>{badge}</SidebarMenuBadge>
       ) : null}
-      {dot === undefined ? null : (
+      {markValue === undefined ? null : (
         // Beside the label, or by the icon's corner while the sidebar is folded to icons.
-        <span
-          className={`pointer-events-none absolute top-3.25 right-2.75 size-1.5 rounded-full ${dotTone} group-data-[collapsible=icon]:top-0.5 group-data-[collapsible=icon]:right-0.5`}
-        >
-          <span className="sr-only">{dot}</span>
+        <span className="pointer-events-none absolute top-3.25 right-2.75 flex items-center justify-center group-data-[collapsible=icon]:top-0.5 group-data-[collapsible=icon]:right-0.5">
+          <TabMarkIcon mark={markValue} label={markLabel} />
         </span>
       )}
     </>
@@ -223,9 +224,7 @@ export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: App
   const drafts = useSyncExternalStore(sessions.subscribe, sessions.drafts);
   const hasDraft = (itemId: string) => drafts.has(itemId);
 
-  const recent = useSyncExternalStore(sessions.subscribe, sessions.recent);
-
-  const videos = inProgress(items, failureSeen, (itemId) => hasDraft(itemId) || recent.has(itemId));
+  const videos = inProgress(items, failureSeen, hasDraft);
 
   const editing = view === "item" && id ? videoId(id) : undefined;
   const notice = attention(items, failureSeen);
@@ -295,8 +294,8 @@ export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: App
                         to={href("item", video.id)}
                         active={video.id === editing}
                         title={t.nav.videoTitle(video.title, t.status[video.status], state)}
-                        dot={state}
-                        dotTone={workDot(work)}
+                        mark={tabMark(work)}
+                        markLabel={state}
                         menu={
                           <ItemMenu
                             items={[video]}

@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { desktop } from "../../desktop.ts";
 import { messages } from "../../i18n/index.ts";
 import { EditorContext } from "../../lib/editor-context.ts";
-import { EditorSessions } from "../../lib/editor-session.ts";
+import { EditorSessions } from "../../lib/editor-sessions.ts";
 import { readStored } from "../../lib/storage.ts";
 
 export function useEditorSessions(root: string | undefined) {

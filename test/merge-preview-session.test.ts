@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { LiveFilm } from "../web/src/lib/composition-preview.ts";
-import { EditorSessions } from "../web/src/lib/editor-session.ts";
+import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 
 const preview: LiveFilm = {
   id: "news",

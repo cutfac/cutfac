@@ -37,6 +37,11 @@ export const editorEn = {
     notesPlaceholder: "Anything worth remembering about this video",
     titleRequired: "The title cannot be empty.",
   },
+  tabs: {
+    label: "Open videos",
+    close: (title: string) => `Close ${title}`,
+    all: "All open videos",
+  },
   scenes: {
     title: "Scenes",
     full: "Full video",
@@ -132,6 +137,10 @@ export const editorEn = {
     queue: "Queue for after the current task",
     newLine: "New line",
     help: "Show these shortcuts",
+    tabs: "Tabs",
+    nextTab: "Next tab",
+    previousTab: "Previous tab",
+    nthTab: "Tab 1–8",
   },
   compare: {
     open: "Compare",

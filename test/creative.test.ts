@@ -12,7 +12,7 @@ import {
   previousWork,
   type CreativeRequest,
 } from "../web/src/lib/creative.ts";
-import { EditorSessions } from "../web/src/lib/editor-session.ts";
+import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import { testEffect } from "./effect.ts";
 import { boardServer, decodedOf } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";

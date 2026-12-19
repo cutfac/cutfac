@@ -37,6 +37,11 @@ export const editorKo: EditorMessages = {
     notesPlaceholder: "이 영상에 대해 기억해 둘 것",
     titleRequired: "제목은 비워 둘 수 없어요.",
   },
+  tabs: {
+    label: "열린 영상",
+    close: (title) => `${title} 닫기`,
+    all: "열린 영상 모두 보기",
+  },
   scenes: {
     title: "장면",
     full: "전체 영상",
@@ -128,6 +133,10 @@ export const editorKo: EditorMessages = {
     queue: "현재 작업이 끝나면 보내기",
     newLine: "줄바꿈",
     help: "단축키 보기",
+    tabs: "탭",
+    nextTab: "다음 탭",
+    previousTab: "이전 탭",
+    nthTab: "1–8번째 탭",
   },
   compare: {
     open: "비교",

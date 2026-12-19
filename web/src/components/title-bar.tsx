@@ -19,7 +19,7 @@ const Slot = createContext<HTMLElement | null>(null);
  * across the whole window above the sidebar and the content: it drags the window, the toggle sits
  * by the window controls, and the title lines up with the content as the sidebar opens and closes.
  */
-export function TitleBar({ children }: { children: ReactNode }) {
+export function TitleBar({ children, lead }: { children: ReactNode; lead?: ReactNode }) {
   const t = useMessages();
   const { state } = useSidebar();
   const [slot, setSlot] = useState<HTMLElement | null>(null);
@@ -63,7 +63,10 @@ export function TitleBar({ children }: { children: ReactNode }) {
         ) : (
           controls
         )}
-        <div ref={setSlot} className="@container/title flex min-w-0 flex-1 items-center gap-2" />
+        <div className="@container/title flex min-w-0 flex-1 items-center gap-2">
+          {lead}
+          <div ref={setSlot} className="contents" />
+        </div>
         {/* Last in the bar, so the area it keeps from dragging is not dragged again over it. */}
         {insetTitleBar ? <div className="fixed top-2.5 left-24 z-20">{controls}</div> : null}
       </header>

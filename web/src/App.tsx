@@ -18,6 +18,7 @@ import { api, onWorkspaceChange } from "./api.ts";
 import { briefApi } from "./briefApi.ts";
 import { CanvasSidebar } from "./components/editor/canvas-window.tsx";
 import { EditorSessionScope, useEditorSessions } from "./components/editor/session.tsx";
+import { EditorTabs } from "./components/editor/tab-bar.tsx";
 import { desktop, insetTitleBar } from "./desktop.ts";
 import {
   checkAgents,
@@ -128,7 +129,13 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
         onWidth={setSidebarWidth}
       />
       <SidebarInset className="min-h-0 min-w-0">
-        <TitleBar>
+        <TitleBar
+          lead={
+            editing !== undefined && ws ? (
+              <EditorTabs key={ws.root} sessions={sessions} route={editing} />
+            ) : undefined
+          }
+        >
           {Match.value(workspace.state).pipe(
             Match.tag("Failed", ({ error }) => (
               <div className="shrink-0 px-6 pb-2">

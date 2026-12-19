@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { ItemDetail } from "../web/src/api.ts";
-import { EditorSessions } from "../web/src/lib/editor-session.ts";
+import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import { NO_RUN } from "../web/src/lib/run.ts";
 
 const episode = (id: string, created = "2026-10-01"): ItemDetail => ({

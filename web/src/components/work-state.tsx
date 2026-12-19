@@ -1,10 +1,12 @@
 import { Option } from "effect";
-import { SquareIcon } from "lucide-react";
+import { Loader2Icon, SquareIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 import { api, type ItemSummary } from "../api.ts";
 import { useMessages, type Messages } from "../i18n/index.ts";
+import type { TabMark } from "../lib/editor-tabs.ts";
 import { sendFailed } from "../lib/notify.ts";
 import { isBusy, needsYou, type ItemWork } from "../lib/work.ts";
 import { stopRender } from "../renderApi.ts";
@@ -45,6 +47,40 @@ export function workDot(work: ItemWork) {
   if (needsYou(work)) return "bg-selection";
 
   return isBusy(work) ? "animate-pulse bg-muted-foreground" : "bg-primary";
+}
+
+const DOT: Record<Exclude<TabMark, "working">, string> = {
+  waiting: "size-1.5 rounded-full bg-selection",
+  review: "size-1.5 rounded-full ring-[1.5px] ring-selection ring-inset",
+  failed: "size-1.5 rounded-full bg-destructive",
+};
+
+/** What a video's tab and sidebar row show for work going on, waiting, to review or failed. */
+export function TabMarkIcon({
+  mark,
+  label,
+  className,
+}: {
+  mark: TabMark;
+  label?: string | undefined;
+  className?: string | undefined;
+}) {
+  return (
+    <span
+      data-mark={mark}
+      className={cn("inline-flex shrink-0 items-center justify-center", className)}
+    >
+      {mark === "working" ? (
+        <Loader2Icon
+          aria-hidden
+          className="size-2.5 text-muted-foreground motion-safe:animate-spin"
+        />
+      ) : (
+        <span aria-hidden className={DOT[mark]} />
+      )}
+      {label === undefined ? null : <span className="sr-only">{label}</span>}
+    </span>
+  );
 }
 
 /**

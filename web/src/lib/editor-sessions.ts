@@ -1,0 +1,223 @@
+import { Option } from "effect";
+
+import { videoId } from "../../../src/core/sceneSchema.ts";
+import { EditorPreviews } from "./editor-previews.ts";
+import { EditorSession } from "./editor-session.ts";
+import {
+  hasDraft,
+  readSessions,
+  readTabs,
+  writeSessions,
+  type EditorSnapshot,
+} from "./editor-snapshot.ts";
+import {
+  closeTab as closeTabs,
+  keepOnly as keepTabs,
+  MAX_TABS,
+  NO_TABS,
+  openTab,
+  restoreTabs,
+  trimTabs,
+  type OpenTabs,
+} from "./editor-tabs.ts";
+
+export class EditorSessions {
+  readonly #items = new Map<string, EditorSession>();
+  readonly #previews = new EditorPreviews();
+  dispose = () => this.#previews.dispose();
+  readonly #listeners = new Set<() => void>();
+  #drafts: ReadonlySet<string> = new Set();
+  #busy: Option.Option<ReadonlySet<string>> = Option.none();
+  #trimOwed = false;
+  #tabs: OpenTabs = NO_TABS;
+  readonly #views = new Map<string, EditorSnapshot>();
+  #queued = false;
+
+  constructor(
+    readonly workspace = "",
+    saved: string | null = null,
+    private readonly write?: (json: string) => void,
+  ) {
+    for (const view of readSessions(workspace, saved)) {
+      this.#views.delete(view.id);
+      this.#views.set(view.id, view);
+    }
+
+    this.#drafts = new Set([...this.#views.values()].flatMap((v) => (hasDraft(v) ? [v.id] : [])));
+    this.#tabs = restoreTabs(readTabs(workspace, saved));
+  }
+
+  #persist() {
+    if (!this.write || this.#queued) return;
+    this.#queued = true;
+    queueMicrotask(() => {
+      this.#queued = false;
+      this.write?.(writeSessions(this.workspace, [...this.#views.values()], this.#tabs.ids));
+    });
+  }
+
+  #save(id: string, session: EditorSession) {
+    const view = session.snapshot();
+
+    if (!view) return;
+    this.#views.set(id, view);
+    this.#persist();
+  }
+
+  #keep = (id: string) =>
+    Option.match(this.#busy, {
+      onNone: () => true,
+      onSome: (busy) => busy.has(id) || [...this.#drafts].some((route) => videoId(route) === id),
+    });
+
+  #leave(id: string) {
+    const keys = [...this.#items.keys()].filter((key) => videoId(key) === id);
+
+    for (const key of keys) {
+      const session = this.#items.get(key);
+
+      if (!session) continue;
+      this.#save(key, session);
+      this.#items.delete(key);
+    }
+  }
+
+  #prune(route: string) {
+    const video = videoId(route);
+
+    const keys = [...this.#items.keys()].filter(
+      (key) => videoId(key) === video && key !== route && key !== video,
+    );
+
+    for (const key of keys) {
+      const session = this.#items.get(key);
+
+      if (!session) continue;
+      this.#save(key, session);
+      this.#items.delete(key);
+    }
+  }
+
+  #setTabs(tabs: OpenTabs) {
+    this.#tabs = tabs;
+    this.#persist();
+
+    for (const listener of this.#listeners) listener();
+  }
+
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+
+    return () => this.#listeners.delete(listener);
+  };
+  drafts = () => this.#drafts;
+  tabs = () => this.#tabs;
+
+  markBusy(ids: ReadonlySet<string>) {
+    if (Option.isSome(this.#busy)) {
+      this.#busy = Option.some(ids);
+
+      return;
+    }
+
+    this.#busy = Option.some(ids);
+
+    if (!this.#trimOwed) return;
+    this.#trimOwed = false;
+
+    if (this.#tabs.ids.length <= MAX_TABS) return;
+    const next = trimTabs(this.#tabs, this.#keep);
+
+    if (next === this.#tabs) return;
+    const removed = this.#tabs.ids.filter((id) => !next.ids.includes(id));
+
+    for (const id of removed) this.#leave(id);
+    this.#setTabs(next);
+  }
+
+  activate(route: string) {
+    const view = this.#views.get(route);
+
+    if (view) {
+      this.#views.delete(route);
+      this.#views.set(route, view);
+    }
+
+    this.#prune(route);
+
+    if (Option.isNone(this.#busy)) this.#trimOwed = true;
+    const next = openTab(this.#tabs, route, this.#keep);
+    const evicted = this.#tabs.ids.filter((id) => !next.ids.includes(id));
+
+    for (const id of evicted) this.#leave(id);
+    this.#setTabs(next);
+  }
+
+  closeTab(id: string): Option.Option<string> {
+    const closed = closeTabs(this.#tabs, id);
+
+    if (closed.tabs === this.#tabs) return Option.none();
+    this.#leave(id);
+    this.#setTabs(closed.tabs);
+
+    return closed.next;
+  }
+
+  keepOnly(exists: (id: string) => boolean) {
+    const next = keepTabs(this.#tabs, exists);
+
+    if (next === this.#tabs) return;
+    const removed = this.#tabs.ids.filter((id) => !next.ids.includes(id));
+
+    for (const id of removed) this.#leave(id);
+    this.#setTabs(next);
+  }
+
+  invalidate = (affects: (id: string) => boolean = () => true) => {
+    for (const [id, session] of this.#items) if (affects(id)) session.clearView();
+  };
+
+  open(id: string) {
+    const existing = this.#items.get(id);
+    const active = existing ?? new EditorSession(this.#previews, this.#views.get(id));
+
+    if (!existing) {
+      if (this.write) {
+        let last = 0;
+        active.player.subscribe(() => {
+          const owner = this.#items.get(id);
+
+          if (owner !== undefined && owner !== active) return;
+          const { duration, paused } = active.player.getState();
+
+          if (!duration || active.waiting()) return;
+          const now = performance.now();
+
+          if ((!paused || active.player.scrubbing) && now - last < 500) return;
+          last = now;
+          this.#save(id, active);
+        });
+      }
+
+      active.subscribe(() => {
+        const owner = this.#items.get(id);
+
+        if (owner !== undefined && owner !== active) return;
+        this.#save(id, active);
+
+        if (active.draft === this.#drafts.has(id)) return;
+        const next = new Set(this.#drafts);
+
+        if (active.draft) next.add(id);
+        else next.delete(id);
+        this.#drafts = next;
+
+        for (const listener of this.#listeners) listener();
+      });
+    }
+
+    this.#items.set(id, active);
+
+    return active;
+  }
+}

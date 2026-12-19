@@ -14,12 +14,9 @@ import { EditorContext } from "./editor-context.ts";
 import { type SessionFields, initialFields } from "./editor-fields.ts";
 import { EditorPreviews } from "./editor-previews.ts";
 import {
-  hasDraft,
   planningSnapshot,
   type StoryRequest,
-  readSessions,
   saveCaption,
-  writeSessions,
   type CaptionDraft,
   type EditorSnapshot,
 } from "./editor-snapshot.ts";
@@ -374,116 +371,6 @@ export class EditorSession {
     const time = this.player.position;
     this.player.pause();
     this.player.seekOnLoad(time);
-  }
-}
-
-const RECENT_VIEWS = 6;
-
-export class EditorSessions {
-  readonly #items = new Map<string, EditorSession>();
-  readonly #previews = new EditorPreviews();
-  dispose = () => this.#previews.dispose();
-  readonly #listeners = new Set<() => void>();
-  #drafts: ReadonlySet<string> = new Set();
-  #recent: ReadonlySet<string> = new Set();
-  readonly #views = new Map<string, EditorSnapshot>();
-  #queued = false;
-
-  constructor(
-    readonly workspace = "",
-    saved: string | null = null,
-    private readonly write?: (json: string) => void,
-  ) {
-    for (const view of readSessions(workspace, saved)) this.#views.set(view.id, view);
-    this.#drafts = new Set([...this.#views.values()].flatMap((v) => (hasDraft(v) ? [v.id] : [])));
-    this.#recent = new Set([...this.#views.keys()].slice(-RECENT_VIEWS));
-  }
-
-  #save(id: string, session: EditorSession) {
-    if (!this.write) return;
-    const view = session.snapshot();
-
-    if (!view) return;
-    this.#views.set(id, view);
-
-    if (this.#queued) return;
-    this.#queued = true;
-    queueMicrotask(() => {
-      this.#queued = false;
-      this.write?.(writeSessions(this.workspace, [...this.#views.values()]));
-    });
-  }
-
-  subscribe = (listener: () => void) => {
-    this.#listeners.add(listener);
-
-    return () => this.#listeners.delete(listener);
-  };
-  drafts = () => this.#drafts;
-  recent = () => this.#recent;
-
-  activate(id: string) {
-    const view = this.#views.get(id);
-
-    if (view) {
-      this.#views.delete(id);
-      this.#views.set(id, view);
-    }
-
-    const next = new Set(this.#recent);
-    next.delete(id);
-    next.add(id);
-    const oldest = next.values().next().value;
-
-    if (next.size > RECENT_VIEWS && oldest !== undefined) {
-      next.delete(oldest);
-      this.#items.get(oldest)?.clearView();
-    }
-
-    this.#recent = next;
-
-    for (const listener of this.#listeners) listener();
-  }
-  invalidate = (affects: (id: string) => boolean = () => true) => {
-    for (const [id, session] of this.#items) if (affects(id)) session.clearView();
-  };
-
-  open(id: string) {
-    const existing = this.#items.get(id);
-    const active = existing ?? new EditorSession(this.#previews, this.#views.get(id));
-
-    if (!existing) {
-      if (this.write) {
-        let last = 0;
-        active.player.subscribe(() => {
-          const { duration, paused } = active.player.getState();
-
-          if (!duration || active.waiting()) return;
-          const now = performance.now();
-
-          if ((!paused || active.player.scrubbing) && now - last < 500) return;
-          last = now;
-          this.#save(id, active);
-        });
-      }
-
-      active.subscribe(() => {
-        this.#save(id, active);
-
-        if (active.draft === this.#drafts.has(id)) return;
-        const next = new Set(this.#drafts);
-
-        if (active.draft) next.add(id);
-        else next.delete(id);
-        this.#drafts = next;
-
-        for (const listener of this.#listeners) listener();
-      });
-    }
-
-    this.#items.set(id, active);
-
-    return active;
   }
 }
 

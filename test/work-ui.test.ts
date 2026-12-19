@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
 import type { AgentRun, Feedback, ItemSummary } from "../web/src/api.ts";
-import { EditorSessions } from "../web/src/lib/editor-session.ts";
 import type { RenderState } from "../web/src/lib/render.ts";
 import {
   attention,
@@ -223,15 +222,12 @@ describe("the sidebar's videos", () => {
     expect(inProgress(items).map((tile) => tile.item.id)).toEqual(["versions", "working", "quiet"]);
   });
 
-  test("an older editing session stays reachable beyond the normal sidebar limit", () => {
+  test("a kept video stays reachable beyond the normal sidebar limit", () => {
     const backlog = Array.from({ length: 10 }, (_, index) =>
       summary({ id: String(index), updatedAt: index }),
     );
 
-    const sessions = new EditorSessions();
-    sessions.activate("0");
-    sessions.activate("9");
-    const shown = inProgress(backlog, undefined, (id) => sessions.recent().has(id));
+    const shown = inProgress(backlog, undefined, (id) => id === "0");
     expect(shown.map(({ item }) => item.id)).toEqual(["9", "8", "7", "6", "5", "4", "3", "2", "0"]);
   });
 

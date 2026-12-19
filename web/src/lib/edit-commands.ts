@@ -12,6 +12,15 @@ export const SHIFT_KEY = APPLE ? "⇧" : "Shift+";
 
 export const MOD_KEY = APPLE ? "⌘" : "Ctrl+";
 
+/** Ctrl is always Ctrl, even on Apple keyboards, where ⌘ shortcuts belong to the app. */
+export const CTRL_KEY = APPLE ? "⌃" : "Ctrl+";
+
+export const TAB_KEYS = {
+  next: `${CTRL_KEY}Tab`,
+  previous: `${CTRL_KEY}${SHIFT_KEY}Tab`,
+  nth: `${CTRL_KEY}1–8`,
+} as const;
+
 /** Whether ⌘, or Ctrl off Apple keyboards, is held; on a Mac Ctrl and a click is a right click. */
 export const modHeld = (event: { metaKey: boolean; ctrlKey: boolean }) =>
   APPLE ? event.metaKey : event.ctrlKey;

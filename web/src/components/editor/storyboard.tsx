@@ -61,7 +61,7 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
         render={<Button variant="quiet" size="sm" />}
       >
         <LayersIcon />
-        <span className="@max-xl/title:sr-only">{t.history}</span>
+        <span className="@max-5xl/title:sr-only">{t.history}</span>
         <ChevronDownIcon />
       </DropdownMenuTrigger>
       <DropdownMenuContent className="w-80">

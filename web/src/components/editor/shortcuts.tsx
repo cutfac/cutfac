@@ -9,7 +9,7 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd";
 
 import { desktop } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { EDIT_KEYS, MOD_KEY, SHIFT_KEY } from "../../lib/edit-commands.ts";
+import { EDIT_KEYS, MOD_KEY, SHIFT_KEY, TAB_KEYS } from "../../lib/edit-commands.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
 import { alternateDelivery } from "../../lib/utils.ts";
 import { DICTATION_SHORTCUT } from "./dictation.tsx";
@@ -74,6 +74,18 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
         [t.shortcuts.newLine, [`${SHIFT_KEY}Enter`]],
       ],
     },
+    ...(desktop === undefined
+      ? []
+      : [
+          {
+            title: t.shortcuts.tabs,
+            rows: [
+              [t.shortcuts.nextTab, [TAB_KEYS.next]],
+              [t.shortcuts.previousTab, [TAB_KEYS.previous]],
+              [t.shortcuts.nthTab, [TAB_KEYS.nth]],
+            ] as const,
+          },
+        ]),
   ];
 
   return (

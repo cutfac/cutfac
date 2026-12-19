@@ -1,17 +1,10 @@
 import { Option } from "effect";
-import {
-  ArrowLeftIcon,
-  DownloadIcon,
-  HistoryIcon,
-  KeyboardIcon,
-  Redo2Icon,
-  Undo2Icon,
-} from "lucide-react";
+import { DownloadIcon, HistoryIcon, KeyboardIcon, Redo2Icon, Undo2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusDot } from "@/components/status-dot";
 import { Badge } from "@/components/ui/badge";
-import { Button, buttonVariants } from "@/components/ui/button";
+import { Button } from "@/components/ui/button";
 import {
   Select,
   SelectContent,
@@ -22,7 +15,6 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 
 import { api, STATUSES, type ItemDetail, type Status } from "../../api.ts";
-import { href } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useDownload } from "../../lib/download.ts";
@@ -36,8 +28,8 @@ import { Hint, keepFocus } from "./hint.tsx";
 import { CreativeHistory } from "./storyboard.tsx";
 
 /**
- * The item's title bar: back to the board, what the agent is doing, undo, redo and the version
- * history, exporting the media shown with a warning when it breaks an upload rule, and status.
+ * The item's title bar: what the agent is doing, undo, redo and the version history, exporting
+ * the media shown with a warning when it breaks an upload rule, and status.
  */
 export function Toolbar({
   item,
@@ -75,8 +67,12 @@ export function Toolbar({
 }) {
   const t = useMessages();
   const statuses = STATUSES.map((status) => ({ value: status, label: t.status[status] }));
-  const parent = item.sequence?.parent;
-  const inScene = parent !== undefined && parent !== item.id;
+  const agentLabel = agentTitle(Option.fromUndefinedOr(agent), t);
+
+  const askingText =
+    asking === undefined ? undefined : t.item.asking(agentLabel, asking === "question");
+
+  const workingText = t.item.working(agentLabel);
 
   const download = useDownload(item.id);
   const { player } = useEditorSession();
@@ -97,26 +93,22 @@ export function Toolbar({
   }
 
   return (
-    <div className="flex min-w-0 flex-1 items-center gap-2">
-      <a
-        href={inScene ? href("item", parent) : href("board")}
-        className={buttonVariants({ variant: "ghost", size: "sm" })}
-      >
-        <ArrowLeftIcon data-icon="inline-start" />
-        {inScene ? t.scenes.full : t.nav.board}
-      </a>
-      <h1 className="min-w-0 truncate text-sm font-medium">{item.doc.title}</h1>
+    <div className="flex shrink-0 items-center gap-2">
       <CreativeHistory item={item} />
-      {running && asking !== undefined ? (
-        <Badge variant="outline">
-          <span className="size-1.5 rounded-full bg-selection" />
-          {t.item.asking(agentTitle(Option.fromUndefinedOr(agent), t), asking === "question")}
-        </Badge>
+      {running && askingText !== undefined ? (
+        <Hint label={askingText}>
+          <Badge variant="outline" aria-label={askingText}>
+            <span className="size-1.5 rounded-full bg-selection" />
+            <span className="@max-5xl/title:sr-only">{askingText}</span>
+          </Badge>
+        </Hint>
       ) : running ? (
-        <Badge variant="secondary">
-          <Spinner data-icon="inline-start" />
-          {t.item.working(agentTitle(Option.fromUndefinedOr(agent), t))}
-        </Badge>
+        <Hint label={workingText}>
+          <Badge variant="secondary" aria-label={workingText}>
+            <Spinner data-icon="inline-start" />
+            <span className="@max-5xl/title:sr-only">{workingText}</span>
+          </Badge>
+        </Hint>
       ) : null}
       {!planning && (
         <>
@@ -190,7 +182,9 @@ export function Toolbar({
               ) : (
                 <DownloadIcon data-icon="inline-start" />
               )}
-              {download.busy ? t.render.exporting : t.item.download}
+              <span className="@max-5xl/title:sr-only">
+                {download.busy ? t.render.exporting : t.item.download}
+              </span>
             </Button>
           )}
           <Select
@@ -202,7 +196,7 @@ export function Toolbar({
           >
             <SelectTrigger size="sm" variant="ghost" aria-label={t.item.status}>
               <StatusDot status={item.doc.status} />
-              <SelectValue />
+              <SelectValue className="@max-5xl/title:sr-only" />
             </SelectTrigger>
             <SelectContent alignItemWithTrigger={false}>
               {statuses.map((option) => (
