@@ -172,13 +172,18 @@ export function usePlanningController({
     forkingRef.current = true;
     setForking(true);
     const retryId = retryForks.current.get(row.id);
-    const effective: RowPlace = retryId === undefined ? place : { ...place, id: retryId };
+    let effective: RowPlace = retryId === undefined ? place : { ...place, id: retryId };
 
     if (retryId === undefined) retryForks.current.set(row.id, place.id);
 
     try {
       await waitForOps();
       await writer.flush();
+
+      if (retryId !== undefined && rowPlaceIn(latestBookRef.current, retryId) !== undefined) {
+        retryForks.current.set(row.id, place.id);
+        effective = place;
+      }
 
       const currentPage = pageRef.current;
 

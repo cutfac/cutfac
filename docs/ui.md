@@ -210,10 +210,13 @@ alternatives, and a row's videos stay attached to it.
   adds a note and puts the caret in it, also when the canvas has its own window.
 - Zoomed out, note text, note labels and row titles keep a readable screen size instead of
   shrinking with the canvas. Below 80% zoom a row's actions (줄 복제, 줄 빼기, 캔버스에 놓기) move
-  into a toolbar above the row that keeps its screen size.
+  into a toolbar above the row that keeps its screen size and shows while the row is pointed at,
+  selected or holds keyboard focus, and while the pointer is on the toolbar. Pressing its padding
+  or a disabled button neither starts a marquee nor clears the selection.
 - New notes and references land in free space near the view, clear of rows and other items. A
-  duplicated row lands directly below its source, items in its way move down in one step, and the
-  view frames both rows.
+  duplicated row lands directly below its source, items in its way (also one overlapping the
+  source's bottom edge) move clear of it in one step, and the view frames both rows. Retrying a
+  duplicate whose copy already reached the canvas leaves that copy where it is.
 - A cut's 크게 보기 has a close button in its top-right corner as well as Esc.
 - Removing a row from the canvas keeps its versions in planning history. A version that is not on
   any row, such as one opened from history or a pending edit, waits in a temporary row above the

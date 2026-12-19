@@ -7,15 +7,20 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import { CopyIcon, GripVerticalIcon, Trash2Icon } from "lucide-react";
-import type { KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-import { rowsOf, type CanvasRow } from "../../../../src/core/planningCanvas.ts";
+import {
+  rowsOf,
+  type CanvasRow,
+  type PlanningCanvas,
+} from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { timeline, type Concept } from "../../lib/storyboard.ts";
 import {
+  DUPLICATE_GAP,
   duplicatePlace,
   itemSize,
   readableFontSize,
@@ -28,6 +33,7 @@ import {
 import { ReadOnlyCut } from "./canvas-cut.tsx";
 import { rowPlan } from "./canvas-data.ts";
 import { ProductionChips } from "./canvas-productions.tsx";
+import type { CreativePage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 
 export type RowData = {
@@ -40,6 +46,21 @@ export type RowData = {
 };
 
 export type RowFlowNode = Node<RowData, "row">;
+
+function sizedCanvasItems(canvas: PlanningCanvas, page: CreativePage): SizedItem[] {
+  return canvas.items.map((item) => {
+    if (item.kind !== "row") return { id: item.id, x: item.x, y: item.y, ...itemSize(item) };
+
+    const plan =
+      item.version === page.key && page.kind === "board"
+        ? page.plan
+        : rowPlan(page.book, item.version);
+
+    const size = rowSize(plan?.shots.length ?? 0);
+
+    return { id: item.id, x: item.x, y: item.y, ...size };
+  });
+}
 
 function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const messages = useMessages();
@@ -54,6 +75,53 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const total = beats.at(-1)?.end ?? 0;
   const size = rowSize(shots.length);
   const toolbar = useViewportStore((state) => state.transform[2] < 0.8);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const focusTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const latest = useRef({ canvas, page });
+
+  useLayoutEffect(() => {
+    latest.current = { canvas, page };
+  }, [canvas, page]);
+
+  useEffect(
+    () => () => {
+      clearTimeout(hoverTimer.current);
+      clearTimeout(focusTimer.current);
+    },
+    [],
+  );
+
+  function hoverIn() {
+    clearTimeout(hoverTimer.current);
+    hoverTimer.current = undefined;
+    setHovered(true);
+  }
+
+  function hoverOut() {
+    clearTimeout(hoverTimer.current);
+
+    hoverTimer.current = setTimeout(() => {
+      hoverTimer.current = undefined;
+      setHovered(false);
+    }, 150);
+  }
+
+  function focusIn() {
+    clearTimeout(focusTimer.current);
+    focusTimer.current = undefined;
+    setFocused(true);
+  }
+
+  function focusOut() {
+    clearTimeout(focusTimer.current);
+
+    focusTimer.current = setTimeout(() => {
+      focusTimer.current = undefined;
+      setFocused(false);
+    }, 150);
+  }
 
   const titleFont = useViewportStore((state) =>
     readableFontSize(state.transform[2], ROW_TITLE_FONT, ROW_TITLE_MIN_SCREEN_FONT),
@@ -101,36 +169,45 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
         }
       : undefined;
 
-  function sizedItems(): SizedItem[] {
-    return canvas.items.map((item) => {
-      if (item.kind !== "row") return { id: item.id, x: item.x, y: item.y, ...itemSize(item) };
-
-      const count =
-        row !== undefined && item.id === row.id
-          ? shots.length
-          : (rowPlan(page.book, item.version)?.shots.length ?? 0);
-
-      return { id: item.id, x: item.x, y: item.y, ...rowSize(count) };
-    });
-  }
-
   function duplicate() {
     if (row === undefined) return;
-    const source = { id: row.id, x: row.x, y: row.y, ...size };
-    const { place: target, moves } = duplicatePlace(sizedItems(), source);
+    const sourceId = row.id;
+    const before = new Set(canvas.items.map((item) => item.id));
+    const source = { id: sourceId, x: row.x, y: row.y, ...size };
+    const { place: target } = duplicatePlace(sizedCanvasItems(canvas, page), source);
 
     void forkRow(row, { id: crypto.randomUUID(), x: target.x, y: target.y }).then((placed) => {
       if (placed === undefined) return;
 
-      if (moves.length > 0)
-        void sendOps(
-          moves.map((move) => ({ op: "move" as const, id: move.id, x: move.x, y: move.y })),
+      const snapshot = latest.current;
+      const items = sizedCanvasItems(snapshot.canvas, snapshot.page);
+      const sourceBox = items.find((item) => item.id === sourceId) ?? source;
+
+      // A replayed fork already has its row on the canvas; leave it and the items below it in place.
+      if (!before.has(placed.id)) {
+        const landed = {
+          id: sourceId,
+          x: placed.x,
+          y: placed.y - size.height - DUPLICATE_GAP,
+          width: size.width,
+          height: size.height,
+        };
+
+        const { moves } = duplicatePlace(
+          items.filter((item) => item.id !== placed.id),
+          landed,
         );
 
-      const x = Math.min(row.x, placed.x);
-      const y = Math.min(row.y, placed.y);
-      const width = Math.max(row.x + size.width, placed.x + size.width) - x;
-      const height = Math.max(row.y + size.height, placed.y + size.height) - y;
+        if (moves.length > 0)
+          void sendOps(
+            moves.map((move) => ({ op: "move" as const, id: move.id, x: move.x, y: move.y })),
+          );
+      }
+
+      const x = Math.min(sourceBox.x, placed.x);
+      const y = Math.min(sourceBox.y, placed.y);
+      const width = Math.max(sourceBox.x + sourceBox.width, placed.x + size.width) - x;
+      const height = Math.max(sourceBox.y + sourceBox.height, placed.y + size.height) - y;
 
       void flow.fitBounds({ x, y, width, height }, { padding: 0.15, duration: 250 });
     });
@@ -140,7 +217,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     <>
       {place !== undefined && (
         <Button
-          size={toolbar ? "sm" : "xs"}
+          size="sm"
           variant="outline"
           disabled={locked}
           onClick={(event) => {
@@ -153,7 +230,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
       )}
       {row !== undefined && (
         <Button
-          size={toolbar ? "icon-sm" : "icon-xs"}
+          size="icon-sm"
           variant="ghost"
           disabled={locked || forking}
           aria-label={c.duplicateRow}
@@ -168,7 +245,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
       )}
       {row !== undefined && (
         <Button
-          size={toolbar ? "icon-sm" : "icon-xs"}
+          size="icon-sm"
           variant="ghost"
           disabled={locked || !canRemove}
           aria-label={c.removeRow}
@@ -188,8 +265,13 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   return (
     <>
+      {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- pointing at or focusing the row only reveals its toolbar */}
       <article
         data-free
+        onPointerEnter={hoverIn}
+        onPointerLeave={hoverOut}
+        onFocus={focusIn}
+        onBlur={focusOut}
         aria-label={kind === "inactive" ? `${c.openRow}: ${title}` : c.row}
         {...(kind === "inactive"
           ? {
@@ -274,10 +356,17 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
       {toolbar && (
         <NodeToolbar
           nodeId={id}
-          isVisible
+          isVisible={hovered || focused || selected}
           position={Position.Top}
           align="end"
-          className="flex items-center gap-1 rounded-2xl border bg-card p-1 text-card-foreground shadow-md"
+          data-direct
+          onPointerDown={(event) => event.stopPropagation()}
+          onPointerEnter={hoverIn}
+          onPointerLeave={hoverOut}
+          onFocus={focusIn}
+          onBlur={focusOut}
+          // oxlint-disable-next-line shadcn/no-unknown-classes -- React Flow's pan filter skips the nopan marker class
+          className="nopan flex items-center gap-1 rounded-2xl border bg-card p-1 text-card-foreground shadow-md"
         >
           {controls}
         </NodeToolbar>
