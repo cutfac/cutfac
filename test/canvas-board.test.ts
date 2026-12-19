@@ -2,20 +2,29 @@ import { expect, test } from "bun:test";
 
 import { ROW_STEP } from "../src/core/planningCanvas.ts";
 import {
-  belowPlace,
   canvasMoves,
   CUT_GAP,
   CUT_HEIGHT,
   CUT_WIDTH,
   cutPosition,
   defaultItemSize,
+  DUPLICATE_GAP,
+  duplicatePlace,
   insertIndex,
   insertShot,
   insideRow,
   itemSize,
+  MAX_READABLE_FONT,
   moveShot,
+  NOTE_FONT,
+  NOTE_LABEL_FONT,
+  NOTE_LABEL_MIN_SCREEN_FONT,
+  NOTE_MIN_SCREEN_FONT,
   placeFreeItem,
+  readableFontSize,
   ROW_PAD,
+  ROW_TITLE_FONT,
+  ROW_TITLE_MIN_SCREEN_FONT,
   reorderIndex,
   rowSize,
   temporaryRowPlace,
@@ -128,13 +137,56 @@ test("a temporary row sits above every item so an unplaced version covers nothin
   expect(temporaryRowPlace([]).y).toBe(-ROW_STEP);
 });
 
-test("duplicating a row drops it below the lowest item by a row step in the same column", () => {
-  const items = [
-    { x: 10, y: 0 },
-    { x: 200, y: 900 },
-  ];
+test("a duplicated row lands directly below its source, not below the lowest item on the canvas", () => {
+  const source = { id: "row-src", x: 100, y: 20, ...rowSize(2) };
+  const far = { id: "far", x: 2000, y: 900, ...defaultItemSize("note") };
 
-  expect(belowPlace(items, { x: 100, y: 0 })).toEqual({ x: 100, y: 900 + ROW_STEP });
+  const { place, moves } = duplicatePlace([source, far], source);
+
+  expect(place).toEqual({ x: source.x, y: source.y + source.height + DUPLICATE_GAP });
+  expect(moves).toEqual([]);
+});
+
+test("items overlapping or sitting below the new row's column move down to make room for it", () => {
+  const source = { id: "row-src", x: 0, y: 0, ...rowSize(2) };
+
+  const overlapping = {
+    id: "note-overlap",
+    x: 40,
+    y: source.height + 20,
+    ...defaultItemSize("note"),
+  };
+
+  const below = { id: "note-below", x: 10, y: 900, ...defaultItemSize("note") };
+  const beside = { id: "note-beside", x: source.width + 80, y: 900, ...defaultItemSize("note") };
+  const above = { id: "note-above", x: 0, y: -400, ...defaultItemSize("note") };
+
+  const { place, moves } = duplicatePlace([source, overlapping, below, beside, above], source);
+  const shift = source.height + DUPLICATE_GAP;
+
+  expect(place).toEqual({ x: 0, y: shift });
+  expect(moves).toEqual([
+    { id: "note-overlap", x: overlapping.x, y: overlapping.y + shift },
+    { id: "note-below", x: below.x, y: below.y + shift },
+  ]);
+});
+
+test("note, label and row title text stay readable on screen when zoomed out, up to the maximum", () => {
+  for (const zoom of [0.62, 0.5, 0.42, 0.3]) {
+    for (const [base, minScreen] of [
+      [NOTE_FONT, NOTE_MIN_SCREEN_FONT],
+      [NOTE_LABEL_FONT, NOTE_LABEL_MIN_SCREEN_FONT],
+      [ROW_TITLE_FONT, ROW_TITLE_MIN_SCREEN_FONT],
+    ] as const) {
+      const size = readableFontSize(zoom, base, minScreen);
+
+      expect(size).toBeGreaterThan(base);
+      expect(size * zoom).toBeGreaterThanOrEqual(minScreen - 1e-6);
+    }
+  }
+
+  expect(readableFontSize(1, NOTE_FONT, NOTE_MIN_SCREEN_FONT)).toBe(NOTE_FONT);
+  expect(readableFontSize(0.1, NOTE_FONT, NOTE_MIN_SCREEN_FONT)).toBe(MAX_READABLE_FONT);
 });
 
 test("a new item centered in the viewport lands at the center at any zoom and pan", () => {

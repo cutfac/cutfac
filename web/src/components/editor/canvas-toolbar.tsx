@@ -82,7 +82,7 @@ export function CanvasToolbar({
   const c = useMessages().creative;
   const labels = useMessages().canvas;
   const { composer } = useMessages();
-  const { sendOps, references, canvas, page, making } = usePlanning()!;
+  const { sendOps, references, canvas, page, making, requestNoteFocus } = usePlanning()!;
   const flow = useReactFlow();
   const width = useViewportStore((s) => s.width);
   const height = useViewportStore((s) => s.height);
@@ -132,11 +132,13 @@ export function CanvasToolbar({
 
   function addNote() {
     const at = placeNew("note");
+    const id = crypto.randomUUID();
 
+    requestNoteFocus(id);
     void sendOps([
       {
         op: "add",
-        item: { id: crypto.randomUUID(), kind: "note", x: at.x, y: at.y, text: "" },
+        item: { id, kind: "note", x: at.x, y: at.y, text: "" },
       },
     ]);
   }

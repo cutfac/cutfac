@@ -196,9 +196,14 @@ alternatives, and a row's videos stay attached to it.
   An added note whose text is already on the canvas is skipped, so asking again converges.
 - 시안으로 영상 만들기 and the production dialog's make button show a spinner and 만드는 중… and stay
   disabled while the production request is being placed.
-- Notes are text fields: their text selects and edits normally, also while a request runs.
+- Notes are text fields: their text selects and edits normally, also while a request runs. 메모
+  adds a note and puts the caret in it, also when the canvas has its own window.
+- Zoomed out, note text, note labels and row titles keep a readable screen size instead of
+  shrinking with the canvas. Below 80% zoom a row's actions (줄 복제, 줄 빼기, 캔버스에 놓기) move
+  into a toolbar above the row that keeps its screen size.
 - New notes and references land in free space near the view, clear of rows and other items. A
-  duplicated row lands below its source, and the view moves to it and highlights it briefly.
+  duplicated row lands directly below its source, items in its way move down in one step, and the
+  view frames both rows.
 - Removing a row from the canvas keeps its versions in planning history. A version that is not on
   any row, such as one opened from history or a pending edit, waits in a temporary row above the
   canvas until it is placed.

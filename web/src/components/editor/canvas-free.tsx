@@ -1,4 +1,4 @@
-import type { Node, NodeProps } from "@xyflow/react";
+import { useViewportStore, type Node, type NodeProps } from "@xyflow/react";
 import { GripVerticalIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 
@@ -9,7 +9,16 @@ import { cn } from "@/lib/utils";
 import type { CanvasOp } from "../../../../src/core/planningCanvas.ts";
 import { fileUrl, type Reference } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import type { CanvasFreeItem, CanvasNote, CanvasReference } from "./canvas-board.ts";
+import {
+  NOTE_FONT,
+  NOTE_LABEL_FONT,
+  NOTE_LABEL_MIN_SCREEN_FONT,
+  NOTE_MIN_SCREEN_FONT,
+  readableFontSize,
+  type CanvasFreeItem,
+  type CanvasNote,
+  type CanvasReference,
+} from "./canvas-board.ts";
 import { ReadOnlyCut } from "./canvas-cut.tsx";
 import { usePlanning } from "./planning-context.ts";
 
@@ -26,7 +35,17 @@ export type FreeFlowNode = Node<
 
 type SendOps = (ops: readonly CanvasOp[]) => Promise<boolean>;
 
-function NoteBody({ item, sendOps }: { item: CanvasNote; sendOps: SendOps }) {
+function NoteBody({
+  item,
+  sendOps,
+  focusNote,
+  noteFocused,
+}: {
+  item: CanvasNote;
+  sendOps: SendOps;
+  focusNote: string | undefined;
+  noteFocused: (id: string) => boolean;
+}) {
   const t = useMessages().canvas;
   const [value, setValue] = useState(item.text);
   const latest = useRef({ id: item.id, sendOps, text: item.text });
@@ -36,6 +55,23 @@ function NoteBody({ item, sendOps }: { item: CanvasNote; sendOps: SendOps }) {
   const attempts = useRef(0);
   const sending = useRef<string | undefined>(undefined);
   const mounted = useRef(true);
+  const input = useRef<HTMLTextAreaElement>(null);
+
+  const fontSize = useViewportStore((s) =>
+    readableFontSize(s.transform[2], NOTE_FONT, NOTE_MIN_SCREEN_FONT),
+  );
+
+  const scaled = fontSize > NOTE_FONT;
+
+  useEffect(() => {
+    if (focusNote !== item.id) return;
+    const element = input.current;
+
+    if (element === null || !noteFocused(item.id)) return;
+
+    element.focus();
+    element.setSelectionRange(element.value.length, element.value.length);
+  }, [focusNote, item.id, noteFocused]);
 
   useEffect(() => {
     latest.current = { id: item.id, sendOps, text: value };
@@ -120,8 +156,15 @@ function NoteBody({ item, sendOps }: { item: CanvasNote; sendOps: SendOps }) {
   }, []);
 
   return (
-    <div className="flex min-h-0 flex-1 p-2">
+    <div
+      style={scaled ? { "--note-font": `${fontSize}px` } : undefined}
+      className={cn(
+        "flex min-h-0 flex-1 p-2",
+        scaled && "[&_textarea]:text-(length:--note-font) [&_textarea]:leading-snug",
+      )}
+    >
       <Textarea
+        ref={input}
         value={value}
         aria-label={t.note}
         placeholder={t.noteHint}
@@ -175,8 +218,14 @@ function freeLabel(item: CanvasFreeItem, t: ReturnType<typeof useMessages>["canv
 
 function FreeNode({ data }: NodeProps<FreeFlowNode>) {
   const t = useMessages().canvas;
-  const { sendOps, references, item: detail } = usePlanning()!;
+  const { sendOps, references, item: detail, focusNote, noteFocused } = usePlanning()!;
   const { item, locked, canDrag, selected } = data;
+
+  const labelFont = useViewportStore((s) =>
+    readableFontSize(s.transform[2], NOTE_LABEL_FONT, NOTE_LABEL_MIN_SCREEN_FONT),
+  );
+
+  const labelScaled = labelFont > NOTE_LABEL_FONT;
 
   const reference =
     item.kind === "reference" ? references.find((r) => r.path === item.path) : undefined;
@@ -216,7 +265,15 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
         >
           <GripVerticalIcon className="size-4" />
         </span>
-        <span className="mr-auto truncate">{freeLabel(item, t)}</span>
+        <span
+          style={labelScaled ? { "--note-label-font": `${labelFont}px` } : undefined}
+          className={cn(
+            "mr-auto truncate",
+            labelScaled && "text-(length:--note-label-font) leading-tight",
+          )}
+        >
+          {freeLabel(item, t)}
+        </span>
         <Button
           size="icon-xs"
           variant="ghost"
@@ -229,7 +286,9 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
         </Button>
       </header>
       <div className="flex min-h-0 flex-1">
-        {item.kind === "note" && <NoteBody item={item} sendOps={sendOps} />}
+        {item.kind === "note" && (
+          <NoteBody item={item} sendOps={sendOps} focusNote={focusNote} noteFocused={noteFocused} />
+        )}
         {item.kind === "cut" && (
           <ReadOnlyCut
             shot={item.shot}

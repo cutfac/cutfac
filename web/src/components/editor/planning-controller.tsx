@@ -91,6 +91,18 @@ export function usePlanningController({
   const retryForks = useRef(new Map<string, string>());
   const [recentRowId, setRecentRowId] = useState<string | undefined>(undefined);
   const recentTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [focusNote, setFocusNote] = useState<string | undefined>(undefined);
+
+  function requestNoteFocus(id: string) {
+    setFocusNote(id);
+  }
+
+  function noteFocused(id: string): boolean {
+    if (focusNote !== id) return false;
+    setFocusNote(undefined);
+
+    return true;
+  }
 
   const canvas = useMemo(() => {
     const base = canvasOf(page.book);
@@ -406,6 +418,9 @@ export function usePlanningController({
     forkRow,
     forking,
     recentRowId,
+    focusNote,
+    requestNoteFocus,
+    noteFocused,
     reload: reloadFromServer,
     activeRowId,
   };

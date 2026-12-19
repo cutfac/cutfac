@@ -48,7 +48,42 @@ export interface Rect extends Place {
   readonly height: number;
 }
 
+export interface SizedItem extends Rect {
+  readonly id: string;
+}
+
 export type RowPlace = Place & { readonly id: string };
+
+export const DUPLICATE_GAP = ROW_STEP - rowSize(1).height;
+
+export interface DuplicateMove extends Place {
+  readonly id: string;
+}
+
+export interface DuplicatePlacement {
+  readonly place: Place;
+  readonly moves: ReadonlyArray<DuplicateMove>;
+}
+
+export const NOTE_FONT = 14;
+
+export const NOTE_MIN_SCREEN_FONT = 11;
+
+export const NOTE_LABEL_FONT = 12;
+
+export const NOTE_LABEL_MIN_SCREEN_FONT = 10;
+
+export const ROW_TITLE_FONT = 14;
+
+export const ROW_TITLE_MIN_SCREEN_FONT = 12;
+
+export const MAX_READABLE_FONT = 40;
+
+export function readableFontSize(zoom: number, base: number, minScreen: number): number {
+  if (!(zoom > 0)) return base;
+
+  return Math.min(MAX_READABLE_FONT, Math.max(base, minScreen / zoom));
+}
 
 export type FreeKind = "note" | "cut" | "reference";
 
@@ -198,10 +233,23 @@ export function temporaryRowPlace(items: ReadonlyArray<Place>): Place {
   return { x: 0, y: top - ROW_STEP };
 }
 
-export function belowPlace(items: ReadonlyArray<Place>, row: Place): Place {
-  const lowest = items.reduce((y, item) => Math.max(y, item.y + ROW_STEP), 0);
+export function duplicatePlace(
+  items: ReadonlyArray<SizedItem>,
+  source: SizedItem,
+): DuplicatePlacement {
+  const shift = source.height + DUPLICATE_GAP;
+  const place = { x: source.x, y: source.y + shift };
 
-  return { x: row.x, y: lowest };
+  const moves = items.flatMap((item) => {
+    if (item.id === source.id) return [];
+    const inBand = item.x < place.x + source.width && item.x + item.width > place.x;
+
+    return inBand && item.y + item.height > place.y
+      ? [{ id: item.id, x: item.x, y: item.y + shift }]
+      : [];
+  });
+
+  return { place, moves };
 }
 
 export function viewportCenter(
