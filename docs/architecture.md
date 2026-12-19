@@ -316,8 +316,10 @@ first such break. It writes `review/style-frames/<request>/check.json` and, when
 the live revision, a pair image per shot with the style frame on the left and the video frame on
 the right. `resolve_feedback` refuses the request until a `check_style_frames` check describes the
 live film; a frame picked on the board doesn't count, and a run that ends without resolving leaves
-the request open. Fixing what the check finds stays the agent's job. The editor reads the same file
-to show the representative frame beside the style frame.
+the request open. Fixing what the check finds stays the agent's job. The production prompt has the
+agent render and then rely on this check rather than compare layer values by hand beforehand, since
+a pair that drifts apart mid-motion is easy to miss in the values. The editor reads the same file to
+show the representative frame beside the style frame.
 
 Each review also writes `review.yaml` (the video, when, which frames and strips, and what could not
 be made). The item's Checks tab reads it to show the user what the agent last judged each video by,
