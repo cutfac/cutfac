@@ -63,25 +63,42 @@ export function versionInUse(feedback: Feedback): Option.Option<string> {
 export const versionsMedia = (feedback: Feedback) =>
   Option.fromUndefinedOr(feedback.variants?.media ?? feedback.media);
 
+/** What a result check reads: the media list, and the item's history when it is a full detail. */
+type ResultItem = Pick<ItemDetail, "media"> & Partial<Pick<ItemDetail, "history">>;
+
 /**
  * The media changed since the request's run began, or versions of it were saved: the agent wrote a
  * result that waits for a decision. A request that waited counts from when its turn came, not from
  * when it was made.
  */
-export function hasResult(
-  item: Pick<ItemDetail, "media">,
-  feedback: Feedback,
-  running: boolean,
-): boolean {
+export function hasResult(item: ResultItem, feedback: Feedback, running: boolean): boolean {
   const context = feedback.context;
 
   if (running || feedback.decision !== undefined) return false;
 
   if (versionsOf(feedback).length > 0) return true;
 
-  if (context?.before === undefined) return false;
+  if (context?.after !== undefined || context?.afterRevision !== undefined) return true;
 
-  if (context.after !== undefined) return true;
+  // A request on an editable film is judged by its revisions, not by its output MP4's mtime:
+  // exporting the film rewrites that file without changing the film. Only an edit the history
+  // records for this request is its result; the person's own edits and exports are not.
+  if (context?.revision !== undefined || context?.beforeRevision !== undefined) {
+    const start = context.beforeRevision ?? context.revision;
+
+    return (
+      item.history?.versions.some(
+        (version) =>
+          version.feedbackId === feedback.id &&
+          version.media === feedback.media &&
+          version.cause === "edit" &&
+          version.revision !== undefined &&
+          version.revision !== start,
+      ) ?? false
+    );
+  }
+
+  if (context?.before === undefined) return false;
 
   const current = item.media.find((media) => media.name === feedback.media);
   const finished = feedback.run?.finishedAt ?? feedback.resolvedAt;
@@ -117,7 +134,7 @@ const closingQuestion = (reply: string, suggestion: Option.Option<string>) =>
   (Option.isNone(suggestion) && /[?？؟][*_]*\s*$/u.test(reply));
 
 export const asksUser = (
-  item: Pick<ItemDetail, "media">,
+  item: ResultItem,
   feedback: Feedback,
   run: Pick<RunView, "status" | "running" | "reply" | "suggestion">,
 ) =>

@@ -196,6 +196,125 @@ describe("hasResult", () => {
     expect(hasResult(itemWith([]), feedback, false)).toBe(true);
   });
 
+  test("counts an after revision saved for a composition request", () => {
+    const feedback = request("a", 1, {
+      context: {
+        revision: "film-revision",
+        beforeRevision: "film-revision",
+        before: "history/compositions/revisions/film-revision.json",
+        afterRevision: "after-revision",
+      },
+    });
+
+    expect(hasResult(itemWith([feedback]), feedback, false)).toBe(true);
+  });
+
+  test("an exported composition does not make an open request look edited", () => {
+    const revision = "film-revision";
+
+    const queued = request("bb24a914", 1, {
+      context: {
+        revision,
+        beforeRevision: revision,
+        before: `history/compositions/revisions/${revision}.json`,
+      },
+      variants: { wanted: 3, saved: [] },
+      baseline: at(1),
+    });
+
+    const exported = itemWith([queued], {
+      // Exporting the film rewrote its output MP4 after the request.
+      media: [{ name: "clip.mp4", kind: "video", size: 1, mtime: Date.parse(at(6)) }],
+      history: {
+        cursor: 0,
+        entries: [],
+        heads: {},
+        versions: [
+          {
+            id: "original",
+            media: "clip.mp4",
+            file: "history/original.json",
+            revision,
+            at: at(0),
+            size: 1,
+            cause: "original",
+          },
+          {
+            id: "mine",
+            media: "clip.mp4",
+            file: "history/mine.json",
+            at: at(2),
+            size: 1,
+            cause: "edit",
+            revision: "board-revision",
+          },
+          {
+            id: "other",
+            media: "clip.mp4",
+            file: "history/other.json",
+            at: at(3),
+            size: 1,
+            cause: "edit",
+            feedbackId: "older",
+            revision: "other-revision",
+          },
+        ],
+      },
+    });
+
+    expect(hasResult(exported, queued, false)).toBe(false);
+  });
+
+  test("an agent's new film revision recorded for a composition request is its result", () => {
+    const revision = "film-revision";
+
+    const asked = request("bb24a914", 1, {
+      context: {
+        revision,
+        beforeRevision: revision,
+        before: `history/compositions/revisions/${revision}.json`,
+      },
+      baseline: at(1),
+    });
+
+    const item = itemWith([asked], {
+      // Only the agent's revision changed; the MP4 is not newer than the request.
+      media: [{ name: "clip.mp4", kind: "video", size: 1, mtime: Date.parse(at(0)) }],
+      history: {
+        cursor: 0,
+        entries: [],
+        heads: {},
+        versions: [
+          {
+            id: "after",
+            media: "clip.mp4",
+            file: "history/compositions/revisions/after-revision.json",
+            revision: "after-revision",
+            at: at(2),
+            size: 1,
+            cause: "edit",
+            feedbackId: asked.id,
+          },
+        ],
+      },
+    });
+
+    expect(hasResult(item, asked, false)).toBe(true);
+  });
+
+  test("a file-based request still counts the media written after it", () => {
+    const edited = request("file", 1, {
+      context: { before: "edits/file/before.mp4" },
+      baseline: at(1),
+    });
+
+    const item = itemWith([edited], {
+      media: [{ name: "clip.mp4", kind: "video", size: 1, mtime: Date.parse(at(6)) }],
+    });
+
+    expect(hasResult(item, edited, false)).toBe(true);
+  });
+
   test("a later restore cannot turn a discussion or a completed reference download into an edit", () => {
     const discussion = request("a", 1, {
       context: before,
