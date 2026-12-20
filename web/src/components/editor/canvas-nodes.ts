@@ -21,6 +21,7 @@ import {
 import { rowPlan } from "./canvas-data.ts";
 import type { FreeFlowNode } from "./canvas-free.tsx";
 import type { RowFlowNode } from "./canvas-row.tsx";
+import type { CompareState } from "./creative-page.ts";
 import type { ShotNode } from "./story-shot.tsx";
 
 export type CanvasFlowNode = ShotNode | RowFlowNode | FreeFlowNode;
@@ -47,6 +48,7 @@ export interface CanvasNodesInput {
   comparing: boolean;
   previewing: boolean;
   updated: boolean;
+  compare: CompareState | undefined;
   index: number;
   selection: StoryTarget | undefined;
   selectedItems: readonly string[];
@@ -74,6 +76,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
     comparing,
     previewing,
     updated,
+    compare,
     index,
     selection,
     selectedItems,
@@ -158,16 +161,21 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
   const shots: ShotNode[] = beats.map(({ start, end, shot }, i) => {
     const number = i + 1;
 
-    const changed =
+    const edited =
       shot.id && edit?.shotIds
         ? edit.shotIds.includes(shot.id)
         : edit?.plan.shots.length === shown.shots.length && edit.selected.includes(number);
+
+    const changed =
+      compare !== undefined
+        ? shot.id !== undefined && compare.changed.includes(shot.id)
+        : !updated && edited;
 
     const active = previewing
       ? index === i
       : selection
         ? selection.selected.includes(number)
-        : changed && (!updated || comparing);
+        : changed && (compare === undefined || comparing);
 
     return {
       id: shotNodeId(shot.id, number),
@@ -186,7 +194,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         start,
         end,
         active,
-        changed: changed && updated && !comparing,
+        changed: changed && compare !== undefined && !comparing,
         editing: editing && index === i,
         locked,
         canDrag: moves.cut,

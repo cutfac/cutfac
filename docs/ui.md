@@ -325,6 +325,13 @@ alternatives, and a row's videos stay attached to it.
   returned to. 수정 취소 (Discard edits) stays a quiet secondary button whose confirm discards them.
   Comparing versions uses the same button wording. A save conflict still says 이 기기에만 저장됨
   (Saved on this device only) and offers retry, keep my edit as a new version and reload.
+- The canvas toolbar's before/after toggle compares the shown plan with the state before its most
+  recent change, marking the cuts that differ: an unsaved edit with the version it started from, a
+  manual version (edit, copy or duplicate) with its parent, and an agent revision with the request
+  it answered. When the plans match, or there is nothing to compare, the toggle is hidden; a
+  comparison whose before plan disappears leaves the compare view. The toggle names the change it
+  steps back from, 내 수정 전 (Before my edit) or AI 수정 전 (Before AI edit), and reads 지금 보기
+  (Back to now) while comparing.
 
 ## Storyboard strip
 

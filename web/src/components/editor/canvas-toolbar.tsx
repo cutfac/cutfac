@@ -45,6 +45,7 @@ interface Props {
   layoutLocked: boolean;
   styleFrames: boolean;
   comparing: boolean;
+  compareKind?: "mine" | "agent";
   updated: boolean;
   submitting: boolean;
   previewing: boolean;
@@ -67,6 +68,7 @@ export function CanvasToolbar({
   layoutLocked,
   styleFrames,
   comparing,
+  compareKind,
   updated,
   submitting,
   previewing,
@@ -164,6 +166,16 @@ export function CanvasToolbar({
     ]);
   }
 
+  const compareLabel = comparing
+    ? compareKind === undefined
+      ? t.after
+      : labels.backToNow
+    : compareKind === "mine"
+      ? labels.compareMine
+      : compareKind === "agent"
+        ? labels.compareAgent
+        : t.compare;
+
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <Input
@@ -245,7 +257,7 @@ export function CanvasToolbar({
           onClick={onToggleCompare}
         >
           <Columns2Icon />
-          {comparing ? t.after : t.compare}
+          {compareLabel}
         </Button>
       )}
       <Button

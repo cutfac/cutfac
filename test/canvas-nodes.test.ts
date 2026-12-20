@@ -1,8 +1,13 @@
 import { expect, test } from "bun:test";
 
 import type { PlanVersion, Planning } from "../src/core/planning.ts";
-import type { Concept, Shot } from "../src/core/storyboard.ts";
-import { buildCanvasNodes, rowNodeId } from "../web/src/components/editor/canvas-nodes.ts";
+import type { Concept, Shot, StoryboardEdit } from "../src/core/storyboard.ts";
+import {
+  buildCanvasNodes,
+  rowNodeId,
+  type CanvasNodesInput,
+} from "../web/src/components/editor/canvas-nodes.ts";
+import type { CompareState } from "../web/src/components/editor/creative-page.ts";
 import type { StorySend } from "../web/src/lib/story-machine.ts";
 import { timeline } from "../web/src/lib/storyboard.ts";
 
@@ -93,6 +98,7 @@ test("the working row is the row on the current version, not the viewed row", ()
     comparing: false,
     previewing: false,
     updated: false,
+    compare: undefined,
     index: 0,
     selection: undefined,
     selectedItems: [],
@@ -113,4 +119,81 @@ test("the working row is the row on the current version, not the viewed row", ()
   expect(main?.data.kind).toBe("inactive");
   expect(viewed?.data.working).toBe(false);
   expect(viewed?.data.kind).toBe("active");
+});
+
+const nodesInput = (
+  fields: Pick<CanvasNodesInput, "plan" | "shown" | "compare"> &
+    Partial<Pick<CanvasNodesInput, "edit" | "comparing" | "updated">>,
+): CanvasNodesInput => ({
+  canvas: { items: [] },
+  book: { version: 1, created: "2026-12-18T00:00:00.000Z", versions: [], drafts: [] },
+  pageKey: "v2",
+  beats: timeline(fields.shown.shots),
+  editing: false,
+  locked: false,
+  blocked: false,
+  pan: false,
+  comparing: false,
+  previewing: false,
+  updated: true,
+  index: 0,
+  selection: undefined,
+  selectedItems: [],
+  selectItem: () => {},
+  edit: undefined,
+  choose: () => {},
+  cancel: () => {},
+  dispatch,
+  change: () => {},
+  refit: () => {},
+  ...fields,
+});
+
+const shotNode = (nodes: ReturnType<typeof buildCanvasNodes>["nodes"], id: string) =>
+  nodes.find((node) => node.id === `shot:${id}`);
+
+const userEdit = () => {
+  const original: Concept = plan("Return", [shot("cut-1"), shot("cut-2")]);
+  const versionPlan = plan("Return", [shot("cut-1", "AI rewrite"), shot("cut-2")]);
+  const edited = plan("Return", [shot("cut-1", "AI rewrite"), shot("cut-2", "my edit")]);
+  const edit: StoryboardEdit = { plan: original, selected: [1], shotIds: ["cut-1"] };
+  const compare: CompareState = { kind: "mine", plan: versionPlan, changed: ["cut-2"] };
+
+  return { versionPlan, edited, edit, compare };
+};
+
+test("after the user's own edit, the changed mark is on the user's cut, not the AI's", () => {
+  const { edited, edit, compare } = userEdit();
+
+  const { nodes } = buildCanvasNodes(nodesInput({ plan: edited, shown: edited, compare, edit }));
+
+  expect(shotNode(nodes, "cut-2")?.data).toMatchObject({ changed: true, active: false });
+  expect(shotNode(nodes, "cut-1")?.data).toMatchObject({ changed: false, active: false });
+});
+
+test("comparing the user's edit highlights the changed cut in the version before it", () => {
+  const { edited, versionPlan, edit, compare } = userEdit();
+
+  const { nodes } = buildCanvasNodes(
+    nodesInput({ plan: edited, shown: versionPlan, compare, edit, comparing: true }),
+  );
+
+  expect(shotNode(nodes, "cut-2")?.data).toMatchObject({ active: true, changed: false });
+  expect(shotNode(nodes, "cut-1")?.data).toMatchObject({ active: false, changed: false });
+});
+
+test("the edit selection ring shows only while its result is pending", () => {
+  const original = plan("Return", [shot("cut-1")]);
+  const edit: StoryboardEdit = { plan: original, selected: [1], shotIds: ["cut-1"] };
+
+  const done = buildCanvasNodes(
+    nodesInput({ plan: original, shown: original, compare: undefined, edit, updated: true }),
+  );
+
+  const pending = buildCanvasNodes(
+    nodesInput({ plan: original, shown: original, compare: undefined, edit, updated: false }),
+  );
+
+  expect(shotNode(done.nodes, "cut-1")?.data).toMatchObject({ active: false, changed: false });
+  expect(shotNode(pending.nodes, "cut-1")?.data).toMatchObject({ active: true, changed: false });
 });

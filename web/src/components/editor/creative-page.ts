@@ -7,12 +7,97 @@ import {
   latestVersion,
   planContext,
   priorPlanning,
+  type Planning,
+  type PlanDraft,
+  type PlanVersion,
 } from "../../../../src/core/planning.ts";
 import type { ItemDetail } from "../../api.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { asksUser } from "../../lib/requests.ts";
 import { liveFor, runView, type LiveRun } from "../../lib/run.ts";
+import { compareShots, type Concept, type StoryboardEdit } from "../../lib/storyboard.ts";
 import { pageFeedback } from "./canvas-data.ts";
+
+export interface CompareState {
+  readonly kind: "mine" | "agent";
+  readonly plan: Concept;
+  readonly changed: readonly string[];
+}
+
+export interface CompareInput {
+  readonly book: Pick<Planning, "versions">;
+  readonly version: PlanVersion | undefined;
+  readonly edit: StoryboardEdit | undefined;
+  readonly local: Concept | undefined;
+  readonly saved: PlanDraft | undefined;
+  readonly base: Concept;
+  readonly plan: Concept;
+  readonly updated: boolean;
+}
+
+/** The state before the most recent change to the shown plan: the user's edit or the agent's. */
+export function compareBase({
+  book,
+  version,
+  edit,
+  local,
+  saved,
+  base,
+  plan,
+  updated,
+}: CompareInput): CompareState | undefined {
+  if (local !== undefined || saved?.value.kind === "board") {
+    const draft = comparing("mine", base, plan);
+
+    if (draft !== undefined) return draft;
+  }
+
+  const parent =
+    version?.parent === undefined
+      ? undefined
+      : book.versions.find((entry) => entry.id === version.parent);
+
+  if (
+    version !== undefined &&
+    version.manual === true &&
+    version.origin !== "film" &&
+    version.value.kind === "board" &&
+    parent?.value.kind === "board"
+  )
+    return comparing("mine", parent.value.plan, plan);
+
+  if (updated && edit && version?.manual !== true) return comparing("agent", edit.plan, plan);
+
+  return undefined;
+}
+
+export function compareView(raw: boolean, compare: CompareState | undefined) {
+  return { comparing: raw && compare !== undefined, cancel: raw && compare === undefined };
+}
+
+function comparing(
+  kind: CompareState["kind"],
+  before: Concept,
+  after: Concept,
+): CompareState | undefined {
+  const changed = changedShots(before, after);
+
+  return changed.length === 0 ? undefined : { kind, plan: before, changed };
+}
+
+function changedShots(before: Concept, after: Concept): string[] {
+  const ids = new Set<string>();
+
+  for (const row of compareShots(before.shots, after.shots)) {
+    if (!row.changed) continue;
+
+    if (row.left?.shot.id !== undefined) ids.add(row.left.shot.id);
+
+    if (row.right?.shot.id !== undefined) ids.add(row.right.shot.id);
+  }
+
+  return [...ids];
+}
 
 export interface StoryPageLocks {
   readonly editing: boolean;
@@ -114,6 +199,18 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
   if (base) {
     const local = drafts.get(key);
     const plan = local ?? (saved?.value.kind === "board" ? saved.value.plan : base);
+    const updated = !!work && !!edit;
+
+    const compare = compareBase({
+      book,
+      version,
+      edit,
+      local,
+      saved,
+      base,
+      plan,
+      updated,
+    });
 
     const creative: CreativeRequest = {
       ...(context ?? planContext(item.doc.feedback, entry)),
@@ -127,7 +224,8 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
       base,
       plan,
       edit,
-      updated: !!work && !!edit,
+      updated,
+      compare,
       creative,
     };
   }

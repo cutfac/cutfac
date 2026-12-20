@@ -1,7 +1,7 @@
 import "@xyflow/react/dist/base.css";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -15,7 +15,7 @@ import { canvasMoves } from "./canvas-board.ts";
 import { CanvasFlow } from "./canvas-flow.tsx";
 import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { CanvasToolbar } from "./canvas-toolbar.tsx";
-import type { BoardPage } from "./creative-page.ts";
+import { compareView, type BoardPage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
@@ -77,9 +77,18 @@ function Canvas({
   const pan = state.matches({ ready: "panning" });
   const playing = state.matches({ ready: "playing" });
   const previewing = state.context.ends.length > 0;
-  const comparing = state.matches({ ready: "comparing" });
-  const { edit, updated } = page;
-  const shown = comparing && edit ? edit.plan : plan;
+  const { edit, updated, compare } = page;
+
+  const { comparing, cancel: leaveCompare } = compareView(
+    state.matches({ ready: "comparing" }),
+    compare,
+  );
+
+  useEffect(() => {
+    if (leaveCompare) dispatch({ type: "cancel" });
+  }, [leaveCompare, dispatch]);
+
+  const shown = comparing && compare ? compare.plan : plan;
   const beats = timeline(shown.shots);
   const total = beats.at(-1)?.end ?? 0;
   const valid = validPlan(plan);
@@ -180,6 +189,7 @@ function Canvas({
     comparing,
     previewing,
     updated,
+    compare,
     index,
     selection,
     selectedItems,
@@ -247,7 +257,8 @@ function Canvas({
         layoutLocked={moves.layoutLocked}
         styleFrames={selection?.styleFrames === true}
         comparing={comparing}
-        updated={updated}
+        updated={page.compare !== undefined}
+        {...(page.compare !== undefined && { compareKind: page.compare.kind })}
         submitting={submitting}
         previewing={previewing}
         agent={agent}
