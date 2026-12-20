@@ -2,12 +2,12 @@ import { expect, test } from "bun:test";
 
 import { Effect, Result } from "effect";
 
-import type { CanvasChangeRecord } from "../src/core/canvasChange.ts";
+import { applyCanvasEdit, type CanvasChangeRecord } from "../src/core/canvasChange.ts";
 import { applyAgentCanvas } from "../src/core/canvasEdit.ts";
 import { undoCanvasEdit } from "../src/core/canvasUndo.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
-import type { PlanningCanvas } from "../src/core/planningCanvas.ts";
+import { advanceRows, type PlanningCanvas } from "../src/core/planningCanvas.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
@@ -56,6 +56,69 @@ test("undo skips a record entry whose before item id differs from the entry id",
     { id: "a", reason: "changed after the agent's change" },
   ]);
 });
+
+test("undoing a row move does not roll back a later storyboard revision", () => {
+  const row = { id: "main", kind: "row" as const, version: "v1", x: 40, y: 60 };
+
+  const moved = Result.getOrThrow(
+    applyCanvasEdit({
+      canvas: { items: [row] },
+      request: { selected: [row.id], revision: 0 },
+      edit: { ops: [{ op: "move", id: row.id, x: 300, y: 400 }] },
+      feedback: "move",
+      stamp: 1,
+      at: "t1",
+    }),
+  );
+
+  const revised = advanceRows(moved.canvas, "v1", "v2");
+  const undone = Result.getOrThrow(undoCanvasEdit(revised, moved.record, 3, "t3"));
+
+  expect(undone.canvas.items).toEqual([{ ...row, version: "v2", rev: 3 }]);
+});
+
+it.effect("undo freezes an arrow at the removed note using the other cut's current position", () =>
+  Effect.gen(function* () {
+    const item = yield* openBoard();
+    const [version] = (yield* readPlanning(item)).versions;
+
+    if (version?.value.kind !== "board") throw new Error("Missing storyboard");
+    const to = { row: "main", cut: version.value.plan.shots[0]!.id! };
+
+    const { feedback } = yield* requestEdit(item.id, {
+      body: "Add an opening label",
+      canvas: { selected: [] },
+    });
+
+    const { added } = yield* applyAgentCanvas(item.id, feedback.id, feedback.canvas!, {
+      ops: [{ op: "add", note: { text: "Opening", x: -400, y: 332 } }],
+    });
+
+    yield* changePlanning(item.id, {
+      kind: "canvas",
+      ops: [
+        {
+          op: "add",
+          item: {
+            id: "pointer",
+            kind: "arrow",
+            x: -154.5,
+            y: 284,
+            start: { x: 0, y: 78, bind: { to: added[0]! } },
+            end: { x: 165, y: 0, bind: { to } },
+          },
+        },
+        { op: "move", id: "main", x: 0, y: 200 },
+      ],
+    });
+
+    const undone = yield* changePlanning(item.id, { kind: "canvas-undo", feedback: feedback.id });
+    const arrow = undone.canvas?.items.find((entry) => entry.kind === "arrow");
+
+    expect(arrow).toMatchObject({ x: -154.5, y: 420, end: { x: 165, y: 0, bind: { to } } });
+    expect(arrow?.start).toEqual({ x: 0, y: 0 });
+  }),
+);
 
 it.effect("canvas-undo refuses to restore past 400 items and keeps the board readable", () =>
   Effect.gen(function* () {

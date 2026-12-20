@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test";
 
 import { Effect, Layer, Schema } from "effect";
 
+import { CanvasLayout, CanvasSelectionView } from "../src/core/canvasLayout.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
@@ -49,6 +50,103 @@ const canvasItem = Effect.fnUntraced(function* () {
 });
 
 describe("canvas MCP tools", () => {
+  it.live(
+    "a mixed reply draws inside a cut and points to it on the canvas; the selection follows the row",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const item = yield* openBoard();
+        const [version] = (yield* readPlanning(item)).versions;
+
+        if (version?.value.kind !== "board") throw new Error("Missing storyboard");
+        const plan = version.value.plan;
+        const shot = plan.shots[0]!;
+        const to = { row: "main", cut: shot.id! };
+
+        const { feedback } = yield* requestEdit(item.id, {
+          body: "Block the opening and point to it",
+          storyboard: { parent: version.feedbackId, base: version.id, plan, selected: [1] },
+          canvas: { selected: [] },
+        });
+
+        const figures = [
+          { id: "actor", kind: "ellipse", x: 0.2, y: 0.1, w: 0.25, h: 0.4 },
+          {
+            id: "walk",
+            kind: "arrow",
+            start: { x: 0.4, y: 0.3, to: "actor" },
+            end: { x: 0.9, y: 0.3 },
+          },
+        ] as const;
+
+        const server = yield* mcpServer(ws.root);
+
+        yield* server.call(
+          "resolve_feedback",
+          {
+            item: item.id,
+            feedbackId: feedback.id,
+            resolution: "Marked the opening",
+            planning: { changes: [{ ...shot, number: 1, figures }] },
+            canvas: {
+              ops: [
+                {
+                  op: "add",
+                  figure: {
+                    id: "pointer",
+                    kind: "arrow",
+                    color: "orange",
+                    text: "Opening",
+                    start: { x: -200, y: 220 },
+                    end: { to },
+                  },
+                },
+              ],
+            },
+          },
+          Schema.Struct({ ok: Schema.Boolean }),
+        );
+
+        yield* changePlanning(item.id, {
+          kind: "canvas",
+          ops: [{ op: "move", id: "main", x: 300, y: 0 }],
+        });
+
+        const { canvas } = yield* server.call(
+          "get_item",
+          { id: item.id },
+          Schema.Struct({ canvas: CanvasLayout }),
+        );
+
+        const row = canvas.items.find((entry) => entry.kind === "row");
+        const pointer = canvas.items.find((entry) => entry.id === "pointer");
+
+        expect(row?.cuts[0]?.figures).toEqual(figures);
+        expect(pointer).toMatchObject({
+          kind: "arrow",
+          color: "orange",
+          text: "Opening",
+          start: { x: -200, y: 220 },
+          end: { x: 310.5, y: 220, to },
+        });
+        expect(pointer!.x + pointer!.w).toBeCloseTo(311.75);
+
+        yield* requestEdit(item.id, {
+          body: "Change the label",
+          canvas: { selected: ["pointer"] },
+        });
+
+        const listed = yield* server.call(
+          "list_open_feedback",
+          {},
+          Schema.Struct({ feedback: Schema.Array(Schema.Struct({ canvas: CanvasSelectionView })) }),
+        );
+
+        expect(listed.feedback[0]?.canvas.selected).toEqual([pointer!]);
+      }),
+    20_000,
+  );
+
   it.live(
     "get_item shows the canvas layout and keeps canvas fields out of planning",
     () =>

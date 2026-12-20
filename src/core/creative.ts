@@ -1,7 +1,7 @@
 import { Schema } from "effect";
 
 import { Adoption } from "./adoptionSchema.ts";
-import { Concept, planningInstructions } from "./storyboard.ts";
+import { Concept, figureInstructions, planningInstructions } from "./storyboard.ts";
 
 const filled = Schema.String.check(Schema.isPattern(/\S/));
 
@@ -115,6 +115,13 @@ export function creativeInstructions(request: CreativeRequest, language: string)
     const adopt = request.adopt;
     const picked = adopt === undefined ? undefined : new Set(adopt.shots);
 
+    const composition =
+      request.plan?.shots.some((shot) => (shot.figures?.length ?? 0) > 0) === true
+        ? [
+            "Use shot.figures as composition and movement guidance only. Never render the sketches, arrows or labels as film layers.",
+          ]
+        : [];
+
     const framed =
       request.plan?.shots.some(
         (s) =>
@@ -128,6 +135,7 @@ export function creativeInstructions(request: CreativeRequest, language: string)
       return [
         ...material,
         chosen,
+        ...composition,
         `Apply ONLY cuts ${cuts} to the current film. Read the live composition first: call compose with the item id and no film. Rebuild only the scenes whose ids are ${cuts} so they match these cuts: their visual, line, purpose and seconds. Each cut's still shows how that part of the film looks now; follow its path.`,
         "Keep every other scene, the music and all audio exactly as they are. Keep the film's width, height, fps, scene ids and scene order. Do not edit, trim, move, reorder or restyle scenes outside the adopted cuts.",
         "Compose the whole film with film and this production feedbackId, keeping the adopted scene ids. Render the resulting revision. Review the changed range. Then resolve.",
@@ -142,6 +150,7 @@ export function creativeInstructions(request: CreativeRequest, language: string)
     return [
       ...material,
       chosen,
+      ...composition,
       "Produce the approved video now. Follow the chosen production method, shot order, timing, visual direction and sound. The latest shots override earlier scripts and conversation. Use sketches as framing guides. Respect intentional silence. Do not publish.",
       ...(framed
         ? [
@@ -170,6 +179,12 @@ export function creativeInstructions(request: CreativeRequest, language: string)
       develop,
       outlineExample,
       'For a storyboard or a revision to one, use a single concept with every shot in order. Use empty lines for silence. Shape: {"concepts":[{"title":"Title","why":"Reason","shots":[{"seconds":1,"sketch":"🌱","visual":"Action and sound","line":"Line or empty string","purpose":"Intent"}]}]}',
+      ...(kind === "board" || (kind === "auto" && request.plan !== undefined)
+        ? [
+            ...figureInstructions,
+            "When replacing a full concept, carry over each shot’s figures unless asked to change them.",
+          ]
+        : []),
       drawing,
     ];
 

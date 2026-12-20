@@ -50,6 +50,41 @@ function canvasBook(first = shot1): Planning {
   };
 }
 
+test("a saved dangling cut binding exposes only its fallback point, not a nonexistent target", () => {
+  const book = canvasBook();
+
+  const arrow = {
+    id: "old",
+    kind: "arrow",
+    x: 0,
+    y: 60,
+    start: { x: 0, y: 0 },
+    end: { x: 160, y: 0, bind: { to: { row: "main", cut: "gone" } } },
+  } as const;
+
+  const layout = canvasLayout({ ...book, canvas: { items: [...book.canvas!.items, arrow] } });
+  const visible = layout.items.find((item) => item.kind === "arrow");
+
+  expect(visible?.kind === "arrow" && visible.end).toEqual({ x: 160, y: 60 });
+});
+
+test("the agent layout only includes figure style overrides", () => {
+  const plain = { id: "a", kind: "rect", x: 0, y: 0, w: 80, h: 50 } as const;
+
+  const { items } = canvasLayout({
+    ...canvasBook(),
+    canvas: {
+      items: [
+        { ...plain, color: "ink", size: "m", fill: "none" },
+        { ...plain, id: "b", color: "blue", size: "s", fill: "solid" },
+      ],
+    },
+  });
+
+  expect(items[0]).toEqual(plain);
+  expect(items[1]).toMatchObject({ color: "blue", size: "s", fill: "solid" });
+});
+
 test("canvasLayout reports lineNeeds only for overlong lines in rows and loose cuts", () => {
   const { items } = canvasLayout(canvasBook({ ...shot1, line: "가나다라마바".repeat(4) }));
   const row = items.find((item) => item.kind === "row");

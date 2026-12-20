@@ -2,6 +2,7 @@ import { Effect, Option, Result, Schema } from "effect";
 
 import type { CanvasEdit, CanvasRequest } from "./canvasChange.ts";
 import { applyAgentCanvas, editCanvasOf } from "./canvasEdit.ts";
+import { syncRowBindings } from "./canvasFigureEdit.ts";
 import { placeAlternatives } from "./canvasPlace.ts";
 import { undoCanvasEdit } from "./canvasUndo.ts";
 import { newUuid } from "./crypto.ts";
@@ -54,12 +55,11 @@ const conflict = () =>
     message: "The plan changed elsewhere. Open the latest version or save your edits separately.",
   });
 
-const write = writePlanning;
-
 export const changePlanning = Effect.fn("planning.change")(
   function* (id: string, change: PlanningChange) {
     const item = yield* getItem(id);
     const book = yield* readPlanning(item);
+    const write = (next: Planning) => writePlanning(item, syncRowBindings(book, next));
 
     if (change.kind === "canvas") {
       const canvas = canvasOf(book);
@@ -72,7 +72,7 @@ export const changePlanning = Effect.fn("planning.change")(
 
       if (next.success === canvas) return book;
 
-      return yield* write(item, { ...book, canvas: next.success });
+      return yield* write({ ...book, canvas: next.success });
     }
 
     if (change.kind === "canvas-undo") {
@@ -82,7 +82,7 @@ export const changePlanning = Effect.fn("planning.change")(
       if (record === undefined) return yield* invalid("Nothing to undo for that request.");
 
       const canvas = canvasOf(book);
-      const undone = undoCanvasEdit(canvas, record, (book.revision ?? 0) + 1, yield* nowIso);
+      const undone = undoCanvasEdit(canvas, record, (book.revision ?? 0) + 1, yield* nowIso, book);
 
       if (Result.isFailure(undone))
         return yield* undone.failure.conflict
@@ -91,7 +91,7 @@ export const changePlanning = Effect.fn("planning.change")(
 
       if (undone.success.canvas === canvas && undone.success.record === record) return book;
 
-      return yield* write(item, {
+      return yield* write({
         ...book,
         canvas: undone.success.canvas,
         canvasChanges: records.map((entry) => (entry === record ? undone.success.record : entry)),
@@ -123,7 +123,7 @@ export const changePlanning = Effect.fn("planning.change")(
       if ((book.current ?? null) !== change.expected) return yield* conflict();
 
       if (draft === undefined || draft.value.kind === "ideas")
-        return yield* write(item, { ...book, current: version.id });
+        return yield* write({ ...book, current: version.id });
     }
 
     if (change.kind === "fork" || change.kind === "select") {
@@ -160,14 +160,14 @@ export const changePlanning = Effect.fn("planning.change")(
         if (Result.isFailure(placed))
           return yield* invalid("A canvas holds at most 400 items. Remove some first.");
 
-        return yield* write(item, {
+        return yield* write({
           ...book,
           versions: [...book.versions, copy],
           canvas: placed.success,
         });
       }
 
-      return yield* write(item, {
+      return yield* write({
         ...book,
         versions: [...book.versions, copy],
         ...(change.kind === "select" && { current: key }),
@@ -180,12 +180,12 @@ export const changePlanning = Effect.fn("planning.change")(
     if ((draft?.token ?? null) !== change.expected) return yield* conflict();
     const drafts = book.drafts.filter((d) => d.base !== change.base);
 
-    if (change.kind === "discard") return yield* write(item, { ...book, drafts });
+    if (change.kind === "discard") return yield* write({ ...book, drafts });
 
     if (change.kind === "checkpoint") {
       const saved = yield* checkpoint(book, version);
 
-      return yield* write(item, saved.book);
+      return yield* writePlanning(item, saved.book);
     }
 
     const { value } = change;
@@ -208,7 +208,7 @@ export const changePlanning = Effect.fn("planning.change")(
     const ready =
       value.kind === "board" ? { ...value, plan: identifyShots(value.plan, token) } : value;
 
-    return yield* write(item, {
+    return yield* write({
       ...book,
       drafts: [...drafts, { base: change.base, token, value: ready }],
     });
@@ -283,7 +283,7 @@ const recordPlanning = (save: boolean) =>
           Effect.gen(function* () {
             yield* publishArtwork(yield* stageArtwork(item, board?.artwork ?? NO_ARTWORK));
 
-            if (Option.isSome(next)) yield* write(item, next.value);
+            if (Option.isSome(next)) yield* writePlanning(item, syncRowBindings(book, next.value));
           }),
         );
 

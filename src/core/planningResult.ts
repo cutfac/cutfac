@@ -18,18 +18,18 @@ const directions = Schema.Struct({
 
 const ShotChange = Schema.Struct({ number: Schema.Int, ...SketchShot.fields });
 
-const Changes = Schema.NonEmptyArray(ShotChange);
+const Changes = Schema.Array(ShotChange).check(Schema.isMinLength(1));
 
 export const PlanningResult = Schema.Union([
   directions,
   Schema.Struct({ outline: Outline }),
   Schema.Struct({
-    concepts: Schema.NonEmptyArray(
+    concepts: Schema.Array(
       Schema.Struct({
         ...Concept.fields,
         shots: Schema.Array(SketchShot).check(Schema.isMinLength(1)),
       }),
-    ),
+    ).check(Schema.isMinLength(1)),
   }),
   Schema.Struct({ frames: Schema.NonEmptyArray(FrameProposal) }),
   Schema.Struct({ changes: Changes }),

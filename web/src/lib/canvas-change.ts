@@ -147,7 +147,8 @@ export function skippedCounts(record: Pick<CanvasChangeRecord, "skipped">) {
   let repeated = 0;
 
   for (const skip of record.skipped) {
-    if (skip.reason === duplicateNoteReason) repeated += 1;
+    if (skip.reason === duplicateNoteReason || skip.reason === "already on the canvas")
+      repeated += 1;
   }
 
   return { stale: record.skipped.length - repeated, repeated };

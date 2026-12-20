@@ -306,13 +306,17 @@ it.effect("replaying the same canvas edit writes nothing, while different ops ar
     const ops: CanvasEdit["ops"] = [
       { op: "move", id: "n1", x: 20, y: 30 },
       { op: "add", note: { x: 0, y: 100, text: "new note" } },
+      {
+        op: "add",
+        figure: { id: "look", kind: "arrow", start: { x: -50, y: 80 }, end: { to: "n1" } },
+      },
     ];
 
     const first = yield* applyAgentCanvas(item.id, feedback.id, request, { ops });
 
     expect(first).toEqual({
       changed: ["n1"],
-      added: [`${feedback.id}-note-1`],
+      added: [`${feedback.id}-note-1`, "look"],
       removed: [],
       skipped: [],
       replay: false,

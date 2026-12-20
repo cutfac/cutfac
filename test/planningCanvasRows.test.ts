@@ -2,7 +2,7 @@ import { expect } from "bun:test";
 
 import { Effect } from "effect";
 
-import { rowSize } from "../src/core/canvasLayout.ts";
+import { canvasLayout, rowSize } from "../src/core/canvasLayout.ts";
 import { DUPLICATE_GAP } from "../src/core/canvasPlace.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { createItem, getItem, mutateItem } from "../src/core/items.ts";
@@ -47,6 +47,74 @@ const openBoard = Effect.fnUntraced(function* () {
 
   return { item, parent: feedback.id, base: version.id, plan: version.value.plan };
 });
+
+for (const action of ["revision", "checkpoint", "show", "remove"] as const) {
+  it.effect(`a row ${action} freezes a lost cut's arrow at its moved outline`, () =>
+    Effect.gen(function* () {
+      const { item, parent, base, plan } = yield* openBoard();
+      const to = { row: MAIN_ROW, cut: plan.shots[1]!.id! };
+      const short = { ...plan, shots: plan.shots.slice(0, 1) };
+      const value = { kind: "board", plan: short } as const;
+
+      const pointer = {
+        id: "pointer",
+        kind: "arrow",
+        x: 0,
+        y: 220,
+        start: { x: 0, y: 0 },
+        end: { x: 312.5, y: 0, bind: { to } },
+      } as const;
+
+      yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "add", item: pointer }] });
+
+      const moved = yield* changePlanning(item.id, {
+        kind: "canvas",
+        ops: [{ op: "move", id: MAIN_ROW, x: 300, y: 0 }],
+      });
+
+      if (action === "revision") {
+        const { feedback } = yield* requestEdit(item.id, {
+          body: "Keep only the opening",
+          creative: { kind: "board", parent, base, plan },
+        });
+
+        yield* resolveEdit(item.id, feedback.id, "Shortened", undefined, { concepts: [short] });
+      } else if (action === "checkpoint") {
+        const draft = { kind: "draft", base, expected: null, value } as const;
+        const saved = yield* changePlanning(item.id, draft);
+
+        yield* changePlanning(item.id, {
+          kind: "checkpoint",
+          base,
+          expected: saved.drafts[0]!.token,
+        });
+      } else if (action === "show") {
+        const fork = yield* changePlanning(item.id, { kind: "fork", base, value });
+
+        yield* changePlanning(item.id, {
+          kind: "canvas",
+          ops: [{ op: "show", id: MAIN_ROW, expected: base, version: fork.versions.at(-1)!.id }],
+        });
+      } else {
+        yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "remove", id: MAIN_ROW }] });
+      }
+
+      const saved = yield* readPlanning(item);
+      const visible = canvasLayout(saved).items.find((entry) => entry.kind === "arrow");
+
+      expect(visible?.kind === "arrow" && visible.end).toEqual({ x: 612.5, y: 220 });
+      expect(saved.canvas?.items.find((entry) => entry.kind === "arrow")?.end).toEqual({
+        x: 612.5,
+        y: 0,
+      });
+      expect(moved.canvas?.items.find((entry) => entry.kind === "arrow")?.end).toEqual({
+        x: 612.5,
+        y: 0,
+        bind: { to },
+      });
+    }),
+  );
+}
 
 it.effect(
   "a multi-concept storyboard based on a board adds two rows below and leaves the base row alone",

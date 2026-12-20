@@ -1,6 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 
 import { adoptedPlan } from "./adoption.ts";
+import { syncRowBindings } from "./canvasFigureEdit.ts";
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { fileKey } from "./fileName.ts";
@@ -54,7 +55,7 @@ export const checkpoint = Effect.fn("planning.checkpoint")(function* (
   };
 
   return {
-    book: {
+    book: syncRowBindings(book, {
       ...book,
       current: next.id,
       versions: [...book.versions, next],
@@ -62,7 +63,7 @@ export const checkpoint = Effect.fn("planning.checkpoint")(function* (
       ...(book.canvas !== undefined && {
         canvas: advanceRows(book.canvas, version.id, next.id),
       }),
-    },
+    }),
     version: next,
   };
 });

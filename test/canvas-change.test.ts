@@ -409,14 +409,15 @@ test("items restored by the undo do not count as unrelated edits", () => {
   expect(pillOutdated(undone, feedback, canvasWith(note("a", 7)), context)).toBe(true);
 });
 
-test("skipped counts separate stale items from repeated notes", () => {
+test("skipped counts separate stale items from repeated notes and figures", () => {
   expect(
     skippedCounts({
       skipped: [
         { id: "a", reason: "changed on the board after the request" },
         { id: "b", reason: "a note with this text is already on the canvas" },
         { id: "c", reason: "a note with this text is already on the canvas" },
+        { id: "d", reason: "already on the canvas" },
       ],
     }),
-  ).toEqual({ stale: 1, repeated: 2 });
+  ).toEqual({ stale: 1, repeated: 3 });
 });

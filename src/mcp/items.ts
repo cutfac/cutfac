@@ -110,6 +110,7 @@ const GetItem = tool("get_item", {
     "folder path, and any markdown docs. Call it before working on an item; list_items finds the id. " +
     "pointerDetails describes live, read-only videos attached to individual requests by message id. " +
     "When the item has planning, canvas lays out every item in canvas units (x right, y down; top-left x/y; sizes w/h). " +
+    "Figures show visible bounds and style. Arrow ends are absolute, with to naming the bound item or {row, cut}. Each cut's figures are composition sketches in frame fractions. " +
     `A markdown doc is cut at ${DOC_PREVIEW_CHARS} characters, so read the file in the folder for the rest.`,
   parameters: Schema.Struct({ id: Id }),
   success: ItemDetail,

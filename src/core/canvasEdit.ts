@@ -97,6 +97,7 @@ export const editCanvasOf = Effect.fn("canvas.editOf")(function* (
 
   const applied = applyCanvasEdit({
     canvas: canvasOf(book),
+    book,
     request,
     edit,
     feedback: feedbackId,

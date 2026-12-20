@@ -31,7 +31,7 @@ import { SCENE_HINT } from "./sceneRender.ts";
 import { sceneAddress } from "./sceneSchema.ts";
 import type { AgentName, Feedback, FollowUp } from "./schema.ts";
 import { shotLines } from "./shotContext.ts";
-import { planningRequest, planningInstructions } from "./storyboard.ts";
+import { frameFigureLines, planningRequest, planningInstructions } from "./storyboard.ts";
 import { styleFrameInstructions } from "./styleFramePrompt.ts";
 import { isVideoLink } from "./videoLinks.ts";
 import { Workspace } from "./workspace.ts";
@@ -380,9 +380,6 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
         ]
       : [];
 
-  const canvasChat =
-    f.canvas !== undefined && f.creative !== undefined && f.canvas.selected.length === 0;
-
   const canvasOnly = f.canvas !== undefined && !planning && f.creative === undefined;
 
   const canvasView =
@@ -391,7 +388,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const canvasLines =
     canvasView === undefined
       ? []
-      : canvasChat
+      : canvasView.whole && f.creative !== undefined
         ? creativeCanvasParagraph(canvasView)
         : canvasInstructions(canvasView, writtenIn, f.storyboard !== undefined);
 
@@ -435,13 +432,16 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...(f.creative !== undefined ? creativeInstructions(f.creative, writtenIn) : []),
     ...(yield* savedFilmLines(item, f)),
     ...(f.storyboard?.styleFrames === true
-      ? styleFrameInstructions(
-          f.storyboard,
-          item.dir,
-          f.id,
-          writtenIn,
-          planContext(item.doc.feedback, f),
-        )
+      ? [
+          ...frameFigureLines(f.storyboard),
+          ...styleFrameInstructions(
+            f.storyboard,
+            item.dir,
+            f.id,
+            writtenIn,
+            planContext(item.doc.feedback, f),
+          ),
+        ]
       : planning && f.creative === undefined
         ? planningInstructions(writtenIn, f.storyboard)
         : []),

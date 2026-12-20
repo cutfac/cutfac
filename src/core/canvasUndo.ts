@@ -1,6 +1,9 @@
 import { Result } from "effect";
 
 import type { CanvasChangeRecord, CanvasSkip } from "./canvasChange.ts";
+import { frozenArrows } from "./canvasFigureEdit.ts";
+import { canvasLookup } from "./canvasLayout.ts";
+import type { Planning } from "./planning.ts";
 import {
   MAX_CANVAS_ITEMS,
   type CanvasItem,
@@ -21,12 +24,14 @@ export function undoCanvasEdit(
   record: CanvasChangeRecord,
   stamp: number,
   at: string,
+  book?: Planning,
 ): Result.Result<{ canvas: PlanningCanvas; record: CanvasChangeRecord }, CanvasRefusal> {
   if (record.undone !== undefined) return Result.succeed({ canvas, record });
 
   let items: ReadonlyArray<CanvasItem> = canvas.items;
   const skipped: CanvasSkip[] = [];
   const restore: Array<{ index: number; item: CanvasItem }> = [];
+  const removed: string[] = [];
 
   for (const entry of record.entries) {
     const index = items.findIndex((item) => item.id === entry.id);
@@ -35,6 +40,7 @@ export function undoCanvasEdit(
       const item = items[index];
 
       if (item !== undefined && item.rev === record.revision) {
+        removed.push(item.id);
         items = items.toSpliced(index, 1);
       } else {
         skipped.push({ id: entry.id, reason: undoSkipReason });
@@ -55,7 +61,12 @@ export function undoCanvasEdit(
         continue;
       }
 
-      items = items.with(index, { ...entry.before, rev: stamp });
+      const before =
+        item.kind === "row" && entry.before.kind === "row"
+          ? { ...item, x: entry.before.x, y: entry.before.y }
+          : entry.before;
+
+      items = items.with(index, { ...before, rev: stamp });
       continue;
     }
 
@@ -76,6 +87,15 @@ export function undoCanvasEdit(
 
   for (const { index, item } of restore.toSorted((a, b) => a.index - b.index)) {
     items = items.toSpliced(Math.min(index, items.length), 0, item);
+  }
+
+  if (removed.length > 0) {
+    const lookup = canvasLookup(canvas.items, book);
+
+    for (const arrow of frozenArrows(items, removed, lookup)) {
+      const index = items.findIndex((item) => item.id === arrow.id);
+      items = items.with(index, { ...arrow, rev: stamp });
+    }
   }
 
   const nextCanvas = items === canvas.items ? canvas : { ...canvas, items };

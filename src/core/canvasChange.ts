@@ -1,20 +1,32 @@
 import { Result, Schema } from "effect";
 
-import { NOTE_HEIGHT, NOTE_WIDTH } from "./canvasLayout.ts";
-import { slugify } from "./fileName.ts";
+import { CanvasEditOp, type CanvasEdit } from "./canvasEditOps.ts";
+import { CanvasFigure, isFigure } from "./canvasFigure.ts";
 import {
-  CanvasCoordinate,
+  addFigure,
+  editFigure,
+  frozenArrows,
+  matchesFigure,
+  resolvedFigure,
+  syncRowBindings,
+} from "./canvasFigureEdit.ts";
+import { canvasLookup, NOTE_HEIGHT, NOTE_WIDTH } from "./canvasLayout.ts";
+import type { BindLookup } from "./figureModel.ts";
+import { slugify } from "./fileName.ts";
+import type { Planning } from "./planning.ts";
+import {
   CanvasId,
   CanvasItem,
   MAX_CANVAS_ITEMS,
   NoteHeight,
-  NoteText,
+  NOTE_MAX,
+  NOTE_MIN,
   NoteWidth,
   type CanvasRefusal,
   type PlanningCanvas,
 } from "./planningCanvas.ts";
-import { describe } from "./schemaFields.ts";
-import { SketchShot } from "./storyboard.ts";
+
+export { CanvasEdit, CanvasEditOp } from "./canvasEditOps.ts";
 
 const revision = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
@@ -32,55 +44,6 @@ export type CanvasTarget = typeof CanvasTarget.Type;
 export const CanvasRequest = Schema.Struct({ ...CanvasTarget.fields, revision });
 
 export type CanvasRequest = typeof CanvasRequest.Type;
-
-const cutText = Schema.Struct({
-  visual: Schema.optionalKey(SketchShot.fields.visual),
-  line: Schema.optionalKey(SketchShot.fields.line),
-  purpose: Schema.optionalKey(SketchShot.fields.purpose),
-  seconds: Schema.optionalKey(SketchShot.fields.seconds),
-});
-
-export const CanvasEditOp = Schema.Union([
-  Schema.Struct({
-    op: Schema.Literal("add"),
-    note: Schema.Struct({
-      x: CanvasCoordinate,
-      y: CanvasCoordinate,
-      text: NoteText,
-      w: Schema.optionalKey(NoteWidth),
-      h: Schema.optionalKey(NoteHeight),
-    }),
-  }).annotate(describe("add a note, for example a label over a group")),
-  Schema.Struct({
-    op: Schema.Literal("move"),
-    id: CanvasId,
-    x: CanvasCoordinate,
-    y: CanvasCoordinate,
-  }).annotate(describe("move an item so its top-left corner is at x, y")),
-  Schema.Struct({
-    op: Schema.Literal("resize"),
-    id: CanvasId,
-    w: NoteWidth,
-    h: NoteHeight,
-  }).annotate(describe("resize a note")),
-  Schema.Struct({ op: Schema.Literal("write"), id: CanvasId, text: NoteText }).annotate(
-    describe("replace a note's text"),
-  ),
-  Schema.Struct({ op: Schema.Literal("cut"), id: CanvasId, ...cutText.fields }).annotate(
-    describe("rewrite a loose cut's visual, line, purpose or seconds"),
-  ),
-  Schema.Struct({ op: Schema.Literal("remove"), id: CanvasId }).annotate(
-    describe("remove a note, reference or loose cut from the canvas"),
-  ),
-]);
-
-export type CanvasEditOp = typeof CanvasEditOp.Type;
-
-export const CanvasEdit = Schema.Struct({
-  ops: Schema.NonEmptyArray(CanvasEditOp).check(Schema.isMaxLength(MAX_CANVAS_ITEMS)),
-});
-
-export type CanvasEdit = typeof CanvasEdit.Type;
 
 export const CanvasSkip = Schema.Struct({ id: CanvasId, reason: Schema.String });
 
@@ -125,6 +88,7 @@ export type CanvasApplied = typeof CanvasApplied.Type;
 
 export interface CanvasEditInput {
   readonly canvas: PlanningCanvas;
+  readonly book?: Planning;
   readonly request: CanvasRequest;
   readonly edit: CanvasEdit;
   readonly feedback: string;
@@ -145,58 +109,58 @@ const staleReason = "changed on the board after the request";
 
 const duplicateNoteReason = "a note with this text is already on the canvas";
 
-function validate(
-  canvas: PlanningCanvas,
-  request: CanvasRequest,
-  edit: CanvasEdit,
-  addIds: ReadonlyMap<number, string>,
-): Result.Result<void, CanvasRefusal> {
-  const byId = new Map(canvas.items.map((item) => [item.id, item]));
-  const selected = new Set(request.selected);
-  const added = new Set<string>();
+const sameItem = Schema.toEquivalence(CanvasItem);
 
-  for (const [index, op] of edit.ops.entries()) {
-    if (op.op === "add") {
-      const id = addIds.get(index);
+const validFigure = Schema.is(CanvasFigure);
 
-      if (id !== undefined) added.add(id);
-      continue;
-    }
+const validNoteWidth = Schema.is(NoteWidth);
 
-    const existing = byId.get(op.id);
-    const kind = existing?.kind ?? (added.has(op.id) ? "note" : undefined);
+const validNoteHeight = Schema.is(NoteHeight);
 
-    if (kind === undefined)
+function updateItem(
+  target: CanvasItem,
+  op: Exclude<CanvasEditOp, { op: "add" | "remove" }>,
+  lookup: BindLookup,
+): Result.Result<CanvasItem, CanvasRefusal> {
+  if (op.op === "cut") {
+    if (target.kind !== "cut")
       return refuse(
-        `Canvas item ${op.id} does not exist. Read the canvas layout and use an existing item id.`,
+        `Canvas item ${op.id} is a ${target.kind}, not a loose cut. Change a storyboard row by revising its version.`,
       );
+    const { op: _, id: __, ...patch } = op;
 
-    if (selected.size > 0 && !selected.has(op.id))
-      return refuse(
-        `Only change the selected items (${request.selected.join(", ")}). Add a note instead of changing ${op.id}.`,
-      );
-
-    if ((op.op === "resize" || op.op === "write") && kind !== "note")
-      return refuse(
-        `Canvas item ${op.id} is a ${kind}, not a note. Only notes can be ${op.op === "resize" ? "resized" : "rewritten"}; add a note instead.`,
-      );
-
-    if (op.op === "cut" && kind !== "cut")
-      return refuse(
-        `Canvas item ${op.id} is a ${kind}, not a loose cut. Only loose cuts can be edited with cut; change a storyboard row by forking or revising its version.`,
-      );
-
-    if (op.op === "remove" && kind === "row")
-      return refuse(
-        `Storyboard row ${op.id} cannot be removed from the canvas. Remove notes, references or loose cuts instead.`,
-      );
+    return Result.succeed({ ...target, shot: { ...target.shot, ...patch } });
   }
 
-  return Result.succeed(undefined);
+  if (isFigure(target)) return editFigure(target, op, lookup);
+
+  if (op.op === "move") return Result.succeed({ ...target, x: op.x, y: op.y });
+
+  if (op.op === "connect" || op.op === "style")
+    return refuse(
+      `Use ${op.op} on ${op.op === "connect" ? "an arrow or line" : "a figure"}, not ${op.id}.`,
+    );
+
+  if (target.kind !== "note")
+    return refuse(
+      `Canvas item ${op.id} is a ${target.kind}, not a note or figure that can be ${op.op === "resize" ? "resized" : "rewritten"}.`,
+    );
+
+  if (op.op === "write") return Result.succeed({ ...target, text: op.text });
+
+  if (!validNoteWidth(op.w) || !validNoteHeight(op.h))
+    return refuse(
+      `Resize a note with w ${NOTE_MIN.w}–${NOTE_MAX.w} and h ${NOTE_MIN.h}–${NOTE_MAX.h}.`,
+    );
+
+  if ((target.w ?? NOTE_WIDTH) === op.w && (target.h ?? NOTE_HEIGHT) === op.h)
+    return Result.succeed(target);
+
+  return Result.succeed({ ...target, w: op.w, h: op.h });
 }
 
-function nextNoteId(feedback: string, taken: Set<string>): string {
-  const prefix = `${slugify(feedback)}-note-`;
+function nextId(feedback: string, kind: "note" | "figure", taken: ReadonlySet<string>): string {
+  const prefix = `${slugify(feedback)}-${kind}-`;
   let n = 1;
 
   while (taken.has(`${prefix}${n}`)) n += 1;
@@ -204,47 +168,20 @@ function nextNoteId(feedback: string, taken: Set<string>): string {
   return `${prefix}${n}`;
 }
 
-function cutPatch(op: Extract<CanvasEditOp, { op: "cut" }>) {
-  return {
-    ...(op.visual !== undefined && { visual: op.visual }),
-    ...(op.line !== undefined && { line: op.line }),
-    ...(op.purpose !== undefined && { purpose: op.purpose }),
-    ...(op.seconds !== undefined && { seconds: op.seconds }),
-  };
-}
-
-function sameCut(op: Extract<CanvasEditOp, { op: "cut" }>, shot: CanvasItem & { kind: "cut" }) {
-  return (
-    (op.visual === undefined || shot.shot.visual === op.visual) &&
-    (op.line === undefined || shot.shot.line === op.line) &&
-    (op.purpose === undefined || shot.shot.purpose === op.purpose) &&
-    (op.seconds === undefined || shot.shot.seconds === op.seconds)
-  );
-}
-
-/**
- * Validate and apply an agent's canvas edit in one step. Refuses unknown ids, ops on items outside a
- * non-empty selection (adds are always allowed), ops on the wrong kind and more than 400 items. Skips
- * ops on items changed after the request (`rev > request.revision`) and adds of a note whose trimmed
- * text is already on the canvas, and reports them.
- */
+/** Stage the whole edit against a working copy. Only a successful batch leaves this function. */
 export function applyCanvasEdit(
   input: CanvasEditInput,
 ): Result.Result<CanvasEditOutput, CanvasRefusal> {
   const { canvas, request, edit, feedback, stamp, at } = input;
   const byId = new Map(canvas.items.map((item) => [item.id, item]));
   const originalIndex = new Map(canvas.items.map((item, index) => [item.id, index]));
-  const stale = new Set<string>();
-
-  for (const op of edit.ops) {
-    if (op.op === "add") continue;
-
-    if ((byId.get(op.id)?.rev ?? 0) > request.revision) stale.add(op.id);
-  }
+  const selected = new Set(request.selected);
+  const taken = new Set(byId.keys());
+  const stale = (id: string) => (byId.get(id)?.rev ?? 0) > request.revision;
 
   const removedNotes = new Set(
     edit.ops.flatMap((op) =>
-      op.op === "remove" && !stale.has(op.id) && byId.get(op.id)?.kind === "note" ? [op.id] : [],
+      op.op === "remove" && !stale(op.id) && byId.get(op.id)?.kind === "note" ? [op.id] : [],
     ),
   );
 
@@ -258,194 +195,146 @@ export function applyCanvasEdit(
     if (!noteByText.has(text)) noteByText.set(text, item.id);
   }
 
-  const addIds = new Map<number, string>();
-  const duplicateOf = new Map<number, string>();
-  const plannedTaken = new Set(canvas.items.map((item) => item.id));
-
-  for (const [index, op] of edit.ops.entries()) {
-    if (op.op === "add") {
-      const text = op.note.text.trim();
-      const existing = noteByText.get(text);
-
-      if (existing !== undefined) {
-        duplicateOf.set(index, existing);
-        continue;
-      }
-
-      const id = nextNoteId(feedback, plannedTaken);
-
-      plannedTaken.add(id);
-      addIds.set(index, id);
-      noteByText.set(text, id);
-      continue;
-    }
-
-    if (op.op === "remove" && !stale.has(op.id)) {
-      const entry = [...noteByText].find(([, noteId]) => noteId === op.id);
-
-      if (entry !== undefined) noteByText.delete(entry[0]);
-    }
-  }
-
-  const checked = validate(canvas, request, edit, addIds);
-
-  if (Result.isFailure(checked)) return Result.fail(checked.failure);
+  const items = [...canvas.items];
+  const lookup = canvasLookup(items, input.book);
+  const changes = new Map<string, CanvasChangeEntry>();
   const skipped: CanvasSkip[] = [];
   const reportedStale = new Set<string>();
 
-  for (const [index, op] of edit.ops.entries()) {
-    if (op.op === "add") {
-      const existing = duplicateOf.get(index);
+  const insert = (item: CanvasItem) => {
+    taken.add(item.id);
+    changes.set(item.id, { id: item.id, change: "added", index: items.length });
+    items.push({ ...item, rev: stamp });
+  };
 
-      if (existing !== undefined) skipped.push({ id: existing, reason: duplicateNoteReason });
+  const remember = (id: string, change: "changed" | "removed") => {
+    const before = byId.get(id);
 
-      continue;
+    if (before === undefined) {
+      if (change === "removed") changes.delete(id);
+
+      return;
     }
 
-    if (stale.has(op.id) && !reportedStale.has(op.id)) {
-      reportedStale.add(op.id);
-      skipped.push({ id: op.id, reason: staleReason });
-    }
-  }
+    changes.set(id, { id, change, index: originalIndex.get(id) ?? 0, before });
+  };
 
-  let finalCount = canvas.items.length;
-  const present = new Set(canvas.items.map((item) => item.id));
+  const replace = (item: CanvasItem) => {
+    const index = items.findIndex((entry) => entry.id === item.id);
+    const current = items[index];
 
-  for (const [index, op] of edit.ops.entries()) {
+    if (current === undefined || sameItem({ ...current, rev: 0 }, { ...item, rev: 0 })) return;
+    remember(item.id, "changed");
+    items[index] = { ...item, rev: stamp };
+  };
+
+  for (const op of edit.ops) {
     if (op.op === "add") {
-      const id = addIds.get(index);
+      if ("note" in op) {
+        const text = op.note.text.trim();
+        const existing = noteByText.get(text);
 
-      if (id !== undefined) {
-        present.add(id);
-        finalCount += 1;
+        if (existing !== undefined) {
+          skipped.push({ id: existing, reason: duplicateNoteReason });
+          continue;
+        }
+
+        const id = nextId(feedback, "note", taken);
+        noteByText.set(text, id);
+        insert({ ...op.note, id, kind: "note" });
+        continue;
       }
 
+      const id = op.figure.id ?? nextId(feedback, "figure", taken);
+      const added = addFigure(id, op.figure, lookup);
+
+      if (Result.isFailure(added)) return Result.fail(added.failure);
+
+      if (taken.has(id)) {
+        const existing = items.find((item) => item.id === id);
+
+        if (
+          existing === undefined ||
+          !isFigure(existing) ||
+          !matchesFigure(existing, added.success)
+        )
+          return refuse(
+            `Canvas id ${id} is already taken. Choose a new id or edit the existing item.`,
+          );
+
+        skipped.push({ id, reason: "already on the canvas" });
+        continue;
+      }
+
+      insert(added.success);
       continue;
     }
 
-    if (stale.has(op.id)) continue;
-
-    if (op.op === "remove" && present.has(op.id)) {
-      present.delete(op.id);
-      finalCount -= 1;
-    }
-  }
-
-  if (finalCount > MAX_CANVAS_ITEMS)
-    return refuse(
-      `A canvas holds at most ${MAX_CANVAS_ITEMS} items. Remove some items before adding notes.`,
-    );
-
-  const items = [...canvas.items];
-  const entries: CanvasChangeEntry[] = [];
-
-  const findEntry = (id: string) => entries.findIndex((entry) => entry.id === id);
-
-  const recordChanged = (target: CanvasItem) => {
-    if (findEntry(target.id) !== -1) return;
-
-    entries.push({
-      id: target.id,
-      change: "changed",
-      index: originalIndex.get(target.id) ?? 0,
-      before: byId.get(target.id) ?? target,
-    });
-  };
-
-  const recordRemoved = (target: CanvasItem) => {
-    const entryIndex = findEntry(target.id);
-    const existing = entryIndex === -1 ? undefined : entries[entryIndex];
-
-    if (existing?.change === "changed") {
-      entries[entryIndex] = { ...existing, change: "removed" };
-
-      return;
-    }
-
-    if (existing?.change === "added") {
-      entries.splice(entryIndex, 1);
-
-      return;
-    }
-
-    entries.push({
-      id: target.id,
-      change: "removed",
-      index: originalIndex.get(target.id) ?? 0,
-      before: byId.get(target.id) ?? target,
-    });
-  };
-
-  for (const [opIndex, op] of edit.ops.entries()) {
-    if (op.op === "add") {
-      const id = addIds.get(opIndex);
-
-      if (id === undefined) continue;
-
-      const note: CanvasItem = {
-        id,
-        kind: "note",
-        x: op.note.x,
-        y: op.note.y,
-        text: op.note.text,
-        ...(op.note.w !== undefined && { w: op.note.w }),
-        ...(op.note.h !== undefined && { h: op.note.h }),
-        rev: stamp,
-      };
-
-      entries.push({ id, change: "added", index: items.length });
-      items.push(note);
-      continue;
-    }
-
-    if (stale.has(op.id)) continue;
     const index = items.findIndex((item) => item.id === op.id);
     const target = items[index];
 
-    if (target === undefined) continue;
+    if (target === undefined) {
+      if (taken.has(op.id)) continue;
 
-    switch (op.op) {
-      case "move": {
-        if (target.x === op.x && target.y === op.y) continue;
-        recordChanged(target);
-        items[index] = { ...target, x: op.x, y: op.y, rev: stamp };
-        break;
-      }
-
-      case "resize": {
-        if (
-          target.kind !== "note" ||
-          ((target.w ?? NOTE_WIDTH) === op.w && (target.h ?? NOTE_HEIGHT) === op.h)
-        )
-          continue;
-        recordChanged(target);
-        items[index] = { ...target, w: op.w, h: op.h, rev: stamp };
-        break;
-      }
-
-      case "write": {
-        if (target.kind !== "note" || target.text === op.text) continue;
-        recordChanged(target);
-        items[index] = { ...target, text: op.text, rev: stamp };
-        break;
-      }
-
-      case "cut": {
-        if (target.kind !== "cut" || sameCut(op, target)) continue;
-        recordChanged(target);
-        items[index] = { ...target, shot: { ...target.shot, ...cutPatch(op) }, rev: stamp };
-        break;
-      }
-
-      case "remove": {
-        recordRemoved(target);
-        items.splice(index, 1);
-        break;
-      }
+      return refuse(
+        `Canvas item ${op.id} does not exist. Read the canvas layout and use an existing item id.`,
+      );
     }
+
+    if (selected.size > 0 && !selected.has(op.id) && byId.has(op.id))
+      return refuse(
+        `Only change the selected items (${request.selected.join(", ")}). Add a note instead of changing ${op.id}.`,
+      );
+
+    if (stale(op.id)) {
+      if (!reportedStale.has(op.id)) skipped.push({ id: op.id, reason: staleReason });
+      reportedStale.add(op.id);
+      continue;
+    }
+
+    if (op.op === "remove") {
+      if (target.kind === "row")
+        return refuse(`Storyboard row ${op.id} cannot be removed from the canvas.`);
+
+      if (target.kind === "note") {
+        const entry = [...noteByText].find(([, noteId]) => noteId === op.id);
+
+        if (entry !== undefined) noteByText.delete(entry[0]);
+      }
+
+      for (const arrow of frozenArrows(items, [op.id], lookup)) replace(arrow);
+      remember(target.id, "removed");
+      items.splice(index, 1);
+      continue;
+    }
+
+    const next = updateItem(target, op, lookup);
+
+    if (Result.isFailure(next)) return Result.fail(next.failure);
+    replace(next.success);
   }
 
-  const nextCanvas = entries.length === 0 ? canvas : { ...canvas, items };
+  if (items.length > MAX_CANVAS_ITEMS)
+    return refuse(
+      `A canvas holds at most ${MAX_CANVAS_ITEMS} items. Remove some before adding more.`,
+    );
+
+  for (const [index, item] of items.entries()) {
+    if (!changes.has(item.id) || !isFigure(item)) continue;
+    const final = item.kind === "arrow" ? { ...resolvedFigure(item, lookup), rev: stamp } : item;
+
+    if (!validFigure(final))
+      return refuse(`Figure ${item.id} exceeds the canvas limits. Move its ends closer together.`);
+    items[index] = final;
+  }
+
+  const entries = [...changes.values()];
+  const staged = entries.length === 0 ? canvas : { ...canvas, items };
+
+  const nextCanvas =
+    input.book === undefined
+      ? staged
+      : (syncRowBindings(input.book, { ...input.book, canvas: staged }).canvas ?? staged);
 
   const record: CanvasChangeRecord = {
     feedback,

@@ -11,6 +11,7 @@ import { findFeedback, getItem, openFeedback } from "../core/items.ts";
 import { PlanningResult } from "../core/planningResult.ts";
 import { readPlanning } from "../core/planningStore.ts";
 import { Feedback, Variant } from "../core/schema.ts";
+import { figureStyles } from "../core/storyboard.ts";
 import { styleCheckNeeded } from "../core/styleCheckStore.ts";
 import { Workspace } from "../core/workspace.ts";
 import { workOn } from "../plan.ts";
@@ -66,7 +67,7 @@ const ResolveFeedback = tool("resolve_feedback", {
     planning: Schema.optional(
       PlanningResult.annotate(
         describe(
-          "Planning result for the canvas. Supply ideas, outline, concepts, selected shot changes, or alternatives (2 to 4 titled change sets when the user asks for several options). For storyboard.styleFrames supply only frames for selected numbers, with item-relative artwork paths.",
+          `Supply ideas, outline, concepts, selected shot changes, or alternatives (2 to 4 titled change sets). For composition, give each shot its complete figures in frame fractions; rect/ellipse/text x,y = top-left corner. ${figureStyles} Arrow/line bend is the sideways offset at the midpoint as a fraction of frame width; positive bends left from start to end. In changes, omit figures to keep them or use [] to clear. For storyboard.styleFrames supply only frames for selected numbers, with item-relative artwork paths.`,
         ),
       ),
     ),
@@ -80,7 +81,7 @@ const ResolveFeedback = tool("resolve_feedback", {
     canvas: Schema.optional(
       CanvasEdit.annotate(
         describe(
-          "Canvas ops for a request with canvas: applied in one step and before planning. Change only the selected items unless adding notes. Repeating the same ops is safe. An added note whose text is already on the canvas is skipped.",
+          "For a canvas request, send ops in one step before planning. Change only selected items or earlier additions; add notes or figures when requested. Bind arrows by id (including unselected targets and earlier additions) or {row, cut: shot id}. Arrow/line bend is the sideways offset at the midpoint in canvas units; positive bends left from start to end. Repeating the same ops is safe; duplicate note text or an identical figure with the same id is skipped.",
         ),
       ),
     ),

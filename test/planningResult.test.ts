@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 
-import { planningResult, plansFrom } from "../src/core/planningResult.ts";
+import { PlanningResult, planningResult, plansFrom } from "../src/core/planningResult.ts";
 import type { Concept, FilmStill, StoryboardEdit } from "../src/core/storyboard.ts";
 import type { StyleFrame } from "../src/core/styleFrame.ts";
 
@@ -76,6 +76,20 @@ const plans = (text: string) =>
 
 const titles = (text: string) =>
   plans(text).map((value) => (value.kind === "board" ? value.plan.title : undefined));
+
+test("the MCP planning schema describes each nonempty storyboard list without repeating its first item", () => {
+  const { schema } = Schema.toJsonSchemaDocument(PlanningResult);
+  const branch = Schema.Struct({ properties: Schema.JsonObject });
+  const options = Schema.decodeUnknownSync(Schema.Array(branch))(schema.anyOf);
+
+  for (const key of ["concepts", "changes"]) {
+    const list = options.find(({ properties }) => key in properties)?.properties[key];
+
+    expect(list).toHaveProperty("minItems", 1);
+    expect(list).toHaveProperty("items");
+    expect(list).not.toHaveProperty("prefixItems");
+  }
+});
 
 test("a text revision keeps the user's figures, but a replacement concept starts fresh", () => {
   const [revised] = plans(JSON.stringify({ changes: [change(1, "Wait")] }));
