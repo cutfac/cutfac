@@ -5,6 +5,8 @@ import {
   type CanvasRow,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
+import { frameRow, type PaneSize } from "../../lib/canvas-viewport.ts";
+import type { EditorSession } from "../../lib/editor-session.ts";
 import { workingRow } from "../../lib/row-meta.ts";
 import type { StorySend } from "../../lib/story-machine.ts";
 import type { Beat, Concept, Shot, StoryboardEdit, StoryTarget } from "../../lib/storyboard.ts";
@@ -29,6 +31,41 @@ export type CanvasFlowNode = ShotNode | RowFlowNode | FreeFlowNode;
 export const rowNodeId = (id: string) => `row:${id}`;
 
 export const TEMP_ROW_NODE_ID = "row:temp";
+
+export function rowBoxOf(nodes: readonly CanvasFlowNode[], id: string) {
+  const node = nodes.find((entry) => entry.id === id);
+
+  if (node === undefined) return undefined;
+
+  const width = node.width ?? node.measured?.width ?? 0;
+  const height = node.height ?? node.measured?.height ?? 0;
+
+  if (width <= 0 || height <= 0) return undefined;
+
+  return { x: node.position.x, y: node.position.y, width, height };
+}
+
+export function openHistoryVersion(
+  session: EditorSession,
+  { id, index, version, kind }: { id: string; index: number; version: string; kind: string },
+) {
+  session.set("storyPick", { id, index, version });
+  session.set("canvasJump", kind === "board" ? version : undefined);
+}
+
+export function takeHistoryViewport(
+  session: EditorSession,
+  pageKey: string,
+  nodes: readonly CanvasFlowNode[],
+  pane: PaneSize,
+) {
+  if (session.get("canvasJump") !== pageKey) return;
+  session.set("canvasJump", undefined);
+
+  const row = rowBoxOf(nodes, TEMP_ROW_NODE_ID);
+
+  return row && frameRow(row, pane);
+}
 
 export const shotNodeId = (id: string | undefined, number: number) => `shot:${id ?? number}`;
 

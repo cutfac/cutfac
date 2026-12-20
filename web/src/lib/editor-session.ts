@@ -427,6 +427,9 @@ export class EditorSession {
     const previousMedia = this.#fields.media;
     this.#fields[key] = value;
 
+    if (key === "storyPick" && this.#fields.storyPick?.version !== this.#fields.canvasJump)
+      this.#fields.canvasJump = undefined;
+
     if (key === "mergeFilm" && this.#fields.mergeFilm !== undefined) {
       if (previousMedia !== undefined && previousMedia !== this.#fields.mergeFilm.film.output)
         this.#fields.media = this.#fields.mergeFilm.film.output;
@@ -441,11 +444,7 @@ export class EditorSession {
     )
       this.#fields.mergeFilm = undefined;
 
-    if (
-      key === "previewId" &&
-      this.#fields.mergeFilm !== undefined &&
-      this.#fields.previewId !== undefined
-    )
+    if (key === "previewId" && this.#fields.previewId !== undefined)
       this.#fields.mergeFilm = undefined;
 
     const mediaChanged = this.#fields.media !== previousMedia;

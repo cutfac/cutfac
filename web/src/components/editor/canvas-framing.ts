@@ -1,8 +1,9 @@
 import { useOptionsStore, useReactFlow, useViewportStore } from "@xyflow/react";
 import { useEffect, useRef, useState } from "react";
 
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { newItemsToFrame, visibleRect, type SizedItem } from "./canvas-board.ts";
-import type { CanvasFlowNode } from "./canvas-nodes.ts";
+import { takeHistoryViewport, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
 
@@ -32,7 +33,9 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
   const container = useOptionsStore((state) => state.domNode);
   const width = useViewportStore((state) => state.width);
   const height = useViewportStore((state) => state.height);
-  const { recentRowId } = usePlanning()!;
+  const { recentRowId, page } = usePlanning()!;
+  const session = useEditorSession();
+  const [jump] = useSessionField("canvasJump");
   const [held, setHeld] = useState(false);
   const seen = useRef<ReadonlySet<string> | undefined>(undefined);
   const waiting = useRef<Set<string>>(new Set());
@@ -107,7 +110,23 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
 
     seen.current = present;
 
-    if (before === undefined || width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0) return;
+
+    const duration = () =>
+      view.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : FIT_DURATION;
+
+    if (jump === page.key && flow.viewportInitialized && !held) {
+      const target = takeHistoryViewport(session, page.key, nodes, { width, height });
+
+      if (target !== undefined) {
+        waiting.current.clear();
+        void flow.setViewport(target, { duration: duration() });
+
+        return;
+      }
+    }
+
+    if (before === undefined) return;
 
     const visible = visibleRect(flow.getViewport(), { width, height });
     const fresh = newItemsToFrame(before, items, visible).filter((id) => !skipped.has(id));
@@ -121,7 +140,6 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
     const now = visibleRect(flow.getViewport(), { width, height });
     const outside = new Set(newItemsToFrame(new Set<string>(), items, now));
     const frame = [...waiting.current].filter((id) => outside.has(id));
-    const duration = view.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : FIT_DURATION;
 
     waiting.current = new Set();
 
@@ -131,7 +149,7 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
       nodes: frame.map((id) => ({ id })),
       padding: FIT_PADDING,
       maxZoom: flow.getViewport().zoom,
-      duration,
+      duration: duration(),
     });
-  }, [flow, held, height, nodes, recentRowId, view, width]);
+  }, [flow, held, height, jump, nodes, page.key, recentRowId, session, view, width]);
 }

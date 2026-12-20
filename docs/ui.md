@@ -210,6 +210,8 @@ alternatives, and a row's videos stay attached to it.
   With no working row the canvas fits everything. Leaving and reopening the canvas for an item
   restores the view the user last left it at in that workspace, also after a reload; the 기획 캔버스
   entry keeps that view, while a newly made film row still opens framed on its row.
+- Choosing a version in 기획 기록 that opens a temporary row frames it once at the same readable
+  zoom. Editing, live updates and restoring the session do not repeat the jump.
 - 정리해 줘 keeps to what is selected: with several items or a row selected it arranges positions,
   sizes and grouping without rewriting text, removing items or adding notes; with one note or loose
   cut selected it rewrites that item's text in place. Words in the request that say otherwise win.

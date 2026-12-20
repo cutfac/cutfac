@@ -21,6 +21,7 @@ import { sendFailed } from "../../lib/notify.ts";
 import { replyText } from "../../lib/reply-emphasis.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
 import { Reply } from "./agent-question.tsx";
+import { openHistoryVersion } from "./canvas-nodes.ts";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningProgress } from "./planning-progress.tsx";
 import { PlanningBar, ProductionDialog } from "./planning-tools.tsx";
@@ -33,7 +34,7 @@ const OutlineCanvas = lazy(() => import("./outline-canvas.tsx"));
 
 export function CreativeHistory({ item }: { item: ItemDetail }) {
   const t = useMessages().creative;
-  const [, pick] = useSessionField("storyPick");
+  const session = useEditorSession();
   const [history] = useSessionField("history");
   const [editing] = useSessionField("caption");
 
@@ -84,7 +85,7 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
           return (
             <DropdownMenuItem
               key={record.version}
-              onClick={() => pick({ id: record.id, index: record.index, version: record.version })}
+              onClick={() => openHistoryVersion(session, record)}
             >
               <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                 {historyLabel(record, number, parent, t)}
@@ -101,7 +102,9 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
             </DropdownMenuItem>
           );
         })}
-        <DropdownMenuItem onClick={() => pick(null)}>{t.editor}</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => session.set("storyPick", null)}>
+          {t.editor}
+        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );

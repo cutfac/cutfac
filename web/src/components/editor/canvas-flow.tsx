@@ -26,7 +26,7 @@ import {
 } from "./canvas-board.ts";
 import { useFrameNewItems } from "./canvas-framing.ts";
 import { freeTypes } from "./canvas-free.tsx";
-import { rowNodeId, type CanvasFlowNode } from "./canvas-nodes.ts";
+import { rowBoxOf, rowNodeId, TEMP_ROW_NODE_ID, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { rowTypes } from "./canvas-row.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { shotTypes } from "./story-shot.tsx";
@@ -61,19 +61,6 @@ function pointerOf(event: MouseEvent | TouchEvent) {
   const touch = event.changedTouches[0];
 
   return touch !== undefined ? { x: touch.clientX, y: touch.clientY } : { x: 0, y: 0 };
-}
-
-function rowBoxOf(nodes: readonly CanvasFlowNode[], id: string) {
-  const node = nodes.find((entry) => entry.id === id);
-
-  if (node === undefined) return undefined;
-
-  const width = node.width ?? node.measured?.width ?? 0;
-  const height = node.height ?? node.measured?.height ?? 0;
-
-  if (width <= 0 || height <= 0) return undefined;
-
-  return { x: node.position.x, y: node.position.y, width, height };
 }
 
 export function CanvasFlow(props: Props) {
@@ -111,7 +98,12 @@ function CanvasFlowScope({
   const [opening] = useState(() => {
     const entry = planningEntry(page.book)?.rowId;
 
+    const openTemporaryRow =
+      session.get("canvasJump") === page.key &&
+      nodes.some((node) => node.type === "row" && node.data.kind === "temp");
+
     return canvasOpening({
+      historyRow: openTemporaryRow ? TEMP_ROW_NODE_ID : undefined,
       remembered: savedViewport({ root, itemId, created }),
       focused: focus,
       entry: entry === undefined ? undefined : rowNodeId(entry),
@@ -125,6 +117,16 @@ function CanvasFlowScope({
   const planRef = useRef(plan);
 
   useFrameNewItems(nodes);
+
+  useLayoutEffect(() => {
+    if (
+      pane &&
+      opening.kind === "row" &&
+      opening.node === TEMP_ROW_NODE_ID &&
+      session.get("canvasJump") === page.key
+    )
+      session.set("canvasJump", undefined);
+  }, [opening, page.key, pane, session]);
 
   useLayoutEffect(() => {
     planRef.current = plan;

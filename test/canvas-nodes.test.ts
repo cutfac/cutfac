@@ -4,12 +4,16 @@ import type { PlanVersion, Planning } from "../src/core/planning.ts";
 import type { Concept, Shot, StoryboardEdit } from "../src/core/storyboard.ts";
 import {
   buildCanvasNodes,
+  openHistoryVersion,
   rowNodeId,
+  takeHistoryViewport,
   type CanvasNodesInput,
 } from "../web/src/components/editor/canvas-nodes.ts";
 import type { CompareState } from "../web/src/components/editor/creative-page.ts";
+import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import type { StorySend } from "../web/src/lib/story-machine.ts";
 import { timeline } from "../web/src/lib/storyboard.ts";
+import { editor, saving } from "./editorTabsSupport.ts";
 
 const shot = (id: string, line = ""): Shot => ({
   id,
@@ -147,6 +151,37 @@ const nodesInput = (
   change: () => {},
   refit: () => {},
   ...fields,
+});
+
+test("a history click opens a wide temporary row at readable zoom once, not on restore or rerender", async () => {
+  const shown = plan(
+    "Earlier",
+    Array.from({ length: 6 }, (_, i) => shot(`cut-${i}`)),
+  );
+
+  const input = nodesInput({ plan: shown, shown, compare: undefined });
+  input.canvas = { items: [{ kind: "row", id: "main", version: "v3", x: 0, y: 0 }] };
+  const { nodes, active } = buildCanvasNodes(input);
+  const { sessions, written } = saving();
+  const session = editor(sessions, "news");
+  const pane = { width: 900, height: 600 };
+
+  openHistoryVersion(session, { id: "f2", index: 0, version: input.pageKey, kind: "board" });
+  await Promise.resolve();
+  const restored = editor(new EditorSessions("/work", written.json), "news");
+
+  expect(restored.get("storyPick")?.version).toBe(input.pageKey);
+  expect(takeHistoryViewport(restored, input.pageKey, nodes, pane)).toBeUndefined();
+
+  const viewport = takeHistoryViewport(session, input.pageKey, nodes, pane)!;
+
+  expect(viewport).toBeDefined();
+  expect(viewport.zoom).toBeGreaterThanOrEqual(0.66);
+  expect(viewport.x + active.x * viewport.zoom).toBeWithin(0, pane.width / 4);
+  expect(viewport.y + active.y * viewport.zoom).toBeWithin(0, pane.height);
+  expect(
+    takeHistoryViewport(session, input.pageKey, buildCanvasNodes(input).nodes, pane),
+  ).toBeUndefined();
 });
 
 const shotNode = (nodes: ReturnType<typeof buildCanvasNodes>["nodes"], id: string) =>

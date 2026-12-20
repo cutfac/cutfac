@@ -11,6 +11,7 @@ export interface SessionFields {
   storyPromptDrafts: ReadonlyMap<string, ReadonlyMap<string, string>>;
   draftTokens: ReadonlyMap<string, string | null>;
   storyPick: StoryPick | null | undefined;
+  canvasJump: string | undefined;
   storyJump: { version: string; target: StoryTarget } | undefined;
   storyDrafts: ReadonlyMap<string, Concept>;
   outlineDrafts: ReadonlyMap<string, Outline>;
@@ -42,6 +43,7 @@ export const initialFields = (): SessionFields => ({
   storyPromptDrafts: new Map(),
   draftTokens: new Map(),
   storyPick: undefined,
+  canvasJump: undefined,
   storyJump: undefined,
   storyDrafts: new Map(),
   outlineDrafts: new Map(),

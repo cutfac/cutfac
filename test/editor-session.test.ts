@@ -13,6 +13,19 @@ const live = (revision: string, id = "a") => ({
   published: false,
 });
 
+test("leaving a version cancels its pending canvas jump even if the user later returns", () => {
+  const session = new EditorSession();
+  const pick = { id: "plan", index: 0, version: "v2" };
+  session.set("storyPick", pick);
+  session.set("canvasJump", "v2");
+  session.set("storyPick", { ...pick, selected: [2] });
+  expect(session.get("canvasJump")).toBe("v2");
+
+  session.set("storyPick", { ...pick, version: "v3" });
+  session.set("storyPick", pick);
+  expect(session.get("canvasJump")).toBeUndefined();
+});
+
 test("remembering a composition notifies field listeners once per revision or presence change", () => {
   const session = new EditorSession();
   const one = live("one");

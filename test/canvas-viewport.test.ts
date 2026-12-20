@@ -59,6 +59,17 @@ test("a row taller than the pane keeps its header in view", () => {
   expect(top).toBeCloseTo(24, 1);
 });
 
+test("a history row takes priority over the focused row and remembered viewport", () => {
+  const opening = canvasOpening({
+    historyRow: "row:temp",
+    remembered: { x: 12, y: -30, zoom: 0.3 },
+    focused: "row:film",
+    entry: undefined,
+  });
+
+  expect(opening).toEqual({ kind: "row", node: "row:temp" });
+});
+
 test("reopening keeps the remembered viewport instead of framing the entry row", () => {
   const remembered = { x: 12, y: -30, zoom: 0.92 };
   const entry = "row:main";

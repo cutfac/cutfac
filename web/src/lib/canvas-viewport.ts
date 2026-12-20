@@ -76,14 +76,22 @@ export type CanvasOpening =
   | { readonly kind: "fit" };
 
 export interface OpeningInput {
+  readonly historyRow?: string | undefined;
   readonly remembered: CanvasViewport | undefined;
   readonly focused: string | undefined;
   readonly entry: string | undefined;
 }
 
 /** How a canvas opens: a requested row, else the viewport last left at, else the entry row, else all. */
-export function canvasOpening({ remembered, focused, entry }: OpeningInput): CanvasOpening {
-  if (focused !== undefined) return { kind: "row", node: focused };
+export function canvasOpening({
+  historyRow,
+  remembered,
+  focused,
+  entry,
+}: OpeningInput): CanvasOpening {
+  const requested = historyRow ?? focused;
+
+  if (requested !== undefined) return { kind: "row", node: requested };
 
   if (remembered !== undefined) return { kind: "remembered", viewport: remembered };
 
