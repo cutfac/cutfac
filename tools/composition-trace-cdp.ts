@@ -3,6 +3,7 @@ import { Deferred, Effect, Ref, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { Socket } from "effect/socket";
 
+import { evaluateReply } from "./composition-cdp.ts";
 import { TraceEvent } from "./composition-trace-flow.ts";
 
 export class TraceError extends Schema.TaggedError<TraceError>()("TraceError", {
@@ -39,16 +40,6 @@ interface Reply {
 }
 
 const Collected = Schema.Struct({ value: Schema.Array(TraceEvent) });
-
-const EvaluateReply = Schema.Struct({
-  result: Schema.Struct({ type: Schema.String, value: Schema.optional(Schema.String) }),
-  exceptionDetails: Schema.optional(
-    Schema.Struct({
-      text: Schema.String,
-      exception: Schema.optional(Schema.Struct({ description: Schema.optional(Schema.String) })),
-    }),
-  ),
-});
 
 export const connected = Effect.fnUntraced(function* (port: number) {
   const client = yield* HttpClient.HttpClient;
@@ -104,7 +95,6 @@ export const connected = Effect.fnUntraced(function* (port: number) {
   );
 
   const decodeCollected = Schema.decodeUnknownEffect(Collected);
-  const decodeEvaluate = Schema.decodeUnknownEffect(EvaluateReply);
 
   const reader = Effect.gen(function* () {
     while (true) {
@@ -175,16 +165,7 @@ export const connected = Effect.fnUntraced(function* (port: number) {
       awaitPromise: true,
     });
 
-    const reply = yield* decodeEvaluate(result).pipe(
-      Effect.mapError(labeled("Unexpected Runtime.evaluate reply")),
-    );
-
-    if (reply.exceptionDetails !== undefined)
-      return yield* failure(
-        `Page error: ${reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text}`,
-      );
-
-    return reply.result.value;
+    return yield* evaluateReply(result).pipe(Effect.mapError((cause) => failure(cause.message)));
   });
 
   const waitTracingComplete = Deferred.await(tracingComplete).pipe(

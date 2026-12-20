@@ -16,6 +16,57 @@ const labeled = (label: string) => (cause: { readonly message: string }) =>
 const required = (value: string | undefined, message: string): Effect.Effect<string, CdpError> =>
   value === undefined ? Effect.fail(failure(message)) : Effect.succeed(value);
 
+const EvaluateReply = Schema.Struct({
+  result: Schema.Struct({
+    type: Schema.String,
+    subtype: Schema.optional(Schema.String),
+    value: Schema.optional(Schema.Json),
+  }),
+  exceptionDetails: Schema.optional(
+    Schema.Struct({
+      text: Schema.String,
+      exception: Schema.optional(Schema.Struct({ description: Schema.optional(Schema.String) })),
+    }),
+  ),
+});
+
+const decodeEvaluate = Schema.decodeUnknownEffect(EvaluateReply);
+
+const isString = Schema.is(Schema.String);
+
+const excerpt = (value: Schema.Json) => {
+  const text = JSON.stringify(value) ?? String(value);
+
+  return text.length > 120 ? `${text.slice(0, 117)}...` : text;
+};
+
+export const evaluateReply = (
+  json: Schema.Json | undefined,
+): Effect.Effect<string | undefined, CdpError> =>
+  Effect.gen(function* () {
+    const reply = yield* decodeEvaluate(json).pipe(
+      Effect.mapError(labeled("Unexpected Runtime.evaluate reply")),
+    );
+
+    if (reply.exceptionDetails !== undefined)
+      return yield* failure(
+        `Page error: ${reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text}`,
+      );
+
+    const value = reply.result.value;
+
+    if (value === undefined || isString(value)) return value;
+
+    const kind =
+      reply.result.subtype === undefined
+        ? reply.result.type
+        : `${reply.result.type}/${reply.result.subtype}`;
+
+    return yield* failure(
+      `Unexpected Runtime.evaluate reply: expected a string, got ${kind} ${excerpt(value)}`,
+    );
+  });
+
 export const connect = Effect.fnUntraced(function* (port: number) {
   const client = yield* HttpClient.HttpClient,
     listUrl = `http://127.0.0.1:${port}/json/list`,
@@ -71,19 +122,6 @@ export const connect = Effect.fnUntraced(function* (port: number) {
           }),
         ),
       ),
-      evaluate: Schema.decodeUnknownEffect(
-        Schema.Struct({
-          result: Schema.Struct({ type: Schema.String, value: Schema.optional(Schema.String) }),
-          exceptionDetails: Schema.optional(
-            Schema.Struct({
-              text: Schema.String,
-              exception: Schema.optional(
-                Schema.Struct({ description: Schema.optional(Schema.String) }),
-              ),
-            }),
-          ),
-        }),
-      ),
     };
 
   const waitForReply = Effect.fnUntraced(function* (id: number) {
@@ -130,16 +168,7 @@ export const connect = Effect.fnUntraced(function* (port: number) {
       awaitPromise: true,
     });
 
-    const reply = yield* codec
-      .evaluate(result)
-      .pipe(Effect.mapError(labeled("Unexpected Runtime.evaluate reply")));
-
-    if (reply.exceptionDetails !== undefined)
-      return yield* failure(
-        `Page error: ${reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text}`,
-      );
-
-    return reply.result.value;
+    return yield* evaluateReply(result);
   });
 
   return { send, evaluate };
