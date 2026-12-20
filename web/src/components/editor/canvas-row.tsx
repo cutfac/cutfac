@@ -52,6 +52,7 @@ export type RowData = {
   readonly plan: Concept | undefined;
   readonly locked: boolean;
   readonly canDrag: boolean;
+  readonly rowActions: boolean;
   readonly selected: boolean;
 };
 
@@ -94,7 +95,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   const flow = useReactFlow();
   const { viewportStore } = useReactFlowStoreApi();
-  const { kind, working, row, plan, locked, canDrag, selected } = data;
+  const { kind, working, row, plan, locked, canDrag, rowActions, selected } = data;
   const shots = plan?.shots ?? [];
   const beats = timeline(shots);
   const total = beats.at(-1)?.end ?? 0;
@@ -415,6 +416,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             titleFont={titleFont}
             titleScaled={titleScaled}
             canDrag={canDrag}
+            rowActions={rowActions}
             working={working}
             viewing={viewing}
             versionLabel={versionLabel}

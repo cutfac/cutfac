@@ -122,6 +122,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         plan: rowShown,
         locked: disabled,
         canDrag: moves.row,
+        rowActions: moves.rowActions,
         selected: selectedItems.includes(row.id),
       },
     };
@@ -146,6 +147,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         plan: shown,
         locked: disabled,
         canDrag: false,
+        rowActions: moves.rowActions,
         selected: false,
       },
     });

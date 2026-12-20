@@ -169,7 +169,9 @@ alternatives, and a row's videos stay attached to it.
   grip that can't move (any grip with the hand tool, a comparison, an open cut editor or a preview;
   a cut's grip while a request runs) dims and keeps the arrow cursor. Dropping a cut outside its
   row leaves it on the canvas; dropping a loose cut on the active row puts it back in the plan, or
-  just moves it while a request runs.
+  just moves it while a request runs. A row's header buttons stay clickable while the canvas is
+  locked by an open cut editor, a comparison or a preview, but not with the hand tool, where a press
+  on them pans.
 - A selection is what the next request is about. A marquee from empty canvas takes notes,
   references and loose cuts whose center it covers and rows it fully covers. Over the active row it
   takes the cuts it touches, or the row itself once it covers the whole row. Shift adds to the

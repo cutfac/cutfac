@@ -93,6 +93,8 @@ export interface CanvasMoves {
   readonly row: boolean;
   readonly free: boolean;
   readonly cut: boolean;
+  /** Row header buttons stay clickable while the layout is locked, except under the hand tool. */
+  readonly rowActions: boolean;
 }
 
 export function canvasMoves({
@@ -109,6 +111,7 @@ export function canvasMoves({
     row: !layoutLocked,
     free: !layoutLocked,
     cut: !layoutLocked && !planLocked,
+    rowActions: !pan,
   };
 }
 

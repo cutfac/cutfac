@@ -19,6 +19,7 @@ export interface RowHeaderProps {
   readonly titleFont: number;
   readonly titleScaled: boolean;
   readonly canDrag: boolean;
+  readonly rowActions: boolean;
   readonly working: boolean;
   readonly viewing: boolean;
   readonly versionLabel: string | undefined;
@@ -43,6 +44,7 @@ export function CanvasRowHeader({
   titleFont,
   titleScaled,
   canDrag,
+  rowActions,
   working,
   viewing,
   versionLabel,
@@ -93,9 +95,12 @@ export function CanvasRowHeader({
         {title}
       </span>
       <div
-        // React Flow's no-drag marker; the row drags only by its grip.
-        // oxlint-disable-next-line shadcn/no-unknown-classes -- React Flow marker class
-        className="nodrag flex shrink-0 zoom-(--row-action-zoom) items-center gap-1.5 nopan"
+        className={cn(
+          // React Flow's no-drag marker; the row drags only by its grip.
+          // oxlint-disable-next-line shadcn/no-unknown-classes -- React Flow marker class
+          "nodrag flex shrink-0 zoom-(--row-action-zoom) items-center gap-1.5 nopan",
+          rowActions && "pointer-events-auto",
+        )}
         style={scale > 1 ? { "--row-action-zoom": `${scale}` } : undefined}
         onPointerDown={(event) => event.stopPropagation()}
       >
@@ -193,7 +198,7 @@ export function CanvasRowHeader({
           {versionLabel !== undefined && (
             <span className="shrink-0 whitespace-nowrap tabular-nums">{versionLabel}</span>
           )}
-          {row !== undefined && <ProductionChips row={row} />}
+          {row !== undefined && <ProductionChips row={row} rowActions={rowActions} />}
         </>
       )}
     </header>

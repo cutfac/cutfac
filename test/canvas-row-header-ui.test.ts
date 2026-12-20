@@ -32,6 +32,7 @@ function renderHeader(overrides: Partial<Parameters<typeof CanvasRowHeader>[0]> 
       titleFont: 14,
       titleScaled: false,
       canDrag: false,
+      rowActions: true,
       working: false,
       viewing: true,
       versionLabel: undefined,
@@ -156,6 +157,15 @@ describe("canvas row header actions", () => {
     expect(html).toContain(`aria-label="${full}"`);
     expect(html).not.toContain("6s · 2 shots");
     expect(html).not.toContain('title="v12"');
+  });
+
+  test("header controls take pointer events only when row actions are allowed", () => {
+    const allowed = renderHeader({ rowActions: true });
+    const held = renderHeader({ rowActions: false });
+
+    expect(allowed).toContain("pointer-events-auto");
+    expect(held).not.toContain("pointer-events-auto");
+    expect(allowed.match(/<header\b[^>]*>/)?.[0] ?? "").not.toContain("pointer-events-auto");
   });
 
   test("status badges are plain text and not buttons", () => {

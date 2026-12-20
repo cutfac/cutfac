@@ -8,7 +8,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { usePlanning } from "./planning-context.ts";
 
-export function ProductionChips({ row }: { row: CanvasRow }) {
+export function ProductionChips({ row, rowActions }: { row: CanvasRow; rowActions: boolean }) {
   const t = useMessages().canvas;
   const { canvas, item, page } = usePlanning()!;
   const [, setMedia] = useSessionField("media");
@@ -35,6 +35,7 @@ export function ProductionChips({ row }: { row: CanvasRow }) {
           key={id}
           size="xs"
           variant="soft"
+          className={rowActions ? "pointer-events-auto" : undefined}
           title={file ?? t.video}
           aria-label={file ? `${t.openVideo}: ${file}` : t.openVideo}
           onClick={(event) => {

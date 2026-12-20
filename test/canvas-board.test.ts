@@ -445,12 +445,19 @@ test("a running request locks only cut drags while a layout-locking mode locks e
     planLocked: false,
   };
 
-  expect(canvasMoves(base)).toEqual({ layoutLocked: false, row: true, free: true, cut: true });
+  expect(canvasMoves(base)).toEqual({
+    layoutLocked: false,
+    row: true,
+    free: true,
+    cut: true,
+    rowActions: true,
+  });
   expect(canvasMoves({ ...base, planLocked: true })).toEqual({
     layoutLocked: false,
     row: true,
     free: true,
     cut: false,
+    rowActions: true,
   });
 
   for (const lock of ["pan", "comparing", "editing", "previewing"] as const)
@@ -459,5 +466,21 @@ test("a running request locks only cut drags while a layout-locking mode locks e
       row: false,
       free: false,
       cut: false,
+      rowActions: lock !== "pan",
     });
+});
+
+test("row header actions stay clickable while editing, comparing or previewing, but not with the hand tool", () => {
+  const base = {
+    pan: false,
+    comparing: false,
+    editing: false,
+    previewing: false,
+    planLocked: false,
+  };
+
+  for (const lock of ["editing", "comparing", "previewing"] as const)
+    expect(canvasMoves({ ...base, [lock]: true }).rowActions).toBe(true);
+
+  expect(canvasMoves({ ...base, pan: true }).rowActions).toBe(false);
 });
