@@ -5,7 +5,7 @@ import {
   type CanvasRow,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
-import { frameRow, type PaneSize } from "../../lib/canvas-viewport.ts";
+import { frameRow, type CanvasViewport, type PaneSize } from "../../lib/canvas-viewport.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { workingRow } from "../../lib/row-meta.ts";
 import type { StorySend } from "../../lib/story-machine.ts";
@@ -19,6 +19,7 @@ import {
   rowSize,
   type ActiveRowSelection,
   type CanvasBox,
+  type Rect,
 } from "./canvas-board.ts";
 import { rowPlan } from "./canvas-data.ts";
 import type { FreeFlowNode } from "./canvas-free.tsx";
@@ -31,6 +32,26 @@ export type CanvasFlowNode = ShotNode | RowFlowNode | FreeFlowNode;
 export const rowNodeId = (id: string) => `row:${id}`;
 
 export const TEMP_ROW_NODE_ID = "row:temp";
+
+export function panToRows(
+  rows: readonly Rect[],
+  pane: PaneSize,
+  viewport: CanvasViewport,
+  padding: number,
+): CanvasViewport {
+  const { zoom } = viewport;
+
+  function pan(axis: "x" | "y", size: "width" | "height") {
+    const start = Math.min(...rows.map((row) => row[axis]));
+    const end = Math.max(...rows.map((row) => row[axis] + row[size]));
+    const leading = padding - start * zoom;
+    const trailing = pane[size] - padding - end * zoom;
+
+    return Math.max(leading, Math.min(viewport[axis], trailing));
+  }
+
+  return { x: pan("x", "width"), y: pan("y", "height"), zoom };
+}
 
 export function rowBoxOf(nodes: readonly CanvasFlowNode[], id: string) {
   const node = nodes.find((entry) => entry.id === id);

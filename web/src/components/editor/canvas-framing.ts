@@ -2,10 +2,17 @@ import { useOptionsStore, useReactFlow, useViewportStore } from "@xyflow/react";
 import { useEffect, useRef, useState } from "react";
 
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import type { StoryPick } from "../../lib/storyboard.ts";
 import { newItemsToFrame, visibleRect, type SizedItem } from "./canvas-board.ts";
-import { takeHistoryViewport, type CanvasFlowNode } from "./canvas-nodes.ts";
+import {
+  panToRows,
+  takeHistoryViewport,
+  TEMP_ROW_NODE_ID,
+  type CanvasFlowNode,
+} from "./canvas-nodes.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
+import { overview } from "./story-viewport.ts";
 
 const FIT_PADDING = 0.15;
 
@@ -13,9 +20,10 @@ const FIT_DURATION = 250;
 
 const CANVAS_FIELD = "input, textarea, select, [contenteditable='true']";
 
-function frameItem(node: CanvasFlowNode): SizedItem | undefined {
-  if (node.type === "row" && node.data.kind === "temp") return undefined;
+// PlanningProvider remounts on a version switch. Carry the previous items only to that pick.
+const previousItems = new WeakMap<StoryPick, ReadonlySet<string>>();
 
+function frameItem(node: CanvasFlowNode): SizedItem | undefined {
   if (node.type !== "row" && node.type !== "free") return undefined;
 
   return {
@@ -39,6 +47,19 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
   const [held, setHeld] = useState(false);
   const seen = useRef<ReadonlySet<string> | undefined>(undefined);
   const waiting = useRef<Set<string>>(new Set());
+
+  useEffect(
+    () => () => {
+      const pick = session.get("storyPick");
+
+      if (pick?.version && pick.version !== page.key && seen.current) {
+        const previous = new Set(seen.current);
+        previous.delete(TEMP_ROW_NODE_ID);
+        previousItems.set(pick, previous);
+      }
+    },
+    [page.key, session],
+  );
 
   useEffect(() => {
     if (container === null) return;
@@ -93,29 +114,34 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
   }, [container, view]);
 
   useEffect(() => {
-    const items: SizedItem[] = [];
-    const skipped = new Set<string>();
+    if (width <= 0 || height <= 0 || !flow.viewportInitialized) return;
+
+    const rows: SizedItem[] = [];
+    const free: SizedItem[] = [];
+    const present = new Set<string>();
 
     for (const node of nodes) {
       const item = frameItem(node);
 
       if (item === undefined) continue;
-      items.push(item);
+      present.add(item.id);
 
-      if (node.type === "row" && node.data.row?.id === recentRowId) skipped.add(item.id);
+      if (node.type === "row") {
+        if (recentRowId === undefined || node.data.row?.id !== recentRowId) rows.push(item);
+      } else free.push(item);
     }
 
-    const before = seen.current;
-    const present = new Set(items.map((item) => item.id));
+    const pick = session.get("storyPick");
+    const before = seen.current ?? (pick && previousItems.get(pick));
+
+    if (pick) previousItems.delete(pick);
 
     seen.current = present;
-
-    if (width <= 0 || height <= 0) return;
 
     const duration = () =>
       view.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : FIT_DURATION;
 
-    if (jump === page.key && flow.viewportInitialized && !held) {
+    if (jump === page.key && !held) {
       const target = takeHistoryViewport(session, page.key, nodes, { width, height });
 
       if (target !== undefined) {
@@ -126,22 +152,37 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
       }
     }
 
-    if (before === undefined) return;
+    if (!before) return;
 
-    const visible = visibleRect(flow.getViewport(), { width, height });
-    const fresh = newItemsToFrame(before, items, visible).filter((id) => !skipped.has(id));
+    const viewport = flow.getViewport();
+    const pane = { width, height };
+    const visible = visibleRect(viewport, pane);
 
     waiting.current = new Set([...waiting.current].filter((id) => present.has(id)));
 
-    for (const id of fresh) waiting.current.add(id);
+    for (const row of rows) {
+      if (!before.has(row.id)) waiting.current.add(row.id);
+    }
+
+    for (const id of newItemsToFrame(before, free, visible)) waiting.current.add(id);
 
     if (held || waiting.current.size === 0) return;
 
-    const now = visibleRect(flow.getViewport(), { width, height });
-    const outside = new Set(newItemsToFrame(new Set<string>(), items, now));
-    const frame = [...waiting.current].filter((id) => outside.has(id));
+    const pending = waiting.current;
+    const added = rows.filter((row) => pending.has(row.id));
+    const frame = newItemsToFrame(new Set(), free, visible).filter((id) => pending.has(id));
 
     waiting.current = new Set();
+
+    if (added.length > 0) {
+      const target = panToRows(added, pane, viewport, overview.padding);
+
+      if (target.x !== viewport.x || target.y !== viewport.y) {
+        void flow.setViewport(target, { duration: duration() });
+
+        return;
+      }
+    }
 
     if (frame.length === 0) return;
 

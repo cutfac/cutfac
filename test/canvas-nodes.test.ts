@@ -5,8 +5,11 @@ import type { Concept, Shot, StoryboardEdit } from "../src/core/storyboard.ts";
 import {
   buildCanvasNodes,
   openHistoryVersion,
+  panToRows,
+  rowBoxOf,
   rowNodeId,
   takeHistoryViewport,
+  TEMP_ROW_NODE_ID,
   type CanvasNodesInput,
 } from "../web/src/components/editor/canvas-nodes.ts";
 import type { CompareState } from "../web/src/components/editor/creative-page.ts";
@@ -182,6 +185,23 @@ test("a history click opens a wide temporary row at readable zoom once, not on r
   expect(
     takeHistoryViewport(session, input.pageKey, buildCanvasNodes(input).nodes, pane),
   ).toBeUndefined();
+});
+
+test("a temporary row with its center visible but header clipped pans only the missing margin", () => {
+  const shown = plan(
+    "Earlier",
+    Array.from({ length: 7 }, (_, i) => shot(`cut-${i}`)),
+  );
+
+  const input = nodesInput({ plan: shown, shown, compare: undefined });
+  input.canvas = { items: [{ kind: "row", id: "main", version: "v3", x: 0, y: 0 }] };
+  const row = rowBoxOf(buildCanvasNodes(input).nodes, TEMP_ROW_NODE_ID)!;
+  const pane = { width: 1408, height: 800 };
+  const viewport = { x: 24, y: -17 - row.y * 0.66, zoom: 0.66 };
+  const next = panToRows([row], pane, viewport, 24);
+
+  expect(next).toEqual({ ...viewport, y: viewport.y + 41 });
+  expect(panToRows([row], pane, next, 24)).toEqual(next);
 });
 
 const shotNode = (nodes: ReturnType<typeof buildCanvasNodes>["nodes"], id: string) =>
