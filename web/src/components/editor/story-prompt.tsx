@@ -154,7 +154,14 @@ export function StoryPrompt({
 
   useEffect(() => {
     if ((selection === undefined && items.length === 0) || sending) return;
-    const frame = view.requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+
+    const frame = view.requestAnimationFrame(() => {
+      const element = input.current;
+
+      if (element === null) return;
+      element.focus({ preventScroll: true });
+      element.setSelectionRange(element.value.length, element.value.length);
+    });
 
     return () => view.cancelAnimationFrame(frame);
   }, [selection, items, sending, view]);
