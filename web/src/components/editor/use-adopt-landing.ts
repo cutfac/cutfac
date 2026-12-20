@@ -1,16 +1,14 @@
-import { Option } from "effect";
 import { useEffect, useRef } from "react";
 
 import type { Composition } from "../../../../src/core/composition.ts";
 import type { Feedback, ItemDetail, Media } from "../../api.ts";
 import {
-  adoptedSpan,
+  adoptLanding,
   initialAdoptTracking,
   nextAdoptTracking,
   type AdoptedSpan,
   type AdoptTracking,
 } from "../../lib/adopt.ts";
-import { productionLineage } from "../../lib/cut-lineage.ts";
 import type { Player } from "../../lib/player.ts";
 import { NO_TARGET, withRange, type Target } from "../../lib/target.ts";
 
@@ -64,35 +62,19 @@ export function useAdoptLanding({
     if (previewing || editing || film === undefined || tracking.armed.size === 0) return;
 
     const armed = new Set(tracking.armed);
-    const madeBy = productionLineage(item.doc.feedback, item.history, film)[0]?.feedback.id;
-
-    const madeIndex =
-      madeBy === undefined ? -1 : item.doc.feedback.findIndex((feedback) => feedback.id === madeBy);
-
     const ready: Array<{ feedback: Feedback; span: AdoptedSpan }> = [];
 
-    for (let index = 0; index < item.doc.feedback.length; index++) {
-      const feedback = item.doc.feedback[index]!;
-
+    for (const feedback of item.doc.feedback) {
       if (!armed.has(feedback.id)) continue;
-      const status = feedback.run?.status;
+      const landing = adoptLanding(feedback, item.doc.feedback, item.history, film);
 
-      if (status === "failed" || status === "stopped") {
+      if (landing.kind === "drop") {
         armed.delete(feedback.id);
         continue;
       }
 
-      if (status !== "done") continue;
-
-      if (madeIndex > index) {
-        armed.delete(feedback.id);
-        continue;
-      }
-
-      if (madeIndex !== index) continue;
-      const span = Option.getOrUndefined(adoptedSpan(film, feedback.creative?.adopt?.shots ?? []));
-
-      if (span !== undefined) ready.push({ feedback, span });
+      if (landing.kind === "wait") continue;
+      ready.push({ feedback, span: landing.span });
     }
 
     const landing = ready.at(-1);

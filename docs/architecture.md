@@ -197,7 +197,12 @@ the canvas window so a detached canvas shows it there. Its estimate of how long 
 the median of the item's finished production runs in whole minutes, at least 1, preferring runs with
 `creative.adopt`. On finish, when the live film is the one that production made (the head of its
 production lineage), the editor selects the first unbroken run of the adopted scenes in film order
-(`adoptedSpan`) and loops it, once per request sent or running in the session, waiting while the
+(`adoptedSpan`) and loops it, once per request sent or running in the session. `adoptLanding`
+decides each armed request against the item record and film: wait while it runs or waits for the
+board's agent; otherwise land when the film is its production's, drop when it failed or stopped,
+was superseded, undone (`decision`, restore versions, or a version it made that left the film's
+lineage), or closed without its film, and wait only while an open request has no version in
+history yet or its film hasn't arrived. Waiting while the
 board is open or an edit is in progress (`use-adopt-landing.ts`). The apply in flight for a version
 comes from the request record (`runningAdopt`, an `Option`: the newest `creative.kind: "produce"`
 request with that `creative.base` and `creative.adopt` whose run is `running`, or has no run and

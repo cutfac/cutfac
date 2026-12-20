@@ -287,7 +287,10 @@ alternatives, and a row's videos stay attached to it.
   the session finishes and the live film is the one that production made and has its cuts as scenes,
   the editor selects the first unbroken run of those scenes in film order and plays it on a loop;
   the other changed cuts stay marked on the timeline. Each request lands once, and one whose video a
-  later production already replaced doesn't. Requests already finished when the item opens leave the
+  later production already replaced doesn't, and one undone or replaced while armed is dropped and
+  never lands later. An armed request still waits while its film hasn't caught up or its first
+  version hasn't been saved yet. Requests
+  already finished when the item opens leave the
   editor alone, and a preview of an older version, a caption edit or the open board hold the landing
   until they close. While an apply request on the viewed row is waiting for the board's agent or
   running, read from the request record, the prompt replaces 영상에 적용 with a disabled

@@ -2,11 +2,12 @@ import { Option, Schema } from "effect";
 
 import type { AdoptionPreview } from "../../../src/core/adoptionSchema.ts";
 import { secondsAt, timeline, type Composition } from "../../../src/core/composition.ts";
+import { madeBy, type HistoryDoc } from "../../../src/core/historySchema.ts";
 import type { PlanVersion } from "../../../src/core/planning.ts";
 import type { Feedback } from "../../../src/core/schema.ts";
 import { Shot, type Concept } from "../../../src/core/storyboard.ts";
 import type { adoptEn } from "../i18n/adopt-en.ts";
-import type { Production } from "./cut-lineage.ts";
+import { productionLineage, type Production } from "./cut-lineage.ts";
 import { formatTime } from "./time.ts";
 
 export type AdoptMessages = typeof adoptEn;
@@ -277,6 +278,78 @@ const openUndecided = (entry: Feedback) => entry.status === "open" && entry.deci
 const inFlight = (entry: Feedback) =>
   openUndecided(entry) &&
   (entry.run?.status === "running" || (entry.run === undefined && entry.waiting !== undefined));
+
+export type AdoptLanding =
+  | { readonly kind: "drop" }
+  | { readonly kind: "wait" }
+  | { readonly kind: "land"; readonly span: AdoptedSpan };
+
+function undoneAdopt(request: Feedback, history: HistoryDoc, media: string): boolean {
+  if (request.decision === "restored") return true;
+
+  if (request.decision === "approved") return false;
+  const versions = history.versions;
+
+  const at = versions.findLastIndex(
+    (version) =>
+      version.media === media && version.cause === "restore" && version.feedbackId === request.id,
+  );
+
+  if (at < 0) return false;
+
+  return !versions.some((version, index) => {
+    if (index <= at || version.media !== media) return false;
+    const made = madeBy(versions, version);
+
+    return made.cause !== "restore" && made.feedbackId === request.id;
+  });
+}
+
+/**
+ * What an armed apply request should do against the item's record and live film: wait while it is
+ * running or queued for the board's agent; otherwise decide from the film lineage: land on its
+ * cuts when the film is the one its production made, and drop it when it failed, was stopped,
+ * superseded, undone, closed without its film, or its saved version left the film's lineage.
+ * Wait only while an open request has no version in history yet or its film is still arriving.
+ */
+export function adoptLanding(
+  request: Feedback,
+  feedback: readonly Feedback[],
+  history: HistoryDoc,
+  film: Composition,
+): AdoptLanding {
+  if (!isAdoptRequest(request)) return { kind: "drop" };
+  const status = request.run?.status;
+
+  if (status === "failed" || status === "stopped") return { kind: "drop" };
+
+  if (inFlight(request)) return { kind: "wait" };
+
+  if (undoneAdopt(request, history, film.output)) return { kind: "drop" };
+  const index = feedback.findIndex((entry) => entry.id === request.id);
+
+  if (index < 0) return { kind: "drop" };
+  const made = productionLineage(feedback, history, film)[0]?.feedback.id;
+  const madeIndex = made === undefined ? -1 : feedback.findIndex((entry) => entry.id === made);
+
+  if (madeIndex === index) {
+    const span = Option.getOrUndefined(adoptedSpan(film, request.creative?.adopt?.shots ?? []));
+
+    return span === undefined ? { kind: "wait" } : { kind: "land", span };
+  }
+
+  if (madeIndex > index) return { kind: "drop" };
+
+  const madeVersion = history.versions.some(
+    (version) => version.media === film.output && version.feedbackId === request.id,
+  );
+
+  if (madeVersion) return { kind: "drop" };
+
+  if (!openUndecided(request)) return { kind: "drop" };
+
+  return { kind: "wait" };
+}
 
 export interface ProductionTiming {
   readonly creative?:
