@@ -233,7 +233,8 @@ With `localStorage["cutfac.timing"] = "1"` the board adds performance measures
 `cutfac:planning:flush`, `cutfac:planning:intake` and `cutfac:planning:display` (per item and
 planning revision) and `cutfac:canvas:edit`. `bun tools/planning-timing.ts --port <server>
 --cdp <port> --item <id>` joins them with the request's run times into intake, model wait and
-display per request.
+display per request. `bun tools/long-storyboard.ts --workspace <copy> --source <item>
+--cuts 36` makes a long color storyboard in a workspace copy to measure with.
 
 ## Opening a video
 
