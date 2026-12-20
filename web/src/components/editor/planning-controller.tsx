@@ -10,7 +10,7 @@ import {
 } from "react";
 
 import type { Adoption } from "../../../../src/core/adoptionSchema.ts";
-import type { DraftValue, PlanVersion } from "../../../../src/core/planning.ts";
+import type { DraftValue, Planning, PlanVersion } from "../../../../src/core/planning.ts";
 import {
   applyCanvasOps,
   canvasOf,
@@ -24,6 +24,7 @@ import { actionFor, newestPlanning, type CreativeRequest } from "../../lib/creat
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
+import { noteCanvasEdit, notePlanningBook } from "../../lib/planning-timing.ts";
 import type { OnRun } from "../../lib/run.ts";
 import type { Concept } from "../../lib/storyboard.ts";
 import { BoardRowAdopt, noAdoptRow, noRowChanges } from "./adopt-flow.tsx";
@@ -48,7 +49,7 @@ export interface PlanningProps {
 export function usePlanningController({
   page,
   item,
-  onItem,
+  onItem: publish,
   onRun,
   agent,
   settings,
@@ -67,18 +68,23 @@ export function usePlanningController({
   const [initial] = useState(page.saved);
   const latestBookRef = useRef(page.book);
 
-  const { pendingOps, sendOps, waitForOps } = useCanvasOps(
-    item.id,
-    (next) => {
-      const merged = newestPlanning(latestBookRef.current, next);
+  function onItem(next: ItemDetail) {
+    if (next.planning) notePlanningBook(next.id, next.planning);
+    publish(next);
+  }
 
-      latestBookRef.current = merged;
-      writer.update(merged);
-    },
-    async () => {
-      await reloadFromServer();
-    },
-  );
+  function updateBook(next: Planning) {
+    const merged = newestPlanning(latestBookRef.current, next);
+
+    latestBookRef.current = merged;
+    writer.update(merged);
+
+    return merged;
+  }
+
+  const { pendingOps, sendOps, waitForOps } = useCanvasOps(item.id, updateBook, async () => {
+    await reloadFromServer();
+  });
 
   const pageRef = useRef(page);
 
@@ -210,10 +216,7 @@ export function usePlanningController({
         row: effective,
       });
 
-      const merged = newestPlanning(latestBookRef.current, copy);
-
-      latestBookRef.current = merged;
-      writer.update(merged);
+      const merged = updateBook(copy);
       retryForks.current.delete(row.id);
       markRecent(effective.id);
 
@@ -274,6 +277,8 @@ export function usePlanningController({
   }, [writer, initial]);
 
   function change(value: DraftValue) {
+    if (value.kind === "board") noteCanvasEdit();
+
     if (value.kind === "board" && page.kind === "board")
       latestPlanRef.current = { key: page.key, plan: value.plan };
 

@@ -13,6 +13,7 @@ import {
 } from "../../../../src/core/planning.ts";
 import type { ItemDetail } from "../../api.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { notePlanningBook } from "../../lib/planning-timing.ts";
 import { asksUser } from "../../lib/requests.ts";
 import { liveFor, runView, type LiveRun } from "../../lib/run.ts";
 import { compareShots, type Concept, type StoryboardEdit } from "../../lib/storyboard.ts";
@@ -142,6 +143,8 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
       (item ? priorPlanning(item.doc.created ?? "", item.doc.feedback) : undefined),
     [item],
   );
+
+  if (item && book) notePlanningBook(item.id, book);
 
   if (!item || !book || item.planningError || blocked || pick === null) return;
   const { pick: activePick, last } = pageFeedback(item.doc.feedback, pick, book.versions);

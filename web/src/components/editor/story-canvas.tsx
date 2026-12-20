@@ -1,7 +1,7 @@
 import "@xyflow/react/dist/base.css";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -9,12 +9,18 @@ import { cn } from "@/lib/utils";
 
 import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import {
+  clearCanvasEdit,
+  noteCanvasCommitted,
+  notePlanningShown,
+} from "../../lib/planning-timing.ts";
 import type { StorySelection, SubmitStory } from "../../lib/story-machine.ts";
 import { timeline, validPlan, type Concept, type StoryTarget } from "../../lib/storyboard.ts";
 import { canvasMoves } from "./canvas-board.ts";
 import { CanvasFlow } from "./canvas-flow.tsx";
 import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { CanvasToolbar } from "./canvas-toolbar.tsx";
+import { useCanvasWindow } from "./canvas-window.tsx";
 import { compareView, shownPlan, type BoardPage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
@@ -209,6 +215,19 @@ function Canvas({
     false,
     { boxes, active: activeBox, selected: selectedItems, choose: choosePick },
   );
+
+  const revision = page.book.revision;
+  const view = useCanvasWindow();
+
+  useLayoutEffect(() => {
+    if (revision !== undefined) return notePlanningShown(item.id, revision, nodes.length, view);
+  }, [item.id, revision, nodes.length, view]);
+
+  useLayoutEffect(() => {
+    noteCanvasCommitted(nodes.length);
+  });
+
+  useEffect(() => clearCanvasEdit, []);
 
   const painted = plan.shots.filter((s) => s.frame).length;
 

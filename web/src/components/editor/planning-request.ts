@@ -5,6 +5,11 @@ import type { AgentChoice, ItemDetail, ModelSettings } from "../../api.ts";
 import type { Messages } from "../../i18n/index.ts";
 import { chatAction, newestPlanning } from "../../lib/creative.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
+import {
+  notePlanningAccepted,
+  notePlanningFlushed,
+  startPlanningSend,
+} from "../../lib/planning-timing.ts";
 import type { OnRun } from "../../lib/run.ts";
 import type { StorySelection } from "../../lib/story-machine.ts";
 import { followShots, type StoryTarget, type StoryboardEdit } from "../../lib/storyboard.ts";
@@ -76,15 +81,23 @@ export function planningRequests({
       : { id: page.feedback.id, index: 0 };
 
     session.set("sending", true);
+    const started = startPlanningSend();
 
     try {
       await before?.();
       await writer.flush();
+      notePlanningFlushed(started);
+
+      let feedbackId: string | undefined;
+      let requestKey: string | undefined;
 
       const sent = await sendRequest(
         item,
         { body, agent, ...settings, delivery: "queue", ...payload, attachments },
         (next, id) => {
+          feedbackId = id;
+          requestKey = next.doc.feedback.find((entry) => entry.id === id)?.requestKey;
+
           if ("storyboard" in payload) session.rememberRequest(page.key);
           onItem(
             next.planning
@@ -113,6 +126,12 @@ export function planningRequests({
         },
         onRun,
       );
+
+      if (sent === "item")
+        notePlanningAccepted(started, {
+          ...(feedbackId !== undefined && { feedbackId }),
+          ...(requestKey !== undefined && { requestKey }),
+        });
 
       return sent === "item";
     } finally {

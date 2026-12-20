@@ -229,6 +229,12 @@ the adopted scenes change, in one composition write and one undo step. Artwork c
 `resizedArtwork`, the style-frame gate and render-time detection look only at the adopted cuts
 and match them by scene id.
 
+With `localStorage["cutfac.timing"] = "1"` the board adds performance measures
+`cutfac:planning:flush`, `cutfac:planning:intake` and `cutfac:planning:display` (per item and
+planning revision) and `cutfac:canvas:edit`. `bun tools/planning-timing.ts --port <server>
+--cdp <port> --item <id>` joins them with the request's run times into intake, model wait and
+display per request.
+
 ## Opening a video
 
 For an [editable film](compositions.md), the board can play the composition before there is an

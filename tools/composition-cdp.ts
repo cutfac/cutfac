@@ -67,7 +67,11 @@ export const evaluateReply = (
     );
   });
 
-export const connect = Effect.fnUntraced(function* (port: number) {
+export const connect = Effect.fnUntraced(function* (
+  port: number,
+  match: (candidate: { readonly url: string }) => boolean = (candidate) =>
+    !candidate.url.startsWith("devtools://"),
+) {
   const client = yield* HttpClient.HttpClient,
     listUrl = `http://127.0.0.1:${port}/json/list`,
     pages = yield* client.get(listUrl).pipe(
@@ -88,9 +92,7 @@ export const connect = Effect.fnUntraced(function* (port: number) {
         orElse: () => Effect.fail(failure(`DevTools did not respond at ${listUrl}`)),
       }),
     ),
-    page = pages.find(
-      (candidate) => candidate.type === "page" && !candidate.url.startsWith("devtools://"),
-    ),
+    page = pages.find((candidate) => candidate.type === "page" && match(candidate)),
     webSocketDebuggerUrl = yield* required(
       page?.webSocketDebuggerUrl,
       page === undefined
