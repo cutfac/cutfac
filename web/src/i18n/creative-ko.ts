@@ -1,12 +1,5 @@
 import type { creativeEn } from "./creative-en.ts";
 
-function withRo(version: string) {
-  const number = Number(version.replace(/^v/, ""));
-  const last = Number.isInteger(number) ? number % 10 : 2;
-
-  return `${version}${last === 0 || last === 3 || last === 6 ? "으로" : "로"}`;
-}
-
 export const creativeKo: typeof creativeEn = {
   version: (n) => `v${n}`,
   fromVersion: (version) => `(${version}에서)`,
@@ -24,7 +17,7 @@ export const creativeKo: typeof creativeEn = {
   unsaved: "이 기기에만 저장됨",
   reload: "내 변경을 버리고 다시 불러오기",
   fork: "내 수정을 새 버전으로 보관",
-  saveVersion: (version) => `${withRo(version)} 저장`,
+  saveVersion: "새 버전으로 저장",
   saveVersionHint: "지금 상태를 새 버전으로 남겨요. 나중에 비교하거나 되돌아올 수 있어요.",
   edited: "수정됨",
   editedCount: (n) => `수정 ${n}개 · 자동 저장됨`,

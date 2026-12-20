@@ -7,7 +7,6 @@ export interface DraftStatusInput {
   readonly error: boolean;
   readonly dirty: boolean;
   readonly changed: number;
-  readonly nextVersion: number;
   readonly t: Copy;
 }
 
@@ -17,24 +16,13 @@ export interface DraftStatus {
   readonly hint: string | undefined;
 }
 
-export function saveVersionLabel(t: Copy, nextVersion: number) {
-  return t.saveVersion(t.version(nextVersion));
-}
-
-export function draftStatus({
-  saving,
-  error,
-  dirty,
-  changed,
-  nextVersion,
-  t,
-}: DraftStatusInput): DraftStatus {
+export function draftStatus({ saving, error, dirty, changed, t }: DraftStatusInput): DraftStatus {
   if (error) return { text: t.unsaved, action: undefined, hint: undefined };
 
   if (saving)
     return {
       text: t.saving,
-      action: dirty ? saveVersionLabel(t, nextVersion) : undefined,
+      action: dirty ? t.saveVersion : undefined,
       hint: dirty ? t.saveVersionHint : undefined,
     };
 
@@ -42,7 +30,7 @@ export function draftStatus({
 
   return {
     text: changed > 0 ? t.editedCount(changed) : t.edited,
-    action: saveVersionLabel(t, nextVersion),
+    action: t.saveVersion,
     hint: t.saveVersionHint,
   };
 }

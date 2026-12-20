@@ -216,7 +216,7 @@ port. After each step, check what is on screen and in `items/<id>/planning.json`
 3. Add a note under the working row, then duplicate the row: the copy appears below, and the note
    stays in view.
 4. Edit a cut (the 화면 field first): the bar reads "수정 N개 · 자동 저장됨" and
-   `planning.json` gains a draft for that version; "vN로 저장" turns it into a new manual
+   `planning.json` gains a draft for that version; "새 버전으로 저장" turns it into a new manual
    version (`origin: "edit"`) and clears the draft; 수정 취소 drops it after confirming.
 5. The toolbar toggle reads 내 수정 전 after your edit (AI 수정 전 right after an agent
    revision) and marks only the cuts that changed; 지금 보기 returns.

@@ -15,7 +15,7 @@ export const creativeEn = {
   unsaved: "Saved on this device only",
   reload: "Discard local changes and reload",
   fork: "Keep my edit as a new version",
-  saveVersion: (version: string) => `Save as ${version}`,
+  saveVersion: "Save as new version",
   saveVersionHint: "Keep the current state as a new version you can compare or return to.",
   edited: "Modified",
   editedCount: (n: number) => `${n} ${n === 1 ? "edit" : "edits"} · Saved automatically`,

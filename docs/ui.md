@@ -342,9 +342,10 @@ alternatives, and a row's videos stay attached to it.
 - The planning bar saves edits automatically and drops the word "draft". With no edits it shows a
   quiet 워크스페이스에 저장됨 (Saved to workspace); while saving, 저장 중… (Saving…). With edits it
   counts the changed cuts as "수정 2개 · 자동 저장됨" ("2 edits · Saved automatically"), or says
-  수정됨 (Modified) when only other fields changed, and offers one button that saves them as the
-  next version, such as "v12로 저장" ("Save as v12"), with a hint that a version can be compared or
-  returned to. 수정 취소 (Discard edits) stays a quiet secondary button whose confirm discards them.
+  수정됨 (Modified) when only other fields changed, and offers one button, 새 버전으로 저장 (Save
+  as new version), with a hint that a version can be compared or returned to; the breadcrumb then
+  shows the version's real number. 수정 취소 (Discard edits) stays a quiet secondary button whose
+  confirm discards them.
   Comparing versions uses the same button wording. A save conflict still says 이 기기에만 저장됨
   (Saved on this device only) and offers retry, keep my edit as a new version and reload.
 - The canvas toolbar's before/after toggle compares the shown plan with the state before its most

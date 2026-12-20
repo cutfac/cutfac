@@ -19,7 +19,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type { PlanVersion } from "../../../../src/core/planning.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { validOutline } from "../../lib/creative.ts";
-import { draftStatus, saveVersionLabel } from "../../lib/draft-status.ts";
+import { draftStatus } from "../../lib/draft-status.ts";
 import { errorText, sendFailed } from "../../lib/notify.ts";
 import { workingRow } from "../../lib/row-meta.ts";
 import { compareShots, timeline, validPlan, productionRequest } from "../../lib/storyboard.ts";
@@ -85,7 +85,6 @@ export function PlanningBar() {
     error: error !== undefined,
     dirty,
     changed,
-    nextVersion: versions.length + 1,
     t,
   });
 
@@ -274,8 +273,7 @@ function CompareVersions({
     (page.kind !== "board" || validPlan(page.plan));
 
   const leftAction = copy ? t.copyVersion : t.currentVersion;
-  const nextVersion = page.book.versions.length + 1;
-  const rightAction = right !== version ? saveVersionLabel(t, nextVersion) : t.currentVersion;
+  const rightAction = right !== version ? t.saveVersion : t.currentVersion;
 
   return (
     <Dialog
