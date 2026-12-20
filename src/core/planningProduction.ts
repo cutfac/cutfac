@@ -160,18 +160,16 @@ export const preparePlanning = Effect.fn("planning.prepare")(
   (effect, id) => withItemLock("planning", { id }, effect),
 );
 
-const encodeProduction = Schema.encodeEffect(
-  Schema.fromJsonString(
-    Schema.Struct({
-      version: Schema.Literal(1),
-      feedbackId: Schema.String,
-      at: Schema.String,
-      body: Schema.String,
-      attachments: Schema.optional(Schema.Array(Schema.String)),
-      creative: CreativeRequest,
-    }),
-  ),
-);
+export const ProductionCopy = Schema.Struct({
+  version: Schema.Literal(1),
+  feedbackId: Schema.String,
+  at: Schema.String,
+  body: Schema.String,
+  attachments: Schema.optional(Schema.Array(Schema.String)),
+  creative: CreativeRequest,
+});
+
+const encodeProduction = Schema.encodeEffect(Schema.fromJsonString(ProductionCopy));
 
 export const freezeProduction = Effect.fn("planning.freeze")(function* (
   item: Item,
