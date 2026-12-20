@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Array, Option, Schema } from "effect";
 
 import { videoId } from "../../../src/core/sceneSchema.ts";
 import type { ItemWork } from "./work.ts";
@@ -45,15 +45,21 @@ export const NO_TABS: OpenTabs = {
   clock: 0,
 };
 
+const decodeRoute = Schema.decodeUnknownOption(Schema.NonEmptyString);
+
+function savedVideoId(route: string): Option.Option<string> {
+  return Option.map(decodeRoute(route), videoId);
+}
+
 export function tabRouteFits(id: string, route: string): boolean {
-  return route === id || route.startsWith(`${id}/`);
+  return Option.contains(savedVideoId(route), id);
 }
 
 export function restoreTabs(
   ids: ReadonlyArray<string>,
   savedRoutes: ReadonlyArray<readonly [string, string]> = [],
 ): OpenTabs {
-  const unique = [...new Set(ids.map(videoId))];
+  const unique = [...new Set(Array.getSomes(ids.map(savedVideoId)))];
 
   if (unique.length === 0) return NO_TABS;
 

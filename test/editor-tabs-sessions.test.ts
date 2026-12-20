@@ -56,6 +56,33 @@ describe("EditorSessions tabs", () => {
     expect(tabRoute(restored.tabs(), "other")).toBe("other");
   });
 
+  test("restoring mixed routes drops corrupt destinations and keeps valid tabs in order", () => {
+    const scene = "series/news/edits/scenes/abcdef12/2";
+
+    const saved = JSON.stringify({
+      version: 1,
+      workspace: "/work",
+      items: [],
+      tabs: ["series/news", "intro", "", "credits", "other"],
+      routes: [
+        ["series/news", scene],
+        ["intro", "intro/garbage"],
+        ["", ""],
+        ["credits", "credits/edits/scenes/abcdef12/1/extra"],
+        ["other", "other"],
+        ["series/news", "series/news/extra/edits/scenes/abcdef12/2"],
+      ],
+    });
+
+    const tabs = new EditorSessions("/work", saved).tabs();
+
+    expect([...tabs.routes]).toEqual([
+      ["series/news", scene],
+      ["other", "other"],
+    ]);
+    expect(tabs.ids.map((id) => tabRoute(tabs, id))).toEqual([scene, "intro", "credits", "other"]);
+  });
+
   test("an old envelope without routes restores tabs on their item routes", () => {
     const old = JSON.stringify({
       version: 1,
