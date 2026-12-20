@@ -240,6 +240,8 @@ const generateClip = (
     yield* ffmpeg(args);
   });
 
+// Chromium on Linux has no HEVC decoder, so the HDR sources use VP9 profile 2 to stay 10-bit
+// BT.2020 HLG/PQ while remaining decodable in the preview on every runner.
 const generateHdr = (destination: string, tags: string) =>
   ffmpeg([
     "-f",
@@ -249,17 +251,21 @@ const generateHdr = (destination: string, tags: string) =>
     "-vf",
     `${BARCODE},format=yuv420p10le,${tags}`,
     "-c:v",
-    "libx265",
-    "-preset",
-    "ultrafast",
-    "-crf",
-    "28",
+    "libvpx-vp9",
+    "-profile:v",
+    "2",
     "-pix_fmt",
     "yuv420p10le",
-    "-tag:v",
-    "hvc1",
-    "-x265-params",
-    "log-level=error",
+    "-deadline",
+    "realtime",
+    "-cpu-used",
+    "8",
+    "-b:v",
+    "0",
+    "-crf",
+    "28",
+    "-g",
+    "30",
     "-t",
     "3",
     "-movflags",

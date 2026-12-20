@@ -40,6 +40,7 @@ export interface PlaybackResult {
 }
 
 export interface ParityBrowser {
+  readonly rasterizer: string;
   readonly frames: (
     itemId: string,
     frames: ReadonlyArray<number>,
@@ -218,6 +219,11 @@ export const openParityBrowser = (
     const evaluateString = (label: string, expression: string) =>
       evaluate(expression).pipe(Effect.mapError(labeled(label)));
 
+    const rasterizer = yield* required(
+      yield* evaluateString("Cannot read rasterizer", "window.cutfacParity.rasterizer()"),
+      "Parity page did not report a rasterizer",
+    );
+
     const loadItem = (itemId: string) =>
       evaluateString(
         `Cannot load ${itemId}`,
@@ -338,5 +344,5 @@ export const openParityBrowser = (
         } satisfies PlaybackResult;
       });
 
-    return { frames, play };
+    return { rasterizer, frames, play };
   });

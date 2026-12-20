@@ -26,6 +26,13 @@ if (port === "9222") {
 if (process.env.CUTFAC_PARITY_NO_SANDBOX === "1") app.commandLine.appendSwitch("no-sandbox");
 if (process.env.CUTFAC_PARITY_FAKE_AUDIO === "1")
   app.commandLine.appendSwitch("disable-audio-output");
+if (process.env.CUTFAC_PARITY_SOFTWARE_GL === "1") {
+  // Headless runners have no GPU; SwiftShader gives the canvas the shader chroma path.
+  app.commandLine.appendSwitch("use-gl", "angle");
+  app.commandLine.appendSwitch("use-angle", "swiftshader");
+  app.commandLine.appendSwitch("enable-unsafe-swiftshader");
+  app.commandLine.appendSwitch("ignore-gpu-blocklist");
+}
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("mute-audio");

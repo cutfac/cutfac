@@ -61,7 +61,25 @@ export interface CaseResult {
   frameRows: ReadonlyArray<FrameRow>;
   playbackRow: PlaybackRow | undefined;
   audioRow: AudioRow | undefined;
+  rasterizer: string | undefined;
 }
+
+export const DEFAULT_PSNR_FLOOR = 35;
+
+export const SOFTWARE_HDR_PSNR_FLOOR = 28;
+
+const SOFTWARE_RASTERIZER = /swiftshader|llvmpipe|softpipe|software/i;
+
+export const softwareRasterizer = (rasterizer: string | undefined) => {
+  const value = rasterizer?.trim() ?? "";
+
+  if (value === "") return false;
+
+  return value.toLowerCase() === "none" || SOFTWARE_RASTERIZER.test(value);
+};
+
+export const psnrFloor = (hdr: boolean | undefined, rasterizer: string | undefined) =>
+  hdr === true && softwareRasterizer(rasterizer) ? SOFTWARE_HDR_PSNR_FLOOR : DEFAULT_PSNR_FLOOR;
 
 export const formatNumber = (value: number | null | undefined, digits = 4) => {
   if (value === null || value === undefined || Number.isNaN(value)) return "";
@@ -200,6 +218,7 @@ export const summaryMd = (
   playback: PlaybackCheck = "strict",
 ) => {
   const playbackStrict = playback === "strict";
+  const rasterizer = results.find((result) => result.rasterizer !== undefined)?.rasterizer;
 
   const reportOnly = (problems: ReadonlyArray<string>) =>
     `${playbackStrict ? "" : "report only: "}${problems.join("; ")}`;
@@ -207,12 +226,12 @@ export const summaryMd = (
   const lines = [
     "# Render parity",
     "",
-    `Strict: ${strict} · Browser: ${noBrowser ? "skipped" : "used"} · Playback: ${playbackStrict ? "checked" : "report-only"} · Cases: ${results.map((r) => r.spec.name).join(", ")}`,
+    `Strict: ${strict} · Browser: ${noBrowser ? "skipped" : "used"} · Rasterizer: ${rasterizer ?? "skipped"} · Playback: ${playbackStrict ? "checked" : "report-only"} · Cases: ${results.map((r) => r.spec.name).join(", ")}`,
     "",
     "## Frame comparison (preview vs export, rgb24)",
     "",
-    "| case | frames | PSNR min | PSNR median | SSIM min | SSIM median | preview≠export source | ≠expected source | overlay max | failures |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| case | frames | PSNR floor | PSNR min | PSNR median | SSIM min | SSIM median | preview≠export source | ≠expected source | overlay max | failures |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
 
   let failures = 0;
@@ -239,7 +258,7 @@ export const summaryMd = (
 
     failures += failedRows;
     lines.push(
-      `| ${result.spec.name} | ${result.frameRows.length} | ${formatNumber(psnrs.length === 0 ? null : Math.min(...psnrs), 2)} | ${formatNumber(median(psnrs), 2)} | ${formatNumber(ssims.length === 0 ? null : Math.min(...ssims), 4)} | ${formatNumber(median(ssims), 4)} | ${sourceMismatches} | ${expectedMismatches} | ${formatNumber(overlayDiffs.length === 0 ? null : Math.max(...overlayDiffs), 2)} | ${failedRows} |`,
+      `| ${result.spec.name} | ${result.frameRows.length} | ${psnrFloor(result.spec.hdr, result.rasterizer)} | ${formatNumber(psnrs.length === 0 ? null : Math.min(...psnrs), 2)} | ${formatNumber(median(psnrs), 2)} | ${formatNumber(ssims.length === 0 ? null : Math.min(...ssims), 4)} | ${formatNumber(median(ssims), 4)} | ${sourceMismatches} | ${expectedMismatches} | ${formatNumber(overlayDiffs.length === 0 ? null : Math.max(...overlayDiffs), 2)} | ${failedRows} |`,
     );
   }
 
@@ -287,7 +306,8 @@ export const summaryMd = (
     "",
     "## Thresholds and notes",
     "",
-    "- All frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`, `pq`) frames compare against Chromium/Skia's RWTMO tone mapping through the BT.2100→BT.709 SDR LUT. Measured PSNR in 2026-12-20 runs: `hlg` ~40.7 dB and `pq` ~35.9 dB (margins 5.7 and 0.9 dB over the 35 dB floor); the `pq` loss was observed as ~10 dB larger than `hlg` at the 100% bars' 4:2:0 chroma edges in the export re-encode.",
+    `- Frames fail below PSNR ${DEFAULT_PSNR_FLOOR} dB (${SOFTWARE_HDR_PSNR_FLOOR} dB for \`hlg\` and \`pq\` on a software canvas, see below) or SSIM 0.97, or when preview and export decode different source barcodes. HDR (\`hlg\`, \`pq\`) frames compare against Chromium/Skia's RWTMO tone mapping through the BT.2100→BT.709 SDR LUT. The HDR sources are VP9 profile 2 10-bit because Chromium on Linux has no HEVC decoder. Measured PSNR in 2026-12-20 macOS runs: \`hlg\` ~40.7 dB and \`pq\` ~35.7 dB (margins 5.7 and 0.7 dB over the 35 dB floor); the \`pq\` loss was observed as ~10 dB larger than \`hlg\` at the 100% bars' 4:2:0 chroma edges in the export re-encode.`,
+    `- On a software canvas (rasterizer \`none\`, SwiftShader or llvmpipe), Chromium converts 10-bit frames on the CPU and samples chroma nearest-neighbour, while export and GPU canvases interpolate it. Measured PSNR on Linux under SwiftShader: \`hlg\` ~32.3 dB and \`pq\` ~29.5 dB, so HDR cases alone use a ${SOFTWARE_HDR_PSNR_FLOOR} dB PSNR floor there; SSIM and barcode checks stay at 0.97 and exact, and every other case and rasterizer keeps ${DEFAULT_PSNR_FLOOR} dB.`,
     "- Playback failures fail the run only with `--strict` and `--playback strict`; otherwise playback is report-only because rAF, canvas sampling and audio-device latency are host-scheduling dependent.",
     "- The `≠expected source` column counts fade and flash frames whose barcode is masked, so faded cases never read 0.",
     "- SSIM is luma with sliding 8×8 windows, stride 4; PSNR is over rgb24; diff triptychs use 4× absolute RGB difference.",

@@ -38,6 +38,7 @@ export interface ParityCase {
   readonly media: ReadonlyArray<MediaName>;
   readonly film: Composition;
   readonly frames: ReadonlyArray<number>;
+  readonly hdr?: boolean;
   readonly overlay?: OverlaySpec;
   readonly overlayModulus?: number;
   readonly playback?: { readonly seconds: number };
@@ -371,6 +372,7 @@ export const CASES: ReadonlyArray<ParityCase> = [
     media: ["barhlg.mp4"],
     film: hlg,
     frames: [0, 30],
+    hdr: true,
   },
   {
     name: "pq",
@@ -378,6 +380,7 @@ export const CASES: ReadonlyArray<ParityCase> = [
     media: ["barpq.mp4"],
     film: pq,
     frames: [0, 30],
+    hdr: true,
   },
   {
     name: "audio",

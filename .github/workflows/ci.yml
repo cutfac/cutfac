@@ -74,6 +74,9 @@ jobs:
       # AudioContext.resume() hang when the runner has no audio output device.
       CUTFAC_PARITY_SHOW: "1"
       CUTFAC_PARITY_FAKE_AUDIO: "1"
+      # SwiftShader gives the canvas a shader chroma path under xvfb; HDR cases still use the
+      # software-canvas PSNR floor because Chromium converts 10-bit frames on the CPU.
+      CUTFAC_PARITY_SOFTWARE_GL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

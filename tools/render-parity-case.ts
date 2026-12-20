@@ -16,6 +16,7 @@ import {
 import { playbackProblems } from "./render-parity-playback.ts";
 import {
   formatNumber,
+  psnrFloor,
   type AudioRow,
   type CaseResult,
   type FrameRow,
@@ -49,6 +50,7 @@ export const runCase = Effect.fnUntraced(function* (
   const height = spec.film.height;
   const shots = timeline(spec.film);
   const previewFrames = new Map<number, PreviewFrame>();
+  const floor = psnrFloor(spec.hdr, browser?.rasterizer);
 
   if (browser !== undefined && frames.length > 0) {
     for (const preview of yield* browser.frames(exported.itemId, frames, caseRawDir))
@@ -136,7 +138,7 @@ export const runCase = Effect.fnUntraced(function* (
 
     if (sourceExpected !== null && sourcePreview !== sourceExport) problems.push("sourceMismatch");
 
-    if (stats.psnr < 35) problems.push(`psnr=${formatNumber(stats.psnr, 2)}`);
+    if (stats.psnr < floor) problems.push(`psnr=${formatNumber(stats.psnr, 2)}`);
 
     if (stats.ssim < 0.97) problems.push(`ssim=${formatNumber(stats.ssim, 4)}`);
 
@@ -278,5 +280,11 @@ export const runCase = Effect.fnUntraced(function* (
     }
   }
 
-  return { spec, frameRows, playbackRow, audioRow } satisfies CaseResult;
+  return {
+    spec,
+    frameRows,
+    playbackRow,
+    audioRow,
+    rasterizer: browser?.rasterizer,
+  } satisfies CaseResult;
 });

@@ -344,6 +344,32 @@ async function play(seconds: number, spec?: PlaySpec): Promise<ParityPlayResult>
   });
 }
 
+function rasterizer(): string {
+  try {
+    const probe = document.createElement("canvas");
+    const gl = probe.getContext("webgl2") ?? probe.getContext("webgl");
+
+    if (gl === null) return "none";
+
+    const extension = gl.getExtension("WEBGL_debug_renderer_info");
+
+    const renderer: unknown =
+      extension !== null
+        ? gl.getParameter(extension.UNMASKED_RENDERER_WEBGL)
+        : gl.getParameter(gl.RENDERER);
+
+    const text = String(renderer ?? "").trim();
+
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+
+    if (extension === null) return text === "" ? "unknown" : `${text} (renderer hidden)`;
+
+    return text === "" ? "unknown" : text;
+  } catch {
+    return "unknown";
+  }
+}
+
 declare global {
   interface Window {
     cutfacParity: {
@@ -351,8 +377,9 @@ declare global {
       frame(n: number): Promise<ParityFrame>;
       play(seconds: number, spec?: PlaySpec): Promise<ParityPlayResult>;
       stop(): void;
+      rasterizer(): string;
     };
   }
 }
 
-window.cutfacParity = { load, frame, play, stop };
+window.cutfacParity = { load, frame, play, stop, rasterizer };
