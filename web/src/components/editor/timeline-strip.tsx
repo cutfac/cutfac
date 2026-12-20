@@ -158,7 +158,7 @@ function CompositionStrip({
     <div aria-hidden="true" className="pointer-events-none relative flex size-full">
       {thumbnails ? <FrameStrip frames={frames} preview={preview} /> : null}
       {timeline(doc.film).map(
-        ({ scene, from, until }, index) =>
+        ({ scene, from, until }) =>
           from < last &&
           until > first && (
             <div
@@ -169,12 +169,8 @@ function CompositionStrip({
                   : scene.background,
                 "--frames": visible(from, until),
               }}
-              className="@container relative flex min-w-0 flex-(--frames) items-center justify-center overflow-hidden border-r border-background/50 bg-(--fill) last:border-0"
-            >
-              <span className="hidden rounded-md bg-black/50 px-1.5 py-0.5 text-xs text-white tabular-nums @[30px]:block">
-                {String(index + 1).padStart(2, "0")}
-              </span>
-            </div>
+              className="relative min-w-0 flex-(--frames) overflow-hidden border-r border-background/50 bg-(--fill) last:border-0"
+            />
           ),
       )}
       {reviewRanges(doc.changes).map(
