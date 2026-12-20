@@ -5,6 +5,7 @@ import { Option } from "effect";
 import type { AgentRun, Feedback, RunMessage } from "../web/src/api.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { ko } from "../web/src/i18n/ko.tsx";
+import { replyMarkdown } from "../web/src/lib/replyBlocks.ts";
 import { materialState } from "../web/src/lib/requests.ts";
 import {
   closingReply,
@@ -216,6 +217,18 @@ describe("run transcript", () => {
       steps: [tool],
       reply: Option.none(),
     });
+  });
+
+  test("moves a reply the renderer rewrote out of the steps too", () => {
+    const raw = "정리하면 **'두 창 모두 확인'**으로 갑니다.";
+    const shown = replyMarkdown(raw);
+
+    expect(shown).not.toBe(raw);
+    expect(closingReply([{ kind: "text", text: raw }], Option.some(shown))).toEqual({
+      steps: [],
+      reply: Option.some(shown),
+    });
+    expect(closingReply([{ kind: "text", text: shown }], Option.some(raw)).steps).toEqual([]);
   });
 
   test("a run shows as streamed, else as saved", () => {

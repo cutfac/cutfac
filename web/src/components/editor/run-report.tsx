@@ -12,6 +12,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import type { AgentName, AgentStatus } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { answerer } from "../../lib/models.ts";
+import { replyText } from "../../lib/reply-emphasis.ts";
 import {
   closingReply,
   groupSteps,
@@ -160,7 +161,8 @@ function Steps({ steps, running }: { steps: ReadonlyArray<RunStep>; running: boo
   return (
     <div className="flex flex-col gap-1.5">
       {segments.map((segment, index) => {
-        if (segment.kind === "text") return <Reply key={segment.key} text={segment.text} />;
+        if (segment.kind === "text")
+          return <Reply key={segment.key} text={replyText(segment.text)} />;
 
         if (segment.kind === "compaction") return <CompactionLine key={segment.key} />;
 

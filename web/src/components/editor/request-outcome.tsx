@@ -9,6 +9,7 @@ import { Spinner } from "@/components/ui/spinner";
 import type { Feedback, ItemDetail } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { pointOf } from "../../lib/history.ts";
+import { replyText } from "../../lib/reply-emphasis.ts";
 import { ORIGINAL, savedVersions, versionsMedia, versionsOf } from "../../lib/requests.ts";
 import { Reply } from "./agent-question.tsx";
 import { CompareDialog } from "./compare-dialog.tsx";
@@ -175,7 +176,7 @@ export function Outcome({
   }
 
   if (feedback.status === "resolved" && feedback.resolution !== undefined && !replied) {
-    return <Reply text={feedback.resolution} />;
+    return <Reply text={replyText(feedback.resolution)} />;
   }
 
   return null;

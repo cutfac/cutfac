@@ -1,5 +1,7 @@
 import { Option } from "effect";
 
+import { replyText } from "./reply-emphasis.ts";
+
 /** A question the agent asked, with the answers it offers to pick with one click. */
 export interface ReplyQuestion {
   readonly question: string;
@@ -57,7 +59,7 @@ const itemText = (line: string) => line.replace(LIST_ITEM, "").trim();
 export function replyBlocks(reply: string): ReplyBlocks {
   const trailing = trailingBlock(reply);
 
-  if (Option.isNone(trailing)) return { text: reply.trim() };
+  if (Option.isNone(trailing)) return { text: replyText(reply.trim()) };
 
   const block = trailing.value;
 
@@ -68,16 +70,16 @@ export function replyBlocks(reply: string): ReplyBlocks {
     .map(itemText)
     .filter((item) => item !== "");
 
-  if (block.kind === "settled") return { text, settled: items };
+  if (block.kind === "settled") return { text: replyText(text), settled: items };
 
-  if (block.kind === "ideas") return { text, ideas: items };
+  if (block.kind === "ideas") return { text: replyText(text), ideas: items };
 
   const question = block.lines.filter((line) => !isItem(line)).join(" ");
 
   // A question block with no question is not one the board can ask.
-  if (question === "") return { text: reply.trim() };
+  if (question === "") return { text: replyText(reply.trim()) };
 
-  return { text, question: { question, answers: items } };
+  return { text: replyText(text), question: { question, answers: items } };
 }
 
 const markdownList = (items: ReadonlyArray<string>) => items.map((item) => `- ${item}`).join("\n");
@@ -91,5 +93,5 @@ export function replyMarkdown(reply: string): string {
       ? [settled, ideas].flatMap((items) => (items === undefined ? [] : [markdownList(items)]))
       : [question.question, markdownList(question.answers)];
 
-  return [text, ...extra].filter((part) => part !== "").join("\n\n");
+  return replyText([text, ...extra].filter((part) => part !== "").join("\n\n"));
 }

@@ -18,6 +18,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { historyLabel, previousWork } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { replyText } from "../../lib/reply-emphasis.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
 import { Reply } from "./agent-question.tsx";
 import { usePlanning } from "./planning-context.ts";
@@ -141,7 +142,7 @@ export function Storyboard({
         </Button>
         <details>
           <summary>{t.originalReply}</summary>
-          <Reply text={text} />
+          <Reply text={replyText(text)} />
         </details>
       </>
     );
@@ -156,7 +157,7 @@ export function Storyboard({
             : t.updated(shotNumbers(edit.selected))
           : c[first.value.kind]}
       </h3>
-      {comment && <Reply text={comment} />}
+      {comment && <Reply text={replyText(comment)} />}
       {versions.map((v) => (
         <div
           key={v.id}

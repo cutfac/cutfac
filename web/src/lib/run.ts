@@ -237,7 +237,10 @@ export function closingReply(
 
   const index = steps.findLastIndex((step) => step.kind === "text");
   const last = steps[index];
-  const repeated = last?.kind === "text" && last.text.trim() === text.value;
+
+  const repeated =
+    last?.kind === "text" &&
+    last.text.trim().replaceAll("\u2060", "") === text.value.replaceAll("\u2060", "");
 
   return { steps: repeated ? steps.toSpliced(index, 1) : steps, reply: text };
 }
