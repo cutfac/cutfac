@@ -3,6 +3,7 @@ import { Option, Schema } from "effect";
 import type { AdoptionPreview } from "../../../src/core/adoptionSchema.ts";
 import { secondsAt, timeline, type Composition } from "../../../src/core/composition.ts";
 import type { PlanVersion } from "../../../src/core/planning.ts";
+import type { Feedback } from "../../../src/core/schema.ts";
 import { Shot, type Concept } from "../../../src/core/storyboard.ts";
 import type { adoptEn } from "../i18n/adopt-en.ts";
 import type { Production } from "./cut-lineage.ts";
@@ -268,6 +269,15 @@ export function adoptedSpan(
   });
 }
 
+const isAdoptRequest = (entry: Feedback) =>
+  entry.creative?.kind === "produce" && entry.creative.adopt !== undefined;
+
+const openUndecided = (entry: Feedback) => entry.status === "open" && entry.decision === undefined;
+
+const inFlight = (entry: Feedback) =>
+  openUndecided(entry) &&
+  (entry.run?.status === "running" || (entry.run === undefined && entry.waiting !== undefined));
+
 export interface ProductionTiming {
   readonly creative?:
     | {
@@ -332,4 +342,71 @@ export function adoptBody(
   });
 
   return t.body(ranges(numbers));
+}
+
+export interface RunningAdopt {
+  readonly feedback: string;
+  readonly shots: readonly string[];
+}
+
+/** The newest apply request for `version` still in flight (running, or queued for the board's agent), from the request record. */
+export function runningAdopt(
+  feedback: readonly Feedback[],
+  version: string,
+): Option.Option<RunningAdopt> {
+  const found = feedback.findLast((entry) => {
+    const creative = entry.creative;
+
+    return (
+      creative?.kind === "produce" &&
+      creative.adopt !== undefined &&
+      creative.base === version &&
+      inFlight(entry)
+    );
+  });
+
+  if (found?.creative?.adopt === undefined) return Option.none();
+
+  return Option.some({ feedback: found.id, shots: found.creative.adopt.shots });
+}
+
+export interface AdoptTracking {
+  readonly seen: ReadonlySet<string>;
+  readonly armed: ReadonlySet<string>;
+}
+
+/** The apply requests an editor opening the item watches: every one seen, the unfinished ones armed to land. */
+export function initialAdoptTracking(feedback: readonly Feedback[]): AdoptTracking {
+  const seen = new Set<string>();
+  const armed = new Set<string>();
+
+  for (const entry of feedback) {
+    if (!isAdoptRequest(entry)) continue;
+    seen.add(entry.id);
+
+    const running = entry.run?.status === "running";
+
+    if (openUndecided(entry) && (entry.run === undefined || running)) armed.add(entry.id);
+  }
+
+  return { seen, armed };
+}
+
+/** Arms apply requests the editor sees for the first time, even ones that finished before it noticed. */
+export function nextAdoptTracking(
+  previous: AdoptTracking,
+  feedback: readonly Feedback[],
+): AdoptTracking {
+  const fresh = feedback.filter((entry) => isAdoptRequest(entry) && !previous.seen.has(entry.id));
+
+  if (fresh.length === 0) return previous;
+  const seen = new Set(previous.seen);
+  const armed = new Set(previous.armed);
+
+  for (const entry of fresh) {
+    seen.add(entry.id);
+    armed.add(entry.id);
+  }
+
+  return { seen, armed };
 }

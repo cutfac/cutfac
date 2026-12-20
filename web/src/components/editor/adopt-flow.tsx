@@ -3,6 +3,7 @@ import {
   createContext,
   use,
   useCallback,
+  useEffect,
   useMemo,
   useSyncExternalStore,
   type ReactNode,
@@ -22,7 +23,7 @@ import {
   type AdoptRequest,
   type AdoptState,
 } from "../../lib/adopt-store.ts";
-import { ADOPTION_CONFLICT, adoptEstimate, rowChangedCuts } from "../../lib/adopt.ts";
+import { ADOPTION_CONFLICT, adoptEstimate, rowChangedCuts, runningAdopt } from "../../lib/adopt.ts";
 import { productionLineage } from "../../lib/cut-lineage.ts";
 import { useEditorSession, type EditorSession } from "../../lib/editor-session.ts";
 import { errorText, sendFailed } from "../../lib/notify.ts";
@@ -54,6 +55,11 @@ export function AdoptDialogHost() {
   const state = useAdoptFlow(item.id);
   const t = useMessages().adopt;
   const viewed = page.kind === "board" ? page.version?.id : undefined;
+  const running = state === undefined ? Option.none() : runningAdopt(item.doc.feedback, state.base);
+
+  useEffect(() => {
+    if (state !== undefined && Option.isSome(running)) closeAdopt(item.id);
+  }, [item.id, running, state]);
 
   const current =
     state === undefined
@@ -67,6 +73,8 @@ export function AdoptDialogHost() {
   if (state.base !== viewed) return null;
 
   if (current === undefined || !samePlan(state.plan, current)) return null;
+
+  if (Option.isSome(running)) return null;
   const { key, preview, plan, applying } = state;
   const minutes = Option.getOrUndefined(adoptEstimate(item.doc.feedback));
 
@@ -201,6 +209,7 @@ export function useRowAdopt({ page, item, session, show, film }: RowAdoptOptions
 
   const adoptRow = useCallback(
     (version: string) => {
+      if (Option.isSome(runningAdopt(item.doc.feedback, version))) return;
       const entry = book.versions.find((candidate) => candidate.id === version);
 
       if (entry === undefined) return;
@@ -221,7 +230,7 @@ export function useRowAdopt({ page, item, session, show, film }: RowAdoptOptions
         plan,
       });
     },
-    [book.versions, item.id, planFor, rowChanges, show, viewedId],
+    [book.versions, item.doc.feedback, item.id, planFor, rowChanges, show, viewedId],
   );
 
   return { rowChanges, adoptRow };

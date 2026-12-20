@@ -262,7 +262,10 @@ alternatives, and a row's videos stay attached to it.
   stills, shows 바뀐 컷 N개 영상에 적용 (Apply N changed cut(s) to video) in its header, and so does the
   temporary row for a version not yet on the canvas; the production's own base row and rows made
   from the video don't, and the button is disabled while a production starts, the canvas is busy or
-  locked, or a comparison is open. Applying from a row views that row first, then checks the changed
+  locked, or a comparison is open. While an apply request for the row's version is queued or
+  running, the header shows a spinner badge naming its cuts ("2, 6번 컷 적용 중" / "Applying cuts
+  2, 6") in place of the apply button. Applying from a row views that row first, then checks the
+  changed
   cuts with that row's plan, and confirming applies that row's plan. Both open the same dialog. It
   checks first and says, in plain words, which scenes the cuts replace ("1–2번 컷 → 영상 1–2번 장면
   (0:00–0:04)"), how much later scenes move or which start at another time, that music and sound
@@ -281,7 +284,10 @@ alternatives, and a row's videos stay attached to it.
   the other changed cuts stay marked on the timeline. Each request lands once, and one whose video a
   later production already replaced doesn't. Requests already finished when the item opens leave the
   editor alone, and a preview of an older version, a caption edit or the open board hold the landing
-  until they close.
+  until they close. While an apply request on the viewed row is waiting for the board's agent or
+  running, read from the request record, the prompt replaces 영상에 적용 with a disabled
+  "2, 6번 컷 적용 중" and refuses another apply; the row header shows it too, and a reloaded or
+  second window shows and lands it when it finishes. The dialog before sending stays in memory.
 - The working row is the storyboard version the current plan stands on: the current version when it
   is a storyboard, else its nearest storyboard ancestor, so an AI reply with ideas doesn't take the
   badge away, and no row when there is none. It wears the gold 작업 줄 (Working row) badge, and the

@@ -2,6 +2,7 @@ import { GripVerticalIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
 import type { CanvasRow } from "../../../../src/core/planningCanvas.ts";
@@ -26,6 +27,7 @@ export interface RowHeaderProps {
   readonly shotCount: number;
   readonly missing: { readonly count: number; readonly fromLabel: string } | undefined;
   readonly changed: number;
+  readonly applying: readonly number[] | undefined;
   readonly actionsDisabled: boolean;
   readonly controls: ReactNode;
   readonly onBringOver: () => void;
@@ -48,6 +50,7 @@ export function CanvasRowHeader({
   shotCount,
   missing,
   changed,
+  applying,
   actionsDisabled,
   controls,
   onBringOver,
@@ -113,7 +116,13 @@ export function CanvasRowHeader({
             {c.viewing}
           </span>
         )}
-        {onApply !== undefined && changed > 0 && (
+        {applying !== undefined && (
+          <span className="flex shrink-0 items-center gap-1 rounded-lg bg-muted px-1.5 py-0.5 font-medium whitespace-nowrap">
+            <Spinner className="size-3" />
+            {c.applyingCuts(applying)}
+          </span>
+        )}
+        {applying === undefined && onApply !== undefined && changed > 0 && (
           <Button
             size="sm"
             variant="default"

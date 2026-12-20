@@ -19,6 +19,7 @@ import {
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { runningAdopt } from "../../lib/adopt.ts";
 import { READABLE_ZOOM } from "../../lib/canvas-viewport.ts";
 import { carryEdits, missingEdits, rowOrigin, rowTitle, workingRow } from "../../lib/row-meta.ts";
 import { timeline, type Concept } from "../../lib/storyboard.ts";
@@ -76,6 +77,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const cr = messages.creative;
 
   const {
+    item: detail,
     canvas,
     page,
     show,
@@ -154,6 +156,20 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   const titleScaled = titleFont > ROW_TITLE_FONT;
   const versionId = kind === "temp" ? (page.version?.id ?? page.key) : row?.version;
+
+  const running =
+    versionId === undefined
+      ? undefined
+      : Option.getOrUndefined(runningAdopt(detail.doc.feedback, versionId));
+
+  const applying =
+    running === undefined
+      ? undefined
+      : running.shots.flatMap((shotId) => {
+          const index = shots.findIndex((shot) => shot.id === shotId);
+
+          return index < 0 ? [] : [index + 1];
+        });
 
   const versionIndex =
     versionId === undefined ? -1 : page.book.versions.findIndex((v) => v.id === versionId);
@@ -405,6 +421,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
                 : undefined
             }
             changed={changed.length}
+            applying={applying}
             actionsDisabled={locked || disabled || making}
             controls={toolbar ? undefined : controls}
             onBringOver={bringOver}

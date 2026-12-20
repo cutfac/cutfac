@@ -20,6 +20,8 @@ export const canvasEn = {
       : `${count} edits from ${version} aren't in this row`,
   bringOver: "Bring over",
   applyRowChanges: (count: number) => `Apply ${count} changed cut(s) to video`,
+  applyingCuts: (numbers: readonly number[]) =>
+    numbers.length === 0 ? "Applying cuts to the video" : `Applying cuts ${numbers.join(", ")}`,
   origins: {
     film: "From video",
     duplicate: "Copy",

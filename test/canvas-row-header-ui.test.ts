@@ -40,6 +40,7 @@ function renderHeader(overrides: Partial<Parameters<typeof CanvasRowHeader>[0]> 
       shotCount: 2,
       missing: { count: 1, fromLabel: "v9" },
       changed: 2,
+      applying: undefined,
       actionsDisabled: false,
       controls: createElement(CanvasRowControls, {
         place: noop,
@@ -115,6 +116,17 @@ describe("canvas row header actions", () => {
       en.canvas.duplicateRow,
       en.canvas.removeRow,
     ]);
+  });
+
+  test("while cuts apply, the header shows them with a spinner and hides the apply button", () => {
+    const html = renderHeader({ applying: [2, 6] });
+
+    expect(html).toContain(en.canvas.applyingCuts([2, 6]));
+    expect(html).toContain('data-slot="spinner"');
+    expect(html).not.toContain(en.canvas.applyRowChanges(2));
+    expect(buttonTexts(html).some((text) => text.includes(en.canvas.applyingCuts([2, 6])))).toBe(
+      false,
+    );
   });
 
   test("status badges are plain text and not buttons", () => {

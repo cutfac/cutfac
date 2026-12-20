@@ -15,7 +15,7 @@ import { sendOnEnter } from "@/lib/utils";
 
 import { type AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { adoptableCuts } from "../../lib/adopt.ts";
+import { adoptableCuts, runningAdopt } from "../../lib/adopt.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
@@ -65,6 +65,18 @@ export function StoryPrompt({
       : undefined;
 
   const adoptLoading = flow?.source === "prompt" && flow.key === adoptKey && flow.loading;
+
+  const running =
+    page.kind === "board" && page.version !== undefined
+      ? Option.getOrUndefined(runningAdopt(item.doc.feedback, page.version.id))
+      : undefined;
+
+  const runningNumbers =
+    running === undefined || page.kind !== "board"
+      ? []
+      : page.plan.shots.flatMap((shot, index) =>
+          shot.id !== undefined && running.shots.includes(shot.id) ? [index + 1] : [],
+        );
 
   useEffect(() => {
     trimPromptAdopt(item.id, adoptKey);
@@ -119,7 +131,14 @@ export function StoryPrompt({
   const close = () => dispatch({ type: "cancel" });
 
   function openAdopt() {
-    if (adoptCuts === undefined || adoptKey === undefined || adoptLoading || sending || blocked)
+    if (
+      adoptCuts === undefined ||
+      adoptKey === undefined ||
+      adoptLoading ||
+      sending ||
+      blocked ||
+      running !== undefined
+    )
       return;
 
     if (page.kind !== "board" || page.version === undefined) return;
@@ -243,21 +262,28 @@ export function StoryPrompt({
           <span className="text-xs">
             {agent === "queue" ? t.story.copyMode : agentLabel(agent)}
           </span>
-          {adoptCuts !== undefined && (
-            <InputGroupButton
-              variant="secondary"
-              size="sm"
-              className="ml-auto"
-              disabled={sending || blocked || adoptLoading}
-              onClick={() => void openAdopt()}
-            >
-              {adoptLoading && <Spinner />}
-              {t.adopt.action}
+          {running !== undefined ? (
+            <InputGroupButton variant="secondary" size="sm" className="ml-auto" disabled>
+              <Spinner />
+              {t.canvas.applyingCuts(runningNumbers)}
             </InputGroupButton>
+          ) : (
+            adoptCuts !== undefined && (
+              <InputGroupButton
+                variant="secondary"
+                size="sm"
+                className="ml-auto"
+                disabled={sending || blocked || adoptLoading}
+                onClick={() => void openAdopt()}
+              >
+                {adoptLoading && <Spinner />}
+                {t.adopt.action}
+              </InputGroupButton>
+            )
           )}
           <InputGroupButton
             variant="default"
-            className={adoptCuts === undefined ? "ml-auto" : undefined}
+            className={adoptCuts === undefined && running === undefined ? "ml-auto" : undefined}
             size={color ? "sm" : "icon-sm"}
             aria-label={agent === "queue" ? t.composer.queue : color ? colorLabel : t.story.send}
             disabled={!ready}

@@ -195,7 +195,14 @@ the median of the item's finished production runs in whole minutes, at least 1, 
 `creative.adopt`. On finish, when the live film is the one that production made (the head of its
 production lineage), the editor selects the first unbroken run of the adopted scenes in film order
 (`adoptedSpan`) and loops it, once per request sent or running in the session, waiting while the
-board is open or an edit is in progress (`use-adopt-landing.ts`).
+board is open or an edit is in progress (`use-adopt-landing.ts`). The apply in flight for a version
+comes from the request record (`runningAdopt`, an `Option`: the newest `creative.kind: "produce"`
+request with that `creative.base` and `creative.adopt` whose run is `running`, or has no run and
+waits for the board's agent (`waiting` set) while open and undecided; a copy-paste request with
+no run and no `waiting`, or any resolved or decided request, is not in flight), so it survives
+reload and shows in every window; the UI refuses another apply for that version while it runs.
+Opening the item arms every unfinished adopt request, and a request arriving later is armed even
+if already done, so a second window lands it too.
 
 Accepting the request, starting its run and saving its film each refuse a stale revision
 ("The video changed since you checked. Check the cuts again.") or a blocked cut; at save time
