@@ -1,5 +1,12 @@
 import type { creativeEn } from "./creative-en.ts";
 
+function withRo(version: string) {
+  const number = Number(version.replace(/^v/, ""));
+  const last = Number.isInteger(number) ? number % 10 : 2;
+
+  return `${version}${last === 0 || last === 3 || last === 6 ? "으로" : "로"}`;
+}
+
 export const creativeKo: typeof creativeEn = {
   version: (n) => `v${n}`,
   fromVersion: (version) => `(${version}에서)`,
@@ -17,10 +24,13 @@ export const creativeKo: typeof creativeEn = {
   unsaved: "이 기기에만 저장됨",
   reload: "내 변경을 버리고 다시 불러오기",
   fork: "내 수정을 새 버전으로 보관",
-  checkpoint: "버전 저장",
+  saveVersion: (version) => `${withRo(version)} 저장`,
+  saveVersionHint: "지금 상태를 새 버전으로 남겨요. 나중에 비교하거나 되돌아올 수 있어요.",
+  edited: "수정됨",
+  editedCount: (n) => `수정 ${n}개 · 자동 저장됨`,
   compare: "버전 비교",
   compareBase: (version) => `${version}의 바탕`,
-  draft: "초안",
+  myEdits: "내 수정",
   selectedVersion: "선택한 기획",
   previousVersion: "이전 버전",
   nextVersion: "다음 버전",
@@ -33,13 +43,14 @@ export const creativeKo: typeof creativeEn = {
   usedLayers: (n, total) => "현재 영상의 시안 레이어 " + n + "/" + total + "개",
   noShot: "이 버전에 없는 컷",
   retrySave: "저장 다시 시도",
-  discard: "내 변경 버리기",
-  discardSaved: "이 버전의 초안을 지우고 저장된 원본으로 돌아갑니다. 다른 버전은 유지됩니다.",
-  discardTitle: "변경을 버릴까요?",
+  discard: "수정 버리기",
+  discardEdits: "수정 취소",
+  discardSaved:
+    "이 버전에서 고친 내용을 지우고 저장된 원본으로 돌아갑니다. 다른 버전은 유지됩니다.",
+  discardTitle: "수정을 취소할까요?",
   discardHint: "편집 중인 내용을 이 기기에서 지우고 워크스페이스에 저장된 내용을 불러옵니다.",
   openDraft: "편집 중인 초안 열기",
   copyVersion: "이 버전으로 새로 시작",
-  savedDraft: "초안 저장됨",
   jumpToShot: (n) => "영상에서 " + n + "번 컷 선택",
   jumpToPiece: (n, index, count) => `영상에서 ${n}번 컷의 조각 ${index}/${count} 선택`,
   selectInVideo: "영상에서 선택",
@@ -107,7 +118,7 @@ export const creativeKo: typeof creativeEn = {
   guidance: {
     ideas:
       "첫 장면과 결말, 만드는 방법을 비교해 보세요. 마음에 드는 아이디어를 여러 개 골라 섞을 수도 있어요.",
-    outline: "이야기와 대본이 나오면 화면과 소리까지 직접 고칠 수 있어요.",
+    outline: "이야기와 대본이 나오면 화면과 대사까지 직접 고칠 수 있어요.",
     board: "콘티가 나오면 컷별로 재생해 보고, 바꾸고 싶은 곳을 드래그해 요청하세요.",
   },
   open: "캔버스에서 보기",

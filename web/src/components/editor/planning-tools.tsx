@@ -19,9 +19,10 @@ import { Textarea } from "@/components/ui/textarea";
 import type { PlanVersion } from "../../../../src/core/planning.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { validOutline } from "../../lib/creative.ts";
+import { draftStatus, saveVersionLabel } from "../../lib/draft-status.ts";
 import { errorText, sendFailed } from "../../lib/notify.ts";
 import { workingRow } from "../../lib/row-meta.ts";
-import { timeline, validPlan, productionRequest } from "../../lib/storyboard.ts";
+import { compareShots, timeline, validPlan, productionRequest } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { CompareBoards, PlanPreview } from "./plan-preview.tsx";
 import { usePlanning } from "./planning-context.ts";
@@ -73,7 +74,20 @@ export function PlanningBar() {
   const waiting = save === "saving";
   const canCompare = sameStage.length > 1 || dirty;
   const latest = versions.at(-1);
-  const saved = dirty ? t.savedDraft : t.saved;
+
+  const changed =
+    page.kind === "board"
+      ? compareShots(page.base.shots, page.plan.shots).filter((row) => row.changed).length
+      : 0;
+
+  const status = draftStatus({
+    saving: waiting,
+    error: error !== undefined,
+    dirty,
+    changed,
+    nextVersion: versions.length + 1,
+    t,
+  });
 
   const arrived = latest && latest !== version && latest.parent === version.id && !latest.manual;
 
@@ -116,7 +130,7 @@ export function PlanningBar() {
           title={error}
         >
           <TriangleAlertIcon className="size-3.5" />
-          {t.unsaved}
+          {status.text}
           <Button size="xs" variant="outline" onClick={() => void writer.flush().catch(sendFailed)}>
             {t.retrySave}
           </Button>
@@ -130,10 +144,10 @@ export function PlanningBar() {
       ) : (
         <output
           className="inline-flex items-center gap-1 text-xs text-muted-foreground"
-          title={waiting ? t.saving : saved}
+          title={status.text}
         >
           {waiting ? <Spinner className="size-3" /> : <CloudCheckIcon className="size-3.5" />}
-          <span className="hidden lg:inline">{waiting ? t.saving : saved}</span>
+          <span className="hidden lg:inline">{status.text}</span>
         </output>
       )}
       {canCompare && !error && (
@@ -148,10 +162,11 @@ export function PlanningBar() {
           variant="outline"
           size="xs"
           disabled={waiting || disabled || !valid}
+          title={status.hint}
           onClick={() => void select("checkpoint")}
         >
           <GitBranchIcon />
-          {t.checkpoint}
+          {status.action}
         </Button>
       ) : (
         !active &&
@@ -190,11 +205,14 @@ function DiscardDraft({ local = false }: { local?: boolean }) {
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger
         disabled={disabled}
-        title={local ? t.reload : t.discard}
-        aria-label={local ? t.reload : t.discard}
-        render={<Button variant="quiet" size="icon-xs" />}
+        title={local ? t.reload : t.discardEdits}
+        aria-label={local ? t.reload : t.discardEdits}
+        render={
+          local ? <Button variant="quiet" size="icon-xs" /> : <Button variant="quiet" size="xs" />
+        }
       >
         <RotateCcwIcon />
+        {!local && t.discardEdits}
       </DialogTrigger>
       {open && (
         <DialogContent container={view.document.body}>
@@ -256,7 +274,8 @@ function CompareVersions({
     (page.kind !== "board" || validPlan(page.plan));
 
   const leftAction = copy ? t.copyVersion : t.currentVersion;
-  const rightAction = right !== version ? t.checkpoint : t.currentVersion;
+  const nextVersion = page.book.versions.length + 1;
+  const rightAction = right !== version ? saveVersionLabel(t, nextVersion) : t.currentVersion;
 
   return (
     <Dialog
@@ -294,7 +313,7 @@ function CompareVersions({
                 </>
               )}
               <strong className="truncate text-sm">
-                {i === 1 && right !== version ? t.draft : number(v)}
+                {i === 1 && right !== version ? t.myEdits : number(v)}
               </strong>
               {i === 0 && other.id === version.parent && (
                 <span className="text-xs text-muted-foreground">
