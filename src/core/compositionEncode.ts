@@ -16,6 +16,13 @@ import {
   pictureAt,
   secondsAt,
 } from "./composition.ts";
+import {
+  layerMotion,
+  motionCommands,
+  overlayName,
+  sendcmdFilter,
+  type LayerMotion,
+} from "./compositionMotion.ts";
 import { sha256 } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
 import { ffmpeg, mediaOptions } from "./media.ts";
@@ -50,34 +57,21 @@ const label = (i: number) => `[v${i}]`;
 function layerFilters(
   layer: Visual,
   scene: Scene,
+  motion: LayerMotion,
   index: number,
   start: SceneFrame,
   input: string,
+  main: string,
 ) {
-  const { from, until, steps, dx, dy, origin: motionStart } = placement(layer, scene.frames);
-
-  // FFmpeg's overlay expressions count frames from one, enable counts from zero.
-  const t = `((n-1+${start}-(${motionStart}))/${steps})`;
-
-  const phase = {
-    linear: t,
-    easeIn: `${t}*${t}`,
-    easeOut: `${t}*(2-${t})`,
-    easeInOut: `${t}*${t}*(3-2*${t})`,
-  }[layer.easing ?? "linear"];
-
-  const origin = (at: number, length: string, delta: number) =>
-    `floor(${at}-${length}/2+(${delta})*${phase}+0.5)`;
-
-  const x = origin(layer.x, "w", dx);
-  const y = origin(layer.y, "h", dy);
+  const { from, until } = placement(layer, scene.frames);
   const alpha = layer.opacity ?? 1;
   const size = layer.kind === "image" ? `scale=${layer.width}:${layer.height}:flags=bicubic,` : "";
   const opacity = alpha === 1 ? "" : `colorchannelmixer=aa=${alpha},`;
+  const filter = motion.steps.length > 0 ? overlayName(index) : "overlay";
 
   return [
     `${input}${size}format=rgba,${opacity}scale=iw:ih:${outputColors},format=yuva444p[l${index}]`,
-    `${label(index)}[l${index}]overlay=format=yuv444:x='${x}':y='${y}':enable='between(n,${from - start},${until - 1 - start})'${label(index + 1)}`,
+    `${main}[l${index}]${filter}=format=yuv444:x=${motion.x}:y=${motion.y}:enable='between(n,${from - start},${until - 1 - start})'${label(index + 1)}`,
   ];
 }
 
@@ -119,6 +113,16 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
   let inputs = 0;
   const { video } = scene;
 
+  const placed = scene.layers.map((layer, index) => ({
+    layer,
+    index,
+    motion: layerMotion(layer, scene, part.from, part.until, film.width),
+  }));
+
+  const commands = placed.flatMap(({ index, motion }) =>
+    motionCommands(index, part.from, motion.steps, film.fps),
+  );
+
   if (video === undefined) {
     graph.push(
       `color=c=${paint(scene.background)}:s=${size}:r=${rate},trim=end_frame=1,format=rgba,scale=iw:ih:${outputColors},format=yuv444p,tpad=stop_mode=clone:stop=${part.until - part.from - 1}${label(0)}`,
@@ -159,15 +163,25 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
     );
   }
 
-  for (const [i, layer] of scene.layers.entries()) {
+  if (commands.length > 0) {
+    const file = `${dir}/motion.cmd`;
+    yield* ws.writeText(file, commands.join(";"));
+    graph.push(`${label(0)}${sendcmdFilter(yield* ws.abs(file))}[motion]`);
+  }
+
+  for (const { layer, index: i, motion } of placed) {
+    const main = i === 0 && commands.length > 0 ? "[motion]" : label(i);
+
     if (layer.kind === "box") {
       graph.push(
         ...layerFilters(
           layer,
           scene,
+          motion,
           i,
           part.from,
           `color=c=${paint(layer.color)}:s=${layer.width}x${layer.height}:r=${rate},trim=end_frame=1,`,
+          main,
         ),
       );
       continue;
@@ -179,7 +193,7 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
     if (image === undefined)
       return yield* new CommandFailed({ message: `Missing image for ${layer.id}` });
     args.push(...mediaOptions, "-i", image);
-    graph.push(...layerFilters(layer, scene, i, part.from, `[${inputs++}:v:0]`));
+    graph.push(...layerFilters(layer, scene, motion, i, part.from, `[${inputs++}:v:0]`, main));
   }
 
   const start = scene.fadeIn ?? 0;
