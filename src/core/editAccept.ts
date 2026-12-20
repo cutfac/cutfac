@@ -12,6 +12,7 @@ import { editDir } from "./editFiles.ts";
 import { editImages, followUpPrompt } from "./editPrompt.ts";
 import { saveBefore } from "./editSnapshots.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
+import { checkItemPointers, hasItemPointers } from "./itemPointers.ts";
 import {
   type Item,
   addFeedback,
@@ -102,6 +103,7 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
   input: FeedbackInput,
   steer: Steer,
 ) {
+  if (hasItemPointers(input)) return Option.none<EditRequested>();
   const current = yield* getItem(id);
   const original = yield* findFeedback(current, feedbackId);
   const media = yield* editMedia(current, input);
@@ -153,6 +155,7 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
 
 const selectEdit = Effect.fnUntraced(function* (current: Item, input: FeedbackInput) {
   const { id } = current;
+  const pointed = yield* checkItemPointers(id, input.pointers);
   const media = yield* editMedia(current, input);
 
   const prepared =
@@ -170,7 +173,7 @@ const selectEdit = Effect.fnUntraced(function* (current: Item, input: FeedbackIn
   const canvas =
     input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas);
 
-  return { media, prepared, canvas };
+  return { media, prepared, canvas, pointed };
 });
 
 const duplicate = (item: Item, feedback: Feedback): EditAccepted => ({
@@ -216,7 +219,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
   if ("duplicate" in selection.success)
     return duplicate(selection.success.item, selection.success.feedback);
 
-  const { media, prepared, canvas } = selection.success;
+  const { media, prepared, canvas, pointed } = selection.success;
   const film = media?.live;
   let fixed: EditContext | undefined;
 
@@ -253,6 +256,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
     fixed,
     canvas,
     startAtAcceptance,
+    pointed,
   );
 
   if (fresh.duplicate === true) return duplicate(fresh.item, fresh.feedback);

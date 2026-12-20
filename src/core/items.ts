@@ -1,13 +1,22 @@
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option } from "effect";
 
 import type { CanvasRequest } from "./canvasChange.ts";
 import { prepareCanvasRequest } from "./canvasEdit.ts";
 import { newUuid } from "./crypto.ts";
 import { suggestedPrompt } from "./editReply.ts";
-import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
+import { Conflict, InvalidRequest, NotFound } from "./errors.ts";
 import { inputFieldsOf, resolveInputs } from "./formatSpec.ts";
 import { withItemLease } from "./itemLock.ts";
-import { type MediaFile, toMediaFiles } from "./media.ts";
+import { type CheckedPointers, checkItemPointers } from "./itemPointers.ts";
+import {
+  ITEM_FILE,
+  type Item,
+  checkItemId,
+  getItem,
+  itemDir,
+  listItemIds,
+  listItems,
+} from "./itemRead.ts";
 import { checkAttachments } from "./references.ts";
 import { feedbackForKey, feedbackForRequest } from "./requestKey.ts";
 import {
@@ -18,129 +27,28 @@ import {
   ItemDoc,
   type ItemPatch,
   type ItemStatus,
-  StoredItemStatus,
 } from "./schema.ts";
 import { storedShot } from "./shotContext.ts";
 import { cleanSources } from "./sources.ts";
 import { nowIso } from "./time.ts";
 import { Workspace, type WorkspaceService, slugify } from "./workspace.ts";
 
-export const ITEM_FILE = "item.yaml";
-
-const SKIP_DIRS = new Set(["node_modules", "review", "frames", "raw", "edits", "history"]);
-
-const MAX_DEPTH = 4;
-
-export interface Item {
-  readonly id: string;
-  /** Workspace-relative folder. */
-  readonly dir: string;
-  readonly doc: ItemDoc;
-  readonly media: ReadonlyArray<MediaFile>;
-  /** Markdown files in the item folder, by name. */
-  readonly docs: ReadonlyArray<string>;
-  /** Latest mtime of anything directly in the folder, in epoch milliseconds. */
-  readonly updatedAt: number;
-}
-
-const itemDir = (ws: WorkspaceService, id: string) => `${ws.config.paths.items}/${id}`;
-
-/** item.yaml as earlier versions also wrote it, with their statuses and a separate caption. */
-const StoredItemDoc = Schema.Struct({
-  ...ItemDoc.fields,
-  status: StoredItemStatus.pipe(Schema.withDecodingDefault(Effect.succeed("drafting"))),
-  caption: Schema.optional(Schema.String),
-});
-
-/** Moves what earlier versions kept in fields of their own to where it lives now. */
-export function upgradeItemDoc({ caption, ...doc }: typeof StoredItemDoc.Type): ItemDoc {
-  const kept = caption?.trim() ?? "";
-
-  if (kept === "") return doc;
-
-  const moved = `Caption: ${kept}`;
-
-  return { ...doc, notes: doc.notes === undefined ? moved : `${doc.notes}\n\n${moved}` };
-}
-
-/** An item id is a `/`-separated path under the items folder, such as `hooks/first-try`. */
-export const isItemId = (id: string) =>
-  !id.includes("\\") &&
-  id.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
-
-const checkItemId = (id: string) =>
-  isItemId(id)
-    ? Effect.void
-    : Effect.fail(new InvalidRequest({ message: `Not an item id: ${id}` }));
+export {
+  ITEM_FILE,
+  type Item,
+  getItem,
+  isItemId,
+  listItemIds,
+  listItems,
+  requireItemDir,
+  upgradeItemDoc,
+} from "./itemRead.ts";
 
 /** A short random id for feedback entries. */
 export const shortId = Effect.gen(function* () {
   const uuid = yield* newUuid;
 
   return uuid.replaceAll("-", "").slice(0, 8);
-});
-
-/** Walk the items root; an item is any folder with item.yaml, and other folders group items. */
-export const listItemIds = Effect.fn("items.listItemIds")(function* () {
-  const ws = yield* Workspace;
-  const root = ws.config.paths.items;
-  const ids: string[] = [];
-
-  const walk = (rel: string, depth: number): Effect.Effect<void, WorkspaceError> =>
-    Effect.gen(function* () {
-      const entries = yield* ws.list(rel);
-
-      if (rel !== root && entries.some((entry) => entry.name === ITEM_FILE)) {
-        ids.push(rel.slice(root.length + 1));
-
-        return;
-      }
-
-      if (depth > MAX_DEPTH) return;
-
-      for (const entry of entries) {
-        if (entry.dir && !SKIP_DIRS.has(entry.name)) yield* walk(`${rel}/${entry.name}`, depth + 1);
-      }
-    });
-
-  yield* walk(root, 0);
-
-  return ids.toSorted((a, b) => a.localeCompare(b));
-});
-
-export const requireItemDir = Effect.fn("items.requireItemDir")(function* (id: string) {
-  const ws = yield* Workspace;
-  yield* checkItemId(id);
-  const dir = itemDir(ws, id);
-
-  if (!(yield* ws.exists(`${dir}/${ITEM_FILE}`))) {
-    return yield* new NotFound({ message: `Item not found: ${id}` });
-  }
-
-  return dir;
-});
-
-export const getItem = Effect.fn("items.getItem")(function* (id: string) {
-  const ws = yield* Workspace;
-  const dir = yield* requireItemDir(id);
-  const entries = yield* ws.list(dir);
-  const media = toMediaFiles(entries);
-
-  const docs = entries.flatMap((entry) =>
-    !entry.dir && entry.name.endsWith(".md") ? [entry.name] : [],
-  );
-
-  const updatedAt = Math.max(0, ...entries.map((entry) => entry.mtime));
-  const doc = upgradeItemDoc(yield* ws.readYaml(`${dir}/${ITEM_FILE}`, StoredItemDoc));
-  const item: Item = { id, dir, doc, media, docs, updatedAt };
-
-  return item;
-});
-
-export const listItems = Effect.fn("items.listItems")(function* () {
-  const ids = yield* listItemIds();
-
-  return yield* Effect.forEach(ids, getItem, { concurrency: 8 });
 });
 
 /** An item.yaml with nothing but a title and status. */
@@ -311,6 +219,7 @@ export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
   id: string,
   input: FeedbackInput,
   messageId: string,
+  admitted?: CheckedPointers,
 ) {
   const body = input.body.trim();
 
@@ -318,6 +227,7 @@ export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
 
   const ws = yield* Workspace;
   const attachments = yield* checkAttachments(itemDir(ws, id), input.attachments);
+  const pointed = admitted ?? (yield* checkItemPointers(id, input.pointers));
 
   return {
     id: messageId,
@@ -328,12 +238,13 @@ export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
     end: input.end,
     region: input.region,
     attachments,
+    ...pointed,
   };
 });
 
 /**
  * Append a comment or edit request; `waiting` lines it up for the board's agent. An approved item
- * goes back to review.
+ * goes back to review. Its attached videos are admitted here unless `admitted` already holds them.
  */
 export const addFeedback = Effect.fn("items.addFeedback")(function* (
   id: string,
@@ -342,20 +253,21 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   context?: EditContext,
   preparedCanvas?: CanvasRequest,
   startAtAcceptance: boolean = false,
+  admitted?: CheckedPointers,
 ) {
   const feedbackId = yield* shortId;
 
   const item = yield* mutateItem(id, (doc, current) =>
     Effect.gen(function* () {
       if (Option.isSome(feedbackForKey(current, input.requestKey))) return doc;
-
+      const pointed = admitted ?? (yield* checkItemPointers(id, input.pointers));
       const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
 
       const canvas =
         preparedCanvas ??
         (input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas));
 
-      const message = yield* feedbackMessage(id, input, feedbackId);
+      const message = yield* feedbackMessage(id, input, feedbackId, pointed);
 
       const entry: Feedback = {
         ...message,

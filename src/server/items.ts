@@ -115,6 +115,7 @@ const itemSummary = Effect.fn("server.itemSummary")(function* (
 
   return {
     id: item.id,
+    created: item.doc.created,
     dir: item.dir,
     title: item.doc.title,
     status: item.doc.status,

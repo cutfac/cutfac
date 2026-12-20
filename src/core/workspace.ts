@@ -115,6 +115,8 @@ export class Workspace extends Context.Service<
     readonly fileChanges: (file: string) => Stream.Stream<void>;
     readonly safeDirectory: (dir: string) => Effect.Effect<void, WorkspaceError>;
     readonly regularFile: (rel: string) => Effect.Effect<string, WorkspaceError>;
+    /** `rel` spelled as on disk (macOS opens any case or Unicode form); none if missing or linked. */
+    readonly onDisk: (rel: string) => Effect.Effect<Option.Option<string>, WorkspaceError>;
     readonly identity: (rel: string) => Effect.Effect<string, WorkspaceError>;
     readonly fastIdentity: (rel: string) => Effect.Effect<Option.Option<string>, WorkspaceError>;
     readonly digest: (rel: string) => Effect.Effect<string, WorkspaceError>;

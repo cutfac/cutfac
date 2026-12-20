@@ -11,6 +11,7 @@ import {
   Feedback,
   ItemDoc,
   type ItemPatch,
+  type ItemPointer,
   ItemStatus,
   ModelSettings,
   type Region,
@@ -26,7 +27,10 @@ export {
   Feedback,
   type FollowUp,
   ItemPatch,
+  ItemPointer,
   ItemSource,
+  MAX_ITEM_POINTERS,
+  PointerObservation,
   Region,
   Variant,
   ITEM_STATUSES as STATUSES,
@@ -72,6 +76,7 @@ export type Reference = typeof Reference.Type;
 export const ItemSummary = Schema.Struct({
   hasComposition: Schema.optionalKey(Schema.Boolean),
   id: Schema.String,
+  created: Schema.optionalKey(Schema.String),
   dir: Schema.String,
   title: Schema.String,
   status: ItemStatus,
@@ -151,6 +156,7 @@ export interface EditInput extends ModelSettings {
   region?: Region;
   shot?: ShotRef;
   attachments?: ReadonlyArray<string>;
+  pointers?: ReadonlyArray<ItemPointer>;
   variants?: number;
   agent: AgentChoice;
   /** The language the user reads the board in, which the agent writes to them in. */
@@ -162,6 +168,7 @@ export interface NewFeedback {
   media?: string;
   timecode?: number;
   attachments?: ReadonlyArray<string>;
+  pointers?: ReadonlyArray<ItemPointer>;
 }
 
 export interface NewItem {

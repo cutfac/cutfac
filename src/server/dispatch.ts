@@ -4,6 +4,7 @@ import { RunRegistry } from "../core/agentRun.ts";
 import { acceptEdit, skipsMedia, steerEdit } from "../core/editAccept.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
 import { leftLine, waitingLine, waitingPick } from "../core/editWaiting.ts";
+import { hasItemPointers } from "../core/itemPointers.ts";
 import { findFeedback, getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";
 import { feedbackForKey } from "../core/requestKey.ts";
@@ -87,7 +88,8 @@ const resent = Effect.fnUntraced(function* (id: string, seen: Feedback, steered:
 });
 
 /**
- * Only the active agent can take a message mid-run. Separate requests keep their place in line.
+ * Only the active agent can take a message mid-run, and not one that attaches videos. Separate
+ * requests keep their place in line.
  */
 export const sendEdit = Effect.fnUntraced(function* (
   id: string,
@@ -138,6 +140,7 @@ export const sendEdit = Effect.fnUntraced(function* (
     input.storyboard === undefined &&
     input.shot === undefined &&
     input.canvas === undefined &&
+    !hasItemPointers(input) &&
     delivery === "steer" &&
     via !== "opencode" &&
     Option.isSome(active) &&

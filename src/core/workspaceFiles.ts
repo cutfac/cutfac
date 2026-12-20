@@ -5,6 +5,7 @@ import {
   Effect,
   Exit,
   FileSystem,
+  Option,
   Path,
   Predicate,
   Stream,
@@ -41,6 +42,28 @@ export const workspaceFiles = Effect.fnUntraced(function* ({
 
   const regularFile = Effect.fn("Workspace.regularFile")(function* (file: string) {
     return yield* check(yield* abs(file), "File");
+  });
+
+  const onDisk = Effect.fn("Workspace.onDisk")(function* (file: string) {
+    const parts = rel(yield* abs(file)).split("/");
+
+    for (const end of parts.keys()) {
+      const linked = yield* fs.readLink(path.join(root, ...parts.slice(0, end + 1))).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+
+      if (linked) return Option.none<string>();
+    }
+
+    const real = yield* fs.realPath(path.join(root, ...parts)).pipe(Effect.option);
+
+    if (Option.isNone(real)) return Option.none<string>();
+    const named = path.relative(base, real.value).split(path.sep);
+
+    return named.length === parts.length && named[0] !== ".."
+      ? Option.some(named.join("/"))
+      : Option.none<string>();
   });
 
   const safeDirectory = Effect.fn("Workspace.safeDirectory")(function* (dir: string) {
@@ -145,5 +168,5 @@ export const workspaceFiles = Effect.fnUntraced(function* ({
     yield* fs.utimes(full, now, now).pipe(Effect.mapError(fileFailure("touch", file)));
   });
 
-  return { regularFile, safeDirectory, stampOf, identity, digest, publish, touch };
+  return { regularFile, onDisk, safeDirectory, stampOf, identity, digest, publish, touch };
 });

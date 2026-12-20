@@ -246,6 +246,28 @@ const attachments = Schema.optional(
   ),
 );
 
+export const MAX_ITEM_POINTERS = 5;
+
+/** A live reference to another workspace video for one request. */
+export const ItemPointer = Schema.Struct({
+  kind: Schema.Literal("item"),
+  item: Schema.Struct({ id: Schema.NonEmptyString, created: Schema.optional(Schema.String) }),
+});
+
+export type ItemPointer = typeof ItemPointer.Type;
+
+export const PointerObservation = Schema.Struct({ id: Schema.String, title: Schema.String });
+
+export type PointerObservation = typeof PointerObservation.Type;
+
+const pointers = Schema.optional(
+  Schema.Array(ItemPointer).annotate(
+    describe(
+      "other videos in the workspace the user attached to the request; the agent reads them live",
+    ),
+  ),
+);
+
 const rangeIsOrdered = Schema.makeFilter(
   (t: { readonly timecode?: number | undefined; readonly end?: number | undefined }) =>
     t.end === undefined ||
@@ -268,6 +290,12 @@ const messageFields = {
   body: Schema.String,
   ...targetFields,
   attachments,
+  pointers,
+  pointerObservations: Schema.optional(
+    Schema.Array(PointerObservation).annotate(
+      describe("the attached videos' titles when the request was taken"),
+    ),
+  ),
   context: Schema.optional(EditContext),
 };
 
@@ -342,6 +370,7 @@ export const FeedbackInput = Schema.Struct({
   requestKey,
   ...targetFields,
   attachments,
+  pointers,
   locale,
   variants: Schema.optional(
     Schema.Finite.check(

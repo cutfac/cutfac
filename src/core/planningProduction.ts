@@ -11,7 +11,7 @@ import { advanceRows, canvasOf, rowOf } from "./planningCanvas.ts";
 import { readPlanning, writePlanning } from "./planningFile.ts";
 import { PlanValue } from "./planningResult.ts";
 import { feedbackForKey } from "./requestKey.ts";
-import type { Feedback, FeedbackInput } from "./schema.ts";
+import { type Feedback, type FeedbackInput, ItemPointer } from "./schema.ts";
 import { Concept } from "./storyboard.ts";
 import { checkArtwork } from "./styleFrameStore.ts";
 import { nowIso } from "./time.ts";
@@ -170,6 +170,7 @@ export const ProductionCopy = Schema.Struct({
   at: Schema.String,
   body: Schema.String,
   attachments: Schema.optional(Schema.Array(Schema.String)),
+  pointers: Schema.optional(Schema.Array(ItemPointer)),
   creative: CreativeRequest,
 });
 
@@ -192,6 +193,7 @@ export const freezeProduction = Effect.fn("planning.freeze")(function* (
       at: entry.at,
       body: entry.body,
       attachments: entry.attachments,
+      pointers: entry.pointers,
       creative,
     }).pipe(Effect.orDie),
   );
