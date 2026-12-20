@@ -11,6 +11,7 @@ import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { useCanvasPaletteHost } from "../../lib/canvas-commands.ts";
 import { canvasHint, hasSelectedBefore, rememberSelection } from "../../lib/canvas-hint.ts";
+import { useSessionField } from "../../lib/editor-session.ts";
 import {
   clearCanvasEdit,
   noteCanvasCommitted,
@@ -73,6 +74,7 @@ function Canvas({
   const { show, item, canvas, reload } = usePlanning()!;
   const flow = useReactFlow<CanvasFlowNode>();
   const { state, dispatch, width, height, panButtons } = useStoryControls();
+  const [pointers] = useSessionField("pointers");
   const [, setRevision] = useState(0);
   const [palette, setPalette] = useState(false);
   const [spacePan, setSpacePan] = useState(false);
@@ -270,7 +272,7 @@ function Canvas({
     nodes.map((node) => node.id),
     width,
     height,
-    attachments.length > 0,
+    attachments.length > 0 || pointers.length > 0,
   );
 
   const prompt = (asking || submitting) && selected && (

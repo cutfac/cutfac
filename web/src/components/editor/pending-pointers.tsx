@@ -1,7 +1,6 @@
 import { VideoIcon } from "lucide-react";
 
 import { usePointerLabels } from "@/components/item-pointer-provider";
-import { InputGroupAddon } from "@/components/ui/input-group";
 
 import { useSessionField } from "../../lib/editor-session.ts";
 
@@ -13,11 +12,9 @@ export function PendingPointers() {
   if (draft.length === 0) return null;
 
   return (
-    <InputGroupAddon align="block-start">
-      <VideoIcon />
-      <span className="truncate">
-        {draft.map(({ pointer }) => label(pointer).title).join(" · ")}
-      </span>
-    </InputGroupAddon>
+    <p className="truncate px-3.5 pt-2 text-xs text-muted-foreground">
+      <VideoIcon className="mr-1 inline size-3" />
+      {draft.map(({ pointer }) => label(pointer).title).join(" · ")}
+    </p>
   );
 }

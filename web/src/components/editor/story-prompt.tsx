@@ -218,7 +218,7 @@ export function StoryPrompt({
     <div className="rounded-5xl bg-popover shadow-md ring-1 ring-foreground/10">
       <PendingPointers />
       {!!attachments.length && (
-        <p className="truncate px-3.5 pt-2 text-xs text-muted-foreground">
+        <p className="truncate px-3.5 pt-0.5 text-xs text-muted-foreground first:pt-2">
           {attachments.map((path) => path.split("/").at(-1)).join(" · ")}
         </p>
       )}
