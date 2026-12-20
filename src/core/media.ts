@@ -85,6 +85,9 @@ const FfprobeStream = Schema.Struct({
   time_base: Schema.optionalKey(Schema.String),
   pix_fmt: Schema.optionalKey(Schema.String),
   nb_frames: Schema.optionalKey(Schema.String),
+  color_transfer: Schema.optionalKey(Schema.String),
+  color_primaries: Schema.optionalKey(Schema.String),
+  color_space: Schema.optionalKey(Schema.String),
   side_data_list: Schema.optionalKey(
     Schema.Array(Schema.Struct({ rotation: Schema.optionalKey(Schema.Finite) })),
   ),

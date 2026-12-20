@@ -10,6 +10,66 @@ import { parseProbe, probeStreams, mediaOptions, type FfprobeOutput } from "./me
 import { Workspace } from "./workspace.ts";
 import { canMemoize } from "./workspaceFiles.ts";
 
+export type SourceColor = {
+  readonly transfer: "sdr" | "hlg" | "pq";
+  readonly primaries: "bt709" | "bt2020" | "other";
+  readonly matrix: "bt709" | "bt2020" | "bt601" | "other";
+};
+
+export interface ColorFields {
+  readonly color_transfer?: string | undefined;
+  readonly color_primaries?: string | undefined;
+  readonly color_space?: string | undefined;
+}
+
+const TRANSFER = Schema.Literals(["arib-std-b67", "smpte2084"]);
+
+const PRIMARIES = Schema.Literals(["bt709", "bt2020"]);
+
+const MATRIX = Schema.Literals(["bt709", "bt2020nc", "bt2020c", "smpte170m", "bt470bg"]);
+
+const lower = (value: string | undefined) => value?.toLowerCase() ?? "";
+
+const unknown = (value: string | undefined) => value === undefined || value === "unknown";
+
+const mapPrimaries = (raw: string | undefined) => {
+  const value = Schema.decodeUnknownOption(PRIMARIES)(lower(raw));
+
+  if (Option.isSome(value)) return value.value;
+
+  return unknown(raw) ? "bt709" : "other";
+};
+
+const mapMatrix = (raw: string | undefined): SourceColor["matrix"] => {
+  const value = Schema.decodeUnknownOption(MATRIX)(lower(raw));
+
+  if (Option.isNone(value)) return unknown(raw) ? "bt709" : "other";
+
+  switch (value.value) {
+    case "bt709":
+      return "bt709";
+    case "bt2020nc":
+    case "bt2020c":
+      return "bt2020";
+    default:
+      return "bt601";
+  }
+};
+
+/** The source's color description from ffprobe's stream fields; absent or unknown values are SDR. */
+export function sourceColor(fields: ColorFields | undefined): SourceColor {
+  const transfer = Schema.decodeUnknownOption(TRANSFER)(lower(fields?.color_transfer));
+
+  return {
+    transfer: Option.match(transfer, {
+      onNone: () => "sdr",
+      onSome: (value) => (value === "smpte2084" ? "pq" : "hlg"),
+    }),
+    primaries: mapPrimaries(fields?.color_primaries),
+    matrix: mapMatrix(fields?.color_space),
+  };
+}
+
 function sourceInfo(streams: FfprobeOutput) {
   const info = parseProbe(streams);
   const video = streams.streams?.find((s) => s.codec_type === "video");
@@ -18,10 +78,12 @@ function sourceInfo(streams: FfprobeOutput) {
   const duration = Number(video?.duration);
   const end = Number.isFinite(duration) && duration > 0 ? start + duration : info.duration;
 
-  return { ...info, start, end, video };
+  return { ...info, start, end, video, color: sourceColor(video) };
 }
 
-const probes = Ref.makeUnsafe(new Map<string, ReturnType<typeof sourceInfo>>());
+export type SourceInfo = ReturnType<typeof sourceInfo>;
+
+const probes = Ref.makeUnsafe(new Map<string, SourceInfo>());
 
 export const probeSource = Effect.fn("composition.probeSource")(function* (
   path: string,
@@ -30,7 +92,9 @@ export const probeSource = Effect.fn("composition.probeSource")(function* (
   const known = (yield* Ref.get(probes)).get(stamp);
 
   if (known !== undefined) return known;
+
   const result = sourceInfo(yield* probeStreams(path, mediaOptions));
+
   yield* Ref.update(probes, (entries) => {
     if (entries.size >= 512) entries.clear();
     entries.set(stamp, result);
