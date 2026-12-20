@@ -193,6 +193,7 @@ function SelectTime({
           />
         }
       >
+        <span className="text-xs text-muted-foreground">{t.selectTime}</span>
         <Clock player={player} duration={duration} />
         <ChevronDownIcon className="size-3 text-muted-foreground" />
       </PopoverTrigger>
