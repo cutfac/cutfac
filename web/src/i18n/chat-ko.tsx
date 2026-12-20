@@ -1,14 +1,5 @@
 import { withParticle } from "../lib/korean.ts";
-import type { ToolKind } from "../lib/run.ts";
 import type { ChatMessages } from "./chat-en.tsx";
-
-const TOOL_PHRASES: Record<ToolKind, (count: number) => string> = {
-  read: (count) => `파일 ${count}개 읽음`,
-  search: (count) => `${count}번 검색함`,
-  edit: (count) => `파일 ${count}개 수정함`,
-  command: (count) => `명령 ${count}개 실행함`,
-  other: (count) => `도구 ${count}번 사용함`,
-};
 
 export const chatKo: ChatMessages = {
   chat: {
@@ -39,8 +30,8 @@ export const chatKo: ChatMessages = {
     sentDuringRun: "작업 중에 보낸 메시지",
     notSent:
       "아직 에이전트에게 보내지 않았어요. 여기서 실행하거나 프롬프트를 복사해서 Claude Code, Codex, OpenCode 중 하나에 붙여넣으세요.",
-    showSteps: (count) => `단계 ${count}개 보기`,
-    toolSummary: (counts) => counts.map(({ kind, count }) => TOOL_PHRASES[kind](count)).join(", "),
+    showSteps: "과정 모두 보기",
+    stepSummary: (count, active) => (active ? `작업 중 · ${count}단계` : `작업 과정 ${count}단계`),
     runWith: (agent) => `${agent}로 실행`,
     retryWith: (agent) => `${agent}로 다시 시도`,
     finishWith: (agent) => `${agent}로 마무리`,

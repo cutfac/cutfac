@@ -15,7 +15,6 @@ import { answerer } from "../../lib/models.ts";
 import {
   closingReply,
   groupSteps,
-  toolCounts,
   type RunStep,
   type RunView,
   type ToolStep,
@@ -146,14 +145,12 @@ function Steps({ steps, running }: { steps: ReadonlyArray<RunStep>; running: boo
   const segments = groupSteps(steps);
 
   if (!running && segments.length > FOLD_STEPS && !expanded) {
-    const taken = steps.filter((step) => step.kind !== "compaction").length;
-
     // A saved run keeps only that it compacted, so the folded one still shows it too.
     return (
       <>
         <Button variant="ghost" size="xs" className="self-start" onClick={() => setExpanded(true)}>
           <WrenchIcon data-icon="inline-start" />
-          {t.chat.showSteps(taken)}
+          {t.chat.showSteps}
         </Button>
         {segments.some((segment) => segment.kind === "compaction") ? <CompactionLine /> : null}
       </>
@@ -167,13 +164,6 @@ function Steps({ steps, running }: { steps: ReadonlyArray<RunStep>; running: boo
 
         if (segment.kind === "compaction") return <CompactionLine key={segment.key} />;
 
-        const [only] = segment.tools;
-
-        // One call says no more than a summary of it would.
-        if (segment.tools.length === 1 && only !== undefined) {
-          return <ToolLine key={segment.key} tool={only} />;
-        }
-
         const active = running && index === segments.length - 1;
 
         return <ToolGroup key={segment.key} tools={segment.tools} active={active} />;
@@ -183,8 +173,8 @@ function Steps({ steps, running }: { steps: ReadonlyArray<RunStep>; running: boo
 }
 
 /**
- * Tool calls in a row, closed to a summary as Claude Code and Codex show them. While the agent is
- * still on them, the call it made last shows under the summary.
+ * A stretch of work, closed to a plain count of steps and open to the calls behind it. While the
+ * agent is still on them, the call it made last shows under the count.
  */
 function ToolGroup({ tools, active }: { tools: ReadonlyArray<ToolStep>; active: boolean }) {
   const [open, setOpen] = useState(false);
@@ -195,7 +185,7 @@ function ToolGroup({ tools, active }: { tools: ReadonlyArray<ToolStep>; active: 
     <Collapsible open={open} onOpenChange={setOpen}>
       <CollapsibleTrigger render={<Button variant="ghost" size="xs" />}>
         <WrenchIcon data-icon="inline-start" />
-        {t.chat.toolSummary(toolCounts(tools))}
+        {t.chat.stepSummary(tools.length, active)}
         <ChevronRightIcon data-icon="inline-end" className={open ? "rotate-90" : undefined} />
       </CollapsibleTrigger>
       {active && !open && latest !== undefined ? (

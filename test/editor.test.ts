@@ -13,7 +13,6 @@ import {
   reduceRun,
   reduceRunStream,
   runView,
-  toolCounts,
   type LiveRun,
   type RunStep,
 } from "../web/src/lib/run.ts";
@@ -396,22 +395,17 @@ describe("tool calls in a row", () => {
     expect(groupSteps([looking, read, read, shell]).at(-1)?.key).toBe(1);
   });
 
-  test("are counted by kind, in a fixed order", () => {
-    const steps = [shell, read, { kind: "tool", name: "mcp__cutfac__render" } as const, read];
-
-    expect(toolCounts([...steps, { kind: "tool", name: "Edit" }])).toEqual([
-      { kind: "read", count: 2 },
-      { kind: "edit", count: 1 },
-      { kind: "command", count: 1 },
-      { kind: "other", count: 1 },
-    ]);
-    expect(toolCounts([])).toEqual([]);
+  test("sum up in plain words in each language", () => {
+    expect(en.chat.stepSummary(9, false)).toBe("9 steps");
+    expect(en.chat.stepSummary(1, false)).toBe("1 step");
+    expect(en.chat.stepSummary(3, true)).toBe("Working · 3 steps");
+    expect(ko.chat.stepSummary(9, false)).toBe("작업 과정 9단계");
+    expect(ko.chat.stepSummary(1, false)).toBe("작업 과정 1단계");
+    expect(ko.chat.stepSummary(3, true)).toBe("작업 중 · 3단계");
   });
 
-  test("sum up in each language", () => {
-    const counts = toolCounts([read, read, read, shell, { kind: "tool", name: "Grep" }]);
-
-    expect(en.chat.toolSummary(counts)).toBe("Read 3 files, searched once, ran 1 command");
-    expect(ko.chat.toolSummary(counts)).toBe("파일 3개 읽음, 1번 검색함, 명령 1개 실행함");
+  test("fold all steps without counting them", () => {
+    expect(en.chat.showSteps).toBe("Show all steps");
+    expect(ko.chat.showSteps).toBe("과정 모두 보기");
   });
 });

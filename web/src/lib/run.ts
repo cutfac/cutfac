@@ -279,7 +279,7 @@ export function groupSteps(steps: ReadonlyArray<RunStep>): StepSegment[] {
   return segments;
 }
 
-/** What tool calls can do, in the order a summary of several names them. */
+/** What tool calls can do. */
 const TOOL_KIND_ORDER = ["read", "search", "edit", "command", "other"] as const;
 
 export type ToolKind = (typeof TOOL_KIND_ORDER)[number];
@@ -309,20 +309,6 @@ const TOOL_KINDS = new Map<string, ToolKind>([
 ]);
 
 export const toolKind = (name: string): ToolKind => TOOL_KINDS.get(name) ?? "other";
-
-export interface ToolCount {
-  readonly kind: ToolKind;
-  readonly count: number;
-}
-
-/** How many calls of each kind `tools` holds, in that order, leaving out the kinds it has none of. */
-export function toolCounts(tools: ReadonlyArray<ToolStep>): ToolCount[] {
-  return TOOL_KIND_ORDER.flatMap((kind) => {
-    const count = tools.filter((tool) => toolKind(tool.name) === kind).length;
-
-    return count === 0 ? [] : [{ kind, count }];
-  });
-}
 
 /** One run as a message shows it, streamed or saved; a request not sent yet has no status. */
 export interface RunView {

@@ -1,16 +1,6 @@
 import type { ReactNode } from "react";
 
-import type { ToolCount, ToolKind } from "../lib/run.ts";
-
-const TOOL_PHRASES: Record<ToolKind, (count: number) => string> = {
-  read: (count) => (count === 1 ? "read 1 file" : `read ${count} files`),
-  search: (count) => (count === 1 ? "searched once" : `searched ${count} times`),
-  edit: (count) => (count === 1 ? "edited 1 file" : `edited ${count} files`),
-  command: (count) => (count === 1 ? "ran 1 command" : `ran ${count} commands`),
-  other: (count) => (count === 1 ? "used 1 tool" : `used ${count} tools`),
-};
-
-const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+const steps = (count: number) => (count === 1 ? "1 step" : `${count} steps`);
 
 export const chatEn = {
   chat: {
@@ -43,10 +33,10 @@ export const chatEn = {
     sentDuringRun: "Sent while the agent was working",
     notSent:
       "Not sent to an agent yet. Run it here, or copy the prompt into Claude Code, Codex, or OpenCode.",
-    showSteps: (count: number) => (count === 1 ? "Show 1 step" : `Show ${count} steps`),
-    /** Sums up tool calls in a row, as in "Read 3 files, ran 2 commands". */
-    toolSummary: (counts: ReadonlyArray<ToolCount>) =>
-      capitalized(counts.map(({ kind, count }) => TOOL_PHRASES[kind](count)).join(", ")),
+    showSteps: "Show all steps",
+    /** Sums up a stretch of work: "3 steps", or "Working · 3 steps" while it is still going. */
+    stepSummary: (count: number, active: boolean) =>
+      active ? `Working · ${steps(count)}` : steps(count),
     runWith: (agent: string) => `Run with ${agent}`,
     retryWith: (agent: string) => `Try again with ${agent}`,
     finishWith: (agent: string) => `Finish with ${agent}`,
