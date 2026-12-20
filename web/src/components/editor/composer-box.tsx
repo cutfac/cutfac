@@ -124,6 +124,28 @@ export interface ComposerBoxProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
 }
 
+export function SendTarget({
+  statuses,
+  agent,
+  picks,
+}: Pick<ComposerBoxProps, "statuses" | "agent" | "picks">) {
+  const t = useMessages();
+
+  if (agent === "queue") return null;
+
+  const destination = sendDestination(statuses, agent, picks, t);
+
+  return (
+    <span
+      className="flex min-w-0 shrink items-center gap-1 text-xs font-medium text-muted-foreground"
+      title={`${t.composer.agent}: ${destination}`}
+    >
+      <AgentLogo agent={agent} className="size-3.5 shrink-0" />
+      <span className="truncate">{destination}</span>
+    </span>
+  );
+}
+
 /**
  * The box a request is written in, with what it points at, files to send with it, and the agent
  * and number of versions it goes to. Sending is the caller's.
@@ -160,7 +182,6 @@ export function ComposerBox({
   const openFiles = useRef<() => void>(null);
   const shownIdeas = ideas ? t.composer.ideas[scope] : [];
   const status = statusOf(statuses, agent);
-  const destination = sendDestination(statuses, agent, picks, t);
   const stop = body.trim() === "" ? onStop : Option.none();
   const voice = useDictation({ body, onBody, agent, inputRef, enabled: !sending });
   const [dismissed, setDismissed] = useState<string>();
@@ -340,15 +361,7 @@ export function ComposerBox({
                 <span className="text-xs">{MOD_KEY}↵</span>
               </InputGroupButton>
             ) : null}
-            {agent === "queue" ? null : (
-              <span
-                className="flex min-w-0 shrink items-center gap-1 text-xs font-medium text-muted-foreground"
-                title={`${t.composer.agent}: ${destination}`}
-              >
-                <AgentLogo agent={agent} className="size-3.5 shrink-0" />
-                <span className="truncate">{destination}</span>
-              </span>
-            )}
+            <SendTarget statuses={statuses} agent={agent} picks={picks} />
             {voice.controls}
             {voice.locked ? null : Option.isSome(stop) ? (
               <InputGroupButton

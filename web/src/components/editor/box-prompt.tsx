@@ -13,14 +13,15 @@ import {
 import { Popover, PopoverContent } from "@/components/ui/popover";
 import { sendEditOnEnter } from "@/lib/utils";
 
-import type { AgentChoice, Delivery, ItemDetail } from "../../api.ts";
+import type { AgentChoice, AgentStatus, Delivery, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
+import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
-import { VersionsPicker } from "./composer-box.tsx";
+import { SendTarget, VersionsPicker } from "./composer-box.tsx";
 import type { SentTo } from "./composer.tsx";
 import { useDictation } from "./dictation.tsx";
 
@@ -29,6 +30,8 @@ export interface BoxAsk {
   readonly item: ItemDetail;
   /** Where the request goes: the agent picked in the chat, or a prompt to copy. */
   readonly agent: AgentChoice;
+  readonly statuses: ReadonlyArray<AgentStatus> | undefined;
+  readonly picks: ModelPicks;
   readonly steering: boolean;
   /** Files going with the request about the box. */
   readonly files: Attachments;
@@ -178,13 +181,18 @@ export function BoxPrompt({ ask, open, onClose, anchor, side }: BoxPromptProps) 
                   <PaperclipIcon />
                 </InputGroupButton>
                 <VersionsPicker value={versions} onChange={setVersions} />
-                <span className="min-w-0 flex-1 truncate text-xs font-normal">
-                  {voice.locked
-                    ? null
-                    : live
-                      ? sendLabel
-                      : t.boxPrompt.hint[ask.agent === "queue" ? "copy" : "chat"]}
-                </span>
+                {!voice.locked && live ? (
+                  <span className="shrink-0 grow text-xs font-normal whitespace-nowrap">
+                    {sendLabel}
+                  </span>
+                ) : !voice.locked && ask.agent === "queue" ? (
+                  <span className="min-w-0 flex-1 truncate text-xs font-normal">
+                    {t.boxPrompt.hint.copy}
+                  </span>
+                ) : (
+                  <span className="grow" />
+                )}
+                <SendTarget statuses={ask.statuses} agent={ask.agent} picks={ask.picks} />
                 {voice.controls}
                 {voice.locked ? null : (
                   <InputGroupButton

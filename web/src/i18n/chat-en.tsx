@@ -123,7 +123,6 @@ export const chatEn = {
   boxPrompt: {
     label: "Request for this box",
     hint: {
-      chat: "Enter sends to chat · Esc closes",
       copy: "Enter copies the prompt · Esc closes",
     },
     send: "Send",

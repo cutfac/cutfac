@@ -253,6 +253,8 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const ask: BoxAsk = {
     item,
     agent,
+    statuses,
+    picks,
     steering,
     files: boxFiles,
     suggestion: guide.suggestion,
