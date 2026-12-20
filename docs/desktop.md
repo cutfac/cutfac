@@ -207,27 +207,35 @@ port. After each step, check what is on screen and in `items/<id>/planning.json`
 `composition.json`.
 
 1. Open the planning canvas from the editor (기획 캔버스). The working row is framed, with cut
-   descriptions readable (zoom at least 66%). The toolbar's 시안으로 영상 만들기 is the
-   primary button, and 요청 덧붙여 만들기… opens the production dialog. Each row action
-   is a labeled button: 바뀐 컷 N개 영상에 적용 or 작업 줄로 쓰기 first,
-   then 가져오기, 줄 복제 and 줄 빼기.
+   descriptions readable (zoom at least 66%). The single bar stays on one line with chat open.
+   Open the arrow beside 시안으로 영상 만들기 (영상 만들기 without artwork) and choose
+   요청 덧붙여 만들기… to open the production dialog. Hover or select a row to reveal 줄 복제 and
+   줄 빼기. When applicable, 바뀐 컷 N개 영상에 적용, 작업 줄로 쓰기 and 가져오기 stay visible.
 2. Move or zoom the canvas, go back to the editor and reopen it: the canvas returns to where it
    was left, also after reloading the window.
 3. Add a note under the working row, then duplicate the row: the copy appears below, and the note
    stays in view.
-4. Edit a cut (the 화면 field first): the bar reads "수정 N개 · 자동 저장됨" and
+4. Edit a cut (the 화면 field first): the bar shows a spinner, then 저장됨 for about two
+   seconds. "수정 N개" stays visible and
    `planning.json` gains a draft for that version; "새 버전으로 저장" turns it into a new manual
    version (`origin: "edit"`) and clears the draft; 수정 취소 drops it after confirming.
-5. The toolbar toggle reads 내 수정 전 after your edit (AI 수정 전 right after an agent
-   revision) and marks only the cuts that changed; 지금 보기 returns.
+5. Open the version menu (vN ▾) and choose 내 수정 전 보기 after your edit (AI 수정 전 보기
+   right after an agent revision). Only the changed cuts are marked; the 지금 보기 chip
+   returns to the current state. 버전 비교… in the same menu opens the comparison dialog.
 6. Change two cuts, open 바뀐 컷 N개 영상에 적용 and uncheck one: the summary, warnings and
    estimate follow the selection. Apply: `item.yaml` gets a feedback entry with
    `creative.adopt.shots` listing only the checked cut. Reload the window while it runs: the row
-   header and prompt still show "N번 컷 적용 중", and another apply is refused.
+   header and selection bar still show "N번 컷 적용 중", and another apply is refused.
    When it finishes, the editor selects and loops the applied scenes;
    `composition.json`'s revision moves.
 7. Undo the request (이전으로 되돌리기): the composition goes back, and the editor no longer
    jumps to those scenes later. Check the main log and the board console for errors.
+8. Reopen the canvas. ⌘K shows the 캔버스 group first. Dismiss it, choose 새 창에서 열기 and
+   press ⌘K there: one palette opens in the detached window, none in the main window. Close it
+   and choose 다시 붙이기. H pans, V selects and holding Space while dragging pans until release.
+   Double-click a card for 크게 보기, close it and press Enter on the focused card for 직접 편집.
+   Finish editing the cut, double-click the viewed row's title and rename it. In the bottom pill,
+   메모 focuses a new note, 자료 lets you place a reference and 새 줄 adds a row from the video.
 
 ### Playback under load
 

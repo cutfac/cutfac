@@ -164,6 +164,31 @@ The storyboard canvas is a freeform board. A storyboard row holds its cuts in on
 right; notes, references and loose cuts sit anywhere. Rows sit side by side to compare
 alternatives, and a row's videos stay attached to it.
 
+### Finding the controls
+
+- One bar above the canvas stays on one line even with chat open. The breadcrumb leads back to
+  earlier stages. Its version menu (v7 ▾) groups version jumps, 버전 비교… and the before/after
+  view. The primary split button makes the video; its arrow offers 요청 덧붙여 만들기… to add
+  instructions to the plan and edits in the production dialog. In 크게 보기 the bar keeps only the
+  breadcrumb, save errors and 수정본 도착. The player's × closes the large view.
+- The app icon rail hides on the canvas. ⌘B toggles the sidebar. ⌘K shows the 캔버스 group first
+  in the command palette. 새 창에서 열기 detaches the canvas; ⌘K there opens that window's own
+  palette. 다시 붙이기 brings it back.
+- The bottom pill holds 선택 (V), 이동 (H), 메모 (N), 자료, 새 줄 and ⌘K. Hold Space to pan
+  temporarily. The zoom percentage opens the zoom menu: ⇧1 fits everything, ⇧2 fits the selection,
+  ⇧0 returns to 100%, and + and − zoom in and out. Canvas shortcuts leave text fields and input
+  composition alone. The hint above the pill stays until the first selection and shows again
+  when there are no rows.
+- Hover, keyboard focus or selection reveals card tools, row details and note headers. Double-click
+  a cut card for 크게 보기, or press Enter on a focused card for 직접 편집. Double-click the
+  viewed row's title to rename the plan. Enter or leaving the field saves it; Esc cancels.
+- The selection bar sits above the selection and the prompt starts as one line below it. Neither
+  covers the selected content. If the bar would cover other content or won't fit above, it sits
+  just above the prompt instead. Pan the canvas up just enough to fit the prompt rather than
+  flipping it over the content.
+
+### Working on the canvas
+
 - Rows, free items and cuts move by their grip, which uses the grab cursor while it waits and the
   grabbing cursor while it moves. Rows and free items stay movable while a request runs, and notes
   and references can still be added or removed; only cuts, which change the plan, wait for it. A
@@ -180,7 +205,7 @@ alternatives, and a row's videos stay attached to it.
   items and rows wear the same brand ring as selected cuts. Region selection inside a drawing and
   selections of cuts alone behave as before. Inactive rows ignore drags that start on them and
   open with a click, so looking at another row never starts a selection.
-- With canvas items selected, the floating prompt and the chat composer show a count chip
+- With canvas items selected, the selection bar and the chat composer show a count chip
   ("메모 3개 · 참고 자료 1개 · 컷 2개 · 줄 1개"). Sending waits for pending canvas edits, then asks
   the agent about exactly those items; selected cuts of the active row go along as a cut revision.
   Chat on the canvas page with nothing selected lets the agent change any item. A chat or canvas
@@ -217,9 +242,6 @@ alternatives, and a row's videos stay attached to it.
   sizes and grouping without rewriting text, removing items or adding notes; with one note or loose
   cut selected it rewrites that item's text in place. Words in the request that say otherwise win.
   An added note whose text is already on the canvas is skipped, so asking again converges.
-- The canvas toolbar's 요청 덧붙여 만들기… (Add a request and make…) button opens the production dialog,
-  with the plan and the user's edits going along, so extra requests can be added first; the filled
-  make button stays the primary action.
 - 시안으로 영상 만들기 and the production dialog's make button show a spinner and 만드는 중… and stay
   disabled while the production request is being placed. An open production whose run finished
   without a film or a question offers "Claude로 다시 시도" on its request card. One whose run already
@@ -238,9 +260,10 @@ alternatives, and a row's videos stay attached to it.
 - Every row action shows its labels: 줄 복제 and 줄 빼기 keep their icons beside the words and
   캔버스에 놓기 has words alone. The primary action comes first in the action group (바뀐 컷 N개
   영상에 적용, else 작업 줄로 쓰기), then 가져오기, then the row controls (캔버스에 놓기, then
-  줄 복제 and 줄 빼기). Origin, 임시 줄, 작업 줄 and 보는 중 stay text badges, not buttons. The
-  title truncates before controls move; stats, version and production chips hide before controls
-  move to the toolbar. When the primary action still doesn't fit it shortens to 영상에 적용 (N)
+  줄 복제 and 줄 빼기). The title, working dot, viewing label and actions that need attention
+  stay visible. Hover, focus or selection reveals the grip, origin, 임시 줄, version, artwork
+  progress and production chips. Only other rows show duration and cut count here; the viewed
+  row's totals belong in the top bar. When the primary action doesn't fit it shortens to 영상에 적용 (N)
   (Apply (N)) with the full words as its tooltip, and other crowded actions join the toolbar so
   no button is ever clipped.
 - New notes and references land in free space inside the visible view, clear of rows and other
@@ -254,7 +277,7 @@ alternatives, and a row's videos stay attached to it.
 - Removing a row from the canvas keeps its versions in planning history. A version that is not on
   any row, such as one opened from history or a pending edit, waits in a temporary row above the
   canvas until it is placed.
-- 영상에서 새 줄 (in the canvas toolbar, and in the storyboard strip's header) makes a throwaway row
+- 새 줄 in the bottom pill (영상에서 새 줄 in the storyboard strip's header) makes a throwaway row
   from the current video: one cut per scene, each showing a still of that scene (the style check's
   representative frame, else the scene's middle) with the production plan's text, marked "(1/2)"
   for split parts and named by its caption or "N번 장면" for a scene the plan didn't have. It lands
@@ -267,9 +290,9 @@ alternatives, and a row's videos stay attached to it.
   its own row stacked directly below the source row, headed by the agent's short title for the
   take or "<source title> · n" when it gives none; the source row keeps its version and items in
   the way move down.
-- With cuts selected on a row whose cuts are scenes of the current video, the floating prompt offers
-  영상에 적용 next to send as a filled button, not a grey outline. A canvas row whose plan (unsaved edits
-  included) has cuts that differ from what the live video was made from and play in it, ignoring
+- With cuts selected on a row whose cuts are scenes of the current video, the selection bar's ⋯
+  menu offers 영상에 적용. A canvas row whose plan (unsaved edits included) has cuts that
+  differ from what the live video was made from and play in it, ignoring
   stills, shows 바뀐 컷 N개 영상에 적용 (Apply N changed cut(s) to video) in its header, and so does the
   temporary row for a version not yet on the canvas; the production's own base row and rows made
   from the video don't, and the button is disabled while a production starts, the canvas is busy or
@@ -304,25 +327,21 @@ alternatives, and a row's videos stay attached to it.
   already finished when the item opens leave the
   editor alone, and a preview of an older version, a caption edit or the open board hold the landing
   until they close. While an apply request on the viewed row is waiting for the board's agent or
-  running, read from the request record, the prompt replaces 영상에 적용 with a disabled
-  "2, 6번 컷 적용 중" and refuses another apply; the row header shows it too, and a reloaded or
+  running, read from the request record, the selection bar shows "2, 6번 컷 적용 중" and
+  refuses another apply; the row header shows it too, and a reloaded or
   second window shows and lands it when it finishes. The dialog before sending stays in memory.
 - The working row is the storyboard version the current plan stands on: the current version when it
-  is a storyboard, else its nearest storyboard ancestor, so an AI reply with ideas doesn't take the
-  badge away, and no row when there is none. It wears the gold 작업 줄 (Working row) badge, and the
-  planning bar's check follows it. The row being viewed that isn't the working row shows a quiet 보는
-  중 (Viewing) label and a 작업 줄로 쓰기 (Make working row) button, the same words as the planning bar's
-  button; when that row has an unsaved draft, the button saves it as a new version first, and
-  otherwise makes the row the working row. A viewed row has a gold outline only when it is also the
-  working row; a viewed row that isn't working has a neutral outline of the same weight. When the
-  working row has line, visual or purpose edits (saved, or still in its unsaved draft) that the
+  is a storyboard, else its nearest storyboard ancestor, or none if there isn't one. A neutral
+  dot marks 작업 줄 (Working row), and the breadcrumb's neutral check follows it. An AI reply
+  with ideas doesn't move the dot. Viewing another row shows "v5 보는 중" (Viewing v5) and
+  작업 줄로 쓰기 (Make working row) in its header. That button saves any draft as a new version
+  first. On ideas and outline pages the action is in the version menu. Row borders stay neutral
+  unless selected. When the working row has line, visual or purpose edits (saved or not) that the
   viewed row lacks, the viewed row's header says "v9의 수정 1개가 이 줄엔 없어요" ("1 edit from v9 isn't in
   this row"), counting edited fields rather than cuts, with 가져오기 (Bring over), which copies only
   those missing text edits into the viewed row and keeps its seconds, stills, sketches and frames. A
   row that already has those edits, or that changed the same field itself, reports nothing missing.
-  The badges, the notice and the buttons scale with the row title when zoomed out, sit right after
-  the title so totals, version labels and controls clip before they do, and work in pan mode; the
-  notice reads in brand gold at the size of the row's other header text.
+  The neutral notice and its action sit beside the title and scale with it when zoomed out.
 - While a board-page request can be sent, the composer keeps a quiet line naming the row it builds
   on: the viewed row's version and plan title ("v11 · 영상에서 가져온 콘티 기준" / "Based on v11 · …"),
   truncated when long. Requests build on the viewed row, so the line says which row that is.
@@ -342,22 +361,19 @@ alternatives, and a row's videos stay attached to it.
 - Comparing versions pairs the viewed version with the version it was built on (its parent) and,
   when the left side is that parent, labels it v9의 바탕 (what v9 came from), so a parent several
   numbers back isn't misread as skipping the versions between.
-- The planning bar saves edits automatically and drops the word "draft". With no edits it shows a
-  quiet 워크스페이스에 저장됨 (Saved to workspace); while saving, 저장 중… (Saving…). With edits it
-  counts the changed cuts as "수정 2개 · 자동 저장됨" ("2 edits · Saved automatically"), or says
-  수정됨 (Modified) when only other fields changed, and offers one button, 새 버전으로 저장 (Save
-  as new version), with a hint that a version can be compared or returned to; the breadcrumb then
-  shows the version's real number. 수정 취소 (Discard edits) stays a quiet secondary button whose
-  confirm discards them.
-  Comparing versions uses the same button wording. A save conflict still says 이 기기에만 저장됨
+- Edits save automatically. The bar shows a spinner and 저장 중… (Saving…), then 저장됨 (Saved)
+  for about two seconds. Otherwise it stays quiet. While edits remain, it counts changed cuts
+  as "수정 2개" ("2 edits") or says 수정됨 (Modified) for other fields. 새 버전으로 저장 (Save
+  as new version) keeps a version to compare or return to and updates the breadcrumb. 수정 취소
+  (Discard edits) asks first. A save conflict stays visible as 이 기기에만 저장됨
   (Saved on this device only) and offers retry, keep my edit as a new version and reload.
-- The canvas toolbar's before/after toggle compares the shown plan with the state before its most
+- The version menu's before/after toggle compares the shown plan with the state before its most
   recent change, marking the cuts that differ: an unsaved edit with the version it started from, a
   manual version (edit, copy or duplicate) with its parent, and an agent revision with the request
   it answered. When the plans match, or there is nothing to compare, the toggle is hidden; a
   comparison whose before plan disappears leaves the compare view. The toggle names the change it
-  steps back from, 내 수정 전 (Before my edit) or AI 수정 전 (Before AI edit), and reads 지금 보기
-  (Back to now) while comparing.
+  steps back from, 내 수정 전 보기 (Before my edit) or AI 수정 전 보기 (Before AI edit). While
+  comparing, the 지금 보기 (Back to now) chip in the bar returns to the current plan.
 
 ## Storyboard strip
 
