@@ -15,6 +15,7 @@ import {
 } from "./agents.ts";
 import { type TurnResult, converse, noteCompaction } from "./agentTurn.ts";
 import type { CodexPermissions } from "./codexProtocol.ts";
+import { codexRunName } from "./codexRuns.ts";
 import { Conflict, NotFound } from "./errors.ts";
 import { freshPrompt, turnMessage } from "./importPrompts.ts";
 import {
@@ -210,6 +211,19 @@ export function codexImportConfig(
   return [...codexRunServers(ours, server, listed), ...reading, 'web_search="live"'];
 }
 
+/** Codex's config for an import turn in this workspace, from the servers Codex lists here. */
+const importCodexConfig = Effect.fnUntraced(function* (
+  phase: ImportPhase,
+  server: McpLaunch,
+  bin: string,
+) {
+  const ws = yield* Workspace;
+  const listed = yield* codexServers(bin);
+  const ours = yield* codexRunName(ws.root, codexServerName(ws.config.name), listed);
+
+  return codexImportConfig(phase, server, ours, listed);
+});
+
 /**
  * How a Codex import turn may act: reading only, or then writing in the workspace with the network
  * on. It never asks, as an import has no one to answer.
@@ -236,7 +250,6 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
   const bin = yield* agentBin(agent);
   yield* requireTrust(agent);
   const phase = importPhase(doc);
-  const ours = codexServerName(ws.config.name);
   const { owner } = importFiles(importId);
   const folder = yield* ws.abs(owner);
 
@@ -248,8 +261,7 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
           (path) => ws.exists(`${owner}/${path}`),
         );
 
-  const codexConfig =
-    agent === "codex" ? codexImportConfig(phase, server, ours, yield* codexServers(bin)) : [];
+  const codexConfig = agent === "codex" ? yield* importCodexConfig(phase, server, bin) : [];
 
   const env = agent === "opencode" ? yield* openCodeEnv : IMPORT_ENV;
 

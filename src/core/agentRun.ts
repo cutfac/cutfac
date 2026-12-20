@@ -23,6 +23,7 @@ import {
 } from "./agents.ts";
 import { converse, noteCompaction } from "./agentTurn.ts";
 import type { Ask } from "./approval.ts";
+import { codexRunName, registeredRunServer } from "./codexRuns.ts";
 import { newUuid } from "./crypto.ts";
 import { EditMaterial } from "./editMaterial.ts";
 import { buildEditPrompt, editImages } from "./editPrompt.ts";
@@ -127,11 +128,22 @@ const runServers = Effect.fnUntraced(function* (
   if (agent === "opencode") return { openCodeLaunch: launch, env: yield* openCodeEnv };
 
   if (agent === "codex") {
-    const ours = codexServerName(ws.config.name);
+    const preferred = codexServerName(ws.config.name);
     const listed = yield* codexServers(bin);
     const kept = yield* approvedCodexServers(listed);
 
-    return { codexConfig: codexRunServers(ours, launch, listed, kept) };
+    if (launch !== undefined) {
+      const ours = yield* codexRunName(ws.root, preferred, listed);
+
+      return { codexConfig: codexRunServers(ours, launch, listed, kept) };
+    }
+
+    // Another workspace's entry can have this one's name; only the one for this root is ours.
+    const registered = Option.getOrUndefined(
+      yield* registeredRunServer(ws.root, preferred, listed),
+    );
+
+    return { codexConfig: codexRunServers(registered, undefined, listed, kept) };
   }
 
   const approved = yield* approvedClaudeServers();

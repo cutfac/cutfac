@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
+import { type Duration, Effect, FileSystem, Option, Path, Predicate, Stream } from "effect";
 import type { PlatformError } from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -11,6 +11,8 @@ export interface RunOptions {
   readonly stdin?: string | Stream.Stream<Uint8Array, PlatformError> | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly extendEnv?: boolean;
+  /** How long a command stopped early may take to exit before it is killed; unbounded when unset. */
+  readonly forceKillAfter?: Duration.Input | undefined;
 }
 
 export interface CommandResult {
@@ -103,6 +105,7 @@ export function commandOptions(options: RunOptions): ChildProcess.CommandOptions
     stdin: stdinOf(options.stdin),
     env: { ...UNINHERITED, ...options.env },
     extendEnv: options.extendEnv ?? true,
+    forceKillAfter: options.forceKillAfter,
   };
 }
 

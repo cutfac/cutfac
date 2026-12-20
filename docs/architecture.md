@@ -17,6 +17,16 @@
 5. **Domain-agnostic core.** What was learned, formats, and renderers are workspace data; a niche or product
    belongs to a workspace, never to the core.
 
+**Connecting agents.** Claude Code and OpenCode use the workspace's `.mcp.json` and `opencode.json`.
+Codex keeps MCP servers in one config, in `CODEX_HOME` or `~/.codex`, which Cutfac changes only with
+`codex mcp add` and `remove`. An entry is Cutfac's when it is named `cutfac-` or `content-factory-`
+plus a suffix and starts `mcp --workspace <absolute root>`. Each workspace gets one, `cutfac-<slug>`
+or, when that is taken, it plus six hex digits of its path's hash; none in a temporary folder.
+Cutfac processes take turns through a lock in the temp folder, not shared across `TMPDIR`s. A run
+started with Cutfac's launch uses the name connecting would choose, or a `-run` name; one without it
+uses the entry registered for this workspace, even under an old name. Runs switch off a server that
+a trusted project's `.codex/config.toml` redefines for another workspace.
+
 ## Components
 
 | Path          | Role                                                                                                                                                                                          |

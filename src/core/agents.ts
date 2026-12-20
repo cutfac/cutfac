@@ -8,8 +8,10 @@ import {
   outdatedAgent,
   versionOf,
 } from "./agentVersion.ts";
+import { registerCodex, registeredName } from "./codexEntries.ts";
+import { listsRegistered } from "./codexRuns.ts";
 import { WorkspaceError } from "./errors.ts";
-import type { CodexListed, CodexTransport } from "./mcpServers.ts";
+import { type CodexListed, type CodexTransport, codexServers } from "./mcpServers.ts";
 import {
   type AgentModels,
   NO_MODELS,
@@ -19,10 +21,11 @@ import {
   codexModels,
 } from "./models.ts";
 import { connectOpenCode, openCodeConnected, openCodeModels } from "./openCode.ts";
-import { run as runProcess, which } from "./process.ts";
+import { which } from "./process.ts";
 import type { RunToken } from "./runOwnership.ts";
 import type { AgentName } from "./schema.ts";
-import { Workspace, slugify } from "./workspace.ts";
+import { LEGACY_SERVER_NAME, SERVER_NAME, codexServerName } from "./serverNames.ts";
+import { Workspace } from "./workspace.ts";
 
 /** How to start this CLI: `bun src/cli.ts` from source, or the compiled binary on its own. */
 export interface CliEntry {
@@ -52,10 +55,7 @@ export interface AgentStatus extends AgentModels {
   readonly outdated?: OutdatedAgent | undefined;
 }
 
-export const SERVER_NAME = "cutfac";
-
-/** What agents knew the server as before Content Factory was renamed to Cutfac. */
-export const LEGACY_SERVER_NAME = "content-factory";
+export { LEGACY_SERVER_NAME, SERVER_NAME, codexServerName } from "./serverNames.ts";
 
 /** Claude Code's `--allowedTools` entry for every tool this server offers. */
 export const CLAUDE_MCP_TOOLS = `mcp__${SERVER_NAME}`;
@@ -232,13 +232,6 @@ export const connectClaude = Effect.fn("agents.connectClaude")(function* (launch
   return connection;
 });
 
-/** Codex keeps MCP servers in one user config, so each workspace registers under its own name. */
-const codexNameUnder = (server: string, workspaceName: string) =>
-  `${server}-${slugify(workspaceName) || "workspace"}`;
-
-export const codexServerName = (workspaceName: string) =>
-  codexNameUnder(SERVER_NAME, workspaceName);
-
 /** A TOML key: bare when it can be, quoted otherwise. */
 const tomlKey = (name: string) => (/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name));
 
@@ -290,10 +283,23 @@ function codexServerOff({ name, transport }: CodexListed): string[] {
  * off, plugins' too, and apps with the connectors they bring, so nothing the user or another
  * workspace set up can act for the run unasked, and ours calls its tools without asking, but for
  * those the user has to agree to. Plugins stay on for their skills. With
- * `launch`, ours is started for this root; without it, ours is used as registered.
+ * `launch`, ours is started for this root; without it, ours is used as registered, and with none
+ * registered for this root, every server is off.
  */
 export function codexRunServers(
   ours: string,
+  launch: McpLaunch | undefined,
+  listed: ReadonlyArray<CodexListed>,
+  kept?: ReadonlyArray<string>,
+): string[];
+export function codexRunServers(
+  ours: string | undefined,
+  launch: undefined,
+  listed: ReadonlyArray<CodexListed>,
+  kept?: ReadonlyArray<string>,
+): string[];
+export function codexRunServers(
+  ours: string | undefined,
   launch: McpLaunch | undefined,
   listed: ReadonlyArray<CodexListed>,
   kept: ReadonlyArray<string> = [],
@@ -307,6 +313,8 @@ export function codexRunServers(
     ),
   ];
 
+  if (ours === undefined) return others;
+
   if (launch !== undefined) return [...others, ...codexServerLaunch(ours, launch)];
 
   // An entry with no command stops Codex from starting, so ours is narrowed only when registered.
@@ -315,14 +323,9 @@ export function codexRunServers(
     : others;
 }
 
-const CodexServer = Schema.fromJsonString(Schema.Struct({ transport: LaunchArgs }));
-
-const decodeCodexServer = Schema.decodeUnknownOption(CodexServer);
-
 /**
  * Codex only reads MCP servers from its user config, so register through its own CLI instead of
- * editing ~/.codex/config.toml by hand. Re-registering replaces a stale launch command, and the
- * registration from before the rename.
+ * editing ~/.codex/config.toml by hand, under a name of this workspace's own.
  */
 export const connectCodex = Effect.fn("agents.connectCodex")(function* (launch: McpLaunch) {
   const ws = yield* Workspace;
@@ -338,30 +341,23 @@ export const connectCodex = Effect.fn("agents.connectCodex")(function* (launch: 
     return missing;
   }
 
-  const name = codexServerName(ws.config.name);
-
-  for (const stale of [codexNameUnder(LEGACY_SERVER_NAME, ws.config.name), name]) {
-    const existing = yield* runProcess(codex.value, ["mcp", "get", stale]);
-
-    if (existing.code === 0) yield* runProcess(codex.value, ["mcp", "remove", stale]);
-  }
-
-  const added = yield* runProcess(codex.value, [
-    "mcp",
-    "add",
-    name,
-    "--",
-    launch.command,
-    ...launch.args,
-  ]);
-
-  const connection: AgentConnection =
-    added.code === 0
-      ? { agent: "codex", ok: true, detail: `registered "${name}" in ~/.codex/config.toml` }
-      : { agent: "codex", ok: false, detail: `${added.stdout}${added.stderr}`.trim() };
-
-  return connection;
+  return yield* registerCodex(codex.value, launch, ws.root, codexServerName(ws.config.name));
 });
+
+/**
+ * Whether Codex has a server Cutfac registered for `root`. When Cutfac can't read the config, as
+ * one with a date in it, it goes by the servers Codex lists, with the same rules.
+ */
+const codexRegistered = (bin: string, root: string, preferred: string) =>
+  registeredName(root, preferred).pipe(
+    Effect.map(Option.isSome),
+    Effect.catchTag("WorkspaceError", () =>
+      codexServers(bin).pipe(
+        Effect.flatMap((listed) => listsRegistered(root, listed)),
+        Effect.orElseSucceed(() => false),
+      ),
+    ),
+  );
 
 const connectors = { claude: connectClaude, codex: connectCodex, opencode: connectOpenCode };
 
@@ -411,16 +407,7 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
     onSome: (bin) =>
       Effect.all(
         [
-          runProcess(bin, ["mcp", "get", codexServerName(ws.config.name), "--json"]).pipe(
-            Effect.map(
-              (result) =>
-                result.code === 0 &&
-                Option.exists(decodeCodexServer(result.stdout), (server) =>
-                  targetsRoot(server.transport.args, ws.root),
-                ),
-            ),
-            Effect.orElseSucceed(() => false),
-          ),
+          codexRegistered(bin, ws.root, codexServerName(ws.config.name)),
           Effect.zipWith(codexModels(bin), codexConfiguredModel(), (offers, configured) => ({
             ...offers,
             defaultModel: codexDefaultModel(offers, configured),

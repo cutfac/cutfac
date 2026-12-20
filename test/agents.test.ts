@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
 
-import { Effect, FileSystem, Layer, type Schema } from "effect";
+import { Effect, Layer, type Schema } from "effect";
 
 import { agentInvocation } from "../src/core/agentCommand.ts";
 import {
@@ -9,7 +8,6 @@ import {
   codexRunServers,
   codexServerLaunch,
   connectClaude,
-  connectCodex,
   type McpLaunch,
   mcpLaunch,
   runMcpConfig,
@@ -18,7 +16,8 @@ import {
 import type { CodexListed } from "../src/core/mcpServers.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
-import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
+import { cutfacTable, fakeCodexHome } from "./fakeCodex.ts";
+import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("Test"), fakeAgents));
 
@@ -74,43 +73,7 @@ describe("connectClaude", () => {
   );
 });
 
-describe("connectCodex", () => {
-  it.live("registers under the new name and removes the one from before the rename", () =>
-    Effect.gen(function* () {
-      const ws = yield* Workspace;
-      const fakes = yield* FakeAgentDir;
-      const fs = yield* FileSystem.FileSystem;
-
-      yield* fakes.bin(
-        "codex",
-        `echo "$*" >> "${fakes.calls}/log"
-case "$1 $2 $3" in
-  "mcp get content-factory-test") exit 0 ;;
-  "mcp get "*) exit 1 ;;
-esac
-exit 0
-`,
-      );
-
-      const connection = yield* connectCodex(
-        mcpLaunch({ command: "/opt/cutfac", args: [] }, ws.root),
-      );
-
-      const calls = yield* fs.readFileString(join(fakes.calls, "log"));
-
-      expect(connection).toMatchObject({
-        ok: true,
-        detail: expect.stringContaining("cutfac-test"),
-      });
-      expect(calls.trim().split("\n")).toEqual([
-        "mcp get content-factory-test",
-        "mcp remove content-factory-test",
-        "mcp get cutfac-test",
-        `mcp add cutfac-test -- /opt/cutfac mcp --workspace ${ws.root}`,
-      ]);
-    }),
-  );
-});
+const launch = (root: string) => mcpLaunch({ command: "/opt/cutfac", args: [] }, root);
 
 describe("targetsRoot", () => {
   test("only args with --workspace followed by that root target it", () => {
@@ -119,8 +82,6 @@ describe("targetsRoot", () => {
     expect(targetsRoot(["mcp", "/a"], "/a")).toBe(false);
   });
 });
-
-const launch = (root: string) => mcpLaunch({ command: "/opt/cutfac", args: [] }, root);
 
 /** Servers as Codex lists them, all on and started by a command. */
 const listing = (...names: string[]): CodexListed[] =>
@@ -141,18 +102,15 @@ const writeEntries = (root: string) =>
     },
   });
 
-const codexRegisteredFor = (root: string) =>
-  Effect.flatMap(FakeAgentDir, (fakes) =>
-    fakes.bin(
-      "codex",
-      `if [ "$1 $2 $3 $4" = "mcp get cutfac-test --json" ]; then
-  echo '{"name":"cutfac-test","transport":{"type":"stdio","command":"/opt/cutfac","args":["mcp","--workspace","${root}"]}}'
-  exit 0
-fi
-exit 1
-`,
-    ),
-  );
+/** The agents' status with Codex's config registering this workspace's server for `root`. */
+const statusRegisteredFor = (root: string) =>
+  Effect.gen(function* () {
+    const codex = yield* fakeCodexHome();
+
+    yield* codex.seed(cutfacTable("cutfac-test", root));
+
+    return yield* codex.provide(agentStatus());
+  });
 
 const runServers = (server: McpLaunch | undefined) =>
   Effect.map(runMcpConfig(server), (config) =>
@@ -163,9 +121,8 @@ describe("a copied workspace", () => {
   it.live("is not connected while its entries start the server for the old root", () =>
     Effect.gen(function* () {
       yield* writeEntries("/elsewhere");
-      yield* codexRegisteredFor("/elsewhere");
 
-      const [claude, codex] = yield* agentStatus();
+      const [claude, codex] = yield* statusRegisteredFor("/elsewhere");
 
       expect(claude?.connected).toBe(false);
       expect(codex?.connected).toBe(false);
@@ -177,9 +134,8 @@ describe("a copied workspace", () => {
       const ws = yield* Workspace;
 
       yield* writeEntries(ws.root);
-      yield* codexRegisteredFor(ws.root);
 
-      const [claude, codex] = yield* agentStatus();
+      const [claude, codex] = yield* statusRegisteredFor(ws.root);
 
       expect(claude?.connected).toBe(true);
       expect(codex?.connected).toBe(true);
