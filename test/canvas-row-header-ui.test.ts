@@ -42,6 +42,13 @@ function renderHeader(overrides: Partial<Parameters<typeof CanvasRowHeader>[0]> 
       changed: 2,
       applying: undefined,
       actionsDisabled: false,
+      layout: {
+        controls: "header",
+        extras: "header",
+        stats: true,
+        badges: true,
+        compactPrimary: false,
+      },
       controls: createElement(CanvasRowControls, {
         place: noop,
         duplicate: noop,
@@ -127,6 +134,28 @@ describe("canvas row header actions", () => {
     expect(buttonTexts(html).some((text) => text.includes(en.canvas.applyingCuts([2, 6])))).toBe(
       false,
     );
+  });
+
+  test("a compact layout shortens the apply label with the full words as its tooltip", () => {
+    const html = renderHeader({
+      layout: {
+        controls: "toolbar",
+        extras: "header",
+        stats: false,
+        badges: true,
+        compactPrimary: true,
+      },
+      controls: undefined,
+      versionLabel: "v12",
+    });
+
+    const full = en.canvas.applyRowChanges(2);
+
+    expect(html).toContain(`>${en.canvas.applyRowChangesShort(2)}<`);
+    expect(html).toContain(`title="${full}"`);
+    expect(html).toContain(`aria-label="${full}"`);
+    expect(html).not.toContain("6s · 2 shots");
+    expect(html).not.toContain('title="v12"');
   });
 
   test("status badges are plain text and not buttons", () => {

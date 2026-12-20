@@ -9,8 +9,8 @@ import type { CanvasRow } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { ROW_TITLE_FONT } from "./canvas-board.ts";
 import { ProductionChips } from "./canvas-productions.tsx";
-
-const MAX_ACTION_SCALE = 2.2;
+import { CanvasRowExtras } from "./canvas-row-extras.tsx";
+import { MAX_ACTION_SCALE, type HeaderLayout } from "./canvas-row-layout.ts";
 
 export interface RowHeaderProps {
   readonly kind: "active" | "inactive" | "temp";
@@ -29,6 +29,7 @@ export interface RowHeaderProps {
   readonly changed: number;
   readonly applying: readonly number[] | undefined;
   readonly actionsDisabled: boolean;
+  readonly layout: HeaderLayout;
   readonly controls: ReactNode;
   readonly onBringOver: () => void;
   readonly onSelectWorking: (() => void) | undefined;
@@ -52,6 +53,7 @@ export function CanvasRowHeader({
   changed,
   applying,
   actionsDisabled,
+  layout,
   controls,
   onBringOver,
   onSelectWorking,
@@ -59,6 +61,10 @@ export function CanvasRowHeader({
 }: RowHeaderProps) {
   const { canvas: c, creative: cr, story: s } = useMessages();
   const scale = Math.min(MAX_ACTION_SCALE, titleFont / ROW_TITLE_FONT);
+  const applyVisible = applying === undefined && onApply !== undefined && changed > 0;
+  const applyLabel = applyVisible ? c.applyRowChanges(changed) : undefined;
+  const workingRow = applyVisible && viewing ? onSelectWorking : undefined;
+  const showingWorking = !applyVisible && viewing && onSelectWorking !== undefined;
 
   return (
     <header className="flex h-16 shrink-0 items-center gap-1.5 overflow-hidden px-3 text-xs text-muted-foreground">
@@ -79,7 +85,7 @@ export function CanvasRowHeader({
       <span
         style={titleScaled ? { "--row-title-font": `${titleFont}px` } : undefined}
         className={cn(
-          "min-w-12 flex-1 truncate font-medium text-foreground",
+          "min-w-0 flex-1 truncate font-medium text-foreground",
           titleScaled ? "text-(length:--row-title-font) leading-tight" : "text-sm",
         )}
         title={kind === "inactive" ? c.openRow : title}
@@ -93,28 +99,32 @@ export function CanvasRowHeader({
         style={scale > 1 ? { "--row-action-zoom": `${scale}` } : undefined}
         onPointerDown={(event) => event.stopPropagation()}
       >
-        {originBadge !== undefined && (
-          <span
-            className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap"
-            title={originBadge}
-          >
-            {originBadge}
-          </span>
-        )}
-        {kind === "temp" && (
-          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap">
-            {c.tempRow}
-          </span>
-        )}
-        {working && (
-          <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium whitespace-nowrap text-brand">
-            {cr.current}
-          </span>
-        )}
-        {viewing && (
-          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap">
-            {c.viewing}
-          </span>
+        {layout.badges && (
+          <>
+            {originBadge !== undefined && (
+              <span
+                className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap"
+                title={originBadge}
+              >
+                {originBadge}
+              </span>
+            )}
+            {kind === "temp" && (
+              <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap">
+                {c.tempRow}
+              </span>
+            )}
+            {working && (
+              <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium whitespace-nowrap text-brand">
+                {cr.current}
+              </span>
+            )}
+            {viewing && (
+              <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap">
+                {c.viewing}
+              </span>
+            )}
+          </>
         )}
         {applying !== undefined && (
           <span className="flex shrink-0 items-center gap-1 rounded-lg bg-muted px-1.5 py-0.5 font-medium whitespace-nowrap">
@@ -122,20 +132,35 @@ export function CanvasRowHeader({
             {c.applyingCuts(applying)}
           </span>
         )}
-        {applying === undefined && onApply !== undefined && changed > 0 && (
-          <Button
-            size="sm"
-            variant="default"
-            disabled={actionsDisabled}
-            onClick={(event) => {
-              event.stopPropagation();
-              onApply();
-            }}
-          >
-            {c.applyRowChanges(changed)}
-          </Button>
-        )}
-        {viewing && onSelectWorking !== undefined && (
+        {applyVisible &&
+          (layout.compactPrimary ? (
+            <Button
+              size="sm"
+              variant="default"
+              disabled={actionsDisabled}
+              title={applyLabel}
+              aria-label={applyLabel}
+              onClick={(event) => {
+                event.stopPropagation();
+                onApply();
+              }}
+            >
+              {c.applyRowChangesShort(changed)}
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="default"
+              disabled={actionsDisabled}
+              onClick={(event) => {
+                event.stopPropagation();
+                onApply();
+              }}
+            >
+              {c.applyRowChanges(changed)}
+            </Button>
+          ))}
+        {showingWorking && onSelectWorking !== undefined && (
           <Button
             size="xs"
             variant="outline"
@@ -148,35 +173,29 @@ export function CanvasRowHeader({
             {cr.currentVersion}
           </Button>
         )}
-        {missing !== undefined && (
-          <span className="flex shrink-0 items-center gap-1">
-            <span className="text-sm font-medium whitespace-nowrap text-brand">
-              {c.missingEdits(missing.count, missing.fromLabel)}
-            </span>
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={actionsDisabled}
-              onClick={(event) => {
-                event.stopPropagation();
-                onBringOver();
-              }}
-            >
-              {c.bringOver}
-            </Button>
-          </span>
+        {layout.extras === "header" && (
+          <CanvasRowExtras
+            workingRow={workingRow}
+            missing={missing}
+            onBringOver={onBringOver}
+            actionsDisabled={actionsDisabled}
+          />
         )}
         {controls}
       </div>
-      <span className="shrink-0 whitespace-nowrap tabular-nums">
-        {total}
-        {s.seconds} · {shotCount}
-        {s.shots}
-      </span>
-      {versionLabel !== undefined && (
-        <span className="shrink-0 whitespace-nowrap tabular-nums">{versionLabel}</span>
+      {layout.stats && (
+        <>
+          <span className="shrink-0 whitespace-nowrap tabular-nums">
+            {total}
+            {s.seconds} · {shotCount}
+            {s.shots}
+          </span>
+          {versionLabel !== undefined && (
+            <span className="shrink-0 whitespace-nowrap tabular-nums">{versionLabel}</span>
+          )}
+          {row !== undefined && <ProductionChips row={row} />}
+        </>
       )}
-      {row !== undefined && <ProductionChips row={row} />}
     </header>
   );
 }

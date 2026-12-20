@@ -19,6 +19,7 @@ export const canvasKo: typeof canvasEn = {
   missingEdits: (count, version) => `${version}의 수정 ${count}개가 이 줄엔 없어요`,
   bringOver: "가져오기",
   applyRowChanges: (count) => `바뀐 컷 ${count}개 영상에 적용`,
+  applyRowChangesShort: (count) => `영상에 적용 (${count})`,
   applyingCuts: (numbers) =>
     numbers.length === 0 ? "컷을 적용하는 중" : `${numbers.join(", ")}번 컷 적용 중`,
   origins: {

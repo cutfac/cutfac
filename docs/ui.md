@@ -225,13 +225,19 @@ alternatives, and a row's videos stay attached to it.
 - Notes are text fields: their text selects and edits normally, also while a request runs. 메모
   adds a note and puts the caret in it, also when the canvas has its own window.
 - Zoomed out, note text, note labels and row titles keep a readable screen size instead of
-  shrinking with the canvas. Below 80% zoom a row's actions (줄 복제, 줄 빼기, 캔버스에 놓기) move
-  into a toolbar above the row that keeps its screen size and shows while the row is pointed at,
-  selected or holds keyboard focus, and while the pointer is on the toolbar. Pressing its padding
-  or a disabled button neither starts a marquee nor clears the selection.
-- Every row action shows its words; 줄 복제 and 줄 빼기 keep their icons beside them. The primary
-  action comes first (바뀐 컷 N개 영상에 적용, else 작업 줄로 쓰기), then 가져오기, then 캔버스에
-  놓기, 줄 복제 and 줄 빼기. Origin, 임시 줄, 작업 줄 and 보는 중 stay text badges, not buttons.
+  shrinking with the canvas. Below 80% zoom, or when the row is too narrow for all its actions,
+  the row's controls (캔버스에 놓기, 줄 복제, 줄 빼기) move into a toolbar above the row that keeps
+  its screen size and shows while the row is pointed at, selected or holds keyboard focus, and
+  while the pointer is on the toolbar. Pressing its padding or a disabled button neither starts
+  a marquee nor clears the selection.
+- Every row action shows its labels: 줄 복제 and 줄 빼기 keep their icons beside the words and
+  캔버스에 놓기 has words alone. The primary action comes first in the action group (바뀐 컷 N개
+  영상에 적용, else 작업 줄로 쓰기), then 가져오기, then the row controls (캔버스에 놓기, then
+  줄 복제 and 줄 빼기). Origin, 임시 줄, 작업 줄 and 보는 중 stay text badges, not buttons. The
+  title truncates before controls move; stats, version and production chips hide before controls
+  move to the toolbar. When the primary action still doesn't fit it shortens to 영상에 적용 (N)
+  (Apply (N)) with the full words as its tooltip, and other crowded actions join the toolbar so
+  no button is ever clipped.
 - New notes and references land in free space inside the visible view, clear of rows and other
   items; when the view has no free spot, they land at its center even if they overlap something. A
   duplicated row lands directly below its source, items in its way (also one overlapping the

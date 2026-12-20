@@ -19,7 +19,6 @@ import {
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { runningAdopt } from "../../lib/adopt.ts";
 import { READABLE_ZOOM } from "../../lib/canvas-viewport.ts";
 import { carryEdits, missingEdits, rowOrigin, rowTitle, workingRow } from "../../lib/row-meta.ts";
 import { timeline, type Concept } from "../../lib/storyboard.ts";
@@ -40,9 +39,11 @@ import {
 import { ReadOnlyCut } from "./canvas-cut.tsx";
 import { rowPlan } from "./canvas-data.ts";
 import { CanvasRowControls } from "./canvas-row-controls.tsx";
+import { CanvasRowExtras } from "./canvas-row-extras.tsx";
 import { CanvasRowHeader } from "./canvas-row-header.tsx";
 import type { CreativePage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
+import { useRowHeaderLayout } from "./use-row-header-layout.ts";
 
 export type RowData = {
   readonly kind: "active" | "inactive" | "temp";
@@ -77,11 +78,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const cr = messages.creative;
 
   const {
-    item: detail,
     canvas,
     page,
     show,
-    select,
     change,
     forkRow,
     sendOps,
@@ -157,20 +156,6 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const titleScaled = titleFont > ROW_TITLE_FONT;
   const versionId = kind === "temp" ? (page.version?.id ?? page.key) : row?.version;
 
-  const running =
-    versionId === undefined
-      ? undefined
-      : Option.getOrUndefined(runningAdopt(detail.doc.feedback, versionId));
-
-  const applying =
-    running === undefined
-      ? undefined
-      : running.shots.flatMap((shotId) => {
-          const index = shots.findIndex((shot) => shot.id === shotId);
-
-          return index < 0 ? [] : [index + 1];
-        });
-
   const versionIndex =
     versionId === undefined ? -1 : page.book.versions.findIndex((v) => v.id === versionId);
 
@@ -198,11 +183,6 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     workingId !== undefined && rowTarget !== undefined
       ? Option.getOrUndefined(missingEdits(page.book, workingId, rowTarget))
       : undefined;
-
-  const fromIndex =
-    missing === undefined ? -1 : page.book.versions.findIndex((v) => v.id === missing.from.id);
-
-  const fromLabel = fromIndex < 0 ? undefined : cr.version(fromIndex + 1);
 
   const changed = versionId === undefined ? [] : rowChanges(versionId);
 
@@ -361,6 +341,32 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     />
   );
 
+  const {
+    layout,
+    applying,
+    applyVisible,
+    missing: missingHeader,
+    selectWorking,
+    showToolbar,
+  } = useRowHeaderLayout({
+    kind,
+    row,
+    plan,
+    working,
+    viewing,
+    versionId,
+    changed,
+    originBadge,
+    missing,
+    rowWidth: size.width,
+    zoom,
+    titleFont,
+    forceControlsToolbar: toolbar,
+    total,
+    versionLabel,
+    place: place !== undefined,
+  });
+
   return (
     <>
       <div
@@ -415,25 +421,14 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             originBadge={originBadge}
             total={total}
             shotCount={shots.length}
-            missing={
-              missing !== undefined && fromLabel !== undefined
-                ? { count: missing.count, fromLabel }
-                : undefined
-            }
+            missing={missingHeader}
             changed={changed.length}
             applying={applying}
             actionsDisabled={locked || disabled || making}
-            controls={toolbar ? undefined : controls}
+            layout={layout}
+            controls={layout.controls === "header" ? controls : undefined}
             onBringOver={bringOver}
-            onSelectWorking={
-              viewing && versionId !== undefined
-                ? () => {
-                    if (page.saved !== undefined && page.kind === "board")
-                      void select("checkpoint");
-                    else void select("select", versionId);
-                  }
-                : undefined
-            }
+            onSelectWorking={selectWorking}
             onApply={
               versionId !== undefined
                 ? () => {
@@ -453,7 +448,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
           )}
         </article>
       </div>
-      {toolbar && (
+      {showToolbar && (
         <NodeToolbar
           nodeId={id}
           isVisible={hovered || focused || selected}
@@ -467,7 +462,15 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
           onBlur={focusOut}
           className="flex items-center gap-1 rounded-2xl border bg-card p-1 text-card-foreground shadow-md nopan"
         >
-          {controls}
+          {layout.extras === "toolbar" && (
+            <CanvasRowExtras
+              workingRow={applyVisible ? selectWorking : undefined}
+              missing={missingHeader}
+              onBringOver={bringOver}
+              actionsDisabled={locked || disabled || making}
+            />
+          )}
+          {layout.controls === "toolbar" && controls}
         </NodeToolbar>
       )}
     </>
