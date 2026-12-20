@@ -9,16 +9,15 @@ import {
 } from "../../../src/core/composition.ts";
 import { playbackUrl } from "../api/client.ts";
 import { Clip, sourceUrl, type LiveFilm } from "./composition-clip.ts";
-import {
-  CompositionImages,
-  loadBitmap,
-  PREVIEW_BYTES,
-  type PaintRequest,
-} from "./composition-images.ts";
-import { cover, drawLayer, plan, type PaintLayer, type PreparedShot } from "./composition-paint.ts";
+import { CompositionImages, loadBitmap, PREVIEW_BYTES } from "./composition-images.ts";
+import { cover, drawLayer, plan, type PreparedShot } from "./composition-paint.ts";
 import type { EditorPreviews } from "./editor-previews.ts";
 import { FrameSeeker } from "./frame-seeker.ts";
 import { notePainted, notePlan, timingEnabled } from "./paint-timing.ts";
+import { ExactPlayback } from "./playback-exact.ts";
+import type { ExactResult } from "./playback-frames.ts";
+import { FrameSurface } from "./playback-surface.ts";
+import { planPaintWindow, type PaintWindow } from "./playback-window.ts";
 import type { Player } from "./player.ts";
 import { PreviewFrames } from "./preview-frames.ts";
 import { ScrubFrames, drawScrubFrame } from "./scrub-preview.ts";
@@ -34,16 +33,7 @@ export class CompositionPreview {
   #width = 1;
   #rasterScale = 1;
   #still: PreviewFrames;
-  #window:
-    | {
-        shot: Shot;
-        next: Shot | undefined;
-        from: number;
-        until: number;
-        layers: PaintLayer[];
-        keys: string[];
-      }
-    | undefined;
+  #window: PaintWindow | undefined;
   #lastIndex = 0;
   #direction = 1;
   #scheduled = 0;
@@ -56,6 +46,7 @@ export class CompositionPreview {
     this.#scheduled = requestAnimationFrame(() => {
       this.#scheduled = 0;
       this.#frame = -1;
+      this.#pausedAt = -1;
       this.#paint();
     });
   };
@@ -69,6 +60,10 @@ export class CompositionPreview {
   #images: CompositionImages<ImageBitmap>;
   #scrub: ScrubFrames | undefined;
   #seeker: FrameSeeker | undefined;
+  #exact: ExactPlayback | undefined;
+  #exactDrawn = -1;
+  #pausedAt = -1;
+  #surface = new FrameSurface();
   #video = new Clip(this.#bitmapReady);
   #audio = new Clip(this.#invalidate);
   #sound = new Clip(this.#invalidate);
@@ -90,6 +85,7 @@ export class CompositionPreview {
     if (budget === PREVIEW_BYTES) {
       this.#scrub = new ScrubFrames(this.#invalidate, player.stripFrame, previews?.sheets);
       this.#seeker = new FrameSeeker(this.#bitmapReady);
+      this.#exact = new ExactPlayback();
     }
 
     this.#still = previews?.footage ?? new PreviewFrames(Math.floor(budget / 4));
@@ -150,6 +146,9 @@ export class CompositionPreview {
     this.#poster = -1;
     this.#resize(doc, true);
     this.#frame = -1;
+    this.#exact?.reset();
+    this.#exactDrawn = -1;
+    this.#pausedAt = -1;
     this.#doc = doc;
     const { width, height, fps } = doc.film;
 
@@ -207,6 +206,13 @@ export class CompositionPreview {
     if (!doc) return;
     const { width, height, fps, music } = doc.film;
     const { paused, time, muted } = this.player.getState();
+    const playing = !paused && !this.player.scrubbing;
+
+    if (!playing) {
+      this.#exact?.idle();
+      this.#exactDrawn = -1;
+    }
+
     const index = Math.min(frameAt(fps, time), (this.#shots.at(-1)?.until ?? 1) - 1);
 
     const holding = this.#poster >= 0 && this.#poster === index && paused && !this.player.scrubbing;
@@ -298,7 +304,19 @@ export class CompositionPreview {
       this.#music.sync(doc, music, time, paused, muted, "clock");
     }
 
-    if (!holding && index === this.#frame) return;
+    const exactShot =
+      this.#exact && !this.onPoster && playing && scene.video
+        ? this.#exact.shot(doc, shot, frame, fps, 0)
+        : undefined;
+
+    const exactRetry = playing && exactShot !== undefined && this.#exactDrawn !== index;
+
+    if (!holding && index === this.#frame && !exactRetry) {
+      if (!playing) this.#pausedAt = index;
+
+      return;
+    }
+
     const loop = this.player.loop;
 
     const next = this.onPoster
@@ -327,6 +345,25 @@ export class CompositionPreview {
       this.#standbySound.sync(doc, ahead?.scene.clipAudio, position, true, true);
     }
 
+    let exactResult: ExactResult | undefined;
+
+    if (this.#exact && !this.onPoster && playing) {
+      const nextLocal = !ahead
+        ? 0
+        : loop && ahead.from < shot.from
+          ? Math.max(0, frameAt(fps, loop.start) - ahead.from)
+          : this.#direction < 0
+            ? ahead.scene.frames - 1
+            : 0;
+
+      const nextShot = ahead ? this.#exact.shot(doc, ahead, nextLocal, fps, 1) : undefined;
+
+      exactResult = this.#exact.sync(exactShot, nextShot);
+    }
+
+    const exactFrame = exactResult?.frame;
+
+    if (exactShot !== undefined && exactFrame === undefined && index === this.#pausedAt) return;
     const window = this.#window;
 
     if (
@@ -336,45 +373,10 @@ export class CompositionPreview {
       frame < window.from ||
       frame >= window.until
     ) {
-      const layers: PaintLayer[] = [];
-      const requests: PaintRequest[] = [];
-      const future: PaintRequest[] = [];
-      const past: PaintRequest[] = [];
+      const planned = planPaintWindow(shot, next, frame, this.onPoster !== undefined);
 
-      let from = 0,
-        until = scene.frames;
-
-      for (const entry of shot.layers) {
-        const span = entry.span;
-
-        if (span.from > frame) {
-          until = Math.min(until, span.from);
-
-          if (entry.asset) future.push(entry.asset);
-        } else if (span.until <= frame) {
-          from = Math.max(from, span.until);
-
-          if (entry.asset) past.push(entry.asset);
-        } else {
-          from = Math.max(from, span.from);
-          until = Math.min(until, span.until);
-          layers.push(entry);
-
-          if (entry.asset) requests.push(entry.asset);
-        }
-      }
-
-      const current = new Set(requests.map((r) => r.key));
-
-      if (!this.onPoster) {
-        requests.push(...future);
-
-        if (next) for (const entry of next.layers) if (entry.asset) requests.push(entry.asset);
-        requests.push(...past.toReversed());
-      }
-
-      this.#images.plan(requests, current);
-      this.#window = { shot, next, layers, from, until, keys: [...current] };
+      this.#images.plan(planned.requests, planned.visible);
+      this.#window = planned.window;
     }
 
     const view = this.#window;
@@ -405,7 +407,7 @@ export class CompositionPreview {
       clearTimeout(this.#prepare);
     }
 
-    if (!picture && !exact && !cached && !quick) return;
+    if (!picture && !exact && !cached && !quick && !exactFrame) return;
 
     if (canvas.width !== w) canvas.width = w;
 
@@ -417,7 +419,10 @@ export class CompositionPreview {
     if (cached) ctx.drawImage(cached, 0, 0, width, height);
     else if (temporary) drawScrubFrame(ctx, temporary, width, height);
     else if (scene.video) {
-      cover(ctx, exact ?? this.#video.element, width, height);
+      const staged = exact ?? exactFrame;
+
+      if (staged === undefined) cover(ctx, this.#video.element, width, height);
+      else this.#surface.draw(ctx, staged, width, height, w, h);
 
       if (videoKey && (!dragging || exact)) this.#still.remember(videoKey, canvas);
     }
@@ -444,7 +449,11 @@ export class CompositionPreview {
     if (this.budget === PREVIEW_BYTES && !this.onPoster)
       notePainted(cached ? "cached" : temporary || (dragging && !exact) ? "thumbnail" : "exact");
 
-    this.#frame = temporary ? -1 : index;
+    const exactReady = playing && exactShot !== undefined && exactFrame !== undefined;
+
+    this.#frame = temporary || (playing && exactShot !== undefined && !exactReady) ? -1 : index;
+    this.#exactDrawn = exactReady ? index : -1;
+    this.#pausedAt = playing || temporary ? -1 : index;
     this.onPoster?.();
 
     if (paused && !dragging && scene.video && !temporary)
@@ -458,6 +467,7 @@ export class CompositionPreview {
       if (clip.failed) clip.release();
     }
 
+    this.#exact?.retry();
     this.#invalidate();
   }
 
@@ -477,6 +487,7 @@ export class CompositionPreview {
 
     this.#scrub?.dispose();
     this.#seeker?.dispose();
+    this.#exact?.dispose();
     this.#video.release();
     this.#audio.release();
     this.#sound.release();
