@@ -22,6 +22,7 @@ import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
+import { shownPlan } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { ShotFields } from "./shot-fields.tsx";
 import { Sketch, validDrawing } from "./sketch.tsx";
@@ -109,11 +110,8 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   const small = useViewportStore((s) => s.transform[2] < 0.43);
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked, canDrag } = data;
-  const comparing = state.matches({ ready: "comparing" });
 
-  const shown =
-    page.kind === "board" ? (comparing && page.edit ? page.edit.plan : page.plan) : undefined;
-
+  const shown = shownPlan(page, state.matches({ ready: "comparing" }));
   const film = usePlanFilm(item, shown);
   const time = cutTimeLabels(shotPlaces(film, shot), start, end, t);
   const heading = shotHeadline(shot);

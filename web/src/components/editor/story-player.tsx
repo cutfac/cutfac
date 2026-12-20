@@ -9,6 +9,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import type { Beat, StoryTarget } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import { shownPlan } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { AreaMark } from "./stage-marks.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
@@ -23,11 +24,8 @@ function Playhead({ beats }: { beats: readonly Beat[] }) {
   const view = useCanvasWindow();
   const { index, origin, position } = state.context;
   const playing = state.matches({ ready: "playing" });
-  const comparing = state.matches({ ready: "comparing" });
 
-  const shown =
-    page.kind === "board" ? (comparing && page.edit ? page.edit.plan : page.plan) : undefined;
-
+  const shown = shownPlan(page, state.matches({ ready: "comparing" }));
   const film = usePlanFilm(item, shown);
   const beat = beats[index]!;
   const [now, setNow] = useState(() => performance.now());
@@ -115,11 +113,8 @@ export function StoryPlayer({
   const { page, item } = usePlanning()!;
   const beat = beats[state.context.index];
   const paused = state.matches({ ready: "paused" }) || state.matches({ ready: "asking" });
-  const comparing = state.matches({ ready: "comparing" });
 
-  const shown =
-    page.kind === "board" ? (comparing && page.edit ? page.edit.plan : page.plan) : undefined;
-
+  const shown = shownPlan(page, state.matches({ ready: "comparing" }));
   const film = usePlanFilm(item, shown);
 
   const isolate = state.context.layer;

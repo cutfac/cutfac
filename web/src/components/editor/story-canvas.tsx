@@ -15,7 +15,7 @@ import { canvasMoves } from "./canvas-board.ts";
 import { CanvasFlow } from "./canvas-flow.tsx";
 import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { CanvasToolbar } from "./canvas-toolbar.tsx";
-import { compareView, type BoardPage } from "./creative-page.ts";
+import { compareView, shownPlan, type BoardPage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
@@ -79,16 +79,14 @@ function Canvas({
   const previewing = state.context.ends.length > 0;
   const { edit, updated, compare } = page;
 
-  const { comparing, cancel: leaveCompare } = compareView(
-    state.matches({ ready: "comparing" }),
-    compare,
-  );
+  const rawComparing = state.matches({ ready: "comparing" });
+  const { comparing, cancel: leaveCompare } = compareView(rawComparing, compare);
 
   useEffect(() => {
     if (leaveCompare) dispatch({ type: "cancel" });
   }, [leaveCompare, dispatch]);
 
-  const shown = comparing && compare ? compare.plan : plan;
+  const shown = shownPlan(page, rawComparing);
   const beats = timeline(shown.shots);
   const total = beats.at(-1)?.end ?? 0;
   const valid = validPlan(plan);

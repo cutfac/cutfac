@@ -75,6 +75,26 @@ export function compareView(raw: boolean, compare: CompareState | undefined) {
   return { comparing: raw && compare !== undefined, cancel: raw && compare === undefined };
 }
 
+/** The plan the canvas shows: the compare view's before plan while comparing, else the current plan. */
+export function shownPlan(
+  page: Pick<BoardPage, "kind" | "plan" | "compare">,
+  rawComparing: boolean,
+): Concept;
+export function shownPlan(
+  page: Pick<CreativePage, "kind">,
+  rawComparing: boolean,
+): Concept | undefined;
+export function shownPlan(
+  page: { readonly kind: CreativePage["kind"] } & Partial<Pick<BoardPage, "plan" | "compare">>,
+  rawComparing: boolean,
+): Concept | undefined {
+  if (page.kind !== "board" || page.plan === undefined) return undefined;
+
+  const view = compareView(rawComparing, page.compare);
+
+  return view.comparing && page.compare !== undefined ? page.compare.plan : page.plan;
+}
+
 function comparing(
   kind: CompareState["kind"],
   before: Concept,

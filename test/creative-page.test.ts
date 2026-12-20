@@ -5,6 +5,7 @@ import type { Concept, Shot, StoryboardEdit } from "../src/core/storyboard.ts";
 import {
   compareBase,
   compareView,
+  shownPlan,
   storyPageBlocked,
   type CompareInput,
   type CompareState,
@@ -315,4 +316,42 @@ test("a compare view whose before state is gone leaves comparing", () => {
   expect(compareView(true, undefined)).toEqual({ comparing: false, cancel: true });
   expect(compareView(true, compare)).toEqual({ comparing: true, cancel: false });
   expect(compareView(false, compare)).toEqual({ comparing: false, cancel: false });
+});
+
+test("a user-edit compare shows the version's plan, not the AI request's", () => {
+  const original = plan([shot("cut-1"), shot("cut-2")]);
+  const versionPlan = plan([shot("cut-1", "AI rewrite"), shot("cut-2")]);
+  const edited = plan([shot("cut-1", "AI rewrite"), shot("cut-2", "my edit")]);
+  const version = board("v2", versionPlan);
+  const edit = editFor(original, ["cut-1"]);
+
+  const compare = compareWith({
+    book: { versions: [version] },
+    version,
+    edit,
+    local: edited,
+    base: versionPlan,
+    plan: edited,
+    updated: true,
+  });
+
+  const page = { kind: "board" as const, plan: edited, edit, compare };
+
+  expect(shownPlan(page, true)).toBe(versionPlan);
+  expect(shownPlan(page, false)).toBe(edited);
+});
+
+test("raw comparing with no compare view keeps the current plan", () => {
+  const original = plan([shot("cut-1"), shot("cut-2")]);
+  const current = plan([shot("cut-1", "AI rewrite"), shot("cut-2")]);
+
+  const page = {
+    kind: "board" as const,
+    plan: current,
+    edit: editFor(original, ["cut-1"]),
+    compare: undefined,
+  };
+
+  expect(shownPlan(page, true)).toBe(current);
+  expect(shownPlan({ kind: "ideas" }, true)).toBeUndefined();
 });

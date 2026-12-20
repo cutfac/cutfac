@@ -7,6 +7,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import type { timeline } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import { shownPlan } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { useStoryInteraction } from "./story-interaction.tsx";
 
@@ -26,11 +27,8 @@ export function StoryScript({
   const list = state.matches({ ready: "script" });
   const { document } = useCanvasWindow();
   const t = useMessages().story;
-  const comparing = state.matches({ ready: "comparing" });
 
-  const shown =
-    page.kind === "board" ? (comparing && page.edit ? page.edit.plan : page.plan) : undefined;
-
+  const shown = shownPlan(page, state.matches({ ready: "comparing" }));
   const film = usePlanFilm(item, shown);
 
   return (
