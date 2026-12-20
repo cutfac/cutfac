@@ -2,7 +2,54 @@ import { expect, test } from "bun:test";
 
 import { Player, type ScrubDisplay } from "../web/src/lib/player.ts";
 
-function attachVideo(display?: ScrubDisplay) {
+function useFakeFrames() {
+  const originalNow = Object.getOwnPropertyDescriptor(performance, "now");
+  const originalRequest = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+  const originalCancel = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
+  let now = 0;
+  let next = 1;
+  const frames = new Map<number, FrameRequestCallback>();
+
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    configurable: true,
+    value: (callback: FrameRequestCallback) => {
+      const id = next++;
+      frames.set(id, callback);
+
+      return id;
+    },
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    configurable: true,
+    value: (id: number) => frames.delete(id),
+  });
+
+  return {
+    advance(ms: number) {
+      now += ms;
+      const pending = Array.from(frames.values());
+      frames.clear();
+
+      for (const callback of pending) callback(now);
+    },
+    armed: () => frames.size,
+    restore() {
+      if (originalNow !== undefined) Object.defineProperty(performance, "now", originalNow);
+      else Reflect.deleteProperty(performance, "now");
+
+      if (originalRequest !== undefined)
+        Object.defineProperty(globalThis, "requestAnimationFrame", originalRequest);
+      else Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+
+      if (originalCancel !== undefined)
+        Object.defineProperty(globalThis, "cancelAnimationFrame", originalCancel);
+      else Reflect.deleteProperty(globalThis, "cancelAnimationFrame");
+    },
+  };
+}
+
+function attachVideo(display?: ScrubDisplay, paused = true) {
   const player = new Player();
 
   const video: EventTarget & { readyState: number; currentTime: number } = Object.assign(
@@ -10,7 +57,7 @@ function attachVideo(display?: ScrubDisplay) {
     {
       currentTime: 0,
       duration: 10,
-      paused: true,
+      paused,
       play: () => Promise.resolve(),
       muted: false,
       HAVE_CURRENT_DATA: 2,
@@ -81,4 +128,121 @@ test("a paused preview owns the playhead until native playback takes over at the
   expect(player.getState().time).toBe(2);
   player.play();
   expect(video.currentTime).toBeCloseTo(2, 4);
+});
+
+test("a playing composition keeps playing across a detach and re-attach of its canvas", () => {
+  const clock = useFakeFrames();
+
+  try {
+    const player = new Player();
+    const detach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    player.play();
+    clock.advance(100);
+
+    detach();
+    expect(clock.armed()).toBe(0);
+
+    const attach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    expect(player.getState().paused).toBeFalse();
+    expect(clock.armed()).toBe(1);
+
+    clock.advance(100);
+    expect(player.getState().time).toBeCloseTo(0.2, 5);
+    attach();
+  } finally {
+    clock.restore();
+  }
+});
+
+test("a paused composition stays paused across a detach and re-attach of its canvas", () => {
+  const clock = useFakeFrames();
+
+  try {
+    const player = new Player();
+    const detach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    player.seek(2);
+    detach();
+    const attach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    expect(player.getState()).toMatchObject({ paused: true, time: 2 });
+    expect(clock.armed()).toBe(0);
+    attach();
+  } finally {
+    clock.restore();
+  }
+});
+
+test("a composition attached after its canvas was detached in a later task starts paused", async () => {
+  const clock = useFakeFrames();
+
+  try {
+    const player = new Player();
+    const detach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    player.play();
+    detach();
+    await Promise.resolve();
+    const attach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    expect(player.getState().paused).toBeTrue();
+    expect(clock.armed()).toBe(0);
+    attach();
+  } finally {
+    clock.restore();
+  }
+});
+
+test("a remount that pauses between detach and re-attach still plays once on the next play", () => {
+  const clock = useFakeFrames();
+
+  try {
+    const player = new Player();
+    const detach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    player.play();
+    detach();
+    player.pause();
+    const attach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    expect(player.getState().paused).toBeTrue();
+    expect(clock.armed()).toBe(0);
+    player.play();
+    expect(player.getState().paused).toBeFalse();
+    expect(clock.armed()).toBe(1);
+    clock.advance(100);
+    expect(player.getState().time).toBeCloseTo(0.1, 5);
+    attach();
+  } finally {
+    clock.restore();
+  }
+});
+
+test("a composition attached after a playing source video starts paused", () => {
+  const clock = useFakeFrames();
+
+  try {
+    const { player, detach } = attachVideo(undefined, false);
+    expect(player.getState().paused).toBeFalse();
+    detach?.();
+    const attach = player.attachComposition(() => undefined);
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    expect(player.getState().paused).toBeTrue();
+    expect(clock.armed()).toBe(0);
+    attach();
+  } finally {
+    clock.restore();
+  }
+});
+
+test("a seek between attaching and updating a composition is not clamped to zero", () => {
+  const player = new Player();
+  const attach = player.attachComposition(() => undefined);
+  player.seek(1.5);
+  expect(player.getState().time).toBe(1.5);
+  player.updateComposition(10, 16 / 9, 1 / 30);
+  expect(player.getState().time).toBe(1.5);
+  attach();
 });

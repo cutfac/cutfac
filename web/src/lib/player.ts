@@ -42,6 +42,8 @@ export class Player {
   #cue: number | undefined;
   /** Whether to play the next file once it loads, as a finished render's does. */
   #playOnLoad = false;
+  /** Whether the last preview to detach was a composition, so a remount keeps its play state. */
+  #compositionDetached = false;
   /** Kept here so a muted editor stays muted when an agent's render swaps the file. */
   #muted = false;
   readonly #listeners = new Set<() => void>();
@@ -59,6 +61,7 @@ export class Player {
   restore(time: number, muted: boolean) {
     this.#muted = muted;
     this.seekOnLoad(time);
+    this.#compositionDetached = false;
     this.#set({ ...INITIAL, time, muted });
   }
 
@@ -72,6 +75,7 @@ export class Player {
 
     this.#video = video;
     this.#display = display;
+    this.#compositionDetached = false;
     video.muted = this.#muted;
 
     const onMetadata = () => {
@@ -100,6 +104,7 @@ export class Player {
 
     const onStop = () => {
       if (this.#frame) cancelAnimationFrame(this.#frame);
+      this.#frame = 0;
       this.#read();
     };
 
@@ -129,6 +134,7 @@ export class Player {
 
     return () => {
       if (this.#frame) cancelAnimationFrame(this.#frame);
+      this.#frame = 0;
       this.#resume = { path: pathOf(video.currentSrc), time: this.#state.time };
       unbind();
 
@@ -147,15 +153,22 @@ export class Player {
     this.#audioTime = audioTime;
     const at = this.#cue ?? this.#state.time;
     this.#cue = undefined;
-    this.#set({ ...INITIAL, time: at, muted: this.#muted });
+    const previous = this.#compositionDetached ? this.#state : INITIAL;
+    this.#compositionDetached = false;
+    this.#set({ ...previous, time: at, muted: this.#muted });
 
     return () => {
       this.#composition = false;
       this.#scrubbing = false;
       this.#audioTime = undefined;
       this.#prepare = undefined;
+      this.#compositionDetached = true;
+      queueMicrotask(() => {
+        this.#compositionDetached = false;
+      });
 
       if (this.#frame) cancelAnimationFrame(this.#frame);
+      this.#frame = 0;
     };
   }
 
@@ -177,7 +190,7 @@ export class Player {
     this.#origin = originAt(performance.now(), time);
     this.#set({ ...this.#state, duration, time, ratio });
 
-    if (this.#playOnLoad) {
+    if (this.#playOnLoad || (!this.#state.paused && this.#frame === 0)) {
       this.#playOnLoad = false;
       this.play();
     }
@@ -218,6 +231,9 @@ export class Player {
   pause() {
     if (this.#composition) {
       if (this.#frame) cancelAnimationFrame(this.#frame);
+      this.#frame = 0;
+      this.#set({ ...this.#state, paused: true });
+    } else if (this.#video === undefined) {
       this.#set({ ...this.#state, paused: true });
     }
 
@@ -275,7 +291,8 @@ export class Player {
   /** Move the playhead now; the state follows at once so scrubbing feels direct. */
   seek(time: number) {
     if (this.#composition) {
-      const at = clamp(time, this.#state.duration);
+      const { duration } = this.#state;
+      const at = duration > 0 ? clamp(time, duration) : Math.max(0, time);
 
       if (this.#state.paused && !this.#scrubbing && at !== this.#state.time) markCause("seek");
       this.#origin = originAt(performance.now(), at);
@@ -365,16 +382,13 @@ export class Player {
         this.#set({ ...this.#state, time: step.time, paused: step.paused });
       }
 
-      if (!this.#state.paused) this.#frame = requestAnimationFrame((stamp) => this.#tick(stamp));
+      this.#frame = this.#state.paused ? 0 : requestAnimationFrame((stamp) => this.#tick(stamp));
 
       return;
     }
 
     this.#read();
-
-    if (this.#video?.paused === false) {
-      this.#frame = requestAnimationFrame(() => this.#tick());
-    }
+    this.#frame = this.#video?.paused === false ? requestAnimationFrame(() => this.#tick()) : 0;
   }
 
   /** Copy the element's state, wrapping a playing loop that ran past its end. */
