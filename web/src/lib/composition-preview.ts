@@ -16,6 +16,7 @@ import { FrameSeeker } from "./frame-seeker.ts";
 import { notePainted, notePlan, timingEnabled } from "./paint-timing.ts";
 import { ExactPlayback } from "./playback-exact.ts";
 import type { ExactResult } from "./playback-frames.ts";
+import { NativePlayback } from "./playback-native.ts";
 import { FrameSurface } from "./playback-surface.ts";
 import { planPaintWindow, type PaintWindow } from "./playback-window.ts";
 import type { Player } from "./player.ts";
@@ -64,6 +65,7 @@ export class CompositionPreview {
   #exactDrawn = -1;
   #pausedAt = -1;
   #surface = new FrameSurface();
+  #native = new NativePlayback();
   #video = new Clip(this.#bitmapReady);
   #audio = new Clip(this.#invalidate);
   #sound = new Clip(this.#invalidate);
@@ -98,6 +100,7 @@ export class CompositionPreview {
     this.#detach = player.attachComposition(
       () => (this.#doc ? this.#music.clock(this.#doc) : undefined),
       (time) => this.#prefetch(time),
+      this.#native.hold,
     );
     this.#unsubscribe = player.subscribe(this.#paint);
     this.#observer = new ResizeObserver(() => {
@@ -287,15 +290,8 @@ export class CompositionPreview {
     const mode =
       still === "pending" ? "pending" : exact || (cached && !dragging) ? "still" : motion;
 
-    const picture = this.#video.sync(
-      doc,
-      scene.video,
-      local,
-      paused,
-      muted || !!scene.clipAudio,
-      mode,
-    );
-
+    const quiet = muted || !!scene.clipAudio;
+    const picture = this.#video.sync(doc, scene.video, local, paused, quiet, mode);
     const temporary = picture ? undefined : quick;
 
     if (!dragging && !this.onPoster) {
@@ -310,6 +306,8 @@ export class CompositionPreview {
         : undefined;
 
     const exactRetry = playing && exactShot !== undefined && this.#exactDrawn !== index;
+    const native = playing && picture && !exactShot ? shot : undefined;
+    this.#native.bind(native, this.#video.element, fps);
 
     if (!holding && index === this.#frame && !exactRetry) {
       if (!playing) this.#pausedAt = index;
@@ -419,7 +417,8 @@ export class CompositionPreview {
     if (cached) ctx.drawImage(cached, 0, 0, width, height);
     else if (temporary) drawScrubFrame(ctx, temporary, width, height);
     else if (scene.video) {
-      this.#surface.draw(ctx, exact ?? exactFrame ?? this.#video.element, width, height, w, h);
+      const image = exact ?? exactFrame ?? this.#native.at(sourceTime) ?? this.#video.element;
+      this.#surface.draw(ctx, image, width, height, w, h);
 
       if (videoKey && (!dragging || exact)) this.#still.remember(videoKey, canvas);
     }
@@ -485,6 +484,7 @@ export class CompositionPreview {
     this.#scrub?.dispose();
     this.#seeker?.dispose();
     this.#exact?.dispose();
+    this.#native.clear();
     this.#surface.dispose();
     this.#video.release();
     this.#audio.release();

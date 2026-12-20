@@ -10,6 +10,7 @@ export const MEDIA_FILES = [
   "bar601.mp4",
   "barhlg.mp4",
   "barpq.mp4",
+  "silent1080.mp4",
   "sync30.mp4",
   "tone.m4a",
   "badge.png",
@@ -319,6 +320,37 @@ export const generateMedia = Effect.fn("renderParityMedia.generate")(function* (
       break;
     case "barpq.mp4":
       yield* generateHdr(destination, TAGS_PQ);
+      break;
+    case "silent1080.mp4":
+      yield* ffmpeg([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1080x1920:r=30:d=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=1080x64:r=30:d=3",
+        "-filter_complex",
+        `[1:v]${BARCODE}[bar];[0:v][bar]overlay=0:0,${TAGS_709}`,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-bf",
+        "2",
+        "-g",
+        "60",
+        "-b:v",
+        "12M",
+        "-maxrate",
+        "12M",
+        "-bufsize",
+        "24M",
+        "-movflags",
+        "+faststart",
+        destination,
+      ]);
       break;
     case "sync30.mp4":
       yield* generateSync(destination);

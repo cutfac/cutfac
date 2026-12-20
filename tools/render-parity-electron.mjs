@@ -1,4 +1,4 @@
-import { app, BrowserWindow } from "electron";
+import { app, BrowserWindow, screen } from "electron";
 
 const arg = (name) => {
   const index = process.argv.indexOf(name);
@@ -57,6 +57,8 @@ void app.whenReady().then(async () => {
     frame: false,
     skipTaskbar: true,
     webPreferences: {
+      // macOS ignores force-device-scale-factor on Retina displays. Sample one pixel per film pixel.
+      zoomFactor: process.platform === "darwin" ? 1 / screen.getPrimaryDisplay().scaleFactor : 1,
       backgroundThrottling: false,
       paintWhenInitiallyHidden: true,
       offscreen: mode === "offscreen",

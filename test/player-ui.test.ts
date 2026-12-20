@@ -166,6 +166,36 @@ test.each([
   },
 );
 
+test("waiting a refresh for a late picture holds the playhead without shifting later frames", () => {
+  const clock = useFakeFrames();
+
+  try {
+    const player = new Player();
+    const fps = { num: 30, den: 1 };
+    let available = 0;
+
+    const detach = player.attachComposition(
+      () => undefined,
+      undefined,
+      (_, time) => frameAt(fps, time) > available,
+    );
+
+    player.updateComposition(10, 16 / 9, 1 / 30);
+    player.play();
+    clock.advance(1000 / 60);
+    clock.advance(1000 / 60);
+    expect(frameAt(fps, player.getState().time)).toBe(0);
+    available = 2;
+    clock.advance(1000 / 60);
+    expect(frameAt(fps, player.getState().time)).toBe(1);
+    clock.advance(1000 / 60);
+    expect(frameAt(fps, player.getState().time)).toBe(2);
+    detach();
+  } finally {
+    clock.restore();
+  }
+});
+
 test("a playing composition keeps playing across a detach and re-attach of its canvas", () => {
   const clock = useFakeFrames();
 

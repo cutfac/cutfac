@@ -35,6 +35,7 @@ export class Player {
   #display: ScrubDisplay | undefined;
   #prepare: ((time: number) => void) | undefined;
   #audioTime: (() => number | undefined) | undefined;
+  #holdPicture: ((previous: number, time: number) => boolean) | undefined;
   #origin = 0;
   #period = 0;
   #resume: Resume | undefined;
@@ -147,8 +148,13 @@ export class Player {
     };
   };
 
-  attachComposition(audioTime: () => number | undefined, prepare?: (time: number) => void) {
+  attachComposition(
+    audioTime: () => number | undefined,
+    prepare?: (time: number) => void,
+    holdPicture?: (previous: number, time: number) => boolean,
+  ) {
     this.#prepare = prepare;
+    this.#holdPicture = holdPicture;
     this.#composition = true;
     this.#audioTime = audioTime;
     const at = this.#cue ?? this.#state.time;
@@ -161,6 +167,7 @@ export class Player {
       this.#composition = false;
       this.#scrubbing = false;
       this.#audioTime = undefined;
+      this.#holdPicture = undefined;
       this.#prepare = undefined;
       this.#compositionDetached = true;
       queueMicrotask(() => {
@@ -379,7 +386,9 @@ export class Player {
         this.seek(step.loopStart);
       } else {
         this.#origin = step.origin;
-        this.#set({ ...this.#state, time: step.time, paused: step.paused });
+
+        if (step.paused || !this.#holdPicture?.(this.#state.time, step.time))
+          this.#set({ ...this.#state, time: step.time, paused: step.paused });
       }
 
       this.#frame = this.#state.paused ? 0 : requestAnimationFrame((stamp) => this.#tick(stamp));

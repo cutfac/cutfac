@@ -17,6 +17,7 @@ export const SOURCE_FPS = new Map<string, FrameRate>([
   ["bar601.mp4", { num: 30, den: 1 }],
   ["barhlg.mp4", { num: 30, den: 1 }],
   ["barpq.mp4", { num: 30, den: 1 }],
+  ["silent1080.mp4", { num: 30, den: 1 }],
   ["sync30.mp4", { num: 30, den: 1 }],
 ]);
 
@@ -305,6 +306,16 @@ const sync = film("sync", [singleVideoScene("sync", 240, "sync30.mp4", { layers:
 
 const syncFrames = [1, 15, 45, 75, 105, 135, 165, 195, 225, 239];
 
+const silent1080 = defineVideo({
+  ...film("silent1080", [
+    singleVideoScene("first", 60, "silent1080.mp4"),
+    singleVideoScene("second", 60, "silent1080.mp4"),
+    singleVideoScene("third", 60, "silent1080.mp4"),
+  ]),
+  width: 1080,
+  height: 1920,
+});
+
 export const CASES: ReadonlyArray<ParityCase> = [
   {
     name: "fps24",
@@ -389,6 +400,14 @@ export const CASES: ReadonlyArray<ParityCase> = [
     film: audio,
     frames: [],
     playback: { seconds: 4 },
+  },
+  {
+    name: "silent1080",
+    title: "Parity silent 1080p cuts",
+    media: ["silent1080.mp4"],
+    film: silent1080,
+    frames: [],
+    playback: { seconds: 6 },
   },
   {
     name: "sync",
