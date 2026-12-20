@@ -8,8 +8,8 @@ import {
   sources,
   type LiveComposition,
 } from "./composition.ts";
-import { sha256 } from "./crypto.ts";
-import { Conflict, InvalidRequest, NotFound } from "./errors.ts";
+import { newUuid, sha256 } from "./crypto.ts";
+import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
 import { byteLength, fileKey } from "./fileName.ts";
 import type { Item } from "./items.ts";
 import { extension } from "./media.ts";
@@ -103,10 +103,24 @@ export const currentRevision = Effect.fn("composition.currentRevision")(function
   return Option.some(yield* describeFilm(item, yield* loadFilm(item)));
 });
 
+export interface SourceCheck {
+  /** The digest the source must still have, such as the one it had when it was probed. */
+  readonly expected?: string;
+  /** The error for a source that is gone, instead of the WorkspaceError. */
+  readonly missing?: InvalidRequest;
+}
+
+const holds = Effect.fnUntraced(function* (file: string, digest: string) {
+  const ws = yield* Workspace;
+
+  return Option.contains(yield* Effect.option(ws.digest(file)), digest);
+});
+
 const sourcePin = Effect.fnUntraced(function* (
   item: FilmFolder,
   src: string,
   stamp: string | undefined,
+  check: SourceCheck = {},
 ) {
   const ws = yield* Workspace;
   const file = `${item.dir}/${src}`;
@@ -115,13 +129,31 @@ const sourcePin = Effect.fnUntraced(function* (
     return yield* new InvalidRequest({
       message: `Missing ${src}. Reconnect it or change the source in the film.`,
     });
-  const digest = yield* ws.digest(file);
-  const pin = `${item.dir}/${assetFile(digest, src)}`;
+
   const conflict = new Conflict({ message: `${src} changed. Read the film and try again.` });
 
-  if ((yield* ws.identity(file)) !== stamp) return yield* conflict;
+  const read = <A>(effect: Effect.Effect<A, WorkspaceError>) =>
+    effect.pipe(
+      Effect.catchTag("WorkspaceError", (error) =>
+        Effect.gen(function* () {
+          if (!(yield* ws.exists(file))) return yield* check.missing ?? error;
+          const now = yield* Effect.option(ws.identity(file));
 
-  return { file, pin, digest, conflict };
+          return yield* Option.exists(now, (identity) => identity !== stamp) ? conflict : error;
+        }),
+      ),
+    );
+
+  const digest = yield* read(ws.digest(file));
+  const pin = `${item.dir}/${assetFile(digest, src)}`;
+
+  if (
+    (check.expected !== undefined && digest !== check.expected) ||
+    (yield* read(ws.identity(file))) !== stamp
+  )
+    return yield* conflict;
+
+  return { file, pin, digest, conflict, read };
 });
 
 /** Run pinSource's checks on a source and return its digest, without copying it. */
@@ -135,30 +167,79 @@ export const checkSource = Effect.fn("composition.checkSource")(function* (
   return { digest };
 });
 
+/** A source copied under a private name next to its pin, until publishSource renames it there. */
+export interface StagedSource {
+  readonly digest: string;
+  readonly pin: string;
+  readonly staged: Option.Option<string>;
+}
+
+/**
+ * Copy a source for pinning and check the copy holds the digest the source had at `stamp`. Nothing
+ * is staged when the pin already holds it. Remove an unpublished copy with discardSource.
+ */
+export const stageSource = Effect.fn("composition.stageSource")(function* (
+  item: FilmFolder,
+  src: string,
+  stamp: string | undefined,
+  check: SourceCheck = {},
+) {
+  const ws = yield* Workspace;
+  const { file, pin, digest, conflict, read } = yield* sourcePin(item, src, stamp, check);
+
+  if (file === pin || (yield* holds(pin, digest)))
+    return { digest, pin, staged: Option.none() } satisfies StagedSource;
+
+  yield* ws.safeDirectory(`${directory(item)}/assets`);
+  const staged = `${directory(item)}/assets/.staged-${yield* newUuid}.${extension(src)}`;
+
+  yield* Effect.gen(function* () {
+    yield* read(ws.importFile(yield* read(ws.regularFile(file)), staged));
+
+    if ((yield* ws.digest(staged)) !== digest || (yield* read(ws.identity(file))) !== stamp)
+      return yield* conflict;
+  }).pipe(Effect.onError(() => Effect.ignore(ws.remove(staged))));
+
+  return { digest, pin, staged: Option.some(staged) } satisfies StagedSource;
+});
+
+/**
+ * Move a staged copy onto its pin, unless the pin already holds the same bytes: replacing a correct
+ * pin would change the file under anyone reading it.
+ */
+export const publishSource = Effect.fnUntraced(function* (source: StagedSource) {
+  if (Option.isNone(source.staged)) return;
+  const ws = yield* Workspace;
+  const staged = source.staged.value;
+
+  yield* ws.exclusive(
+    "pin:" + source.digest.slice(0, 2),
+    Effect.gen(function* () {
+      if (yield* holds(source.pin, source.digest)) return yield* Effect.ignore(ws.remove(staged));
+
+      yield* ws.publish(staged, source.pin);
+    }),
+  );
+});
+
+export const discardSource = Effect.fnUntraced(function* (source: StagedSource) {
+  if (Option.isNone(source.staged)) return;
+  const ws = yield* Workspace;
+
+  yield* Effect.ignore(ws.remove(source.staged.value));
+});
+
 export const pinSource = Effect.fn("composition.pinSource")(function* (
   item: FilmFolder,
   src: string,
   stamp: string | undefined,
 ) {
   const ws = yield* Workspace;
-  const { file, pin, digest, conflict } = yield* sourcePin(item, src, stamp);
+  const source = yield* stageSource(item, src, stamp);
 
-  if (file !== pin) {
-    yield* ws.exclusive(
-      "source:" + digest.slice(0, 2),
-      Effect.gen(function* () {
-        if (!(yield* ws.exists(pin)) || (yield* ws.digest(pin)) !== digest) {
-          yield* ws.safeDirectory(`${directory(item)}/assets`);
-          yield* ws.importFile(yield* ws.regularFile(file), pin);
+  yield* publishSource(source).pipe(Effect.onError(() => discardSource(source)));
 
-          if ((yield* ws.digest(pin)) !== digest || (yield* ws.identity(file)) !== stamp)
-            return yield* conflict;
-        }
-      }),
-    );
-  }
-
-  return { path: yield* ws.regularFile(pin), digest };
+  return { path: yield* ws.regularFile(source.pin), digest: source.digest };
 });
 
 export const rememberRevision = Effect.fn("composition.rememberRevision")(function* (

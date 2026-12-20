@@ -8,6 +8,9 @@ import { fileKey } from "../src/core/fileName.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { readPlanning } from "../src/core/planningStore.ts";
 import { runChecked } from "../src/core/process.ts";
+import type { Concept, FilmStill, StoryboardEdit } from "../src/core/storyboard.ts";
+import type { FrameProposal, StyleFrame } from "../src/core/styleFrame.ts";
+import { checkBoard } from "../src/core/styleFrameStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer } from "./mcpClient.ts";
@@ -73,13 +76,10 @@ const frame = (src: string) => ({
   layers: [{ id: "hull", src, x: 80, y: 170, width: 90, height: 60 }],
 });
 
-const paintAndProduce = Effect.fnUntraced(function* (retry = false) {
+const paint = Effect.fnUntraced(function* (working: string) {
   const ws = yield* Workspace;
-  const { item, feedbackId, plan, folder } = yield* board();
-  const { id, dir } = item;
-  const src = folder + "/paint.png";
-  const working = dir + "/" + src;
-  yield* ws.mkdir(dir + "/" + folder);
+
+  yield* ws.mkdir(working.slice(0, working.lastIndexOf("/")));
   yield* runChecked("ffmpeg", [
     "-v",
     "error",
@@ -93,6 +93,15 @@ const paintAndProduce = Effect.fnUntraced(function* (retry = false) {
     "1",
     yield* ws.abs(working),
   ]);
+});
+
+const paintAndProduce = Effect.fnUntraced(function* (retry = false) {
+  const ws = yield* Workspace;
+  const { item, feedbackId, plan, folder } = yield* board();
+  const { id, dir } = item;
+  const src = folder + "/paint.png";
+  const working = dir + "/" + src;
+  yield* paint(working);
   const hash = yield* ws.digest(working);
   const server = yield* mcpServer(ws.root);
 
@@ -326,6 +335,29 @@ live("artwork lands on every split piece of a shot and on renamed pieces", () =>
   }),
 );
 
+live("an identical retry restores a damaged pinned image", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const { item, feedbackId, folder } = yield* board();
+    const working = item.dir + "/" + folder + "/paint.png";
+
+    yield* paint(working);
+    const hash = yield* ws.digest(working);
+    const pinned = `${item.dir}/history/compositions/assets/${hash}.png`;
+
+    const resolve = resolveEdit(item.id, feedbackId, "Warm paint", undefined, {
+      frames: [frame(folder + "/paint.png")],
+    });
+
+    yield* resolve;
+    yield* ws.writeText(pinned, "damaged");
+    yield* resolve;
+
+    expect(yield* ws.digest(pinned)).toBe(hash);
+    expect((yield* readPlanning(item)).versions).toHaveLength(2);
+  }),
+);
+
 it.live(
   "a wrong shot, foreign path or unreadable image cannot replace the sketch or close its request",
   () =>
@@ -355,4 +387,74 @@ it.live(
       expect((yield* readPlanning(item)).versions).toHaveLength(1);
       expect((yield* getItem(item.id)).doc.feedback.at(-1)?.status).toBe("open");
     }),
+);
+
+it.live("a new style frame drops the cut's film still", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const item = yield* createItem({ title: "Still" });
+    const scratch = `${item.dir}/review/seed.png`;
+
+    yield* ws.writeText(scratch, "pinned artwork");
+    const digest = yield* ws.digest(scratch);
+    const asset = `history/compositions/assets/${digest}.png`;
+
+    yield* ws.copy(scratch, `${item.dir}/${asset}`);
+    yield* ws.remove(scratch);
+
+    const opening: StyleFrame = {
+      width: 180,
+      height: 320,
+      background: "#101010",
+      layers: [{ kind: "image", id: "paint", src: asset, x: 90, y: 160, width: 90, height: 60 }],
+    };
+
+    const still: FilmStill = {
+      src: asset,
+      width: 180,
+      height: 320,
+      scene: "b",
+      revision: "revision-1",
+      digest: "b".repeat(64),
+      time: 0,
+    };
+
+    const plan: Concept = {
+      title: "Harbor",
+      why: "Quiet",
+      shots: [
+        {
+          id: "a",
+          seconds: 2,
+          sketch: "🌊",
+          visual: "Pier",
+          line: "Go",
+          purpose: "Opening",
+          frame: opening,
+        },
+        { id: "b", seconds: 2, sketch: "🌱", visual: "Boat", line: "Stay", purpose: "Next", still },
+      ],
+    };
+
+    const edit: StoryboardEdit = { styleFrames: true, selected: [2], plan };
+
+    const proposal: FrameProposal = {
+      number: 2,
+      width: 180,
+      height: 320,
+      background: "#223344",
+      visual: "New boat",
+      layers: [{ id: "paint", src: asset }],
+    };
+
+    const { plan: after } = yield* checkBoard(item, "req-1", edit, [proposal]);
+
+    expect(after.shots[0]).toEqual(plan.shots[0]);
+    expect(after.shots[1]).toMatchObject({
+      id: "b",
+      visual: "New boat",
+      frame: { background: "#223344" },
+    });
+    expect(Object.hasOwn(after.shots[1]!, "still")).toBe(false);
+  }),
 );

@@ -2,7 +2,15 @@ import { Effect, Schema } from "effect";
 
 import { clipSpan } from "./clipSlice.ts";
 import { Composition, type Visual } from "./composition.ts";
-import { assetFile, checkSource, pinSource, type FilmFolder } from "./compositionRevision.ts";
+import {
+  assetFile,
+  checkSource,
+  discardSource,
+  publishSource,
+  stageSource,
+  type FilmFolder,
+  type StagedSource,
+} from "./compositionRevision.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { extension, mediaOptions, probeStreams } from "./media.ts";
 import type { Concept, Shot, StoryboardEdit } from "./storyboard.ts";
@@ -43,11 +51,15 @@ export const checkArtwork = Effect.fn("styleFrame.checkArtwork")(function* (
   });
 });
 
-const keepImage = Effect.fn("styleFrame.keepImage")(function* (
-  item: FilmFolder,
-  src: string,
-  save: boolean,
-) {
+/** New artwork as it was probed: the file's identity then and its content digest. */
+export interface CheckedImage {
+  readonly stamp: string;
+  readonly digest: string;
+}
+
+export type CheckedArtwork = ReadonlyMap<string, CheckedImage>;
+
+const probeImage = Effect.fn("styleFrame.probeImage")(function* (item: FilmFolder, src: string) {
   const ws = yield* Workspace;
   const file = item.dir + "/" + src;
 
@@ -75,17 +87,25 @@ const keepImage = Effect.fn("styleFrame.keepImage")(function* (
       "Provide a still image whose format matches its extension, up to 16 megapixels: " + src,
     );
 
-  const pinned = save ? yield* pinSource(item, src, stamp) : yield* checkSource(item, src, stamp);
+  const { digest } = yield* checkSource(item, src, stamp);
 
-  return assetFile(pinned.digest, src);
+  return { stamp, digest } satisfies CheckedImage;
 });
 
-export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
+const recallImage = (checked: CheckedArtwork, src: string) => {
+  const image = checked.get(src);
+
+  return image === undefined
+    ? Effect.fail(new Conflict({ message: `${src} changed. Read the film and try again.` }))
+    : Effect.succeed(image);
+};
+
+const paintBoard = Effect.fn("styleFrame.paintBoard")(function* <E, R>(
   item: FilmFolder,
   requestId: string,
   edit: StoryboardEdit,
   frames: readonly FrameProposal[],
-  save: boolean,
+  keepImage: (src: string) => Effect.Effect<CheckedImage, E, R>,
 ) {
   const { plan, selected } = edit;
   const numbers = new Set(frames.map((f) => f.number));
@@ -105,24 +125,31 @@ export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
   if (sources.size > 128)
     return yield* invalid("Share artwork between shots. A film accepts at most 128 assets.");
 
-  const entries = yield* Effect.forEach(
+  const added = yield* Effect.forEach(
     sources,
     Effect.fnUntraced(function* (src) {
       if (allowed.has(src)) {
         yield* checkImage(item, src);
 
-        return [src, src] as const;
+        return [];
       }
 
       if (!src.startsWith(folder))
         return yield* invalid("Put new artwork in " + folder + " and use item-relative paths.");
 
-      return [src, yield* keepImage(item, src, save)] as const;
+      return [[src, yield* keepImage(src)] as const];
     }),
     { concurrency: 3 },
   );
 
-  const paths = new Map(entries);
+  const artwork: CheckedArtwork = new Map(added.flat());
+
+  const pathOf = (src: string) => {
+    const image = artwork.get(src);
+
+    return image === undefined ? src : assetFile(image.digest, src);
+  };
+
   const shots = [...plan.shots];
 
   for (const { number, visual, layers, ...canvas } of frames) {
@@ -134,7 +161,7 @@ export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
       layers: layers.map((l) => ({
         kind: "image",
         id: l.id,
-        src: paths.get(l.src)!,
+        src: pathOf(l.src),
         x: l.x ?? canvas.width / 2,
         y: l.y ?? canvas.height / 2,
         width: l.width ?? canvas.width,
@@ -160,8 +187,46 @@ export const colorBoard = Effect.fn("styleFrame.colorBoard")(function* (
   if (imagesOf(result).size > 128)
     return yield* invalid("Share artwork between shots. A film accepts at most 128 assets.");
 
-  return result;
+  return { plan: result, artwork };
 });
+
+/** Check the style frames and probe their new artwork, pinning nothing. */
+export const checkBoard = (
+  item: FilmFolder,
+  requestId: string,
+  edit: StoryboardEdit,
+  frames: readonly FrameProposal[],
+) => paintBoard(item, requestId, edit, frames, (src) => probeImage(item, src));
+
+/** Lay out the board with the artwork checkBoard probed, without probing it again. */
+export const colorBoard = (
+  item: FilmFolder,
+  requestId: string,
+  edit: StoryboardEdit,
+  frames: readonly FrameProposal[],
+  checked: CheckedArtwork,
+) => paintBoard(item, requestId, edit, frames, (src) => recallImage(checked, src));
+
+/**
+ * Copy the probed artwork aside, each only if it still has the digest it was probed with. The copies
+ * are removed when the scope closes unless publishArtwork has moved them into place.
+ */
+export const stageArtwork = (item: FilmFolder, artwork: CheckedArtwork) =>
+  Effect.forEach(
+    artwork,
+    ([src, image]) =>
+      Effect.acquireRelease(
+        stageSource(item, src, image.stamp, {
+          expected: image.digest,
+          missing: invalid("Missing artwork image " + src),
+        }),
+        discardSource,
+      ),
+    { concurrency: 3 },
+  );
+
+export const publishArtwork = (staged: readonly StagedSource[]) =>
+  Effect.forEach(staged, publishSource, { discard: true });
 
 function withArtwork(layers: readonly Visual[], frame: StyleFrame) {
   const ids = new Set(frame.layers.map((l) => l.id));

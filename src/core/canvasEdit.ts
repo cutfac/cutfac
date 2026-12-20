@@ -12,7 +12,8 @@ import {
 } from "./canvasChange.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
-import { getItem } from "./items.ts";
+import { getItem, type Item } from "./items.ts";
+import type { Planning } from "./planning.ts";
 import { canvasOf } from "./planningCanvas.ts";
 import { readPlanning, writePlanning } from "./planningFile.ts";
 import { nowIso } from "./time.ts";
@@ -59,64 +60,74 @@ export const prepareCanvasRequest = Effect.fn("canvas.prepareRequest")(function*
 });
 
 /**
- * Apply an agent's canvas edit for a request as one planning write under the item's planning lock.
- * A replay with the same ops returns the recorded result with `replay: true` and writes nothing; a
- * second, different edit for the same request is refused.
+ * Apply an agent's canvas edit for a request to a plan without saving it, as the next planning
+ * revision. A replay with the same ops returns the plan unchanged and the recorded result with
+ * `replay: true`; a second, different edit for the same request is refused.
  */
+export const editCanvasOf = Effect.fn("canvas.editOf")(function* (
+  book: Planning,
+  item: Item,
+  feedbackId: string,
+  request: CanvasRequest,
+  edit: CanvasEdit,
+) {
+  const records = book.canvasChanges ?? [];
+  const existing = records.find((record) => record.feedback === feedbackId);
+
+  if (existing !== undefined) {
+    if (!sameOps(existing.ops, edit.ops))
+      return yield* new InvalidRequest({
+        message: "This request's canvas change is already applied. Ask for more in a new request.",
+      });
+
+    return { book, applied: appliedOf(existing, true) };
+  }
+
+  const entry = item.doc.feedback.find((candidate) => candidate.id === feedbackId);
+
+  if (entry === undefined)
+    return yield* new InvalidRequest({
+      message: "This request is not on this item. Ask for more in a new request.",
+    });
+
+  if (entry.status !== "open")
+    return yield* new InvalidRequest({
+      message: "This request is already resolved. Ask for more in a new request.",
+    });
+
+  const applied = applyCanvasEdit({
+    canvas: canvasOf(book),
+    request,
+    edit,
+    feedback: feedbackId,
+    stamp: (book.revision ?? 0) + 1,
+    at: yield* nowIso,
+  });
+
+  if (Result.isFailure(applied))
+    return yield* applied.failure.conflict
+      ? new Conflict({ message: applied.failure.message })
+      : new InvalidRequest({ message: applied.failure.message });
+
+  const next: Planning = {
+    ...book,
+    canvas: applied.success.canvas,
+    canvasChanges: [...records, applied.success.record].slice(-MAX_CANVAS_CHANGES),
+  };
+
+  return { book: next, applied: applied.success.applied };
+});
+
+/** Apply an agent's canvas edit for a request as one planning write under the planning lock. */
 export const applyAgentCanvas = Effect.fn("canvas.applyAgent")(
   function* (itemId: string, feedbackId: string, request: CanvasRequest, edit: CanvasEdit) {
     const item = yield* getItem(itemId);
     const book = yield* readPlanning(item);
-    const records = book.canvasChanges ?? [];
-    const existing = records.find((record) => record.feedback === feedbackId);
+    const edited = yield* editCanvasOf(book, item, feedbackId, request, edit);
 
-    if (existing !== undefined) {
-      if (!sameOps(existing.ops, edit.ops))
-        return yield* new InvalidRequest({
-          message:
-            "This request's canvas change is already applied. Ask for more in a new request.",
-        });
+    if (edited.book !== book) yield* writePlanning(item, edited.book);
 
-      return appliedOf(existing, true);
-    }
-
-    const entry = item.doc.feedback.find((candidate) => candidate.id === feedbackId);
-
-    if (entry === undefined)
-      return yield* new InvalidRequest({
-        message: "This request is not on this item. Ask for more in a new request.",
-      });
-
-    if (entry.status !== "open")
-      return yield* new InvalidRequest({
-        message: "This request is already resolved. Ask for more in a new request.",
-      });
-
-    const canvas = canvasOf(book);
-    const stamp = (book.revision ?? 0) + 1;
-    const at = yield* nowIso;
-
-    const applied = applyCanvasEdit({
-      canvas,
-      request,
-      edit,
-      feedback: feedbackId,
-      stamp,
-      at,
-    });
-
-    if (Result.isFailure(applied))
-      return yield* applied.failure.conflict
-        ? new Conflict({ message: applied.failure.message })
-        : new InvalidRequest({ message: applied.failure.message });
-
-    yield* writePlanning(item, {
-      ...book,
-      canvas: applied.success.canvas,
-      canvasChanges: [...records, applied.success.record].slice(-MAX_CANVAS_CHANGES),
-    });
-
-    return applied.success.applied;
+    return edited.applied;
   },
   (effect, itemId) => withItemLock("planning", { id: itemId }, effect),
 );

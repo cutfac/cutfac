@@ -1,9 +1,11 @@
+// @effect-diagnostics strictEffectProvide:off
 import { describe, expect, test } from "bun:test";
 
 import { Effect } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 
-import { resolveEdit, requestEdit } from "../src/core/edits.ts";
-import { InvalidRequest } from "../src/core/errors.ts";
+import { resolveEdit, resolveEditWithCanvas, requestEdit } from "../src/core/edits.ts";
+import { Conflict, InvalidRequest } from "../src/core/errors.ts";
 import { fileKey } from "../src/core/fileName.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
@@ -43,15 +45,40 @@ const canvasItem = Effect.fnUntraced(function* () {
 
 const planningFile = (item: { dir: string }) => `${item.dir}/planning.json`;
 
+const paint = Effect.fnUntraced(function* (file: string, color: string) {
+  const ws = yield* Workspace;
+
+  yield* runChecked("ffmpeg", [
+    "-y",
+    "-v",
+    "error",
+    "-f",
+    "lavfi",
+    "-i",
+    `color=c=${color}:s=90x60`,
+    "-frames:v",
+    "1",
+    "-update",
+    "1",
+    yield* ws.abs(file),
+  ]);
+});
+
 const shot = { seconds: 2, sketch: "", visual: "Pier", purpose: "Opening", line: "" };
 
-const styleBoard = Effect.fnUntraced(function* () {
+const styleBoard = Effect.fnUntraced(function* (withNote = false) {
   const item = yield* createItem({ title: "Harbor" });
   const { feedback } = yield* requestEdit(item.id, { body: "Sketch", creative: { kind: "board" } });
 
   yield* resolveEdit(item.id, feedback.id, "Ready", undefined, {
     concepts: [{ title: "Harbor", why: "Quiet", shots: [shot, { ...shot, visual: "Boat" }] }],
   });
+
+  if (withNote)
+    yield* changePlanning(item.id, {
+      kind: "canvas",
+      ops: [{ op: "add", item: { id: "n1", kind: "note", x: -400, y: 0, text: "Warm light" } }],
+    });
 
   const version = (yield* readPlanning(item)).versions[0]!;
 
@@ -66,6 +93,7 @@ const styleBoard = Effect.fnUntraced(function* () {
       styleFrames: true,
       plan: version.value.plan,
     },
+    ...(withNote && { canvas: { selected: ["n1"] } }),
   });
 
   return {
@@ -190,19 +218,7 @@ describe("canvas resolve order", () => {
       const working = item.dir + "/" + src;
 
       yield* ws.mkdir(item.dir + "/" + folder);
-      yield* runChecked("ffmpeg", [
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=red:s=90x60",
-        "-frames:v",
-        "1",
-        "-update",
-        "1",
-        yield* ws.abs(working),
-      ]);
+      yield* paint(working, "red");
 
       const failure = yield* Effect.flip(
         resolveEdit(item.id, feedbackId, "Warm paint", undefined, {
@@ -221,6 +237,60 @@ describe("canvas resolve order", () => {
       expect(failure).toBeInstanceOf(InvalidRequest);
       expect(failure.message).toContain("Place each layer inside the frame");
       expect(yield* ws.exists(item.dir + "/history/compositions/assets")).toBe(false);
+    }),
+  );
+
+  live("a style frame resolve refused in the lock saves none of its canvas change", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const { item, feedbackId, folder } = yield* styleBoard(true);
+      const src = folder + "/paint.png";
+      const working = item.dir + "/" + src;
+
+      yield* ws.mkdir(item.dir + "/" + folder);
+      yield* paint(working, "red");
+      const before = yield* ws.readText(planningFile(item));
+      let calls = 0;
+
+      const swapInLock = Effect.gen(function* () {
+        calls += 1;
+
+        if (calls === 2)
+          yield* paint(working, "blue").pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.orDie,
+          );
+      });
+
+      const failure = yield* Effect.flip(
+        resolveEditWithCanvas(
+          item.id,
+          feedbackId,
+          "Warm paint",
+          undefined,
+          {
+            frames: [
+              {
+                number: 2,
+                width: 180,
+                height: 320,
+                background: "#162031",
+                layers: [{ id: "hull", src, x: 80, y: 170, width: 90, height: 60 }],
+              },
+            ],
+          },
+          { ops: [{ op: "write", id: "n1", text: "Warm light, low sun" }] },
+          swapInLock,
+        ),
+      );
+
+      expect(calls).toBe(2);
+      expect(failure).toBeInstanceOf(Conflict);
+      expect(yield* ws.readText(planningFile(item))).toBe(before);
+      expect(
+        (yield* getItem(item.id)).doc.feedback.find((entry) => entry.id === feedbackId)?.status,
+      ).toBe("open");
     }),
   );
 });

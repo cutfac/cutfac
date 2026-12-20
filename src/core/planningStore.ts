@@ -1,12 +1,20 @@
 import { Effect, Option, Result, Schema } from "effect";
 
+import type { CanvasEdit, CanvasRequest } from "./canvasChange.ts";
+import { applyAgentCanvas, editCanvasOf } from "./canvasEdit.ts";
 import { placeAlternatives } from "./canvasPlace.ts";
 import { undoCanvasEdit } from "./canvasUndo.ts";
 import { newUuid } from "./crypto.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
 import { findFeedback, getItem, type Item } from "./items.ts";
-import { asVersion, latestVersion, type PlanVersion, type PlanningChange } from "./planning.ts";
+import {
+  asVersion,
+  latestVersion,
+  type PlanVersion,
+  type Planning,
+  type PlanningChange,
+} from "./planning.ts";
 import {
   advanceRows,
   applyCanvasOps,
@@ -25,7 +33,14 @@ import {
   PlanValue,
   type PlanningResult,
 } from "./planningResult.ts";
-import { colorBoard } from "./styleFrameStore.ts";
+import type { Feedback } from "./schema.ts";
+import {
+  type CheckedArtwork,
+  checkBoard,
+  colorBoard,
+  publishArtwork,
+  stageArtwork,
+} from "./styleFrameStore.ts";
 import { nowIso } from "./time.ts";
 
 export { planningDetail, readPlanning, writePlanning };
@@ -203,28 +218,54 @@ export const changePlanning = Effect.fn("planning.change")(
 
 const sameValue = Schema.toEquivalence(PlanValue);
 
+const NO_ARTWORK: CheckedArtwork = new Map();
+
+const probeArtwork = (item: Item, entry: Feedback, result: PlanningResult) =>
+  "frames" in result && entry.storyboard?.styleFrames === true
+    ? Effect.map(
+        checkBoard(item, entry.id, entry.storyboard, result.frames),
+        (board) => board.artwork,
+      )
+    : Effect.succeed(NO_ARTWORK);
+
+/** An agent's canvas edit to save in the same planning write as its planning result. */
+export interface CanvasChange {
+  readonly request: CanvasRequest;
+  readonly edit: CanvasEdit;
+}
+
 const recordPlanning = (save: boolean) =>
   Effect.fn(save ? "planning.record" : "planning.check")(
-    function* (id: string, feedbackId: string, result: PlanningResult) {
+    function* (
+      id: string,
+      feedbackId: string,
+      result: PlanningResult,
+      artwork: CheckedArtwork,
+      change?: CanvasChange,
+    ) {
       const item = yield* getItem(id);
       const entry = yield* findFeedback(item, feedbackId);
 
-      const works: readonly PlanValue[] =
+      const board =
         "frames" in result && entry.storyboard?.styleFrames === true
-          ? [
-              {
-                kind: "board",
-                plan: yield* colorBoard(item, feedbackId, entry.storyboard, result.frames, save),
-              },
-            ]
-          : plansFrom(entry, result);
+          ? yield* colorBoard(item, feedbackId, entry.storyboard, result.frames, artwork)
+          : undefined;
+
+      const works: readonly PlanValue[] =
+        board === undefined ? plansFrom(entry, result) : [{ kind: "board", plan: board.plan }];
 
       if (works.length === 0)
         return yield* invalid(
           "The result does not match this planning request. Only change the requested shots.",
         );
 
-      const book = yield* readPlanning(item);
+      const saved = yield* readPlanning(item);
+
+      const { book, applied } =
+        change === undefined
+          ? { book: saved, applied: undefined }
+          : yield* editCanvasOf(saved, item, feedbackId, change.request, change.edit);
+
       const existing = book.versions.filter((v) => v.feedbackId === entry.id && v.manual !== true);
       const parent = entry.storyboard?.parent ?? entry.creative?.parent;
 
@@ -237,6 +278,15 @@ const recordPlanning = (save: boolean) =>
         asVersion(entry, index, value, `${feedbackId}/${index}/result`, base),
       );
 
+      const commit = (next: Option.Option<Planning>) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* publishArtwork(yield* stageArtwork(item, board?.artwork ?? NO_ARTWORK));
+
+            if (Option.isSome(next)) yield* write(item, next.value);
+          }),
+        );
+
       if (existing.length > 0) {
         if (
           existing.length !== versions.length ||
@@ -244,10 +294,15 @@ const recordPlanning = (save: boolean) =>
         )
           return yield* conflict();
 
-        return book;
+        if (save) yield* commit(book === saved ? Option.none() : Option.some(book));
+
+        return applied;
       }
 
-      if (!save) return;
+      if (entry.status !== "open")
+        return yield* invalid("This request is already resolved. Ask for more in a new request.");
+
+      if (!save) return applied;
 
       const boards = versions.length > 0 && versions.every((v) => v.value.kind === "board");
       const multi = versions.length > 1 && boards;
@@ -289,12 +344,16 @@ const recordPlanning = (save: boolean) =>
           ? placeRows(placed, derivedRows(placed, versions), stamp)
           : advanced);
 
-      return yield* write(item, {
-        ...book,
-        versions: [...book.versions, ...versions],
-        ...(advance && { current: versions[0]!.id }),
-        ...(canvas !== undefined && { canvas }),
-      });
+      yield* commit(
+        Option.some({
+          ...book,
+          versions: [...book.versions, ...versions],
+          ...(advance && { current: versions[0]!.id }),
+          ...(canvas !== undefined && { canvas }),
+        }),
+      );
+
+      return applied;
     },
     (effect, id) => withItemLock("planning", { id }, effect),
   );
@@ -317,6 +376,8 @@ const finishPlanningResult = (save: boolean) =>
     feedbackId: string,
     text: string,
     provided?: PlanningResult,
+    checked?: CheckedArtwork,
+    change?: CanvasChange,
   ) {
     const item = yield* getItem(id);
     const entry = yield* findFeedback(item, feedbackId);
@@ -324,20 +385,61 @@ const finishPlanningResult = (save: boolean) =>
     if (!isPlanning(entry) && entry.creative?.kind !== "auto") {
       if (provided !== undefined) return yield* invalid("This request is not a planning request.");
 
-      return false;
+      return { found: false, artwork: NO_ARTWORK, canvas: undefined };
     }
 
     const result = provided !== undefined ? Option.some(provided) : planningResult(text);
 
     if (Option.isSome(result)) {
-      yield* recordPlanning(save)(id, feedbackId, result.value);
+      const artwork = checked ?? (yield* probeArtwork(item, entry, result.value));
+      const canvas = yield* recordPlanning(save)(id, feedbackId, result.value, artwork, change);
 
-      return true;
+      return { found: true, artwork, canvas };
     }
 
-    return yield* planningResultFound(item, feedbackId, text);
+    const found = yield* planningResultFound(item, feedbackId, text);
+
+    const canvas =
+      found && save && change !== undefined
+        ? yield* applyAgentCanvas(id, feedbackId, change.request, change.edit)
+        : undefined;
+
+    return { found, artwork: NO_ARTWORK, canvas };
   });
 
-export const validatePlanning = finishPlanningResult(false);
+const validateResult = finishPlanningResult(false);
 
-export const finishPlanning = finishPlanningResult(true);
+const finishResult = finishPlanningResult(true);
+
+/**
+ * finishPlanning for resolve_feedback: an agent's canvas edit for the request is saved in the same
+ * planning write as the result, or not at all. Nothing is saved when no plan is found.
+ */
+export const resolvePlanning = (
+  id: string,
+  feedbackId: string,
+  text: string,
+  provided: PlanningResult | undefined,
+  checked: CheckedArtwork | undefined,
+  change: CanvasChange | undefined,
+) => finishResult(id, feedbackId, text, provided, checked, change);
+
+/** Check a planning result without saving it; returns the artwork it probed, for finishPlanning. */
+export const validatePlanning = (
+  id: string,
+  feedbackId: string,
+  text: string,
+  provided?: PlanningResult,
+) => Effect.map(validateResult(id, feedbackId, text, provided), (checked) => checked.artwork);
+
+/**
+ * Save a planning result; true if the request ends with a plan. New artwork is probed before the
+ * planning lock, or taken from validatePlanning, and pinned only if its files are unchanged since.
+ */
+export const finishPlanning = (
+  id: string,
+  feedbackId: string,
+  text: string,
+  provided?: PlanningResult,
+  checked?: CheckedArtwork,
+) => Effect.map(finishResult(id, feedbackId, text, provided, checked), (done) => done.found);

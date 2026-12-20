@@ -3,9 +3,10 @@ import { expect } from "bun:test";
 import { Effect, Layer, Schema } from "effect";
 
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
+import { InvalidRequest } from "../src/core/errors.ts";
 import { fileKey } from "../src/core/fileName.ts";
 import { readHistory } from "../src/core/historyStore.ts";
-import { createItem, getItem } from "../src/core/items.ts";
+import { createItem, getItem, resolveFeedback } from "../src/core/items.ts";
 import { Planning } from "../src/core/planning.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -230,6 +231,31 @@ it.effect("a stale selection cannot silently send a different idea to production
 
     expect(rejected._tag).toBe("Conflict");
     expect((yield* getItem(id)).doc.feedback).toHaveLength(1);
+  }),
+);
+
+it.effect("a request closed without a plan refuses a late planning result", () =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Garden" });
+
+    const { feedback } = yield* requestEdit(item.id, {
+      body: "Suggest",
+      creative: { kind: "ideas" },
+    });
+
+    yield* resolveFeedback(item.id, feedback.id, "Not needed");
+
+    const idea = { title: "Spring", premise: "New growth", hook: "Bud", why: "Bright", seconds: 4 };
+
+    const refused = yield* Effect.flip(
+      resolveEdit(item.id, feedback.id, "Ideas", undefined, { ideas: [idea] }),
+    );
+
+    expect(refused).toBeInstanceOf(InvalidRequest);
+    expect(refused.message).toBe(
+      "This request is already resolved. Ask for more in a new request.",
+    );
+    expect((yield* readPlanning(item)).versions).toHaveLength(0);
   }),
 );
 

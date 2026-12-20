@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
-import { Deferred, Effect, Fiber, Option, Schema } from "effect";
+import { Deferred, Effect, Fiber, Option, Predicate, Schema } from "effect";
+import { ChildProcessSpawner } from "effect/process";
 
 import { secondsAt, type Composition } from "../src/core/composition.ts";
 import { exportComposition, exportPlan } from "../src/core/compositionExport.ts";
@@ -9,19 +10,15 @@ import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { deriveFilmRow } from "../src/core/filmRow.ts";
 import type { FilmRowRequest } from "../src/core/filmRowSchema.ts";
 import { sceneStills } from "../src/core/filmRowStills.ts";
-import { createItem } from "../src/core/items.ts";
 import { probe } from "../src/core/media.ts";
 import { Planning } from "../src/core/planning.ts";
 import { MAIN_ROW, rowsOf } from "../src/core/planningCanvas.ts";
 import { readPlanning } from "../src/core/planningStore.ts";
 import { runChecked } from "../src/core/process.ts";
 import { sceneDigest } from "../src/core/sceneDigest.ts";
-import type { Concept, FilmStill, StoryboardEdit } from "../src/core/storyboard.ts";
-import type { FrameProposal, StyleFrame } from "../src/core/styleFrame.ts";
-import { colorBoard } from "../src/core/styleFrameStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { filmRowRoutes } from "../src/server/filmRow.ts";
-import { eventually, testEffect } from "./effect.ts";
+import { testEffect } from "./effect.ts";
 import { filmFor, filmRowRequest, plainProduction } from "./filmRowFixtures.ts";
 import { decodedOf, workspaceRoutes } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
@@ -225,45 +222,12 @@ live(
   "refuses a row when the film changes while its stills are being made",
   () =>
     Effect.gen(function* () {
-      const ws = yield* Workspace;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const board = yield* plainProduction();
       const item = board.item;
-      const source = "art/block.png";
+      const film = filmFor(board.plan);
 
-      yield* ws.mkdir(`${item.dir}/art`);
-      yield* runChecked("ffmpeg", [
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=red:s=64x64",
-        "-frames:v",
-        "1",
-        "-update",
-        "1",
-        yield* ws.abs(`${item.dir}/${source}`),
-      ]);
-
-      const withArt = (film: Composition): Composition => ({
-        ...film,
-        scenes: film.scenes.map((scene) => ({
-          ...scene,
-          layers: [
-            {
-              kind: "image" as const,
-              id: "art",
-              src: source,
-              x: 120,
-              y: 90,
-              width: 60,
-              height: 60,
-            },
-          ],
-        })),
-      });
-
-      yield* saveFilm(item, withArt(filmFor(board.plan)), undefined);
+      yield* saveFilm(item, film, undefined);
       const doc = Option.getOrThrow(yield* liveComposition(item));
 
       const request = filmRowRequest({
@@ -273,23 +237,29 @@ live(
         rowId: "row-race",
       });
 
-      const digest = yield* ws.digest(`${item.dir}/${source}`);
-      const acquired = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
+      const rendering = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      let paused = false;
 
-      yield* Effect.forkScoped(
-        ws.exclusive(
-          "source:" + digest.slice(0, 2),
-          Effect.gen(function* () {
-            yield* Deferred.succeed(acquired, undefined);
-            yield* Deferred.await(release);
-          }),
-        ),
+      const pausing = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (
+            !paused &&
+            Predicate.isTagged(command, "StandardCommand") &&
+            command.command === "ffmpeg"
+          ) {
+            paused = true;
+            yield* Deferred.succeed(rendering, undefined);
+            yield* Deferred.await(resume);
+          }
+
+          return yield* spawner.spawn(command);
+        }),
       );
-      yield* Deferred.await(acquired);
 
       const deriving = yield* Effect.forkScoped(
         deriveFilmRow(item.id, request).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, pausing),
           Effect.match({
             onSuccess: () => ({ ok: true as const }),
             onFailure: (error) => ({
@@ -301,12 +271,15 @@ live(
         ),
       );
 
-      yield* eventually(
-        Effect.map(ws.list(`${item.dir}/review/film-row`), (entries) => entries.length > 0),
+      yield* Effect.raceFirst(
+        Deferred.await(rendering),
+        Effect.andThen(Fiber.await(deriving), Effect.die("The row finished without making stills")),
       );
 
-      yield* saveFilm(item, filmFor(board.plan), doc.revision);
-      yield* Deferred.succeed(release, undefined);
+      const recolored = film.scenes.map((scene) => ({ ...scene, background: "#20a040" }));
+
+      yield* saveFilm(item, { ...film, scenes: recolored }, doc.revision);
+      yield* Deferred.succeed(resume, undefined);
 
       const outcome = yield* Fiber.join(deriving);
 
@@ -440,74 +413,4 @@ live(
       expect(yield* ws.exists(`${item.dir}/${stills[0]!.src}`)).toBe(true);
     }),
   30000,
-);
-
-it.live("a new style frame drops the cut's film still", () =>
-  Effect.gen(function* () {
-    const ws = yield* Workspace;
-    const item = yield* createItem({ title: "Still" });
-    const scratch = `${item.dir}/review/seed.png`;
-
-    yield* ws.writeText(scratch, "pinned artwork");
-    const digest = yield* ws.digest(scratch);
-    const asset = `history/compositions/assets/${digest}.png`;
-
-    yield* ws.copy(scratch, `${item.dir}/${asset}`);
-    yield* ws.remove(scratch);
-
-    const frame: StyleFrame = {
-      width: 180,
-      height: 320,
-      background: "#101010",
-      layers: [{ kind: "image", id: "paint", src: asset, x: 90, y: 160, width: 90, height: 60 }],
-    };
-
-    const still: FilmStill = {
-      src: asset,
-      width: 180,
-      height: 320,
-      scene: "b",
-      revision: "revision-1",
-      digest: "b".repeat(64),
-      time: 0,
-    };
-
-    const plan: Concept = {
-      title: "Harbor",
-      why: "Quiet",
-      shots: [
-        {
-          id: "a",
-          seconds: 2,
-          sketch: "🌊",
-          visual: "Pier",
-          line: "Go",
-          purpose: "Opening",
-          frame,
-        },
-        { id: "b", seconds: 2, sketch: "🌱", visual: "Boat", line: "Stay", purpose: "Next", still },
-      ],
-    };
-
-    const edit: StoryboardEdit = { styleFrames: true, selected: [2], plan };
-
-    const proposal: FrameProposal = {
-      number: 2,
-      width: 180,
-      height: 320,
-      background: "#223344",
-      visual: "New boat",
-      layers: [{ id: "paint", src: asset }],
-    };
-
-    const after = yield* colorBoard(item, "req-1", edit, [proposal], false);
-
-    expect(after.shots[0]).toEqual(plan.shots[0]);
-    expect(after.shots[1]).toMatchObject({
-      id: "b",
-      visual: "New boat",
-      frame: { background: "#223344" },
-    });
-    expect(Object.hasOwn(after.shots[1]!, "still")).toBe(false);
-  }),
 );

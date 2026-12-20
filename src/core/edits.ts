@@ -24,7 +24,7 @@ import {
   withDecision,
 } from "./items.ts";
 import { isPlanning, type PlanningResult } from "./planningResult.ts";
-import { finishPlanning, planningResultFound, validatePlanning } from "./planningStore.ts";
+import { planningResultFound, resolvePlanning, validatePlanning } from "./planningStore.ts";
 import type { AgentPick, FeedbackInput } from "./schema.ts";
 import { planningRequest } from "./storyboard.ts";
 import { nowIso } from "./time.ts";
@@ -90,7 +90,14 @@ export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(fu
   const resolvesPlanning =
     isPlanning(entry) || entry.creative?.kind === "auto" || planning !== undefined;
 
-  if (resolvesPlanning) yield* validatePlanning(id, feedbackId, resolution, planning);
+  const checked = resolvesPlanning
+    ? yield* validatePlanning(id, feedbackId, resolution, planning)
+    : undefined;
+
+  const change =
+    canvas === undefined || entry.canvas === undefined
+      ? undefined
+      : { request: entry.canvas, edit: canvas };
 
   return yield* withItemLock(
     "composition",
@@ -98,18 +105,30 @@ export const resolveEditWithCanvas = Effect.fn("edits.resolveEditWithCanvas")(fu
     Effect.gen(function* () {
       if (before !== undefined) yield* before;
 
-      const applied =
-        canvas === undefined || entry.canvas === undefined
-          ? undefined
-          : yield* applyAgentCanvas(id, feedbackId, entry.canvas, canvas);
-
       if (resolvesPlanning) {
-        if (yield* finishPlanning(id, feedbackId, resolution, planning)) {
+        const planned = yield* resolvePlanning(
+          id,
+          feedbackId,
+          resolution,
+          planning,
+          checked,
+          change,
+        );
+
+        if (planned.found) {
           const resolved = yield* resolveFeedback(id, feedbackId, resolution, suggestion);
 
-          return { item: resolved, ...(applied !== undefined && { canvas: applied }) };
+          return {
+            item: resolved,
+            ...(planned.canvas !== undefined && { canvas: planned.canvas }),
+          };
         }
       }
+
+      const applied =
+        change === undefined
+          ? undefined
+          : yield* applyAgentCanvas(id, feedbackId, change.request, change.edit);
 
       yield* snapshotAfter(id, feedbackId, true);
 
