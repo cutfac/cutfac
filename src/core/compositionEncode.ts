@@ -189,14 +189,17 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
   const right = scene.fadeOutOffset ?? 0;
   const zero = Math.max(left, end - scene.frames + 1 - right, 0);
 
-  const fades = [
+  const fadeIn =
     start > left + part.from
       ? `fade=in:st=${secondsAt(film.fps, zero - left)}:d=${secondsAt(film.fps, start)},`
-      : "",
+      : "";
+
+  const fadeOut =
     end > 0 && part.until > scene.frames + right - end
       ? `fade=out:st=${secondsAt(film.fps, zero + scene.frames + right - end - 1)}:d=${secondsAt(film.fps, end)},`
-      : "",
-  ].join("");
+      : "";
+
+  const fades = fadeIn + fadeOut;
 
   // The preview fades clipped RGB. A YUV fade scales out-of-gamut values first and comes out brighter.
   const rgb =
@@ -205,10 +208,45 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
   const yuv =
     "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p";
 
-  const phase =
-    fades !== "" ? `setpts=PTS+${zero + part.from},${rgb},${fades}${yuv},setpts=PTS-STARTPTS,` : "";
+  const source = label(scene.layers.length);
+  const count = part.until - part.from;
+  const fadeInEnd = Math.min(count, Math.max(0, start - left - part.from));
 
-  graph.push(`${label(scene.layers.length)}${phase}format=yuv420p,${tags}[out]`);
+  const fadeOutStart = Math.min(count, Math.max(0, scene.frames + right - end - part.from));
+
+  if (fades === "" || fadeInEnd >= fadeOutStart) {
+    const phase =
+      fades !== ""
+        ? `setpts=PTS+${zero + part.from},${rgb},${fades}${yuv},setpts=PTS-STARTPTS,`
+        : "";
+
+    graph.push(`${source}${phase}format=yuv420p,${tags}[out]`);
+  } else {
+    const branches = [
+      ...(fadeInEnd > 0
+        ? [
+            `trim=start_frame=0:end_frame=${fadeInEnd},setpts=PTS-STARTPTS+${zero + part.from},${rgb},${fadeIn}${yuv},setpts=PTS-STARTPTS,format=yuv420p`,
+          ]
+        : []),
+      `trim=start_frame=${fadeInEnd}:end_frame=${fadeOutStart},setpts=PTS-STARTPTS,format=yuv420p`,
+      ...(fadeOutStart < count
+        ? [
+            `trim=start_frame=${fadeOutStart}:end_frame=${count},setpts=PTS-STARTPTS+${zero + part.from + fadeOutStart},${rgb},${fadeOut}${yuv},setpts=PTS-STARTPTS,format=yuv420p`,
+          ]
+        : []),
+    ];
+
+    graph.push(
+      `${source}split=${branches.length}${branches.map((_, index) => `[s${index}]`).join("")}`,
+    );
+
+    for (const [index, branch] of branches.entries()) graph.push(`[s${index}]${branch}[f${index}]`);
+
+    graph.push(
+      `${branches.map((_, index) => `[f${index}]`).join("")}concat=n=${branches.length}:v=1:a=0,format=yuv420p,${tags}[out]`,
+    );
+  }
+
   yield* ffmpeg([
     ...args,
     "-filter_complex",
