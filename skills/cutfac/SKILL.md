@@ -155,7 +155,9 @@ A `produce` request with `creative.adopt: {shots, revision}` applies only those 
 
 The board's video and selection give each message context. Only change the cut when the user asks for an edit; a download, question or comparison leaves media and code untouched. Reference files show separately.
 
-`get_item` lists what's available, not what to use. Use only references the user attached or named in this request or an earlier request it builds on.
+`get_item` lists what's available, not what to use. Use only files and links the user attached or named in this request or an earlier request it builds on.
+
+Other workspace videos attached to a request are live, read-only references, not snapshots. Find them by message ID in `pointerDetails`. Read only what this request needs, using the given paths or `compose` and `get_item` with the reference ID alone. Never edit, render or export a referenced video, or carry it into later requests. Report a missing or replaced source instead of substituting another video.
 
 To download a video call `add_video_reference`; keep its `references/` path even when the user wants to see it. Never create another item or replace the cut to show a reference; explain a failed download. A download alone skips render and review; once saved resolve with `resolve_feedback` and tell the user where it is.
 

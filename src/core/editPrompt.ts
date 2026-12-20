@@ -6,6 +6,7 @@ import { canvasSelection } from "./canvasLayout.ts";
 import { canvasInstructions, creativeCanvasParagraph } from "./canvasPrompt.ts";
 import { sourceFile } from "./compositionStore.ts";
 import { creativeInstructions, planningOnly } from "./creative.ts";
+import { codexHistory } from "./editPromptHistory.ts";
 import { suggestionLines } from "./editReply.ts";
 import {
   itemAbs,
@@ -21,6 +22,8 @@ import type { Format } from "./library.ts";
 import { mediaKind } from "./media.ts";
 import { planContext } from "./planning.ts";
 import { readPlanning } from "./planningStore.ts";
+import { pointerBatch, resolveItemPointers } from "./pointerEvidence.ts";
+import { pointerLines } from "./pointerPrompt.ts";
 import { savedFilmLines } from "./productionPrompt.ts";
 import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
@@ -154,7 +157,7 @@ const referenceLines = Effect.fnUntraced(function* (item: Item) {
   return [
     "The current media and selection give context. Only create or edit media when asked. This also applies to follow-ups.",
     `Reference folder: ${yield* itemAbs(item, REFERENCES)}. It holds the user's material. Never write your own files there; keep them in another item folder such as sound/.`,
-    "Use get_item to find earlier links. It lists what's available, not what to use. Reuse only references the user attached or named in this request or an earlier request it builds on. To download a video here, call add_video_reference with this item's id and the URL.",
+    "Use get_item to find earlier links. It lists what's available, not what to use. Reuse only files or links the user attached or named in this request or an earlier request it builds on. Use an attached workspace video only for the request it came with. To download a video here, call add_video_reference with this item's id and the URL.",
     "For a download, comparison or question alone, leave the cut and its code untouched. The board shows references separately. Do not render, create another item or put downloads in the item root.",
     "",
   ];
@@ -302,7 +305,8 @@ const closingLines = (language: string, onBoard: boolean) => [
   ...generalClosingLines(language, onBoard),
 ];
 
-export const followUpPrompt = Effect.fn("edits.followUpPrompt")(function* (
+const followUpWith = Effect.fn("edits.followUpPrompt")(function* (
+  resolve: typeof resolveItemPointers,
   item: Item,
   message: FollowUp,
   versions = 1,
@@ -313,60 +317,15 @@ export const followUpPrompt = Effect.fn("edits.followUpPrompt")(function* (
     message.body,
     ...target,
     ...(yield* attachmentLines(item, message)),
+    ...(yield* pointerLines(item.id, message, resolve)),
     ...versionLines(versions, "the user's language"),
   ]
     .join("\n")
     .trim();
 });
 
-const CODEX_HISTORY_CHARS = 24_000;
-
-const priorMessage = (message: FollowUp) => ({
-  text: message.body,
-  question: message.question,
-  media: message.media,
-  target: message.media === undefined ? undefined : describeTarget(message),
-  attachments: message.attachments,
-});
-
-const codexHistory = (item: Item, current: Feedback): string[] => {
-  const lines: string[] = [];
-  let remaining = CODEX_HISTORY_CHARS;
-
-  for (const entry of item.doc.feedback.toReversed()) {
-    if (entry.id === current.id || entry.run?.agent !== "codex" || entry.run.status === "running")
-      continue;
-
-    const line = JSON.stringify({
-      request: entry.id,
-      user: priorMessage(entry),
-      followUps: entry.followUps?.map(priorMessage),
-      status: entry.run.status,
-      reply: entry.run.reply,
-      decision: entry.decision,
-      picked: entry.variants?.picked,
-    });
-
-    remaining -= line.length;
-
-    if (remaining < 0) {
-      lines.push(
-        `For older context, look up Codex request ${entry.id} and earlier Codex edits in ${item.dir}/item.yaml.`,
-      );
-      break;
-    }
-
-    lines.push(line);
-  }
-
-  return lines.length === 0
-    ? []
-    : [
-        "Previous Codex edits on this item, for context only. Do not repeat them.",
-        ...lines.toReversed(),
-        "",
-      ];
-};
+export const followUpPrompt = (item: Item, message: FollowUp, versions = 1) =>
+  followUpWith(resolveItemPointers, item, message, versions);
 
 /** The message an agent receives for one request, headless or pasted by the user. */
 export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
@@ -398,6 +357,8 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
 
   const answered = answerLines(item, f);
   const attachments = yield* attachmentLines(item, f);
+  const resolve = yield* pointerBatch;
+  const videos = yield* pointerLines(item.id, f, resolve);
   const references = yield* referenceLines(item);
   const format = Option.getOrUndefined(yield* itemFormat(item.doc.format));
   const notes = format === undefined ? undefined : yield* formatLines(format);
@@ -443,7 +404,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const cut = planning || canvasOnly ? [] : yield* shotLines(item, f);
 
   const followUps = yield* Effect.forEach(f.followUps ?? [], (message) =>
-    followUpPrompt(item, message),
+    followUpWith(resolve, item, message),
   );
 
   const scene = sceneAddress(item.id);
@@ -452,6 +413,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...header,
     ...answered,
     ...attachments,
+    ...videos,
     ...references,
     ...brief,
     ...sources,

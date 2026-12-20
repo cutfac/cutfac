@@ -6,7 +6,7 @@ import { Planning, priorPlanning } from "./planning.ts";
 import { canvasOf } from "./planningCanvas.ts";
 import { Workspace } from "./workspace.ts";
 
-const planFile = (item: Item) => `${item.dir}/planning.json`;
+export const planFile = (item: Item) => `${item.dir}/planning.json`;
 
 const json = Schema.fromJsonString(Planning);
 

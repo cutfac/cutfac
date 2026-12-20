@@ -15,6 +15,7 @@ import { styleCheckNeeded } from "../core/styleCheckStore.ts";
 import { Workspace } from "../core/workspace.ts";
 import { workOn } from "../plan.ts";
 import { ComposeMemory } from "./composeMemory.ts";
+import { PointerDetails, pointerDetailsForCall } from "./pointerDetails.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
 import { AbsDir, Id, Ok, describe, tool, toolRunner } from "./tool.ts";
 
@@ -22,6 +23,7 @@ const OpenFeedbackEntry = Schema.Struct({
   item: Schema.String,
   title: Schema.String,
   absDir: AbsDir,
+  pointerDetails: Schema.optionalKey(PointerDetails),
   canvas: Schema.optional(
     CanvasSelectionView.annotate(
       describe(
@@ -42,6 +44,7 @@ const ListOpenFeedback = tool("list_open_feedback", {
     "All unresolved edit requests the user left on the board, across items. Each can target a time range " +
     "(timecode → end, seconds) and a region (x, y, w, h as fractions of the frame at `at` seconds). " +
     "context holds item-relative files prepared for you: clip (the range), frame (red box = region), before (saved copy). " +
+    "pointerDetails describes live, read-only videos attached to this request by message id. " +
     "variants.wanted asks for that many versions to compare (see save_variant); variants.saved lists the ones saved so far. " +
     "For a planning request, return the structured result in resolve_feedback.planning. " +
     "A request with canvas includes a canvas view of its selection (whole when the whole canvas is targeted, missing for ids gone, changedSinceRequest for items changed since it was sent); get_item.canvas has the full layout. " +
@@ -136,17 +139,24 @@ export const editsHandlers = EditsToolkit.toLayer(
         run(
           Effect.gen(function* () {
             const open = yield* openFeedback();
+            const details = yield* pointerDetailsForCall;
 
             const feedback = yield* Effect.forEach(open, (entry) =>
               Effect.gen(function* () {
                 const absDir = yield* itemAbs(entry.item);
 
-                if (entry.feedback.canvas === undefined) return { ...entry, absDir };
+                const result = {
+                  ...entry,
+                  absDir,
+                  ...(yield* details(entry.item, [entry.feedback])),
+                };
+
+                if (entry.feedback.canvas === undefined) return result;
 
                 const item = yield* getItem(entry.item);
                 const view = canvasSelection(yield* readPlanning(item), entry.feedback.canvas);
 
-                return { ...entry, absDir, canvas: view };
+                return { ...result, canvas: view };
               }),
             );
 
