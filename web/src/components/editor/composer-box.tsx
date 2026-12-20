@@ -218,30 +218,37 @@ export function ComposerBox({
   return (
     <Dropzone paste label={t.attachments.drop.composer} openRef={openFiles} onFiles={onFiles}>
       <div className="flex flex-col gap-2 p-3">
-        {shownIdeas.length > 0 && scope === "new" ? (
-          <FirstIdeaChips
-            fallback={shownIdeas}
-            onPick={(idea) => {
-              onIdea(idea);
-              inputRef.current?.focus();
-            }}
-          />
-        ) : shownIdeas.length === 0 ? null : (
-          <div className="flex flex-wrap gap-1.5">
-            {shownIdeas.map((idea) => (
-              <Button
-                key={idea}
-                variant="soft"
-                pill
-                size="xs"
-                onClick={() => {
-                  onBody(idea);
+        {shownIdeas.length === 0 ? null : (
+          <div className="flex flex-col gap-1.5">
+            <p className="px-1 text-xs font-medium text-muted-foreground">
+              {t.composer.ideasHeading}
+            </p>
+            {scope === "new" ? (
+              <FirstIdeaChips
+                fallback={shownIdeas}
+                onPick={(idea) => {
+                  onIdea(idea);
                   inputRef.current?.focus();
                 }}
-              >
-                {idea}
-              </Button>
-            ))}
+              />
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {shownIdeas.map((idea) => (
+                  <Button
+                    key={idea}
+                    variant="soft"
+                    pill
+                    size="xs"
+                    onClick={() => {
+                      onBody(idea);
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    {idea}
+                  </Button>
+                ))}
+              </div>
+            )}
           </div>
         )}
         {isEmptyTarget(target) && !selectionLabel ? null : (
