@@ -22,6 +22,7 @@ import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
 import { shownPlan } from "./creative-page.ts";
+import { LineOverrun } from "./line-overrun.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { ShotFields } from "./shot-fields.tsx";
 import { Sketch, validDrawing } from "./sketch.tsx";
@@ -171,13 +172,15 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         </span>
         <span
           className={cn(
-            "min-w-0 truncate text-muted-foreground",
+            "flex min-w-0 items-center gap-1 text-muted-foreground",
             compact && !small ? "order-last basis-full text-xl" : small && "text-3xl",
             tiny && "hidden",
           )}
-          title={time.title}
         >
-          {small ? `${shot.seconds}${t.seconds}` : compact ? time.compact : time.label}
+          <span className="truncate" title={time.title}>
+            {small ? `${shot.seconds}${t.seconds}` : compact ? time.compact : time.label}
+          </span>
+          <LineOverrun shot={shot} />
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {data.changed && (

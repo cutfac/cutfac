@@ -10,6 +10,7 @@ import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import type { Beat, StoryTarget } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { shownPlan } from "./creative-page.ts";
+import { LineOverrun } from "./line-overrun.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { AreaMark } from "./stage-marks.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
@@ -211,6 +212,7 @@ export function StoryPlayer({
               <span className="min-w-0" title={time.title}>
                 {time.label}
               </span>
+              <LineOverrun shot={shot} />
               {shot.frame && (
                 <span className="ml-auto shrink-0 text-xs">
                   {t.layerCount(shot.frame.layers.length)}

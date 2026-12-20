@@ -4,6 +4,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
+import { LineOverrun } from "./line-overrun.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { StoryDrawing } from "./story-shot.tsx";
 
@@ -50,10 +51,11 @@ export function ReadOnlyCut({
             {String(number).padStart(2, "0")}
           </span>
           {time !== undefined && (
-            <span className="mr-auto min-w-0 truncate text-muted-foreground" title={time.title}>
+            <span className="min-w-0 truncate text-muted-foreground" title={time.title}>
               {time.label}
             </span>
           )}
+          <LineOverrun shot={shot} />
         </header>
       )}
       <div className={cn("flex min-h-0 flex-1 gap-2", !portrait && "flex-col")}>

@@ -71,6 +71,16 @@ multi-concept storyboards are placed as rows below the canvas. A production requ
 as a layout in `get_item` → `canvas`: every item's box in canvas units (x right, y down, x/y the
 top-left corner, w/h), rows with their cuts' absolute boxes, and the bounds.
 
+`src/core/lineTiming.ts` shares the rhythm preview's temp voice pace: 6 characters per second for
+lines containing Hangul, kana or Han ideographs, 14 otherwise, counting punctuation and collapsing
+whitespace between words to one space. Counting spaces, 6 Korean characters per second is about
+4.7 syllables per second, close to the articulation rate measured in spontaneous Seoul Korean
+speech (4.5–4.8), and 14 Latin characters per second is about 170 words per minute.
+At the voice's 1.65× limit, Korean reaches 9.9 characters per second, below Netflix's Korean
+subtitle ceiling of 12. Lines that still won't fit get a timer on cut cards and in the large and
+rhythm views. Agents see the natural reading time in seconds as `lineNeeds` on those canvas cuts.
+The warning never blocks an edit or production.
+
 The user can also change the canvas through the agent. A board selection of notes, references,
 loose cuts and rows (`src/core/canvasLayout.ts` owns the sizes the board and agents share) goes
 on the request as `canvas: { selected }`. The server stores it with the planning revision the user

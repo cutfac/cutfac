@@ -72,6 +72,8 @@ export const composerKo: ComposerMessages = {
     purpose: "컷의 의도",
     seconds: "초",
     planSpan: (seconds, start, end) => `${seconds}초 · 계획 ${start}–${end}`,
+    lineOverrun: (seconds, needs) =>
+      `대사가 이 컷 길이(${seconds}초)에 비해 길어요 · 약 ${needs}초 필요`,
     planRange: (seconds, start, end) => `${seconds}초 · ${start}–${end}`,
     planTime: "기획에서 정한 시간이에요",
     filmSpan: (start, end) => `영상 ${start}–${end}`,

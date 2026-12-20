@@ -1,6 +1,7 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 
 import type { CanvasRequest } from "./canvasChange.ts";
+import { lineOverrun } from "./lineTiming.ts";
 import type { Planning } from "./planning.ts";
 import { canvasOf, type CanvasItem } from "./planningCanvas.ts";
 import type { Shot } from "./storyboard.ts";
@@ -61,6 +62,7 @@ const LayoutShot = Schema.Struct({
   line: Schema.String,
   purpose: Schema.String,
   seconds: Schema.Finite,
+  lineNeeds: Schema.optionalKey(Schema.Finite),
 });
 
 export const LayoutItem = Schema.Union([
@@ -107,12 +109,15 @@ const UNITS =
   "Canvas units. x grows right, y grows down; x and y are an item's top-left corner. Keep items at least 24 units apart.";
 
 function shotSummary(shot: Shot) {
+  const needs = lineOverrun(shot.line, shot.seconds);
+
   return {
     ...(shot.id !== undefined && { id: shot.id }),
     visual: shot.visual,
     line: shot.line,
     purpose: shot.purpose,
     seconds: shot.seconds,
+    ...(Option.isSome(needs) && { lineNeeds: needs.value }),
   };
 }
 

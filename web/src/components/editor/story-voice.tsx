@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 
+import { voiceRate } from "../../../../src/core/lineTiming.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 
@@ -30,14 +31,11 @@ export function useStoryVoice(shot: Shot | undefined, index: number) {
     const utterance = new SpeechSynthesisUtterance(line);
     utterance.voice = voice;
     utterance.lang = voice.lang;
-    utterance.rate = Math.min(
-      1.65,
-      Math.max(1, line.length / (shot.seconds * (spoken === "ko" ? 6 : 14))),
-    );
+    utterance.rate = voiceRate(line, shot.seconds);
     speech.speak(utterance);
 
     return () => speech.cancel();
-  }, [speech, enabled, voice, line, shot, index, spoken]);
+  }, [speech, enabled, voice, line, shot, index]);
 
   return { enabled, disabled: !voices.length, label, toggle: () => enable((value) => !value) };
 }

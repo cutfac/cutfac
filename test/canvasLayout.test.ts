@@ -22,8 +22,8 @@ const shot2 = {
   seconds: 4,
 };
 
-test("canvasLayout gives rows their real width and absolute cut boxes and notes their own size", () => {
-  const book: Planning = {
+function canvasBook(first = shot1): Planning {
+  return {
     version: 1,
     revision: 5,
     created: "2026-01-01T00:00:00.000Z",
@@ -34,7 +34,7 @@ test("canvasLayout gives rows their real width and absolute cut boxes and notes 
         feedbackId: "f1",
         index: 0,
         at: "2026-01-01T00:00:00.000Z",
-        value: { kind: "board", plan: { title: "Return", why: "Waiting", shots: [shot1, shot2] } },
+        value: { kind: "board", plan: { title: "Return", why: "Waiting", shots: [first, shot2] } },
       },
     ],
     drafts: [],
@@ -44,12 +44,24 @@ test("canvasLayout gives rows their real width and absolute cut boxes and notes 
         { id: "wide", kind: "note", x: 10, y: 20, w: 320, h: 200, text: "Wide" },
         { id: "plain", kind: "note", x: 0, y: 0, text: "Plain" },
         { id: "ref", kind: "reference", x: 500, y: 600, path: "references/logo.png" },
-        { id: "loose", kind: "cut", x: 700, y: 800, shot: shot1 },
+        { id: "loose", kind: "cut", x: 700, y: 800, shot: first },
       ],
     },
   };
+}
 
-  const layout = canvasLayout(book);
+test("canvasLayout reports lineNeeds only for overlong lines in rows and loose cuts", () => {
+  const { items } = canvasLayout(canvasBook({ ...shot1, line: "가나다라마바".repeat(4) }));
+  const row = items.find((item) => item.kind === "row");
+  const loose = items.find((item) => item.kind === "cut");
+
+  expect(row?.cuts[0]).toHaveProperty("lineNeeds", 4);
+  expect(row?.cuts[1]).not.toHaveProperty("lineNeeds");
+  expect(loose?.shot).toHaveProperty("lineNeeds", 4);
+});
+
+test("canvasLayout gives rows their real width and absolute cut boxes and notes their own size", () => {
+  const layout = canvasLayout(canvasBook());
 
   expect(layout.units).toContain("24 units");
 

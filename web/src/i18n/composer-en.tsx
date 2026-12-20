@@ -69,6 +69,8 @@ export const composerEn = {
     purpose: "Shot purpose",
     seconds: "s",
     planSpan: (seconds: number, start: string, end: string) => `${seconds}s · plan ${start}–${end}`,
+    lineOverrun: (seconds: number, needs: number) =>
+      `The line is long for this cut (${seconds}s) · needs about ${needs}s`,
     planRange: (seconds: number, start: string, end: string) => `${seconds}s · ${start}–${end}`,
     planTime: "Time set in the plan",
     filmSpan: (start: string, end: string) => `Video ${start}–${end}`,
