@@ -64,10 +64,10 @@ const changesRoute = Effect.gen(function* () {
     { concurrency: "unbounded" },
   );
 
-  if (id === undefined) return eventStream(changes);
+  if (id === undefined) return yield* eventStream(changes);
   const folder = yield* Effect.option(requireItemDir(id));
 
-  if (Option.isNone(folder)) return eventStream(changes);
+  if (Option.isNone(folder)) return yield* eventStream(changes);
   const dir = folder.value;
   const file = sourceFile({ dir });
   const context = yield* Effect.context<Workspace | Crypto.Crypto>();
@@ -78,7 +78,7 @@ const changesRoute = Effect.gen(function* () {
     Effect.provideContext(context),
   );
 
-  return eventStream(
+  return yield* eventStream(
     Stream.mergeAll(
       [
         changes,

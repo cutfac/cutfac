@@ -32,7 +32,7 @@ const renderStream = withId((id) =>
   Effect.gen(function* () {
     yield* getItem(id);
 
-    return eventStream(renderEvents(yield* Workspace, id));
+    return yield* eventStream(renderEvents(yield* Workspace, id));
   }),
 );
 

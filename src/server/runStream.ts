@@ -43,6 +43,6 @@ export const runStream = <I, R, E extends Failure, R2>(
       const id = yield* queryId;
       yield* find(id);
 
-      return eventStream(runEvents(runs, id));
+      return yield* eventStream(runEvents(runs, id));
     }),
   );
