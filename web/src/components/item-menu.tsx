@@ -28,6 +28,8 @@ import { desktop } from "../desktop.ts";
 import { href } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { useDownload } from "../lib/download.ts";
+import { openNewVideo } from "../lib/firstVideo.ts";
+import { pointerOf } from "../lib/item-pointer.ts";
 import { revealItem } from "../lib/items.ts";
 
 /**
@@ -68,6 +70,12 @@ export function ItemMenu({
         <ContextMenuGroup>
           <ContextMenuLabel>{t.board.selectedCount(items.length)}</ContextMenuLabel>
         </ContextMenuGroup>
+      )}
+      {single && (
+        <ContextMenuItem onClick={() => openNewVideo({ pointers: [pointerOf(single)] })}>
+          <SquarePlusIcon />
+          {t.itemActions.newFromVideo}
+        </ContextMenuItem>
       )}
       {single && onOpenInBackground ? (
         <ContextMenuItem onClick={onOpenInBackground}>

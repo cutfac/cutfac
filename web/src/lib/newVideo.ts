@@ -1,6 +1,8 @@
-import { Array, Option } from "effect";
+import { Array, Option, Schema } from "effect";
 
+import type { ItemPointer } from "../../../src/core/schema.ts";
 import { linksIn } from "../../../src/core/videoLinks.ts";
+import { addPointers } from "./pointer-draft.ts";
 
 /** Longest title taken from what the user wrote, before it is cut at a word. */
 const MAX_TITLE = 40;
@@ -29,23 +31,44 @@ export function draftTitle(text: string): Option.Option<string> {
   });
 }
 
-const draftListeners = new Set<(text: string) => void>();
+export interface NewVideoDraft {
+  readonly body?: string;
+  readonly pointers?: ReadonlyArray<ItemPointer>;
+}
 
-let draft = "";
+const draftListeners = new Set<(draft: NewVideoDraft) => void>();
 
-/** Leave `text` in the new video's composer, as a `cutfac://new` link does, for the user to send. */
-export function holdDraft(text: string) {
-  draft = text;
+let held: NewVideoDraft = {};
 
-  for (const listener of draftListeners) listener(text);
+/** Leave `draft` in the new video's composer, as a `cutfac://new` link does, for the user to send. */
+export function holdDraft(draft: string | NewVideoDraft): void {
+  const incoming = Schema.is(Schema.String)(draft) ? { body: draft } : draft;
+  const previous: NewVideoDraft = incoming.body === undefined ? held : {};
+
+  const update = incoming.pointers
+    ? {
+        ...previous,
+        ...incoming,
+        pointers: addPointers(previous.pointers ?? [], incoming.pointers),
+      }
+    : incoming;
+
+  if (draftListeners.size === 0) held = update;
+  else for (const listener of draftListeners) listener(update);
+}
+
+export function clearHeldPointers() {
+  held = held.body === undefined ? {} : { body: held.body };
 }
 
 /** What waits in the new video's composer, if anything. */
-export const heldDraft = () => draft;
+export function heldDraft(): NewVideoDraft {
+  return held;
+}
 
 /** Take what waits, and what comes later while `listener` is subscribed. Returns an unsubscribe. */
-export function takeDrafts(listener: (text: string) => void): () => void {
-  draft = "";
+export function takeDrafts(listener: (draft: NewVideoDraft) => void): () => void {
+  held = {};
   draftListeners.add(listener);
 
   return () => void draftListeners.delete(listener);

@@ -163,7 +163,7 @@ interface FileChipProps {
 }
 
 /** One file in a row of chips. */
-function FileChip({ icon, label, title, onDetach }: FileChipProps) {
+export function FileChip({ icon, label, title, onDetach }: FileChipProps) {
   const t = useMessages();
 
   return (

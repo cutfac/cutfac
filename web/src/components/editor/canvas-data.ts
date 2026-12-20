@@ -185,6 +185,9 @@ export function requestFingerprint(itemId: string, input: EditInput): string {
     input.storyboard,
     input.creative,
     input.canvas,
+    ...(input.pointers?.length
+      ? [input.pointers.map(({ item }) => [item.id, item.created ?? null])]
+      : []),
   ]);
 }
 

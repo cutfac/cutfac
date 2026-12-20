@@ -77,6 +77,7 @@ export const creativeKo: typeof creativeEn = {
   ideaFile: "첨부한 자료를 바탕으로 이야기와 대본을 만들어 줘.",
   removeMode: "시작 방식 해제",
   fileHelp: "편집할 영상이나 이미지를 여기에 놓으세요. 여러 파일은 참고 자료로 붙어요.",
+  startFromVideo: "이 영상으로 새 영상 시작",
   oneItem: "첫 요청을 보내면 영상 하나가 생겨요. 고르지 않은 아이디어도 나중에 다시 볼 수 있어요.",
   ideas: "아이디어",
   outline: "이야기와 대본",

@@ -2,6 +2,7 @@ import { Option } from "effect";
 import { ArrowLeftIcon, ChevronDownIcon, XIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useLayoutEffect, useSyncExternalStore, useState } from "react";
 
+import { usePointerDrag, usePointerItems } from "@/components/item-pointer-provider";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -13,11 +14,12 @@ import { TabMarkIcon, workText } from "@/components/work-state";
 import { cn } from "@/lib/utils";
 
 import { videoId } from "../../../../src/core/sceneSchema.ts";
-import { api, type ItemSummary } from "../../api.ts";
-import { href, useLive } from "../../hooks.ts";
+import type { ItemSummary } from "../../api.ts";
+import { href } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { EditorSessions } from "../../lib/editor-sessions.ts";
 import { nthTab, stepTab, tabMark, tabRoute, type OpenTabs } from "../../lib/editor-tabs.ts";
+import { pointerOf } from "../../lib/item-pointer.ts";
 import { LiveState } from "../../lib/live.ts";
 import { failureSeen } from "../../lib/render-seen.ts";
 import { itemWork } from "../../lib/work.ts";
@@ -65,7 +67,8 @@ function titleOf(item: ItemSummary | undefined) {
 export function EditorTabs({ sessions, route }: { sessions: EditorSessions; route: string }) {
   const t = useMessages();
   const tabs = useSyncExternalStore(sessions.subscribe, sessions.tabs);
-  const live = useLive("items", api.items);
+  const live = usePointerItems();
+  const drag = usePointerDrag();
   const items = live.data;
   const loaded = LiveState.$is("Loaded")(live.state) ? live.state.data : undefined;
   const active = videoId(route);
@@ -198,6 +201,8 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
           const link = (
             <a
               href={href("item", tabRoute(tabs, id))}
+              draggable={!!item}
+              onDragStart={item && ((event) => drag(event, pointerOf(item)))}
               aria-current={isActive ? "page" : undefined}
               title={Option.isSome(mark) ? undefined : tooltip}
               onAuxClick={(event) => {

@@ -29,6 +29,7 @@ import { shotNumbers, type StoryTarget } from "../../lib/storyboard.ts";
 import { requestAdopt, trimPromptAdopt, useAdoptFlow, useBoardFilm } from "./adopt-flow.tsx";
 import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import { PendingPointers } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
 
 export function StoryPrompt({
@@ -242,6 +243,7 @@ export function StoryPrompt({
             )}
           </InputGroupAddon>
         )}
+        <PendingPointers />
         {!!attachments.length && (
           <InputGroupAddon align="block-start">
             <span className="truncate">

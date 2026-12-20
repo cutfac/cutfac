@@ -21,6 +21,11 @@ import {
 
 import { FeedbackDialog } from "@/components/feedback-dialog";
 import { ItemMenu } from "@/components/item-menu";
+import {
+  PointerDropTarget,
+  usePointerDrag,
+  usePointerItems,
+} from "@/components/item-pointer-provider";
 import { PlanCard } from "@/components/plan-card";
 import { RenameField, useRenaming } from "@/components/rename-field";
 import { SidebarResizer } from "@/components/sidebar-resizer";
@@ -51,9 +56,9 @@ import { TabMarkIcon, workText } from "@/components/work-state";
 import { WorkspaceMenu } from "@/components/workspace-menu";
 
 import { videoId } from "../../../src/core/sceneSchema.ts";
-import { api, type ItemSummary, type Plan, type WorkspaceInfo } from "../api.ts";
+import type { ItemPointer, ItemSummary, Plan, WorkspaceInfo } from "../api.ts";
 import { desktop, insetTitleBar } from "../desktop.ts";
-import { href, useLive, type Live } from "../hooks.ts";
+import { href, type Live } from "../hooks.ts";
 import {
   isLocale,
   LOCALE_NAMES,
@@ -66,6 +71,7 @@ import { APP_KEYS } from "../lib/app-commands.ts";
 import type { EditorSessions } from "../lib/editor-sessions.ts";
 import { tabMark, type TabMark } from "../lib/editor-tabs.ts";
 import { openNewVideo } from "../lib/firstVideo.ts";
+import { pointerOf } from "../lib/item-pointer.ts";
 import { archiveItems, moveItems } from "../lib/items.ts";
 import { handleLinkClick } from "../lib/link-click.ts";
 import { failureSeen } from "../lib/render-seen.ts";
@@ -83,6 +89,7 @@ export const MAIN_NAV: ReadonlyArray<MainNavItem> = [
 ];
 
 interface LinkRowProps {
+  pointer?: ItemPointer;
   to: string;
   active: boolean;
   tooltip?: ReactNode;
@@ -102,6 +109,7 @@ interface LinkRowProps {
 
 /** One sidebar row that navigates; the narrow-screen sheet closes behind it. */
 function LinkRow({
+  pointer,
   to,
   active,
   tooltip,
@@ -114,6 +122,7 @@ function LinkRow({
   children,
 }: LinkRowProps) {
   const t = useMessages();
+  const drag = usePointerDrag();
   const { setOpenMobile } = useSidebar();
   const markValue = Option.getOrUndefined(mark);
 
@@ -136,6 +145,8 @@ function LinkRow({
           // oxlint-disable-next-line jsx-a11y/control-has-associated-label -- the label is the button's children
           <a
             href={to}
+            draggable={!!pointer}
+            onDragStart={pointer && ((event) => drag(event, pointer))}
             title={title}
             aria-current={active ? "page" : undefined}
             onClick={open}
@@ -243,7 +254,7 @@ interface AppSidebarProps {
 
 export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: AppSidebarProps) {
   const t = useMessages();
-  const live = useLive("items", api.items);
+  const live = usePointerItems();
   const items = live.data ?? [];
   const drafts = useSyncExternalStore(sessions.subscribe, sessions.drafts);
   const hasDraft = (itemId: string) => drafts.has(itemId);
@@ -274,14 +285,19 @@ export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: App
             <WorkspaceMenu ws={ws} />
           </SidebarMenuItem>
           <SidebarMenuItem>
-            <SidebarMenuButton
-              tooltip={withKeys(t.nav.newVideo, APP_KEYS.newVideo)}
-              isActive={view === "new"}
-              onClick={() => openNewVideo()}
+            <PointerDropTarget
+              label={t.creative.startFromVideo}
+              onPointerDrop={(pointer) => openNewVideo({ pointers: [pointer] })}
             >
-              <PlusIcon />
-              <span>{t.nav.newVideo}</span>
-            </SidebarMenuButton>
+              <SidebarMenuButton
+                tooltip={withKeys(t.nav.newVideo, APP_KEYS.newVideo)}
+                isActive={view === "new"}
+                onClick={() => openNewVideo()}
+              >
+                <PlusIcon />
+                <span>{t.nav.newVideo}</span>
+              </SidebarMenuButton>
+            </PointerDropTarget>
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
@@ -317,6 +333,7 @@ export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: App
                   return (
                     <VideoRow key={video.id} item={video}>
                       <LinkRow
+                        pointer={pointerOf(video)}
                         to={href("item", video.id)}
                         active={video.id === editing}
                         title={rowTitle(

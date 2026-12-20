@@ -10,12 +10,13 @@ import {
   notePlanningFlushed,
   startPlanningSend,
 } from "../../lib/planning-timing.ts";
+import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { selectionDraftKey, type StorySelection } from "../../lib/story-machine.ts";
 import { followShots, type StoryTarget, type StoryboardEdit } from "../../lib/storyboard.ts";
 import { filterCanvasIds, type Payload } from "./canvas-data.ts";
-import { sendRequest } from "./composer.tsx";
 import type { BoardPage, CreativePage } from "./creative-page.ts";
+import { sendRequest } from "./request-send.ts";
 
 export interface PlanningRequestDeps {
   readonly page: CreativePage;
@@ -82,6 +83,16 @@ export function planningRequests({
     const owner = { id: item.id, created: item.doc.created };
     const retained = new Set(attachments);
 
+    // A retry sends a waiting page's own request again, as it was; it keeps the videos it went with.
+    const retry =
+      page.kind === "waiting" &&
+      body === page.feedback.body &&
+      "creative" in payload &&
+      payload.creative === page.creative;
+
+    const taken = retry ? [] : session.get("pointers");
+    const pointers = retry ? (page.feedback.pointers ?? []) : requestPointers(taken);
+
     const stop =
       attachments.length &&
       session.watchAttachments((paths) => {
@@ -108,7 +119,15 @@ export function planningRequests({
 
       const sent = await sendRequest(
         item,
-        { body, agent, ...settings, delivery: "queue", ...payload, attachments },
+        {
+          body,
+          agent,
+          ...settings,
+          delivery: "queue",
+          ...payload,
+          attachments,
+          ...(pointers.length > 0 && { pointers }),
+        },
         (next, id) => {
           feedbackId = id;
           requestKey = next.doc.feedback.find((entry) => entry.id === id)?.requestKey;
@@ -116,6 +135,7 @@ export function planningRequests({
           session.acceptPrompt(page.key, key, draft?.trim() === body ? draft : undefined, {
             ...owner,
             attachments: [...retained],
+            pointerTokens: pointerTokens(taken),
           });
           onItem(
             next.planning

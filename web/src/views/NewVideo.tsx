@@ -15,6 +15,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { sendSlashFeedback } from "@/components/feedback-dialog";
 import { FirstIdeaChips, type PickedIdea } from "@/components/first-ideas";
+import { PointerDropTarget } from "@/components/item-pointer-provider";
 import { AgentStep } from "@/components/onboarding/agent-step";
 import { InTitleBar } from "@/components/title-bar";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -28,19 +29,23 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 
-import { planningOnly, type CreativeRequest } from "../../../src/core/creative.ts";
-import { api, type AgentChoice, type EditInput, type Media, type Upload } from "../api.ts";
+import { api, type AgentChoice, type ItemPointer } from "../api.ts";
 import { HeldChips, useHeldFiles } from "../components/editor/attachments.tsx";
 import { ComposerBox } from "../components/editor/composer-box.tsx";
-import { editInput, postRequest, preferredAgent } from "../components/editor/composer.tsx";
+import { preferredAgent } from "../components/editor/composer.tsx";
+import { PointerChips } from "../components/editor/pointer-chips.tsx";
 import { type CutfacOnboarding, desktop } from "../desktop.ts";
 import { href, publishAgentStatuses, useAgentStatuses, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { initialStage } from "../lib/creative.ts";
 import { feedbackCommand } from "../lib/feedback.ts";
-import { draftTitle, heldDraft, takeDrafts } from "../lib/newVideo.ts";
+import type { PointerInput } from "../lib/item-pointer.ts";
+import { draftTitle, heldDraft, takeDrafts, type NewVideoDraft } from "../lib/newVideo.ts";
 import { sendFailed } from "../lib/notify.ts";
+import { addPointers } from "../lib/pointer-draft.ts";
+import { routeOf } from "../lib/route.ts";
 import { NO_TARGET } from "../lib/target.ts";
+import { firstAsk, startVideo, type StartMode } from "./new-video-start.ts";
 
 /**
  * A video not made yet: the editor as it is before its first version, with the footage and files
@@ -48,11 +53,52 @@ import { NO_TARGET } from "../lib/target.ts";
  * so a video exists, counts, and shows in the sidebar from the moment work on it starts.
  */
 export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefined }) {
+  const [draft, setDraft] = useState(0);
+  const made = useRef(false);
+
+  // A made video opens in place of this page. When New video is asked for again before it opens,
+  // the route stays here, so a fresh draft starts rather than the page waiting on what went.
+  useEffect(() => {
+    const reopened = () => {
+      if (!made.current || routeOf(location.hash)[0] !== "new") return;
+
+      made.current = false;
+      setDraft((count) => count + 1);
+    };
+
+    addEventListener("hashchange", reopened);
+
+    return () => removeEventListener("hashchange", reopened);
+  }, []);
+
+  return (
+    <NewVideoDraft
+      key={draft}
+      defaultAgent={defaultAgent}
+      onMade={() => {
+        made.current = true;
+      }}
+    />
+  );
+}
+
+function NewVideoDraft({
+  defaultAgent,
+  onMade,
+}: {
+  defaultAgent: AgentChoice | undefined;
+  onMade: () => void;
+}) {
   const t = useMessages();
   const statuses = useAgentStatuses();
   const { chosen, picks, pick } = useModelPicks(statuses);
   const agent = chosen ?? preferredAgent(defaultAgent, statuses);
-  const [body, setBody] = useState(heldDraft);
+  const [body, setBody] = useState(() => heldDraft().body ?? "");
+
+  const [pointers, setPointers] = useState<ReadonlyArray<ItemPointer>>(
+    () => heldDraft().pointers ?? [],
+  );
+
   const [picked, setPicked] = useState<PickedIdea>();
   const [versions, setVersions] = useState(1);
   const [footage, setFootage] = useState<File>();
@@ -61,10 +107,24 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const text = body.trim();
   const c = t.creative;
-  const [mode, setMode] = useState<"auto" | "ideas" | "outline" | "board" | "direct">("auto");
+  const [mode, setMode] = useState<StartMode>("auto");
   const mediaPicker = useRef<() => void>(null);
   const noAgent = desktop && statuses && !statuses.some((s) => s.installed);
-  const attached = files.uploads.length > 0 || !!footage;
+  const attached = files.uploads.length > 0 || !!footage || pointers.length > 0;
+
+  const attach = (added: ReadonlyArray<ItemPointer>) =>
+    setPointers((current) => addPointers(current, added));
+
+  const pointerInput: PointerInput = {
+    pointers,
+    onAdd: (pointer) => attach([pointer]),
+    onRemove: (id) => setPointers((current) => current.filter(({ item }) => item.id !== id)),
+  };
+
+  const heldFiles = files.entries.length === 0 ? null : <HeldChips files={files} />;
+
+  // Once the video is being made, its first request is set: the videos it takes show, fixed.
+  const sentPointers = sending && pointers.length > 0 ? <PointerChips pointers={pointers} /> : null;
 
   const planningInput =
     mode === "auto"
@@ -84,14 +144,6 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
     outline: c.fromIdea,
     board: c.fromScript,
     direct: footage ? c.footage : c.immediate,
-  };
-
-  const defaults = {
-    auto: c.fromFiles,
-    ideas: c.fromFiles,
-    outline: c.ideaFile,
-    board: c.scriptFile,
-    direct: "",
   };
 
   function choose(next: typeof mode) {
@@ -119,20 +171,26 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
     }
   }
 
-  useEffect(() => takeDrafts(setBody), []);
+  useEffect(() => {
+    // While the video is being made, what is handed over waits for the next New video.
+    if (sending) return;
+
+    const take = ({ body: held, pointers: added }: NewVideoDraft) => {
+      if (held !== undefined) setBody(held);
+
+      if (added) setPointers((current) => addPointers(current, added));
+    };
+
+    take(heldDraft());
+
+    return takeDrafts(take);
+  }, [sending]);
 
   async function send(inspire = false) {
-    const kind = inspire || (!text && attached && mode === "auto") ? "ideas" : mode;
-    const message = text || (inspire && !attached ? c.suggest : attached ? defaults[kind] : "");
+    const plan = firstAsk({ text, mode, versions, inspire, attached }, c);
 
-    if (!message || sending) return;
+    if (Option.isNone(plan) || sending) return;
 
-    const creative: CreativeRequest | undefined =
-      kind === "direct" || text.startsWith("/") || (kind === "auto" && versions > 1)
-        ? undefined
-        : { kind: kind === "auto" ? initialStage(text) : kind };
-
-    const planning = planningOnly(creative);
     setSending(true);
 
     try {
@@ -141,37 +199,29 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
       // `/feedback` is for the people who make Cutfac, so it makes no video.
       if (Option.isSome(feedback)) {
         if (await sendSlashFeedback(feedback.value, agent)) setBody("");
+      } else {
+        await startVideo({
+          plan: plan.value,
+          title: picked?.prompt === text ? Option.some(picked.title) : draftTitle(text),
+          fallback: plan.value.planning ? t.story.title : t.newItem.untitled,
+          agent,
+          settings: picks[agent],
+          versions,
+          footage,
+          uploads: files.uploads,
+          pointers,
+        });
+
+        // The video opens in place of this page, which takes nothing more until it goes.
+        onMade();
 
         return;
       }
-
-      const title = picked?.prompt === text ? Option.some(picked.title) : draftTitle(text);
-      const fallback = planning ? t.story.title : t.newItem.untitled;
-
-      await start({
-        title: Option.getOrElse(title, () => fallback),
-        footage,
-        uploads: files.uploads,
-        request: (media, attachments) => ({
-          ...(creative && {
-            creative: Option.isNone(title) ? { ...creative, placeholder: fallback } : creative,
-          }),
-          ...editInput(
-            message,
-            agent,
-            picks[agent],
-            planning ? undefined : media,
-            NO_TARGET,
-            planning ? 1 : versions,
-            attachments,
-          ),
-        }),
-      });
     } catch (cause) {
       sendFailed(cause);
-    } finally {
-      setSending(false);
     }
+
+    setSending(false);
   }
 
   return (
@@ -186,150 +236,167 @@ export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefin
         </div>
       </InTitleBar>
 
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
-        <div className="mx-auto my-auto flex w-full max-w-3xl flex-col gap-4 px-5 py-8">
-          {noAgent && desktop ? (
-            <AgentPrompt onboarding={desktop.onboarding} onAgent={pick} />
-          ) : null}
-          {footage ? (
-            <div className="flex h-56 min-h-0">
-              <Footage
-                file={footage}
-                onRemove={() => {
-                  setFootage(undefined);
-                  setMode("auto");
+      <PointerDropTarget
+        label={c.startFromVideo}
+        onPointerDrop={(pointer) => attach([pointer])}
+        disabled={sending}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <div className="mx-auto my-auto flex w-full max-w-3xl flex-col gap-4 px-5 py-8">
+            {noAgent && desktop ? (
+              <AgentPrompt onboarding={desktop.onboarding} onAgent={pick} />
+            ) : null}
+            {footage ? (
+              <div className="flex h-56 min-h-0">
+                <Footage
+                  file={footage}
+                  onRemove={() => {
+                    setFootage(undefined);
+                    setMode("auto");
+                  }}
+                />
+              </div>
+            ) : (
+              <header className="mb-2 grid justify-items-center gap-2 text-center">
+                <ClapperboardIcon className="mb-2 size-9 text-brand" />
+                <h2 className="text-2xl font-semibold tracking-tight">{c.heading}</h2>
+                <p className="text-sm text-muted-foreground">{c.intro}</p>
+              </header>
+            )}
+            <div className="rounded-3xl border bg-card shadow-sm">
+              {mode !== "auto" && (
+                <div className="flex items-center gap-1 px-4 pt-3 text-xs font-medium">
+                  {labels[mode]}
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={c.removeMode}
+                    onClick={() => choose("auto")}
+                  >
+                    <XIcon />
+                  </Button>
+                </div>
+              )}
+              <ComposerBox
+                scope="new"
+                ideas={false}
+                planning={planningInput}
+                target={NO_TARGET}
+                onClearTarget={() => undefined}
+                body={body}
+                onBody={setBody}
+                onIdea={(idea) => {
+                  setBody(idea.prompt);
+                  setPicked(idea);
+                }}
+                placeholder={prompts[mode]}
+                chips={
+                  heldFiles || sentPointers ? (
+                    <>
+                      {heldFiles}
+                      {sentPointers}
+                    </>
+                  ) : null
+                }
+                pointerInput={sending ? undefined : pointerInput}
+                onFiles={files.add}
+                ready={(!!text || (attached && mode !== "direct")) && !sending}
+                sending={sending}
+                onSend={() => void send()}
+                onStop={Option.none()}
+                versions={versions}
+                onVersions={setVersions}
+                statuses={statuses}
+                agent={agent}
+                picks={picks}
+                onPick={pick}
+                inputRef={inputRef}
+              />
+            </div>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button
+                variant={
+                  !text && !attached && !footage && mode === "auto" ? "default" : "secondary"
+                }
+                disabled={sending || Option.isSome(feedbackCommand(text))}
+                onClick={() => void send(true)}
+              >
+                <LightbulbIcon />
+                {c.inspire}
+              </Button>
+              <Button
+                variant="outline"
+                aria-pressed={mode === "ideas"}
+                onClick={() => choose("ideas")}
+              >
+                <LinkIcon />
+                {c.reference}
+              </Button>
+              <Button
+                variant="outline"
+                aria-pressed={mode === "outline"}
+                onClick={() => choose("outline")}
+              >
+                <SparklesIcon />
+                {c.fromIdea}
+              </Button>
+              <Button
+                variant="outline"
+                aria-pressed={mode === "board"}
+                onClick={() => choose("board")}
+              >
+                <FileTextIcon />
+                {c.fromScript}
+              </Button>
+              {!footage && (
+                <Button
+                  variant="outline"
+                  aria-pressed={mode === "direct"}
+                  onClick={() => choose("direct")}
+                >
+                  <ArrowUpRightIcon />
+                  {c.immediate}
+                </Button>
+              )}
+            </div>
+            {!footage && (
+              <Dropzone
+                label={t.attachments.drop.media}
+                openRef={mediaPicker}
+                accept="video/*,image/*"
+                onFiles={drop}
+              >
+                <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-dashed p-4">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      choose("direct");
+                      mediaPicker.current?.();
+                    }}
+                  >
+                    <FilmIcon />
+                    {c.footage}
+                  </Button>
+                  <span className="text-xs text-muted-foreground">{c.fileHelp}</span>
+                </div>
+              </Dropzone>
+            )}
+            <div className="flex justify-center">
+              <FirstIdeaChips
+                fallback={[]}
+                onPick={(idea) => {
+                  setBody(idea.prompt);
+                  setPicked(idea);
+                  choose("outline");
                 }}
               />
             </div>
-          ) : (
-            <header className="mb-2 grid justify-items-center gap-2 text-center">
-              <ClapperboardIcon className="mb-2 size-9 text-brand" />
-              <h2 className="text-2xl font-semibold tracking-tight">{c.heading}</h2>
-              <p className="text-sm text-muted-foreground">{c.intro}</p>
-            </header>
-          )}
-          <div className="rounded-3xl border bg-card shadow-sm">
-            {mode !== "auto" && (
-              <div className="flex items-center gap-1 px-4 pt-3 text-xs font-medium">
-                {labels[mode]}
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  aria-label={c.removeMode}
-                  onClick={() => choose("auto")}
-                >
-                  <XIcon />
-                </Button>
-              </div>
-            )}
-            <ComposerBox
-              scope="new"
-              ideas={false}
-              planning={planningInput}
-              target={NO_TARGET}
-              onClearTarget={() => undefined}
-              body={body}
-              onBody={setBody}
-              onIdea={(idea) => {
-                setBody(idea.prompt);
-                setPicked(idea);
-              }}
-              placeholder={prompts[mode]}
-              chips={files.entries.length === 0 ? null : <HeldChips files={files} />}
-              onFiles={files.add}
-              ready={(!!text || (attached && mode !== "direct")) && !sending}
-              sending={sending}
-              onSend={() => void send()}
-              onStop={Option.none()}
-              versions={versions}
-              onVersions={setVersions}
-              statuses={statuses}
-              agent={agent}
-              picks={picks}
-              onPick={pick}
-              inputRef={inputRef}
-            />
+            <p className="text-center text-xs text-muted-foreground">{c.oneItem}</p>
           </div>
-          <div className="flex flex-wrap justify-center gap-2">
-            <Button
-              variant={!text && !attached && !footage && mode === "auto" ? "default" : "secondary"}
-              disabled={sending || Option.isSome(feedbackCommand(text))}
-              onClick={() => void send(true)}
-            >
-              <LightbulbIcon />
-              {c.inspire}
-            </Button>
-            <Button
-              variant="outline"
-              aria-pressed={mode === "ideas"}
-              onClick={() => choose("ideas")}
-            >
-              <LinkIcon />
-              {c.reference}
-            </Button>
-            <Button
-              variant="outline"
-              aria-pressed={mode === "outline"}
-              onClick={() => choose("outline")}
-            >
-              <SparklesIcon />
-              {c.fromIdea}
-            </Button>
-            <Button
-              variant="outline"
-              aria-pressed={mode === "board"}
-              onClick={() => choose("board")}
-            >
-              <FileTextIcon />
-              {c.fromScript}
-            </Button>
-            {!footage && (
-              <Button
-                variant="outline"
-                aria-pressed={mode === "direct"}
-                onClick={() => choose("direct")}
-              >
-                <ArrowUpRightIcon />
-                {c.immediate}
-              </Button>
-            )}
-          </div>
-          {!footage && (
-            <Dropzone
-              label={t.attachments.drop.media}
-              openRef={mediaPicker}
-              accept="video/*,image/*"
-              onFiles={drop}
-            >
-              <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-dashed p-4">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    choose("direct");
-                    mediaPicker.current?.();
-                  }}
-                >
-                  <FilmIcon />
-                  {c.footage}
-                </Button>
-                <span className="text-xs text-muted-foreground">{c.fileHelp}</span>
-              </div>
-            </Dropzone>
-          )}
-          <div className="flex justify-center">
-            <FirstIdeaChips
-              fallback={[]}
-              onPick={(idea) => {
-                setBody(idea.prompt);
-                setPicked(idea);
-                choose("outline");
-              }}
-            />
-          </div>
-          <p className="text-center text-xs text-muted-foreground">{c.oneItem}</p>
         </div>
-      </div>
+      </PointerDropTarget>
     </>
   );
 }
@@ -376,36 +443,6 @@ function AgentPrompt({
       </Dialog>
     </Empty>
   );
-}
-
-interface FirstRequest {
-  title: string;
-  footage: File | undefined;
-  /** The files attached to the request, kept as the video's references. */
-  uploads: ReadonlyArray<Upload>;
-  /** The first request, about the footage once it is the video's media, with the files' paths. */
-  request: (media: Media | undefined, attachments: ReadonlyArray<string>) => EditInput;
-}
-
-/**
- * Make the video, put in what was held, send the first request, and open it in place of this page.
- * Once the video is made it opens whatever fails after, with the request to send again there.
- */
-async function start({ title, footage, uploads, request }: FirstRequest) {
-  const made = await api.createItem({ title });
-
-  try {
-    const item = footage === undefined ? made : await api.uploadMedia(made.id, footage);
-
-    const { added } =
-      uploads.length === 0 ? { added: [] } : await api.uploadReferences(item.id, uploads);
-
-    await postRequest(item, request(item.media[0], added));
-  } catch (cause) {
-    sendFailed(cause);
-  }
-
-  location.replace(href("item", made.id));
 }
 
 /** The footage the video starts from, shown as it is until the video is made. */

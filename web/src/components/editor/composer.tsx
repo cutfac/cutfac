@@ -1,8 +1,6 @@
 import { Option } from "effect";
 import { useState, type RefObject } from "react";
-import { toast } from "sonner";
 
-import { sendSlashFeedback } from "@/components/feedback-dialog";
 import type { PickedIdea } from "@/components/first-ideas";
 import { useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 
@@ -11,41 +9,36 @@ import {
   type AgentChoice,
   type AgentStatus,
   type Delivery,
-  type EditInput,
-  type EditReceipt,
   type ItemDetail,
+  type ItemPointer,
   type Media,
-  type ModelSettings,
 } from "../../api.ts";
 import { agentInstalled } from "../../hooks.ts";
-import { currentLocale, useMessages } from "../../i18n/index.ts";
+import { useMessages } from "../../i18n/index.ts";
 import type { PrepareFootage } from "../../lib/clip-edit.ts";
-import { copyPrompt } from "../../lib/clipboard.ts";
 import { validOutline, type CreativeRequest } from "../../lib/creative.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
-import { useSessionField } from "../../lib/editor-session.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
+import type { PointerInput } from "../../lib/item-pointer.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
-import { errorText, sendFailed } from "../../lib/notify.ts";
-import { requestNumber, type ChatPrompt } from "../../lib/requests.ts";
-import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
+import { sendFailed } from "../../lib/notify.ts";
+import { addDraftPointer, removeDraftPointer, requestPointers } from "../../lib/pointer-draft.ts";
+import type { ChatPrompt } from "../../lib/requests.ts";
+import type { OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
-import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
+import { isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
-import {
-  releaseRequestKey,
-  requestFingerprint,
-  requestKeyFor,
-  selectionChip,
-  selectionCounts,
-  selectionItems,
-} from "./canvas-data.ts";
+import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
 import { usePlanning } from "./planning-context.ts";
+import { editInput, sendRequest, sendWithDraftPointers } from "./request-send.ts";
 import { useSelectedCanvas } from "./story-selection.ts";
 import { useOpenCutOnCanvas } from "./use-open-cut.ts";
+
+export { editInput, postRequest, sendRequest, type SentTo } from "./request-send.ts";
 
 /** The agent to send to: the workspace default if it is installed, else one that is. */
 export function preferredAgent(
@@ -59,114 +52,6 @@ export function preferredAgent(
   if (preferred !== undefined && usable(preferred)) return preferred;
 
   return statuses.find((status) => status.installed)?.agent ?? "queue";
-}
-
-/** The request as the server takes it, with only the parts of the target that are set. */
-export function editInput(
-  body: string,
-  agent: AgentChoice,
-  settings: ModelSettings,
-  media: Media | undefined,
-  target: Target,
-  versions = 1,
-  attachments: ReadonlyArray<string> = [],
-  delivery: Delivery = "steer",
-  revision?: string,
-) {
-  const input: EditInput = { body, agent, delivery, ...settings };
-
-  if (revision) input.revision = revision;
-
-  if (versions > 1) input.variants = versions;
-
-  if (attachments.length > 0) input.attachments = [...attachments];
-
-  if (media !== undefined) input.media = media.name;
-
-  if (target.start !== undefined) input.timecode = target.start;
-
-  if (target.end !== undefined) input.end = target.end;
-
-  if (target.region !== undefined) input.region = target.region;
-
-  const shot = cutRef(target);
-
-  if (Option.isSome(shot)) input.shot = shot.value;
-
-  return input;
-}
-
-/**
- * Where a request went: onto the item as an edit, or to the Cutfac team as `/feedback`, which
- * leaves the item, and what was picked on it, as they were. A `/feedback` closed unsent is kept,
- * still in the box.
- */
-export type SentTo = "item" | "team" | "kept";
-
-const requestKeys = new Map<string, string>();
-
-/**
- * Ask for an edit, or pass a `/feedback` message on to the Cutfac team. The item comes back with
- * the request on it, sent or lined up behind the item's run; when it went to no agent, its prompt
- * is copied to paste into one.
- */
-export async function sendRequest(
-  item: ItemDetail,
-  input: EditInput,
-  onItem: (item: ItemDetail, feedbackId: string) => void,
-  onRun: OnRun,
-  prepare?: PrepareFootage,
-): Promise<SentTo> {
-  const feedback = feedbackCommand(input.body);
-
-  // `/feedback` is for the people who make Cutfac, so it never reaches the agent or the item.
-  if (Option.isSome(feedback)) {
-    return (await sendSlashFeedback(feedback.value, input.agent)) ? "team" : "kept";
-  }
-
-  const fingerprint = requestFingerprint(item.id, input);
-  const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
-
-  onRun((run) => sendingRun(run, item, { ...input, requestKey }));
-
-  try {
-    const selected = input.timecode !== undefined || input.region !== undefined;
-    const prepared = prepare && selected ? await prepare() : undefined;
-
-    const request: EditInput = prepared
-      ? { ...input, ...prepared, requestKey }
-      : { ...input, requestKey };
-
-    const receipt = await postRequest(item, request);
-    releaseRequestKey(requestKeys, fingerprint);
-    onItem(receipt.item, receipt.feedbackId);
-    onRun((run) => sentRun(run, receipt, request));
-
-    return "item";
-  } catch (cause) {
-    onRun(settledRun);
-    throw cause;
-  }
-}
-
-/**
- * Put the request on the item for the agent, saying what it warned of; when it went to no agent,
- * its prompt is fetched and copied to paste into one, without holding up the send.
- */
-export async function postRequest(item: ItemDetail, input: EditInput): Promise<EditReceipt> {
-  const receipt = await api.requestEdit(item.id, { ...input, locale: currentLocale() });
-
-  for (const warning of receipt.warnings) toast.warning(warning);
-
-  if (receipt.sent === "queue") {
-    copyPrompt(
-      requestNumber(receipt.item, receipt.feedbackId),
-      api.editPrompt(item.id, receipt.feedbackId).then(({ prompt }) => prompt),
-      (cause) => toast.error(errorText(cause)),
-    );
-  }
-
-  return receipt;
 }
 
 /**
@@ -250,8 +135,10 @@ export function Composer({
 
   const body = activeSelection?.text ?? draft;
   const [picked, setPicked] = useState<PickedIdea>();
+  const session = useEditorSession();
   const [sending, setSending] = useSessionField("sending");
   const [versions, setVersions] = useSessionField("versions");
+  const [pointers, setPointers] = useSessionField("pointers");
   const t = useMessages();
   const mode = useFollowUp();
   const text = body.trim();
@@ -307,6 +194,14 @@ export function Composer({
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
   const settings = picks[agent];
 
+  const pointerInput: PointerInput = {
+    ownerId: item.id,
+    pointers: requestPointers(pointers),
+    onAdd: (pointer) =>
+      setPointers((attached) => addDraftPointer(attached, pointer, crypto.randomUUID())),
+    onRemove: (id) => setPointers((attached) => removeDraftPointer(attached, id)),
+  };
+
   async function send(delivery: Delivery) {
     if (!ready) return;
 
@@ -331,13 +226,24 @@ export function Composer({
     try {
       const attached = attachedReferences(item, files.paths).map((reference) => reference.path);
 
-      const sentTo = await sendRequest(
-        item,
-        editInput(text, agent, settings, media, target, versions, attached, delivery, revision),
-        onItem,
-        onRun,
-        prepare,
-      );
+      const request = (taken: ReadonlyArray<ItemPointer>) =>
+        editInput(
+          text,
+          agent,
+          settings,
+          media,
+          target,
+          versions,
+          attached,
+          delivery,
+          revision,
+          taken,
+        );
+
+      // An answer goes to the question; the videos attached wait for the next request.
+      const sentTo = answering
+        ? await sendRequest(item, request([]), onItem, onRun, prepare)
+        : await sendWithDraftPointers(session, item, request, onItem, onRun, prepare);
 
       if (sentTo === "kept") return;
 
@@ -437,6 +343,7 @@ export function Composer({
           </>
         ) : null
       }
+      pointerInput={answering ? undefined : pointerInput}
       onFiles={files.add}
       ready={ready}
       sending={sending}

@@ -28,6 +28,7 @@ import { describeRequestTarget, isEmptyTarget, targetOf } from "../../lib/target
 import { clockTime } from "../../lib/time.ts";
 import { SentAttachments } from "./attachments.tsx";
 import { usePlanning } from "./planning-context.ts";
+import { PointerChips } from "./pointer-chips.tsx";
 import { ProductionPlan } from "./production-plan.tsx";
 import type { RequestActions } from "./request-actions.ts";
 import { RequestOffer } from "./request-offer.tsx";
@@ -270,6 +271,11 @@ function UserMessage({
           />
         )}
         <SentAttachments owner={item} paths={feedback.attachments ?? []} />
+        {feedback.pointers?.length ? (
+          <div className="flex justify-end *:justify-end">
+            <PointerChips pointers={feedback.pointers} seen={feedback.pointerObservations ?? []} />
+          </div>
+        ) : null}
         <MessageFooter>
           {number === undefined ? null : <span className="tabular-nums">#{number}</span>}
           {number === undefined ? "" : " · "}

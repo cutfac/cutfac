@@ -192,6 +192,22 @@ export const composerEn = {
     delivery: { steer: "Steer", queue: "Queue" },
     answerNow: (key: string) => `Write your answer and press ${key} to send it now…`,
   },
+  pointers: {
+    attach: "Attach as a reference for this request",
+    add: "Attach files or an existing video",
+    files: "Attach files…",
+    choose: "Choose an existing video…",
+    title: "Choose an existing video",
+    description: "Choose a video to use as a reference for this request",
+    search: "Search by video title or ID…",
+    empty: "No matching videos",
+    loading: "Loading videos…",
+    self: "Choose a video other than the one you're editing.",
+    limit: (count: number) => `You can attach up to ${count} videos per request.`,
+    wait: "This request will wait for the current run to finish.",
+    missing: "Video not found",
+    replaced: "Video replaced",
+  },
   /** Files the user drops, pastes or picks: kept with the item, and attached to a request. */
   attachments: {
     /** What a drop does on each area, shown while files are dragged over the window. */

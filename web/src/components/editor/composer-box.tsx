@@ -4,15 +4,16 @@ import {
   LayersIcon,
   ListPlusIcon,
   PanelsTopLeftIcon,
-  PlusIcon,
   SquareIcon,
   XIcon,
 } from "lucide-react";
 import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { toast } from "sonner";
 
 import { AgentLogo } from "@/components/agent-logo";
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
 import { FirstIdeaChips, type PickedIdea } from "@/components/first-ideas";
+import { AttachMenu, ItemPointerPicker } from "@/components/item-pointer-picker";
 import { OutdatedAgentNote } from "@/components/outdated-agent";
 import { Button } from "@/components/ui/button";
 import { Dropzone, type DroppedFile } from "@/components/ui/dropzone";
@@ -27,15 +28,24 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/u
 import { TrustNote } from "@/components/workspace-trust";
 import { alternateDelivery, blurOnEscape, composing, sendEditOnEnter } from "@/lib/utils";
 
-import type { AgentChoice, AgentStatus, Delivery } from "../../api.ts";
+import { videoId } from "../../../../src/core/sceneSchema.ts";
+import {
+  MAX_ITEM_POINTERS,
+  type AgentChoice,
+  type AgentStatus,
+  type Delivery,
+  type ItemPointer,
+} from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
+import type { PointerInput } from "../../lib/item-pointer.ts";
 import { sendDestination, statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
 import { MAX_VARIANTS, type PromptSuggestion } from "../../lib/requests.ts";
 import { cutRef, describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { useDictation } from "./dictation.tsx";
 import { ModelPicker } from "./model-picker.tsx";
+import { PointerChips } from "./pointer-chips.tsx";
 
 /** What the request points at, which picks the starting points and the placeholder. */
 export type Scope = "new" | "box" | "range" | "whole";
@@ -108,6 +118,8 @@ export interface ComposerBoxProps {
   suggestion?: PromptSuggestion | undefined;
   /** The files going with the request, in the box above what is written. */
   chips: ReactNode;
+  /** Other workspace videos attached to this request. */
+  pointerInput?: PointerInput | undefined;
   onFiles: (files: ReadonlyArray<DroppedFile>) => void;
   ready: boolean;
   sending: boolean;
@@ -164,6 +176,7 @@ export function ComposerBox({
   placeholder,
   suggestion,
   chips,
+  pointerInput,
   onFiles,
   ready,
   sending,
@@ -180,6 +193,10 @@ export function ComposerBox({
 }: ComposerBoxProps) {
   const t = useMessages();
   const openFiles = useRef<() => void>(null);
+  const [choosing, setChoosing] = useState(false);
+  const owner = pointerInput?.ownerId;
+  const ownerId = owner === undefined ? undefined : videoId(owner);
+  const attached = !!pointerInput?.pointers.length;
   const shownIdeas = ideas ? t.composer.ideas[scope] : [];
   const status = statusOf(statuses, agent);
   const stop = body.trim() === "" ? onStop : Option.none();
@@ -187,7 +204,7 @@ export function ComposerBox({
   const [dismissed, setDismissed] = useState<string>();
 
   const shown =
-    body === "" && !voice.locked && !sending && suggestion?.id !== dismissed
+    !attached && body === "" && !voice.locked && !sending && suggestion?.id !== dismissed
       ? suggestion
       : undefined;
 
@@ -195,14 +212,37 @@ export function ComposerBox({
     if (voice.locked || !ready) return;
 
     voice.cancel();
-    onSend(delivery);
+    onSend(attached ? "queue" : delivery);
   };
 
-  const live = followUp !== undefined && !typingFeedbackCommand(body);
-  const primary = live ? followUp : "steer";
+  const live =
+    (followUp !== undefined || (attached && Option.isSome(onStop))) && !typingFeedbackCommand(body);
+
+  const waiting = live && attached;
+  const primary = waiting ? "queue" : live && followUp ? followUp : "steer";
   const alternate = alternateDelivery(primary);
   const sendKey = sendEditOnEnter(primary, send, blurOnEscape);
   const sendLabel = live ? `${t.composer.delivery[primary]} (Enter)` : t.composer.send;
+
+  function add(pointer: ItemPointer) {
+    if (!pointerInput) return;
+
+    if (pointer.item.id === ownerId) {
+      toast(t.pointers.self, { duration: 1800 });
+
+      return;
+    }
+
+    if (pointerInput.pointers.some((entry) => entry.item.id === pointer.item.id)) return;
+
+    if (pointerInput.pointers.length >= MAX_ITEM_POINTERS) {
+      toast(t.pointers.limit(MAX_ITEM_POINTERS));
+
+      return;
+    }
+
+    pointerInput.onAdd(pointer);
+  }
 
   function accept() {
     const input = inputRef.current;
@@ -237,7 +277,22 @@ export function ComposerBox({
   }
 
   return (
-    <Dropzone paste label={t.attachments.drop.composer} openRef={openFiles} onFiles={onFiles}>
+    <Dropzone
+      paste
+      label={t.attachments.drop.composer}
+      openRef={openFiles}
+      onFiles={onFiles}
+      pointerLabel={ownerId === undefined ? t.creative.startFromVideo : t.pointers.attach}
+      onPointerDrop={pointerInput && add}
+    >
+      {pointerInput && (
+        <ItemPointerPicker
+          input={{ ...pointerInput, ownerId, onAdd: add }}
+          open={choosing}
+          onOpenChange={setChoosing}
+          inputRef={inputRef}
+        />
+      )}
       <div className="flex flex-col gap-2 p-3">
         {shownIdeas.length === 0 ? null : (
           <div className="flex flex-col gap-1.5">
@@ -304,7 +359,14 @@ export function ComposerBox({
         {/* The text on top and the + and send in a row under it, as in Aside and the Codex app. */}
         <InputGroup variant="floating">
           {/* Files sent with the request sit in the box, as in Claude and ChatGPT. */}
-          {chips === null ? null : <InputGroupAddon align="block-start">{chips}</InputGroupAddon>}
+          {chips !== null || attached ? (
+            <InputGroupAddon align="block-start" className={attached ? "flex-wrap" : undefined}>
+              {chips}
+              {pointerInput && attached && (
+                <PointerChips pointers={pointerInput.pointers} onRemove={pointerInput.onRemove} />
+              )}
+            </InputGroupAddon>
+          ) : null}
           <div className="flex w-full items-start">
             <InputGroupTextarea
               ref={inputRef}
@@ -339,17 +401,12 @@ export function ComposerBox({
             ) : null}
           </div>
           <InputGroupAddon align="block-end">
-            <InputGroupButton
-              variant="quiet"
-              size="icon-sm"
-              aria-label={t.attachments.attach}
-              title={t.attachments.attach}
-              onClick={() => openFiles.current?.()}
-            >
-              <PlusIcon />
-            </InputGroupButton>
+            <AttachMenu
+              files={() => openFiles.current?.()}
+              choose={pointerInput && (() => setChoosing(true))}
+            />
             <span className="ml-auto" />
-            {live && !voice.locked && body.trim() !== "" ? (
+            {live && !waiting && !voice.locked && body.trim() !== "" ? (
               <InputGroupButton
                 variant="quiet"
                 size="xs"
@@ -386,6 +443,7 @@ export function ComposerBox({
             )}
           </InputGroupAddon>
         </InputGroup>
+        {waiting && <p className="px-1 text-xs text-muted-foreground">{t.pointers.wait}</p>}
         {/* The settings for the request sit under it, quiet until pointed at. In a narrow chat the
             model's name gives way first. */}
         <div className="-mt-1 flex min-w-0 items-center gap-1">

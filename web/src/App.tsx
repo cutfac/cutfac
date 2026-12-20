@@ -5,6 +5,7 @@ import { AnnouncementDialog } from "@/components/announcement-dialog";
 import { AppSidebar } from "@/components/app-sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { DesktopLicense } from "@/components/desktop-license";
+import { ItemPointerProvider } from "@/components/item-pointer-provider";
 import { NewVideoLinks } from "@/components/new-video-links";
 import { ErrorAlert } from "@/components/page";
 import { QuittingOverlay } from "@/components/quitting-overlay";
@@ -110,7 +111,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   if (landing || (ws && ws.root !== sessions.workspace))
     return <div className="h-dvh bg-background" />;
 
-  return (
+  const shell = (
     <SidebarProvider
       open={canvasSidebar ?? sidebarOpen}
       onOpenChange={canvasSidebar === undefined ? setSidebarOpen : setCanvasSidebar}
@@ -168,6 +169,8 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
       <AnnouncementDialog />
     </SidebarProvider>
   );
+
+  return <ItemPointerProvider key={ws?.root}>{shell}</ItemPointerProvider>;
 }
 
 /**

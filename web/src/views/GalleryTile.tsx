@@ -2,6 +2,7 @@ import { Option } from "effect";
 import { ArrowRightIcon, MessageSquareIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { usePointerDrag } from "@/components/item-pointer-provider";
 import { RenameField, useRenaming } from "@/components/rename-field";
 import { StatusDot } from "@/components/status-dot";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +15,7 @@ import type { ItemSummary } from "../api.ts";
 import { href } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { modHeld } from "../lib/edit-commands.ts";
+import { pointerOf } from "../lib/item-pointer.ts";
 import { isBusy, needsYou, type ItemWork } from "../lib/work.ts";
 import { POSTER_TIME, Thumbnail } from "./Thumbnail.tsx";
 
@@ -103,6 +105,8 @@ export function Tile({
 }) {
   const renaming = useRenaming(item.id, "board");
   const t = useMessages();
+  const drag = usePointerDrag();
+  const pointer = pointerOf(item);
   const request = "request" in work ? work.request : undefined;
 
   return (
@@ -130,7 +134,7 @@ export function Tile({
             className="relative rounded-2xl transition group-hover/tile:shadow-md group-has-focus-visible/tile:shadow-md group-has-focus-visible/tile:outline-2 group-has-focus-visible/tile:outline-offset-2 group-has-focus-visible/tile:outline-ring group-data-popup-open/tile:shadow-md group-data-[selected=true]/tile:ring-2 group-data-[selected=true]/tile:ring-foreground/40 data-[needs=true]:ring-2 data-[needs=true]:ring-selection"
             data-needs={needsYou(work) && !selected}
           >
-            <Thumbnail item={item} large />
+            <Thumbnail item={item} large pointer={pointer} />
             <WorkBadge work={work} />
             {work.kind === "rendering" && Option.isSome(work.share) ? (
               <RenderBar share={work.share.value} />
@@ -151,6 +155,8 @@ export function Tile({
               <a
                 href={href("item", item.id)}
                 data-card-link
+                draggable
+                onDragStart={(event) => drag(event, pointer)}
                 className="line-clamp-2 text-sm leading-snug font-medium break-keep outline-none after:absolute after:inset-0"
               >
                 {item.title}

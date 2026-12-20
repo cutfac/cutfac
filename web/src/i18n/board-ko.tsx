@@ -10,6 +10,7 @@ export const boardKo: BoardMessages = {
   },
   itemActions: {
     open: "열기",
+    newFromVideo: "이걸로 새 영상",
     openInNewTab: "새 탭에서 열기",
     newTabHint: "⌘클릭하면 새 탭으로 열어요",
     moveTo: "옮기기",

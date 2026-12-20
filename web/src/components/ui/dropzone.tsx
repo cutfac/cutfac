@@ -1,7 +1,10 @@
 import { useImperativeHandle, type ClipboardEvent, type ComponentProps, type Ref } from "react";
 import { useDropzone, type FileWithPath } from "react-dropzone";
 
+import { DropOutline, usePointerDrop } from "@/components/item-pointer-provider";
 import { cn } from "@/lib/utils";
+
+import type { ItemPointer } from "../../api.ts";
 
 /** A file the user dropped, pasted or picked. */
 export interface DroppedFile {
@@ -26,6 +29,8 @@ const richText = (event: ClipboardEvent<HTMLElement>) =>
 
 interface DropzoneProps extends Omit<ComponentProps<"div">, "ref" | "onPaste"> {
   onFiles: (files: DroppedFile[]) => void;
+  onPointerDrop?: ((pointer: ItemPointer) => void) | undefined;
+  pointerLabel?: string;
   /** What a drop here does, shown on the area while files are dragged over the window. */
   label: string;
   disabled?: boolean;
@@ -46,6 +51,8 @@ interface DropzoneProps extends Omit<ComponentProps<"div">, "ref" | "onPaste"> {
  */
 function Dropzone({
   onFiles,
+  onPointerDrop,
+  pointerLabel,
   label,
   disabled = false,
   paste = false,
@@ -68,33 +75,32 @@ function Dropzone({
 
   useImperativeHandle(openRef, () => open, [open]);
 
-  const drag = disabled ? undefined : isDragActive ? "over" : isDragGlobal ? "near" : undefined;
+  const target = usePointerDrop(disabled ? undefined : onPointerDrop);
+  const files = disabled ? undefined : isDragActive ? "over" : isDragGlobal ? "near" : undefined;
+  const drag = target.drag ?? files;
 
   return (
     <div
       {...getRootProps({
         ...props,
-        className: cn("group/drop relative", className),
+        className: cn("relative", className),
         onPaste: (event: ClipboardEvent<HTMLElement>) => {
           // Stopping it here keeps the drop area from taking the copied text as a picture.
           if (richText(event)) event.stopPropagation();
         },
       })}
+      {...target.props}
       data-slot="dropzone"
       data-drop-target=""
       data-drag={drag}
     >
       <input {...getInputProps({ accept, multiple })} />
       {children}
-      <div
-        aria-hidden="true"
-        data-slot="dropzone-overlay"
-        className="pointer-events-none absolute inset-0 z-30 hidden items-center justify-center rounded-xl border-2 border-dashed border-primary/50 bg-background/70 p-2 group-data-[drag=near]/drop:flex group-data-[drag=over]/drop:flex group-data-[drag=over]/drop:border-solid group-data-[drag=over]/drop:border-primary group-data-[drag=over]/drop:bg-primary/15"
-      >
-        <span className="max-w-full truncate rounded-full bg-background px-3 py-1 text-xs font-medium text-muted-foreground shadow-sm ring-1 ring-foreground/10 group-data-[drag=over]/drop:text-foreground">
-          {label}
-        </span>
-      </div>
+      <DropOutline
+        drag={drag}
+        label={target.drag ? (pointerLabel ?? label) : label}
+        pointer={!!target.drag}
+      />
     </div>
   );
 }

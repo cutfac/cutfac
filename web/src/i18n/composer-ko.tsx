@@ -179,6 +179,22 @@ export const composerKo: ComposerMessages = {
     delivery: { steer: "바로 보내기", queue: "대기열에 추가" },
     answerNow: (key) => `답을 적고 ${key}로 바로 보내세요…`,
   },
+  pointers: {
+    attach: "이 요청에 참고 자료로 첨부",
+    add: "파일이나 기존 영상 첨부",
+    files: "파일 첨부…",
+    choose: "기존 영상 고르기…",
+    title: "기존 영상 고르기",
+    description: "이 요청에 참고할 영상을 골라 주세요",
+    search: "영상 제목이나 ID 검색…",
+    empty: "일치하는 영상이 없어요",
+    loading: "영상을 불러오는 중…",
+    self: "편집 중인 영상 말고 다른 영상을 골라 주세요.",
+    limit: (count) => `한 요청에 영상은 ${count}개까지 첨부할 수 있어요.`,
+    wait: "지금 작업이 끝나면 이 요청을 시작해요.",
+    missing: "영상을 찾을 수 없어요",
+    replaced: "다른 영상으로 바뀌었어요",
+  },
   attachments: {
     drop: {
       composer: "첨부하기",

@@ -9,6 +9,7 @@ export const boardEn = {
   } satisfies Record<Status, string>,
   itemActions: {
     open: "Open",
+    newFromVideo: "New video from this",
     openInNewTab: "Open in new tab",
     newTabHint: "⌘-click to open in a new tab",
     moveTo: "Move to",

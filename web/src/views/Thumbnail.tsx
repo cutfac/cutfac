@@ -1,8 +1,10 @@
 import { ClapperboardIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { usePointerDrag } from "@/components/item-pointer-provider";
+
 import { LiveComposition } from "../../../src/core/composition.ts";
-import { fileUrl, type ItemSummary } from "../api.ts";
+import { fileUrl, type ItemPointer, type ItemSummary } from "../api.ts";
 import { q, request } from "../api/client.ts";
 import { desktop } from "../desktop.ts";
 import { href } from "../hooks.ts";
@@ -19,15 +21,19 @@ export const POSTER_TIME = 0.1;
  */
 export function Thumbnail({
   item,
+  pointer,
   overlay = false,
   large = false,
 }: {
   item: ItemSummary;
+  pointer?: ItemPointer;
   overlay?: boolean;
   /** As wide as its place, as in the gallery, rather than a card's small one. */
   large?: boolean;
 }) {
   const [preview, setPreview] = useState<{ key: string; doc: LiveComposition }>();
+  const drag = usePointerDrag();
+  const exportFile = useRef(false);
   const card = useRef<HTMLDivElement>(null);
   const key = item.id + ":" + item.updatedAt;
   const { id, hasComposition } = item;
@@ -68,21 +74,18 @@ export function Thumbnail({
     ? "aspect-9/16 w-full overflow-hidden rounded-2xl bg-muted"
     : "aspect-9/16 w-16 shrink-0 overflow-hidden rounded-2xl bg-muted";
 
-  if (hasComposition && doc && !media)
-    return <DraftPoster key={doc.revision} doc={doc} item={item} box={box} />;
-
-  if (media === undefined) {
-    return (
-      <div ref={card} className={`${box} flex items-center justify-center text-muted-foreground`}>
-        <ClapperboardIcon className={large ? "size-8" : "size-5"} />
-      </div>
-    );
-  }
-
-  const path = `${item.dir}/${media.name}`;
+  const path = media && `${item.dir}/${media.name}`;
 
   const picture =
-    media.kind === "video" ? (
+    !media || !path ? (
+      hasComposition && doc ? (
+        <DraftPoster key={doc.revision} doc={doc} item={item} box={box} />
+      ) : (
+        <div ref={card} className={`${box} flex items-center justify-center text-muted-foreground`}>
+          <ClapperboardIcon className={large ? "size-8" : "size-5"} />
+        </div>
+      )
+    ) : media.kind === "video" ? (
       <video
         className={`${box} block object-cover`}
         // The fragment makes browsers paint a frame instead of a blank box.
@@ -100,7 +103,7 @@ export function Thumbnail({
       />
     );
 
-  if (!desktop || overlay) return picture;
+  if ((!pointer && !(desktop && path)) || overlay) return picture;
 
   return (
     // Above the card's link, so an ⌥-drag here can take the file. The card's link is the one to
@@ -109,18 +112,21 @@ export function Thumbnail({
       href={href("item", item.id)}
       tabIndex={-1}
       aria-hidden
-      draggable={false}
+      draggable={!!pointer}
       className="relative z-10 block shrink-0"
       onPointerDown={(event) => {
-        // Only an ⌥-drag leaves the card's drag for the page's own, which carries the file.
-        event.currentTarget.draggable = event.altKey;
+        exportFile.current = !!desktop && !!path && event.altKey;
+        event.currentTarget.draggable = !!pointer || exportFile.current;
 
-        if (event.altKey) event.stopPropagation();
+        if (exportFile.current) event.stopPropagation();
       }}
       onDragStart={(event) => {
+        if (pointer && !exportFile.current) return drag(event, pointer);
+
         // The page's own drag gives way to one that carries the file.
         event.preventDefault();
-        desktop?.startDrag(path);
+
+        if (path) desktop?.startDrag(path);
       }}
     >
       {picture}

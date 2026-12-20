@@ -1,7 +1,8 @@
 import type { LiveComposition } from "../../../src/core/composition.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import type { Outline } from "./creative.ts";
-import type { StoryRequest } from "./editor-snapshot.ts";
+import type { StoryRequest } from "./editor-prompt-snapshot.ts";
+import type { PointerDraft } from "./pointer-draft.ts";
 import type { Concept, StoryPick, StoryTarget } from "./storyboard.ts";
 import { NO_TARGET, type Target } from "./target.ts";
 import type { TimelineWindow } from "./timeline-window.ts";
@@ -31,6 +32,8 @@ export interface SessionFields {
   boxVersions: number;
   attachments: readonly string[];
   boxAttachments: readonly string[];
+  /** Other workspace videos going with the next chat request. */
+  pointers: PointerDraft;
   sending: boolean;
   sendingBox: boolean;
   uploading: number;
@@ -62,6 +65,7 @@ export const initialFields = (): SessionFields => ({
   boxVersions: 1,
   attachments: [],
   boxAttachments: [],
+  pointers: [],
   sending: false,
   sendingBox: false,
   uploading: 0,

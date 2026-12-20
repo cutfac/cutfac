@@ -155,7 +155,8 @@ holds only rows split by hairlines (`Item variant="row"`), a form in a plain car
 stands open.
 
 An empty page has no box around it: its icon, words and the one way to start stand in the open, and
-the title bar doesn't repeat that way. A dashed edge marks only a place to drop files.
+the title bar doesn't repeat that way. A dashed edge marks a place to drop files or a video to use
+as a reference. It turns solid under the pointer.
 
 ## Canvas
 

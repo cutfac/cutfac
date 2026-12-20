@@ -14,23 +14,25 @@ import { EditorContext } from "./editor-context.ts";
 import { type SessionFields, initialFields } from "./editor-fields.ts";
 import { EditorPreviews } from "./editor-previews.ts";
 import {
-  hasDraft,
   limitPromptDrafts,
-  planningSnapshot,
   promptPages,
-  remainingAttachments,
   retainedRequests,
-  savedPrompts,
+  type PromptDraft,
+  type StoryRequest,
+} from "./editor-prompt-snapshot.ts";
+import { restoredFields, savedFields } from "./editor-session-snapshot.ts";
+import {
+  hasDraft,
+  remainingAttachments,
   withoutAcceptedPrompt,
   withoutPrompts,
   type AcceptedPrompt,
-  type PromptDraft,
-  type StoryRequest,
   saveCaption,
   type CaptionDraft,
   type EditorSnapshot,
 } from "./editor-snapshot.ts";
 import { Player } from "./player.ts";
+import { remainingPointers } from "./pointer-draft.ts";
 import { NO_RUN, type LiveRun } from "./run.ts";
 import { followTarget, rememberTarget } from "./selection-memory.ts";
 import * as story from "./story-machine.ts";
@@ -107,23 +109,10 @@ export class EditorSession {
 
     return {
       ...this.#owner,
-      ...planningSnapshot(f, this.#promptHistory, this.waitingKeys),
+      ...savedFields(f, this.#promptHistory, this.waitingKeys),
       selection: this.#selection,
       time: this.player.position,
       muted: this.player.getState().muted,
-      target: f.target,
-      loop: f.loop,
-      zoom: f.zoom,
-      media: f.media,
-      tab: f.tab,
-      history: f.history,
-      previewId: f.previewId,
-      message: f.message,
-      versions: f.versions,
-      boxMessage: f.boxMessage,
-      boxVersions: f.boxVersions,
-      attachments: f.attachments,
-      boxAttachments: f.boxAttachments,
       caption: f.caption ? saveCaption(f.caption, this.#previous) : this.#restoring,
     };
   }
@@ -151,50 +140,11 @@ export class EditorSession {
     }
 
     if (saved && saved.id === value.id && saved.created === value.doc.created) {
-      const references = new Set(value.references.map((ref) => ref.path));
+      const restored = restoredFields(saved, value);
 
-      const {
-        target,
-        loop,
-        zoom,
-        media,
-        tab,
-        history,
-        previewId,
-        message,
-        versions,
-        boxMessage,
-        boxVersions,
-        attachments,
-        boxAttachments,
-      } = saved;
-
-      this.#promptHistory = savedPrompts(saved);
-      this.waitingKeys = new Map(saved.storyWaiting);
-      const pages = promptPages(this.#promptHistory);
-
-      Object.assign(this.#fields, {
-        storyRequests: retainedRequests(new Map(saved.storyRequests), pages),
-        storyPromptDrafts: pages,
-        draftTokens: new Map(saved.draftTokens),
-        storyPick: saved.storyPick,
-        storyDrafts: new Map(saved.storyDrafts),
-        outlineDrafts: new Map(saved.outlineDrafts),
-        target,
-        loop,
-        zoom,
-        media,
-        tab: tab === "details" ? tab : "chat",
-        history,
-        message,
-        versions,
-        boxMessage,
-        boxVersions,
-        previewId:
-          history && value.history.versions.some((v) => v.id === previewId) ? previewId : undefined,
-        attachments: attachments.filter((path) => references.has(path)),
-        boxAttachments: boxAttachments.filter((path) => references.has(path)),
-      });
+      this.#promptHistory = restored.promptHistory;
+      this.waitingKeys = restored.waitingKeys;
+      Object.assign(this.#fields, restored.fields);
       this.#selection = saved.selection;
       this.#restoring = saved.caption;
       this.player.restore(saved.time, saved.muted);
@@ -276,6 +226,7 @@ export class EditorSession {
       f.caption !== undefined ||
       f.message.trim() !== "" ||
       f.attachments.length > 0 ||
+      f.pointers.length > 0 ||
       f.uploading > 0 ||
       this.boxDraft
     );
@@ -376,10 +327,13 @@ export class EditorSession {
     const sent = owner ?? this.#owner;
 
     if (!sent) return;
-    const accepted = key && text ? { ...sent, prompt: [base, key, text] as const } : sent;
+    this.acknowledge(key && text ? { ...sent, prompt: [base, key, text] as const } : sent);
+  }
 
-    if (this.onAcceptPrompt) this.onAcceptPrompt(accepted);
-    else this.removePrompt(accepted);
+  /** A request went through: drop what it took from the draft, wherever that draft is now. */
+  acknowledge(sent: AcceptedPrompt) {
+    if (this.onAcceptPrompt) this.onAcceptPrompt(sent);
+    else this.removePrompt(sent);
   }
 
   removePrompt(sent: AcceptedPrompt) {
@@ -396,6 +350,7 @@ export class EditorSession {
 
     if (this.#owner?.id !== sent.id || this.#owner.created !== sent.created) return;
     this.set("attachments", remainingAttachments(this.#fields.attachments, sent.attachments));
+    this.set("pointers", remainingPointers(this.#fields.pointers, sent.pointerTokens));
 
     if (!sent.prompt) return;
     const [base, key, text] = sent.prompt;

@@ -74,6 +74,7 @@ export const creativeEn = {
   ideaFile: "Develop the attached material into a story and script.",
   removeMode: "Clear starting point",
   fileHelp: "Drop a video or picture to edit it. Attach multiple files as references.",
+  startFromVideo: "Start a new video from this one",
   oneItem: "Your first request creates one video. You can return to any idea later.",
   ideas: "Ideas",
   outline: "Story & script",
