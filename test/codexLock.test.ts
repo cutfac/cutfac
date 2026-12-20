@@ -4,12 +4,14 @@ import { join } from "node:path";
 import { Clock, Effect, FileSystem, Layer, Option } from "effect";
 
 import { connectCodex, mcpLaunch } from "../src/core/agents.ts";
+import { codexCleanup } from "../src/core/codexCleanup.ts";
 import { codexConfigFile } from "../src/core/codexConfig.ts";
 import { TempRoots } from "../src/core/codexEntries.ts";
 import { breakAbandoned, CodexLockWait, codexLockPath } from "../src/core/codexLock.ts";
+import { CommandFailed } from "../src/core/errors.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
-import { fakeCodexHome } from "./fakeCodex.ts";
+import { cutfacTable, fakeCodexHome } from "./fakeCodex.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("Test"), fakeAgents));
@@ -92,6 +94,28 @@ it.live("waits for a Cutfac that holds the lock, then gives up without writing",
     });
     expect(yield* codex.text).toBe("");
     expect(yield* fs.exists(lock)).toBe(true);
+  }),
+);
+
+it.live("an applied cleanup gives up while the lock is held, and a dry run doesn't need it", () =>
+  Effect.gen(function* () {
+    const codex = yield* fakeCodexHome();
+    const seeded = cutfacTable("cutfac-gone", join(codex.base, "gone"));
+
+    yield* codex.seed(seeded);
+    yield* lockAs(codex, process.pid);
+
+    const run = (apply: boolean) =>
+      codex
+        .provide(codexCleanup(apply))
+        .pipe(Effect.provideService(TempRoots, []), Effect.provideService(CodexLockWait, 300));
+
+    const applied = yield* Effect.flip(run(true));
+    const dry = yield* run(false);
+
+    expect(applied).toBeInstanceOf(CommandFailed);
+    expect(dry.verdicts.map(({ remove }) => remove)).toEqual([true]);
+    expect(yield* codex.text).toBe(seeded);
   }),
 );
 

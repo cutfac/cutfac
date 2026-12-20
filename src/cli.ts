@@ -16,7 +16,8 @@ import {
 } from "./core/agents.ts";
 import { agentSetup } from "./core/agentSetup.ts";
 import { COMPILED } from "./core/build.ts";
-import { describeError, InvalidRequest } from "./core/errors.ts";
+import { codexCleanup } from "./core/codexCleanup.ts";
+import { CommandFailed, describeError, InvalidRequest } from "./core/errors.ts";
 import { learn, learnInputOf } from "./core/learn.ts";
 import { logDir, logToFile } from "./core/logFile.ts";
 import { type RunToken, RunTokenJson } from "./core/runOwnership.ts";
@@ -331,6 +332,79 @@ const agentSetupCommand = Command.make(
   ),
 );
 
+type CleanupResult = Effect.Success<ReturnType<typeof codexCleanup>>;
+
+/** What happened to an entry the cleanup judged, or would, and why. */
+function cleanupAction(
+  apply: boolean,
+  judged: CleanupResult["verdicts"][number],
+  result: CleanupResult,
+) {
+  const { entry, remove, reason } = judged;
+
+  if (!remove) return `kept: ${reason}`;
+
+  if (!apply) return `would remove: ${reason}`;
+
+  if (result.changed.includes(entry.name)) return "kept: it changed while the cleanup ran";
+
+  const failed = result.failed.some((failure) => failure.name === entry.name);
+
+  return `${failed ? "could not remove" : "removed"}: ${reason}`;
+}
+
+/** How many entries the cleanup removed, kept and couldn't remove, or would remove and keep. */
+function cleanupSummary(apply: boolean, { verdicts, failed, changed }: CleanupResult) {
+  const dead = verdicts.filter((verdict) => verdict.remove).length;
+  const kept = `${verdicts.length - dead + changed.length} kept`;
+
+  if (!apply) return `${dead} would be removed, ${kept}.`;
+  const removed = `${dead - failed.length - changed.length} removed`;
+
+  return failed.length === 0
+    ? `${removed}, ${kept}.`
+    : `${removed}, ${kept}, ${failed.length} could not be removed.`;
+}
+
+/** Cutfac's dead entries in the user's Codex config: listed, and removed with `--apply`. */
+const codexCleanupCommand = Command.make(
+  "codex-cleanup",
+  {
+    apply: Flag.Boolean("apply").pipe(
+      Flag.withDescription("Remove them; without it, only list what would be removed"),
+      Flag.withDefault(false),
+    ),
+  },
+  Effect.fn("cli.codexCleanup")(function* ({ apply }) {
+    const result = yield* codexCleanup(apply);
+    const { file, verdicts, failed } = result;
+
+    if (verdicts.length === 0) return yield* Console.log(`No entries of Cutfac's in ${file}`);
+    yield* Console.log(`Cutfac's entries in ${file}:`);
+
+    for (const judged of verdicts) {
+      const { name, root } = judged.entry;
+      yield* Console.log(`  ${name} → ${root}  [${cleanupAction(apply, judged, result)}]`);
+    }
+
+    for (const { name, detail } of failed) yield* Console.log(`  ${name}: ${detail}`);
+    yield* Console.log(`\n${cleanupSummary(apply, result)}`);
+
+    if (!apply && verdicts.some((verdict) => verdict.remove))
+      yield* Console.log(`Run \`${cliLine} codex-cleanup --apply\` to remove them.`);
+
+    if (failed.length > 0) {
+      return yield* new CommandFailed({
+        message: `Codex couldn't remove ${failed.map(({ name }) => name).join(", ")}`,
+      });
+    }
+  }),
+).pipe(
+  Command.withDescription(
+    "List the entries Cutfac left in ~/.codex/config.toml for workspaces that are gone; --apply removes them",
+  ),
+);
+
 const READINESS = {
   ready: "ready",
   outdated: "needs an update",
@@ -362,7 +436,15 @@ const agents = Command.make(
 
 const cutfac = Command.make("cutfac").pipe(
   Command.withDescription("Cutfac — make short-form videos with your own agent"),
-  Command.withSubcommands([init, serve, mcp, learnCommand, agentSetupCommand, agents]),
+  Command.withSubcommands([
+    init,
+    serve,
+    mcp,
+    learnCommand,
+    agentSetupCommand,
+    codexCleanupCommand,
+    agents,
+  ]),
 );
 
 /**

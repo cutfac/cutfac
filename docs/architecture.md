@@ -27,6 +27,14 @@ started with Cutfac's launch uses the name connecting would choose, or a `-run` 
 uses the entry registered for this workspace, even under an old name. Runs switch off a server that
 a trusted project's `.codex/config.toml` redefines for another workspace.
 
+`cutfac codex-cleanup` lists Cutfac's entries with what it would do and why, and changes nothing;
+`--apply` removes the dead ones through `codex mcp remove`, holding the same lock and checking each
+entry again just before removing it, and fails if Codex couldn't remove one. An entry is dead when
+its workspace is in a temporary folder, even through a link that leads nowhere, or when its folder
+or launch script is gone and the folder that held it is still there; a missing folder under a link
+that leads somewhere is gone. It keeps an entry on a `/Volumes` drive that isn't connected, one
+whose path runs through a link that leads nowhere or a missing folder, and any it can't check.
+
 ## Components
 
 | Path          | Role                                                                                                                                                                                          |
