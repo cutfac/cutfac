@@ -19,6 +19,7 @@ import {
   adoptEntry,
   closeAdopt,
   requestAdopt as requestStoredAdopt,
+  selectAdoptShots,
   setAdoptApplying,
   type AdoptRequest,
   type AdoptState,
@@ -27,7 +28,7 @@ import { ADOPTION_CONFLICT, adoptEstimate, rowChangedCuts, runningAdopt } from "
 import { productionLineage } from "../../lib/cut-lineage.ts";
 import { useEditorSession, type EditorSession } from "../../lib/editor-session.ts";
 import { errorText, sendFailed } from "../../lib/notify.ts";
-import { AdoptDialog } from "./adopt-dialog.tsx";
+import { AdoptDialog, adoptChoices } from "./adopt-dialog.tsx";
 import { rowPlan } from "./canvas-data.ts";
 import { useComposition } from "./composition.tsx";
 import type { CreativePage } from "./creative-page.ts";
@@ -75,11 +76,12 @@ export function AdoptDialogHost() {
   if (current === undefined || !samePlan(state.plan, current)) return null;
 
   if (Option.isSome(running)) return null;
-  const { key, preview, plan, applying } = state;
+  const { key, preview, plan, applying, shots, selected, loading } = state;
+  const choices = adoptChoices(plan, shots);
   const minutes = Option.getOrUndefined(adoptEstimate(item.doc.feedback));
 
   async function apply() {
-    if (applying) return;
+    if (applying || loading || selected.length === 0) return;
 
     if (current === undefined || !samePlan(plan, current)) {
       closeAdopt(item.id);
@@ -90,10 +92,7 @@ export function AdoptDialogHost() {
     setAdoptApplying(item.id, key, true);
 
     try {
-      const sent = await adopt(
-        preview.cuts.map((cut) => cut.shot),
-        preview.revision,
-      );
+      const sent = await adopt(selected, preview.revision);
 
       if (sent) closeAdopt(item.id);
     } catch (cause) {
@@ -104,11 +103,21 @@ export function AdoptDialogHost() {
     }
   }
 
+  function toggle(shot: string, checked: boolean) {
+    const next = checked ? [...selected, shot] : selected.filter((chosen) => chosen !== shot);
+
+    selectAdoptShots(item.id, key, next);
+  }
+
   return (
     <AdoptDialog
+      choices={choices}
+      selected={selected}
       preview={preview}
+      loading={loading}
       minutes={minutes}
       applying={applying}
+      onToggle={toggle}
       onApply={() => void apply()}
       onClose={() => closeAdopt(item.id)}
     />

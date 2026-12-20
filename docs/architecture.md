@@ -178,7 +178,10 @@ when no scene has that id (`missing`), or when its scene shares a clip with anot
 has no cut for, as with a row made before a split (`pieces`). `POST /api/item/adopt/preview`
 reads the row as the board has it (`plan`, unsaved edits included, else the `base` version) and
 reports the scenes the cuts replace, the cuts that can't be placed, cuts whose scene changed
-since its still was taken, and whether the film has music or scene audio. Timing is compared on
+since its still was taken, and whether the film has music or scene audio. The dialog offers the
+cuts with checkboxes, all picked; picking another subset re-requests the preview after a short
+pause, keeping the old preview while loading, and a reply for an older pick is dropped by the
+store's sequence (`adopt-store.ts`). Timing is compared on
 the frame grid (`round(seconds × fps)` against the scene's frames), so an unchanged cut moves
 nothing, and every later scene whose start changes is listed even when the total length stays
 the same.
