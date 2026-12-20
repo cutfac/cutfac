@@ -202,6 +202,12 @@ alternatives, and a row's videos stay attached to it.
   field and lands when that drag or typing ends, and leaves a new item the user added in view alone;
   a duplicated row keeps its own framing of both rows. Under reduced motion the view jumps instead
   of panning.
+- Opening the planning canvas frames the working row at a readable zoom, at least 66% so cut
+  descriptions show and never past 110%, with the row's left edge and header in view; a row that
+  is wider than the pane keeps its left edge in view and runs off the right instead of centering.
+  With no working row the canvas fits everything. Leaving and reopening the canvas for an item
+  restores the view the user last left it at in that workspace, also after a reload; the 기획 캔버스
+  entry keeps that view, while a newly made film row still opens framed on its row.
 - 정리해 줘 keeps to what is selected: with several items or a row selected it arranges positions,
   sizes and grouping without rewriting text, removing items or adding notes; with one note or loose
   cut selected it rewrites that item's text in place. Words in the request that say otherwise win.

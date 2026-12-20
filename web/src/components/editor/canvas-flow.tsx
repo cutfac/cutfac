@@ -3,8 +3,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { rowsOf } from "../../../../src/core/planningCanvas.ts";
+import { api } from "../../api.ts";
+import { useLive } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { canvasOpening, frameRow } from "../../lib/canvas-viewport.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
+import { LiveState } from "../../lib/live.ts";
+import { planningEntry } from "../../lib/planning-entry.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
 import { CanvasAgentChange } from "./canvas-agent-change.tsx";
 import type { CanvasCut } from "./canvas-board.ts";
@@ -21,7 +26,7 @@ import {
 } from "./canvas-board.ts";
 import { useFrameNewItems } from "./canvas-framing.ts";
 import { freeTypes } from "./canvas-free.tsx";
-import type { CanvasFlowNode } from "./canvas-nodes.ts";
+import { rowNodeId, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { rowTypes } from "./canvas-row.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { shotTypes } from "./story-shot.tsx";
@@ -58,8 +63,33 @@ function pointerOf(event: MouseEvent | TouchEvent) {
   return touch !== undefined ? { x: touch.clientX, y: touch.clientY } : { x: 0, y: 0 };
 }
 
-export function CanvasFlow({
+function rowBoxOf(nodes: readonly CanvasFlowNode[], id: string) {
+  const node = nodes.find((entry) => entry.id === id);
+
+  if (node === undefined) return undefined;
+
+  const width = node.width ?? node.measured?.width ?? 0;
+  const height = node.height ?? node.measured?.height ?? 0;
+
+  if (width <= 0 || height <= 0) return undefined;
+
+  return { x: node.position.x, y: node.position.y, width, height };
+}
+
+export function CanvasFlow(props: Props) {
+  const workspace = useLive("workspace", api.workspace);
+  const root = workspace.data?.root;
+
+  if (root !== undefined) return <CanvasFlowScope key={root} {...props} root={root} />;
+
+  if (!LiveState.$is("Failed")(workspace.state)) return <div className="size-full" />;
+
+  return <CanvasFlowScope {...props} root="" />;
+}
+
+function CanvasFlowScope({
   itemId,
+  root,
   nodes,
   plan,
   pan,
@@ -70,18 +100,26 @@ export function CanvasFlow({
   previewing,
   change,
   refresh,
-}: Props) {
+}: Props & { root: string }) {
   const t = useMessages().canvas;
   const session = useEditorSession();
-  const { canvas, page, sendOps, writer } = usePlanning()!;
+  const { canvas, item: planningItem, page, sendOps, writer } = usePlanning()!;
+  const created = planningItem.doc.created;
   const flow = useReactFlow<CanvasFlowNode>();
-  const [initial] = useState(() => savedViewport(itemId));
+  const [focus] = useState(() => focusedRow(itemId));
 
-  const [focus] = useState(() => {
-    const node = focusedRow(itemId);
+  const [opening] = useState(() => {
+    const entry = planningEntry(page.book)?.rowId;
 
-    return node === undefined ? undefined : { node, options: { ...fit, nodes: [{ id: node }] } };
+    return canvasOpening({
+      remembered: savedViewport({ root, itemId, created }),
+      focused: focus,
+      entry: entry === undefined ? undefined : rowNodeId(entry),
+    });
   });
+
+  const holder = useRef<HTMLDivElement>(null);
+  const [pane, setPane] = useState<{ width: number; height: number }>();
 
   const [drag, setDrag] = useState<{ id: string; position: { x: number; y: number } }>();
   const planRef = useRef(plan);
@@ -95,8 +133,34 @@ export function CanvasFlow({
   useEffect(() => {
     if (focus === undefined) return;
 
-    clearFocusedRow(itemId, focus.node);
+    clearFocusedRow(itemId, focus);
   }, [itemId, focus]);
+
+  useLayoutEffect(() => {
+    const element = holder.current;
+
+    if (element === null) return;
+
+    const measure = () => {
+      const { width, height } = element.getBoundingClientRect();
+
+      if (width <= 0 || height <= 0) return false;
+
+      setPane({ width, height });
+
+      return true;
+    };
+
+    if (measure()) return;
+
+    const observer = new ResizeObserver(() => {
+      if (measure()) observer.disconnect();
+    });
+
+    observer.observe(element);
+
+    return () => observer.disconnect();
+  }, []);
 
   function currentPlan() {
     return session.get("storyDrafts").get(page.key) ?? planRef.current;
@@ -288,32 +352,49 @@ export function CanvasFlow({
     });
   };
 
+  const rowBox = opening.kind === "row" ? rowBoxOf(nodes, opening.node) : undefined;
+
+  const openViewport =
+    opening.kind === "remembered"
+      ? opening.viewport
+      : opening.kind === "row" && rowBox !== undefined && pane !== undefined
+        ? frameRow(rowBox, pane)
+        : undefined;
+
+  const fitAll = opening.kind === "fit" || (opening.kind === "row" && rowBox === undefined);
+
+  const ready = opening.kind !== "row" || rowBox === undefined || pane !== undefined;
+
   return (
-    <ReactFlow<CanvasFlowNode>
-      className="[&_.react-flow__node.draggable]:cursor-default [&_.react-flow__node.draggable.dragging]:cursor-grabbing"
-      nodes={flowNodes}
-      nodeTypes={nodeTypes}
-      noWheelClassName="overflow-y-auto"
-      nodesConnectable={false}
-      nodesFocusable={false}
-      elementsSelectable={false}
-      deleteKeyCode={null}
-      selectionKeyCode={null}
-      panActivationKeyCode={null}
-      panOnDrag={pan || panButtons}
-      zoomOnDoubleClick={false}
-      fitView={focus !== undefined || initial === undefined}
-      fitViewOptions={focus === undefined ? fit : focus.options}
-      {...(focus === undefined && initial !== undefined && { defaultViewport: initial })}
-      minZoom={0.12}
-      maxZoom={2.5}
-      proOptions={proOptions}
-      onMoveEnd={(_, viewport) => rememberViewport(itemId, viewport)}
-      onNodeDrag={onNodeDrag}
-      onNodeDragStop={onNodeDragStop}
-    >
-      <Background gap={22} size={1.2} color="var(--muted-foreground)" className="opacity-35" />
-      <CanvasAgentChange />
-    </ReactFlow>
+    <div ref={holder} className="size-full">
+      {ready && (
+        <ReactFlow<CanvasFlowNode>
+          className="[&_.react-flow__node.draggable]:cursor-default [&_.react-flow__node.draggable.dragging]:cursor-grabbing"
+          nodes={flowNodes}
+          nodeTypes={nodeTypes}
+          noWheelClassName="overflow-y-auto"
+          nodesConnectable={false}
+          nodesFocusable={false}
+          elementsSelectable={false}
+          deleteKeyCode={null}
+          selectionKeyCode={null}
+          panActivationKeyCode={null}
+          panOnDrag={pan || panButtons}
+          zoomOnDoubleClick={false}
+          fitView={fitAll}
+          fitViewOptions={fit}
+          {...(openViewport !== undefined && { defaultViewport: openViewport })}
+          minZoom={0.12}
+          maxZoom={2.5}
+          proOptions={proOptions}
+          onMoveEnd={(_, viewport) => rememberViewport({ root, itemId, created }, viewport)}
+          onNodeDrag={onNodeDrag}
+          onNodeDragStop={onNodeDragStop}
+        >
+          <Background gap={22} size={1.2} color="var(--muted-foreground)" className="opacity-35" />
+          <CanvasAgentChange />
+        </ReactFlow>
+      )}
+    </div>
   );
 }

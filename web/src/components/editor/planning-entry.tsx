@@ -8,8 +8,7 @@ import type { ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { planningEntry } from "../../lib/planning-entry.ts";
-import { rowNodeId } from "./canvas-nodes.ts";
-import { focusRowOnOpen } from "./story-viewport.ts";
+import { forgetFocusedRow } from "./story-viewport.ts";
 
 export function PlanningEntryButton({
   item,
@@ -49,8 +48,7 @@ export function PlanningEntryButton({
       title={t.planningCanvasTip}
       aria-label={t.planningCanvas}
       onClick={() => {
-        if (entry.rowId !== undefined) focusRowOnOpen(item.id, rowNodeId(entry.rowId));
-
+        forgetFocusedRow(item.id);
         setPick(entry.pick);
       }}
     >

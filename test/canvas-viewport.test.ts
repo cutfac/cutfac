@@ -1,0 +1,143 @@
+import { expect, test } from "bun:test";
+
+import { rowSize } from "../src/core/canvasLayout.ts";
+import {
+  canvasOpening,
+  decodeViewports,
+  frameRow,
+  viewportIn,
+  viewportsKey,
+  withViewport,
+  type CanvasViewport,
+  type ViewportScope,
+} from "../web/src/lib/canvas-viewport.ts";
+
+const pane = { width: 1450, height: 780 };
+
+// story-shot.tsx hides cut descriptions below 0.65 zoom.
+const DESCRIPTION_ZOOM = 0.65;
+
+test("a 7-cut row opens with cut descriptions showing and its left edge in view", () => {
+  const row = { x: 0, y: 80, ...rowSize(7) };
+  const viewport = frameRow(row, pane);
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(DESCRIPTION_ZOOM);
+  expect(viewport.x + row.x * viewport.zoom).toBeGreaterThanOrEqual(0);
+  expect(viewport.x + row.x * viewport.zoom).toBeLessThan(pane.width);
+  expect(viewport.y + row.y * viewport.zoom).toBeGreaterThanOrEqual(0);
+});
+
+test("a row wider than the pane keeps its readable zoom and its left edge in view", () => {
+  const row = { x: 60, y: 80, ...rowSize(9) };
+  const viewport = frameRow(row, pane);
+  const left = viewport.x + row.x * viewport.zoom;
+
+  expect(viewport.zoom).toBeCloseTo(0.66);
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left).toBeLessThan(pane.width / 4);
+});
+
+test("a narrow row fits fully without zooming past 1.1", () => {
+  const row = { x: 40, y: 20, ...rowSize(2) };
+  const viewport = frameRow(row, pane);
+  const left = viewport.x + row.x * viewport.zoom;
+  const top = viewport.y + row.y * viewport.zoom;
+
+  expect(viewport.zoom).toBeCloseTo(1.1);
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(pane.width);
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(pane.height);
+});
+
+test("a row taller than the pane keeps its header in view", () => {
+  const row = { x: 0, y: 100, ...rowSize(7) };
+  const viewport = frameRow(row, { width: 1450, height: 240 });
+  const top = viewport.y + row.y * viewport.zoom;
+
+  expect(viewport.zoom).toBeCloseTo(0.66);
+  expect(top).toBeCloseTo(24, 1);
+});
+
+test("reopening keeps the remembered viewport instead of framing the entry row", () => {
+  const remembered = { x: 12, y: -30, zoom: 0.92 };
+  const entry = "row:main";
+
+  expect(canvasOpening({ remembered, focused: undefined, entry })).toEqual({
+    kind: "remembered",
+    viewport: remembered,
+  });
+  expect(canvasOpening({ remembered: undefined, focused: undefined, entry })).toEqual({
+    kind: "row",
+    node: entry,
+  });
+  expect(canvasOpening({ remembered, focused: "row:film", entry })).toEqual({
+    kind: "row",
+    node: "row:film",
+  });
+  expect(canvasOpening({ remembered: undefined, focused: undefined, entry: undefined })).toEqual({
+    kind: "fit",
+  });
+});
+
+const scope = (
+  root: string,
+  itemId = "intro",
+  created: string | undefined = "2026-01-01",
+): ViewportScope => ({ root, itemId, created });
+
+const at = (zoom: number): CanvasViewport => ({ x: 12, y: -30, zoom });
+
+test("a stored viewport round-trips through the workspace record", () => {
+  const intro = scope("/ws/a");
+  const json = withViewport(null, intro, at(0.92));
+
+  expect(Object.values(decodeViewports(json))).toEqual([at(0.92)]);
+  expect(viewportIn(json, intro)).toEqual(at(0.92));
+});
+
+test("corrupt JSON and a zoom of zero or less decode to nothing", () => {
+  const intro = scope("/ws/a");
+
+  expect(decodeViewports("{not json")).toEqual({});
+  expect(viewportIn("{not json", intro)).toBeUndefined();
+  expect(viewportIn(withViewport(null, intro, { x: 0, y: 0, zoom: 0 }), intro)).toBeUndefined();
+  expect(viewportIn(withViewport(null, intro, { x: 0, y: 0, zoom: -1 }), intro)).toBeUndefined();
+});
+
+test("items keep their own remembered viewport in one workspace", () => {
+  const intro = scope("/ws/a", "intro", "c1");
+  const outro = scope("/ws/a", "outro", "c2");
+  const json = withViewport(withViewport(null, intro, at(0.92)), outro, at(1.4));
+
+  expect(viewportIn(json, intro)).toEqual(at(0.92));
+  expect(viewportIn(json, outro)).toEqual(at(1.4));
+});
+
+test("the same item id in two workspaces keeps its own viewport", () => {
+  const session = new Map<string, string>();
+
+  const remember = (item: ViewportScope, viewport: CanvasViewport) => {
+    const key = viewportsKey(item.root);
+    session.set(key, withViewport(session.get(key) ?? null, item, viewport));
+  };
+
+  const recall = (item: ViewportScope) =>
+    viewportIn(session.get(viewportsKey(item.root)) ?? null, item);
+
+  const first = scope("/ws/a", "intro", "c1");
+  const second = scope("/ws/b", "intro", "c1");
+  remember(first, at(0.92));
+  remember(second, at(1.4));
+
+  expect(recall(first)).toEqual(at(0.92));
+  expect(recall(second)).toEqual(at(1.4));
+});
+
+test("a recreated item with the same id starts without the old viewport", () => {
+  const old = scope("/ws/a", "intro", "c1");
+  const recreated = scope("/ws/a", "intro", "c2");
+  const json = withViewport(null, old, at(0.92));
+
+  expect(viewportIn(json, recreated)).toBeUndefined();
+});

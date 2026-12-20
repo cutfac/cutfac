@@ -1,6 +1,15 @@
 import { getViewportForBounds, useReactFlow, type Viewport } from "@xyflow/react";
 import { useEffect, useRef } from "react";
 
+import {
+  viewportIn,
+  viewportScopeKey,
+  viewportsKey,
+  withViewport,
+  type CanvasViewport,
+  type ViewportScope,
+} from "../../lib/canvas-viewport.ts";
+import { readSession, writeSession } from "../../lib/storage.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
 import type { ShotNode } from "./story-shot.tsx";
@@ -10,10 +19,25 @@ export const overview = { padding: 24, maxZoom: 1.2 };
 
 const viewports = new Map<string, Viewport>();
 
-export const savedViewport = (itemId: string) => viewports.get(itemId);
+export const savedViewport = (scope: ViewportScope): CanvasViewport | undefined => {
+  const key = viewportScopeKey(scope);
+  const remembered = viewports.get(key);
 
-export const rememberViewport = (itemId: string, viewport: Viewport) => {
-  viewports.set(itemId, viewport);
+  if (remembered !== undefined) return remembered;
+
+  const stored = viewportIn(readSession(viewportsKey(scope.root)), scope);
+
+  if (stored !== undefined) viewports.set(key, stored);
+
+  return stored;
+};
+
+export const rememberViewport = (scope: ViewportScope, viewport: Viewport) => {
+  viewports.set(viewportScopeKey(scope), viewport);
+
+  const key = viewportsKey(scope.root);
+
+  writeSession(key, withViewport(readSession(key), scope, viewport));
 };
 
 const focusRows = new Map<string, string>();
@@ -27,6 +51,10 @@ export const focusedRow = (itemId: string) => focusRows.get(itemId);
 
 export const clearFocusedRow = (itemId: string, node: string) => {
   if (focusRows.get(itemId) === node) focusRows.delete(itemId);
+};
+
+export const forgetFocusedRow = (itemId: string) => {
+  focusRows.delete(itemId);
 };
 
 export function useStoryViewport(
