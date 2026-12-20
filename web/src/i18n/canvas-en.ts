@@ -13,7 +13,8 @@ export const canvasEn = {
   openRow: "Open row",
   placeOnCanvas: "Place on canvas",
   tempRow: "Opened version",
-  viewing: "Viewing",
+  viewing: (version: string | undefined) => (version ? `Viewing ${version}` : "Viewing"),
+  rename: "Rename title",
   missingEdits: (count: number, version: string) =>
     count === 1
       ? `1 edit from ${version} isn't in this row`
@@ -37,7 +38,6 @@ export const canvasEn = {
   onlyCut: "You can take a cut out only when the row has more than one.",
   noReferences: "No reference files yet",
   making: "Making…",
-  makeWithRequest: "Add a request and make…",
   compareMine: "Before my edit",
   compareAgent: "Before AI edit",
   backToNow: "Back to now",

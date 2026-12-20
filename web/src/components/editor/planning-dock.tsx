@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { AdoptDialogHost } from "./adopt-flow.tsx";
-import { CanvasHost, useDetachedCanvas } from "./canvas-window.tsx";
+import { CanvasDetachContext, CanvasHost, useDetachedCanvas } from "./canvas-window.tsx";
 import { EditorDock, type EditorDockProps } from "./dock.tsx";
 import { PlanningProvider, type PlanningProps } from "./planning-controller.tsx";
 import { StoryProvider } from "./story-interaction.tsx";
@@ -32,7 +32,7 @@ function PlanningDock({
   stage,
 }: Props & { planning: PlanningProps }) {
   const { page } = planning;
-  const { creative: t } = useMessages();
+  const { creative: t, canvasBar } = useMessages();
   const title = page.creative.plan?.title ?? page.creative.outline?.title ?? t.ideas;
   const { child, open, dock } = useDetachedCanvas(title);
   const [pinned, setPinned] = useState(false);
@@ -97,9 +97,9 @@ function PlanningDock({
                 <AppWindowIcon />
                 <span className="@max-2xl/title:sr-only">{t.showWindow}</span>
               </Button>
-              <Button size="sm" variant="outline" onClick={dock} title={t.dock}>
+              <Button size="sm" variant="outline" onClick={dock} title={canvasBar.dock}>
                 <PanelsTopLeftIcon />
-                <span className="@max-2xl/title:sr-only">{t.dock}</span>
+                <span className="@max-2xl/title:sr-only">{canvasBar.dock}</span>
               </Button>
             </>
           ) : (
@@ -126,11 +126,18 @@ function PlanningDock({
       </InTitleBar>
       <PlanningProvider key={page.key} options={planning}>
         <StoryProvider>
-          <div className="@container/desk relative flex min-h-0 min-w-0 flex-1 gap-3 px-4 pt-1 pb-3">
-            <CanvasHost child={child}>
-              {stage}
-              <AdoptDialogHost />
-            </CanvasHost>
+          <div
+            className={cn(
+              "@container/desk relative flex min-h-0 min-w-0 flex-1 gap-3 px-4 pt-1",
+              (page.kind !== "board" || child) && "pb-3",
+            )}
+          >
+            <CanvasDetachContext value={{ detached: !!child, open, dock }}>
+              <CanvasHost child={child}>
+                {stage}
+                <AdoptDialogHost />
+              </CanvasHost>
+            </CanvasDetachContext>
             <section
               aria-label={t.askAgent}
               ref={panel}
@@ -138,6 +145,7 @@ function PlanningDock({
               className={cn(
                 "min-h-0 min-w-0 flex-col overflow-hidden rounded-3xl border bg-background",
                 visible ? "flex" : "hidden",
+                page.kind === "board" && !child && "mb-3",
                 child
                   ? "mx-auto w-full max-w-3xl"
                   : "w-[clamp(19rem,30%,24rem)] shrink-0 @max-3xl/desk:absolute @max-3xl/desk:inset-y-2 @max-3xl/desk:right-3 @max-3xl/desk:z-20 @max-3xl/desk:max-w-[calc(100%-1.5rem)] @max-3xl/desk:shadow-xl",

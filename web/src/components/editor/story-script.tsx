@@ -1,7 +1,4 @@
-import { ListIcon } from "lucide-react";
-
-import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 
 import { useMessages } from "../../i18n/index.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
@@ -13,19 +10,17 @@ import { useStoryInteraction } from "./story-interaction.tsx";
 
 export function StoryScript({
   beats,
-  locked,
   choose,
   why,
 }: {
   beats: ReturnType<typeof timeline>;
-  locked: boolean;
   why: string;
   choose: (number: number) => void;
 }) {
   const { state, dispatch } = useStoryInteraction();
   const { page, item } = usePlanning()!;
   const list = state.matches({ ready: "script" });
-  const { document } = useCanvasWindow();
+  const view = useCanvasWindow();
   const t = useMessages().story;
 
   const shown = shownPlan(page, state.matches({ ready: "comparing" }));
@@ -36,22 +31,9 @@ export function StoryScript({
       open={list}
       onOpenChange={(open) => (open ? dispatch({ type: "script" }) : dispatch({ type: "cancel" }))}
     >
-      <DialogTrigger
-        render={
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t.all}
-            title={t.all}
-            disabled={locked}
-          />
-        }
-      >
-        <ListIcon />
-      </DialogTrigger>
       {list && (
         <DialogContent
-          container={document.body}
+          container={view.document.body}
           className="max-h-[86dvh] grid-rows-[auto_minmax(0,1fr)] sm:max-w-3xl"
         >
           <DialogTitle>{t.all}</DialogTitle>

@@ -249,11 +249,17 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
       data-free
       onPointerDown={select}
       className={cn(
-        "flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card text-card-foreground shadow-sm",
+        "group/free flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card text-card-foreground shadow-sm",
         selected && "border-brand ring-2 ring-brand/40",
       )}
     >
-      <header className="flex shrink-0 items-center gap-1 px-2 py-1 text-xs text-muted-foreground">
+      <header
+        className={cn(
+          "flex shrink-0 items-center gap-1 px-2 py-1 text-xs text-muted-foreground",
+          !selected &&
+            "pointer-events-none opacity-0 group-focus-within/free:pointer-events-auto group-focus-within/free:opacity-100 group-hover/free:pointer-events-auto group-hover/free:opacity-100",
+        )}
+      >
         <span
           data-canvas-grip
           title={canDrag ? t.drag : undefined}

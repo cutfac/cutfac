@@ -59,3 +59,12 @@ test("a narrow header moves row controls to the toolbar and compacts the apply l
     compactPrimary: false,
   });
 });
+
+test("when even a short apply button would cover the title it floats with the row controls", () => {
+  for (const locale of ["ko", "en"] as const) {
+    expect(headerLayoutFor(locale, 1, 0.43, true)).toMatchObject({
+      controls: "toolbar",
+      floatPrimary: true,
+    });
+  }
+});

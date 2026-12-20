@@ -34,7 +34,7 @@ export function CanvasRowExtras({
       )}
       {missing !== undefined && (
         <span className="flex shrink-0 items-center gap-1">
-          <span className="text-sm font-medium whitespace-nowrap text-brand">
+          <span className="text-sm font-medium whitespace-nowrap text-foreground select-text">
             {c.missingEdits(missing.count, missing.fromLabel)}
           </span>
           <Button

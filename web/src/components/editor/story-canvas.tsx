@@ -1,6 +1,6 @@
 import "@xyflow/react/dist/base.css";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
-import { PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
+import { Option } from "effect";
 import { useEffect, useLayoutEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,8 @@ import { cn } from "@/lib/utils";
 
 import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { useCanvasPaletteHost } from "../../lib/canvas-commands.ts";
+import { canvasHint, hasSelectedBefore, rememberSelection } from "../../lib/canvas-hint.ts";
 import {
   clearCanvasEdit,
   noteCanvasCommitted,
@@ -16,22 +18,23 @@ import {
 } from "../../lib/planning-timing.ts";
 import type { StorySelection, SubmitStory } from "../../lib/story-machine.ts";
 import { timeline, validPlan, type Concept, type StoryTarget } from "../../lib/storyboard.ts";
+import { CanvasBar } from "./canvas-bar.tsx";
 import { canvasMoves } from "./canvas-board.ts";
 import { CanvasFlow } from "./canvas-flow.tsx";
 import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
-import { CanvasToolbar } from "./canvas-toolbar.tsx";
+import { CanvasPalette } from "./canvas-palette.tsx";
+import { CanvasTools } from "./canvas-tools.tsx";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { compareView, shownPlan, type BoardPage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
-import { StoryNavigation } from "./story-navigation.tsx";
 import { StoryPlayer } from "./story-player.tsx";
 import { StoryPrompt } from "./story-prompt.tsx";
 import { StoryScript } from "./story-script.tsx";
 import { useStoryControls, useStorySelection } from "./story-selection.ts";
 import { overview as fit, useStoryViewport } from "./story-viewport.ts";
-import { StoryVoice } from "./story-voice.tsx";
+import { useCanvasAdd } from "./use-canvas-add.ts";
 
 interface Props {
   page: BoardPage;
@@ -66,12 +69,18 @@ function Canvas({
   busy,
   attachments,
 }: Props) {
-  const t = useMessages().story;
-  const { creative: c } = useMessages();
+  const { story: t, creative: c } = useMessages();
   const { show, item, canvas, reload } = usePlanning()!;
   const flow = useReactFlow<CanvasFlowNode>();
   const { state, dispatch, width, height, panButtons } = useStoryControls();
   const [, setRevision] = useState(0);
+  const [palette, setPalette] = useState(false);
+  const [spacePan, setSpacePan] = useState(false);
+  const [selectedBefore, setSelectedBefore] = useState(() => hasSelectedBefore());
+  const view = useCanvasWindow();
+  const openLocal = () => setPalette(true);
+  useCanvasPaletteHost(view, openLocal);
+
   const { index } = state.context;
   const submitting = state.matches("submitting");
   const asking = state.matches({ ready: "asking" });
@@ -79,14 +88,20 @@ function Canvas({
   const selecting = asking || marking || submitting;
   const selection = selecting ? state.context.selection : undefined;
   const selectedItems = selecting ? state.context.items : [];
+  const selected = !!selection || selectedItems.length > 0;
   const editing = state.matches({ ready: "editing" });
-  const pan = state.matches({ ready: "panning" });
-  const playing = state.matches({ ready: "playing" });
   const previewing = state.context.ends.length > 0;
+  const pan = state.matches({ ready: "panning" }) || (spacePan && !previewing);
   const { edit, updated, compare } = page;
 
   const rawComparing = state.matches({ ready: "comparing" });
   const { comparing, cancel: leaveCompare } = compareView(rawComparing, compare);
+
+  if (selected && !selectedBefore) setSelectedBefore(true);
+
+  useEffect(() => {
+    if (selectedBefore) rememberSelection();
+  }, [selectedBefore]);
 
   useEffect(() => {
     if (leaveCompare) dispatch({ type: "cancel" });
@@ -217,7 +232,15 @@ function Canvas({
   );
 
   const revision = page.book.revision;
-  const view = useCanvasWindow();
+  const add = useCanvasAdd(boxes, activeBox);
+
+  const hint = canvasHint({
+    valid,
+    previewing,
+    pan,
+    hasRows: boxes.some((box) => box.kind === "row"),
+    selectedBefore,
+  });
 
   useLayoutEffect(() => {
     if (revision !== undefined) return notePlanningShown(item.id, revision, nodes.length, view);
@@ -250,7 +273,7 @@ function Canvas({
     attachments.length > 0,
   );
 
-  const prompt = (asking || submitting) && (selection || selectedItems.length > 0) && (
+  const prompt = (asking || submitting) && selected && (
     <StoryPrompt
       state={state}
       dispatch={dispatch}
@@ -263,33 +286,39 @@ function Canvas({
   );
 
   return (
-    <section aria-label={t.board} className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
-      <CanvasToolbar
-        shown={shown}
+    <section
+      data-story-canvas
+      aria-label={t.board}
+      className="flex min-h-0 min-w-0 flex-1 flex-col gap-2"
+    >
+      <CanvasBar
         total={total}
         count={beats.length}
         painted={painted}
         valid={valid}
         locked={locked}
-        layoutLocked={moves.layoutLocked}
-        styleFrames={selection?.styleFrames === true}
         comparing={comparing}
         updated={page.compare !== undefined}
         {...(page.compare !== undefined && { compareKind: page.compare.kind })}
         submitting={submitting}
         previewing={previewing}
         agent={agent}
-        onTitle={(title) => change({ ...plan, title })}
-        onStyleFrames={styleFrames}
         onToggleCompare={() => (comparing ? cancel() : dispatch({ type: "compare" }))}
         handoff={handoff}
         make={make}
         close={close}
       />
-      <div className="relative min-h-0 flex-1 overflow-hidden rounded-3xl border bg-muted/35">
+      <div
+        className={cn(
+          "@container/stage relative isolate min-h-0 flex-1 overflow-hidden",
+          previewing ? "bg-card" : "bg-muted/20",
+        )}
+      >
         <div
+          data-story-pane
           className={cn(
             "absolute inset-0 touch-none",
+            Option.isSome(hint) ? "[&_.bottom.center]:mb-24!" : "[&_.bottom.center]:mb-16!",
             previewing && "invisible",
             !pan &&
               "[&_.react-flow__pane]:cursor-crosshair [&_[data-story-frame]]:cursor-crosshair",
@@ -316,101 +345,101 @@ function Canvas({
           {outline && <AreaMark box={outline} look="draft" />}
         </div>
         {previewing ? (
-          <StoryPlayer beats={beats} blocked={blocked} choose={choose}>
-            {prompt}
-          </StoryPlayer>
+          <div className="absolute inset-x-0 top-0 bottom-14 @max-2xl/stage:bottom-24">
+            <StoryPlayer beats={beats} blocked={blocked} choose={choose}>
+              {prompt}
+            </StoryPlayer>
+          </div>
         ) : (
           prompt
         )}
-        {page.pending && edit && (
-          <output className="absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-popover px-3 py-2 text-sm whitespace-nowrap shadow">
-            <Spinner />
-            {page.approval ? c.approval : edit.styleFrames ? t.colorCreating : t.revising}
-            {page.feedback.run?.status === "running" && <PlanningElapsed />}
-            {page.parent && (
-              <Button size="xs" variant="quiet" onClick={() => show(page.parent!)}>
-                {c.turnBack}
-              </Button>
-            )}
-          </output>
-        )}
-      </div>
-      {state.matches({ ready: "lost" }) && (
-        <p role="alert" className="text-center text-sm break-keep">
-          {c.lost}
-        </p>
-      )}
-      {edit && !updated && !page.pending && (
-        <div className="flex items-center gap-2 text-sm">
-          <span>{page.queued ? t.queued : page.question ? c.answer : t.failed}</span>
-          {page.parent && (
-            <Button size="xs" variant="outline" onClick={() => show(page.parent!)}>
-              {c.turnBack}
-            </Button>
+        <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex flex-col items-center gap-2 text-sm">
+          {page.pending && edit && (
+            <output className="pointer-events-auto flex items-center gap-2 rounded-full bg-popover px-3 py-2 whitespace-nowrap shadow">
+              <Spinner />
+              {page.approval ? c.approval : edit.styleFrames ? t.colorCreating : t.revising}
+              {page.feedback.run?.status === "running" && <PlanningElapsed />}
+              {page.parent && (
+                <Button size="xs" variant="quiet" onClick={() => show(page.parent!)}>
+                  {c.turnBack}
+                </Button>
+              )}
+            </output>
           )}
-          {!page.queued && !page.question && plan === page.base && !busy && (
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() =>
-                dispatch({
-                  type: "select",
-                  target: {
-                    selected: edit.selected,
-                    ...(edit.styleFrames && { styleFrames: true }),
-                    ...(edit.region && { region: edit.region }),
-                    ...(edit.subjects && { subjects: edit.subjects }),
-                  },
-                  text: page.feedback.body,
-                })
-              }
+          {state.matches({ ready: "lost" }) && (
+            <p
+              role="alert"
+              className="pointer-events-auto rounded-2xl bg-popover px-3 py-2 text-center break-keep shadow select-text"
             >
-              {t.retryEdit}
-            </Button>
+              {c.lost}
+            </p>
+          )}
+          {edit && !updated && !page.pending && (
+            <div className="pointer-events-auto flex items-center gap-2 rounded-2xl bg-popover px-3 py-2 shadow">
+              <span className="select-text">
+                {page.queued ? t.queued : page.question ? c.answer : t.failed}
+              </span>
+              {page.parent && (
+                <Button size="xs" variant="outline" onClick={() => show(page.parent!)}>
+                  {c.turnBack}
+                </Button>
+              )}
+              {!page.queued && !page.question && plan === page.base && !busy && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    dispatch({
+                      type: "select",
+                      target: {
+                        selected: edit.selected,
+                        ...(edit.styleFrames && { styleFrames: true }),
+                        ...(edit.region && { region: edit.region }),
+                        ...(edit.subjects && { subjects: edit.subjects }),
+                      },
+                      text: page.feedback.body,
+                    })
+                  }
+                >
+                  {t.retryEdit}
+                </Button>
+              )}
+            </div>
           )}
         </div>
-      )}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {previewing ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={asking || submitting}
-            onClick={() => dispatch({ type: playing ? "pause" : "resume" })}
+        {Option.isSome(hint) && (
+          <p
+            className={cn(
+              "absolute z-10 text-center text-xs break-keep",
+              previewing
+                ? "right-64 bottom-5 left-4 @max-2xl/stage:right-4 @max-2xl/stage:bottom-14"
+                : "inset-x-3 bottom-16 mx-auto w-fit max-w-full rounded-2xl bg-popover/90 px-3 py-1.5",
+              valid ? "pointer-events-none text-muted-foreground" : "text-destructive select-text",
+            )}
           >
-            {playing ? <PauseIcon /> : <PlayIcon />}
-            {playing ? t.pause : t.resume}
-          </Button>
-        ) : (
-          <StoryNavigation />
+            {t[hint.value]}
+          </p>
         )}
-        <div className="flex items-center gap-1">
-          <StoryVoice shot={playing ? beats[index]?.shot : undefined} index={index} />
-          <StoryScript
-            beats={beats}
-            why={shown.why}
-            locked={locked}
-            choose={(number) => {
-              choose({ selected: [number] });
-            }}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={previewing ? asking || submitting : !valid || blocked}
-            title={t.preview}
-            onClick={() =>
-              previewing ? cancel() : dispatch({ type: "play", ends: beats.map((b) => b.end) })
-            }
-          >
-            {previewing ? <SquareIcon /> : <PlayIcon />}
-            {previewing ? t.stop : t.play}
-          </Button>
-        </div>
+        <CanvasTools
+          add={add}
+          bounds={bounds}
+          beats={beats}
+          valid={valid}
+          blocked={blocked}
+          locked={locked}
+          layoutLocked={moves.layoutLocked}
+          pan={pan}
+          onSpacePan={setSpacePan}
+          styleFrames={styleFrames}
+          openLocal={openLocal}
+        />
       </div>
-      <p className="text-center text-xs break-keep text-muted-foreground">
-        {!valid ? t.invalid : previewing ? t.markHere : pan ? t.panHint : t.instructions}
-      </p>
+      <StoryScript
+        beats={beats}
+        why={shown.why}
+        choose={(number) => choose({ selected: [number] })}
+      />
+      <CanvasPalette open={palette} onOpenChange={setPalette} />
     </section>
   );
 }

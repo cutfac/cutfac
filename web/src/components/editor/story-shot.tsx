@@ -7,7 +7,7 @@ import {
   PlusIcon,
   Trash2Icon,
 } from "lucide-react";
-import { use } from "react";
+import { use, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -109,6 +109,12 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   const small = useViewportStore((s) => s.transform[2] < 0.43);
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked, canDrag } = data;
+  const frame = useRef<HTMLButtonElement>(null);
+
+  const chrome =
+    !active &&
+    !editing &&
+    "pointer-events-none opacity-0 group-hover/shot:pointer-events-auto group-hover/shot:opacity-100 group-focus-within/shot:pointer-events-auto group-focus-within/shot:opacity-100";
 
   const shown = shownPlan(page, state.matches({ ready: "comparing" }));
   const film = usePlanFilm(item, shown);
@@ -123,8 +129,13 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
     <article
       data-story-shot={number}
       aria-label={t.selection(String(number))}
+      onPointerDown={(event) => {
+        // Keep double-clicks on the frame while selection still receives move/up by bubbling.
+        if (event.defaultPrevented && !editing && !locked && event.button === 0 && event.isPrimary)
+          frame.current?.setPointerCapture(event.pointerId);
+      }}
       className={cn(
-        "pointer-events-auto relative flex size-full flex-col rounded-3xl border bg-card p-3 text-card-foreground shadow-sm transition-colors",
+        "group/shot pointer-events-auto relative flex size-full flex-col rounded-3xl border bg-card p-3 text-card-foreground shadow-sm transition-colors",
         active || editing ? "border-brand ring-2 ring-brand/40" : "hover:border-foreground/40",
       )}
     >
@@ -139,6 +150,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
           title={canDrag ? canvas.drag : undefined}
           className={cn(
             "-m-1 shrink-0 p-1",
+            chrome,
             canDrag
               ? "cursor-grab text-muted-foreground active:cursor-grabbing"
               : "cursor-default text-muted-foreground/35",
@@ -176,37 +188,38 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
               title={canvas.changedCut}
               className="flex size-3 shrink-0 items-center justify-center"
             >
-              <span className="size-2 rounded-full bg-selection" aria-hidden />
+              <span className="size-2 rounded-full bg-muted-foreground" aria-hidden />
             </span>
           )}
-          {!editing && !tiny && (
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              className="-mx-0.5 size-6"
-              disabled={locked}
-              aria-label={t.expand(number)}
-              title={t.expand(number)}
-              onClick={data.inspect}
-            >
-              <ExpandIcon />
-            </Button>
+          {!editing && (
+            <div className={cn("flex items-center gap-1", chrome)}>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                className="-mx-0.5 size-6"
+                disabled={locked}
+                aria-label={t.expand(number)}
+                title={t.expand(number)}
+                onClick={data.inspect}
+              >
+                <ExpandIcon />
+              </Button>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                className="-mx-0.5 size-6"
+                aria-label={t.edit}
+                title={t.edit}
+                onClick={data.edit}
+                disabled={locked}
+              >
+                <PencilIcon />
+              </Button>
+            </div>
           )}
-          {editing ? (
+          {editing && (
             <Button variant="secondary" size="xs" onClick={data.edit}>
               {t.done}
-            </Button>
-          ) : (
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              className={small ? "sr-only focus:not-sr-only" : "-mx-0.5 size-6"}
-              aria-label={t.edit}
-              title={t.edit}
-              onClick={data.edit}
-              disabled={locked}
-            >
-              <PencilIcon />
             </Button>
           )}
         </div>
@@ -269,11 +282,21 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
             )}
           >
             <button
+              ref={frame}
               style={{ "--ratio": ratio }}
               type="button"
               data-story-frame
               aria-label={t.pick(number)}
               aria-pressed={active}
+              onDoubleClick={() => {
+                if (!locked) data.inspect();
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+
+                if (!locked && !event.repeat) data.edit();
+              }}
               onClick={(event) => {
                 if (event.detail === 0) data.choose();
               }}
@@ -333,7 +356,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
       {data.next && (
         <ArrowRightIcon
           aria-hidden
-          className="pointer-events-none absolute top-1/2 -right-7 size-5 -translate-y-1/2 text-muted-foreground/65"
+          className="pointer-events-none absolute top-1/2 -right-7 size-5 -translate-y-1/2 text-muted-foreground/35"
         />
       )}
     </article>

@@ -1,9 +1,12 @@
 import { adoptEn } from "./adopt-en.ts";
 import { approvalEn } from "./approval-en.tsx";
 import { boardEn } from "./board-en.tsx";
+import { canvasBarEn } from "./canvas-bar-en.ts";
 import { canvasChangeEn } from "./canvas-change-en.ts";
 import { canvasCommandsEn } from "./canvas-commands-en.ts";
 import { canvasEn } from "./canvas-en.ts";
+import { canvasSelectEn } from "./canvas-select-en.ts";
+import { canvasToolsEn } from "./canvas-tools-en.ts";
 import { chatEn } from "./chat-en.tsx";
 import { composerEn } from "./composer-en.tsx";
 import { creativeEn } from "./creative-en.ts";
@@ -35,7 +38,10 @@ export const en = {
   ...chatEn,
   creative: creativeEn,
   canvas: canvasEn,
+  canvasBar: canvasBarEn,
+  canvasTools: canvasToolsEn,
   canvasCommands: canvasCommandsEn,
+  canvasSelect: canvasSelectEn,
   canvasChange: canvasChangeEn,
   strip: stripEn,
   ...composerEn,

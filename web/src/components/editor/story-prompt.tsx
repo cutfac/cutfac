@@ -1,36 +1,153 @@
-import { useViewportStore, type Rect } from "@xyflow/react";
+import { useNodes, useReactFlow, useViewportStore, type Rect } from "@xyflow/react";
 import { Option } from "effect";
-import { ArrowUpIcon, PaletteIcon, ScanIcon, XIcon } from "lucide-react";
-import { useEffect, useRef } from "react";
-
-import { Button } from "@/components/ui/button";
+import { ArrowUpIcon } from "lucide-react";
 import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupButton,
-  InputGroupTextarea,
-} from "@/components/ui/input-group";
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+
+import { InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { sendOnEnter } from "@/lib/utils";
 
-import { type AgentChoice } from "../../api.ts";
+import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { adoptableCuts, runningAdopt } from "../../lib/adopt.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
+import { promptPlacement } from "../../lib/prompt-place.ts";
 import {
   MAX_PROMPT_CHARACTERS,
   type StorySend,
   type StoryState,
   type SubmitStory,
 } from "../../lib/story-machine.ts";
-import { shotNumbers, type StoryTarget } from "../../lib/storyboard.ts";
-import { requestAdopt, trimPromptAdopt, useAdoptFlow, useBoardFilm } from "./adopt-flow.tsx";
-import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
+import { shotNumbers } from "../../lib/storyboard.ts";
+import type { CanvasFlowNode } from "./canvas-nodes.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { PendingPointers } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
+import { SelectionBar } from "./selection-bar.tsx";
+
+const GAP = 8;
+
+const TOOL_SPACE = 64;
+
+function FloatingPrompt({
+  bounds,
+  selectionKey,
+  bar,
+  children,
+}: {
+  bounds: Rect;
+  selectionKey: string | undefined;
+  bar: ReactNode;
+  children: ReactNode;
+}) {
+  const view = useCanvasWindow();
+  const flow = useReactFlow<CanvasFlowNode>();
+  const nodes = useNodes<CanvasFlowNode>();
+
+  const {
+    width,
+    height,
+    transform: [x, y, zoom],
+  } = useViewportStore();
+
+  const barBox = useRef<HTMLDivElement>(null);
+  const promptBox = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ barWidth: 0, barHeight: 32, promptHeight: 48 });
+
+  useLayoutEffect(() => {
+    const toolbar = barBox.current;
+    const prompt = promptBox.current;
+
+    if (!toolbar || !prompt) return;
+
+    const measure = () => {
+      const { width: barWidth, height: barHeight } = toolbar.getBoundingClientRect();
+      setSize({ barWidth, barHeight, promptHeight: prompt.offsetHeight });
+    };
+
+    const observer = new ResizeObserver(measure);
+    measure();
+    observer.observe(toolbar);
+    observer.observe(prompt);
+
+    return () => observer.disconnect();
+  }, []);
+
+  const promptWidth = Math.max(0, Math.min(416, width - GAP * 2));
+  const left = Math.max(GAP, Math.min(x + bounds.x * zoom, width - promptWidth - GAP));
+
+  const above = {
+    x: (left - x) / zoom,
+    y: bounds.y - (GAP + size.barHeight) / zoom,
+    width: size.barWidth / zoom,
+    height: size.barHeight / zoom,
+  };
+
+  const aboveBlocked = nodes.some((node) => {
+    if (node.hidden || (node.type === "shot" ? node.data.active : node.data.selected)) return false;
+
+    return flow.isNodeIntersecting(node, above);
+  });
+
+  const { barTop, promptTop, panBy } = promptPlacement({
+    selectionTop: y + bounds.y * zoom,
+    selectionBottom: y + (bounds.y + bounds.height) * zoom,
+    paneHeight: height - TOOL_SPACE,
+    gap: GAP,
+    barHeight: size.barHeight,
+    promptHeight: size.promptHeight,
+    aboveBlocked,
+  });
+
+  const reveal = useEffectEvent(() => {
+    if (!panBy) return;
+    const duration = view.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 200;
+    void flow.setViewport({ x, y: y - panBy, zoom }, { duration });
+  });
+
+  const measured = flow.viewportInitialized && height > 0 && bounds.height > 0 && size.barWidth > 0;
+
+  useEffect(() => {
+    if (!measured || selectionKey === undefined) return;
+
+    // useStoryViewport may fit the selected cuts on the first frame.
+    let frame = view.requestAnimationFrame(() => {
+      frame = view.requestAnimationFrame(() => reveal());
+    });
+
+    return () => view.cancelAnimationFrame(frame);
+  }, [selectionKey, measured, view]);
+
+  return (
+    <div
+      className="pointer-events-none absolute inset-y-0 left-(--left) z-10 w-(--width)"
+      style={{ "--left": `${left}px`, "--width": `${promptWidth}px` }}
+    >
+      <div
+        ref={barBox}
+        className="pointer-events-auto absolute top-(--top) w-fit max-w-full"
+        style={{ "--top": `${barTop}px` }}
+      >
+        {bar}
+      </div>
+      <div
+        ref={promptBox}
+        className="pointer-events-auto absolute top-(--top) w-full"
+        style={{ "--top": `${promptTop}px` }}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
 
 export function StoryPrompt({
   state,
@@ -52,115 +169,9 @@ export function StoryPrompt({
   const t = useMessages();
   const view = useCanvasWindow();
   const input = useRef<HTMLTextAreaElement>(null);
-  const { selection, items, text, error } = state.context;
-  const { page, canvas, item } = usePlanning()!;
-  const film = useBoardFilm();
-  const flow = useAdoptFlow(item.id);
-  const present = selection !== undefined || items.length > 0;
-  const color = selection?.styleFrames === true;
-  const shots = page.kind === "board" ? page.plan.shots : [];
-
-  const adoptCuts =
-    page.kind === "board" && page.version !== undefined
-      ? Option.getOrUndefined(adoptableCuts(page.plan.shots, selection, film))
-      : undefined;
-
-  const adoptKey =
-    page.kind === "board" && adoptCuts !== undefined
-      ? JSON.stringify(["prompt", adoptCuts, page.plan])
-      : undefined;
-
-  const adoptLoading = flow?.source === "prompt" && flow.key === adoptKey && flow.loading;
-
-  const running =
-    page.kind === "board" && page.version !== undefined
-      ? Option.getOrUndefined(runningAdopt(item.doc.feedback, page.version.id))
-      : undefined;
-
-  const runningNumbers =
-    running === undefined || page.kind !== "board"
-      ? []
-      : page.plan.shots.flatMap((shot, index) =>
-          shot.id !== undefined && running.shots.includes(shot.id) ? [index + 1] : [],
-        );
-
-  useEffect(() => {
-    trimPromptAdopt(item.id, adoptKey);
-  }, [item.id, adoptKey]);
-
-  const chip =
-    items.length > 0 && page.kind === "board"
-      ? selectionChip(
-          selectionCounts(
-            selectionItems(canvas, page.book, page.key, shots.length),
-            items,
-            selection?.selected.length ?? 0,
-          ),
-          t.canvas.selection,
-        )
-      : selection
-        ? t.story.selection(shotNumbers(selection.selected))
-        : "";
-
-  const missing = shots.flatMap((s, i) => (s.frame ? [] : [i + 1]));
-  const rest = missing.length > 0 && missing.length < shots.length;
-  const [first, ...others] = rest ? missing : shots.map((_, i) => i + 1);
-
-  const scope =
-    first !== undefined &&
-    !selection?.region &&
-    !state.context.ends.length &&
-    selection?.selected.length !== others.length + 1;
-
+  const { page } = usePlanning()!;
+  const { selection, items, text, error, ends, draftKey } = state.context;
   const sending = state.matches("submitting");
-
-  const {
-    width,
-    height,
-    transform: [x, y, zoom],
-  } = useViewportStore();
-
-  const center = x + (bounds.x + bounds.width / 2) * zoom;
-  const below = y + (bounds.y + bounds.height) * zoom + 10;
-  const above = y + bounds.y * zoom - 10;
-  const room = color ? 208 : 164;
-  const flip = below > height - room && above > room;
-  const offset = Math.max(0, (flip ? height - above : below) - 8);
-
-  const ready =
-    !blocked && !sending && (color || !!text.trim()) && Option.isNone(feedbackCommand(text));
-
-  const send = () => {
-    if (ready) dispatch({ type: "submit", send: submit });
-  };
-
-  const close = () => dispatch({ type: "cancel" });
-
-  function switchTarget(target: StoryTarget) {
-    dispatch({ type: "select", target, text });
-  }
-
-  function openAdopt() {
-    if (
-      adoptCuts === undefined ||
-      adoptKey === undefined ||
-      adoptLoading ||
-      sending ||
-      blocked ||
-      running !== undefined
-    )
-      return;
-
-    if (page.kind !== "board" || page.version === undefined) return;
-
-    requestAdopt(item.id, {
-      key: adoptKey,
-      source: "prompt",
-      base: page.version.id,
-      shots: adoptCuts,
-      plan: page.plan,
-    });
-  }
 
   useEffect(() => {
     if ((selection === undefined && items.length === 0) || sending) return;
@@ -176,140 +187,93 @@ export function StoryPrompt({
     return () => view.cancelAnimationFrame(frame);
   }, [selection, items, sending, view]);
 
-  if (!present) return null;
+  if (!selection && !items.length) return null;
 
-  const layers =
-    selection && shots[selection.selected[0] - 1]?.frame && selection.subjects
-      ? selection.subjects.split(" ").filter(Boolean)
-      : [];
+  const color = selection?.styleFrames === true;
 
-  const subjects = layers.length > 1 ? t.story.layerCount(layers.length) : selection?.subjects;
+  const ready =
+    !blocked && !sending && (color || !!text.trim()) && Option.isNone(feedbackCommand(text));
+
+  function send() {
+    if (ready) dispatch({ type: "submit", send: submit });
+  }
+
+  const placeholder = color
+    ? t.story.colorAsk
+    : selection && !items.length
+      ? t.canvasSelect.ask(shotNumbers(selection.selected), selection.selected.length > 1)
+      : t.story.ask;
 
   const colorLabel =
-    text.trim() && selection?.selected.every((n) => shots[n - 1]?.frame)
+    text.trim() &&
+    page.kind === "board" &&
+    selection?.selected.every((n) => page.plan.shots[n - 1]?.frame)
       ? t.story.colorRevise
       : t.story.colorSend;
 
+  const sendLabel = agent === "queue" ? t.composer.queue : color ? colorLabel : t.story.send;
+  const bar = <SelectionBar state={state} dispatch={dispatch} blocked={blocked} />;
+
   const form = (
-    <div className="pointer-events-auto max-h-full shrink-0 overflow-y-auto rounded-3xl bg-popover shadow-xl ring-1 ring-foreground/10">
-      <InputGroup variant="floating">
-        <InputGroupAddon align="block-start">
-          <ScanIcon />
-          <span title={selection?.subjects} className="truncate font-medium text-foreground">
-            {chip}
-            {selection?.region && ` · ${t.story.region} ${subjects ?? ""}`}
-          </span>
-          <Button
-            className="ml-auto"
-            variant="ghost"
-            size="icon-xs"
-            aria-label={t.story.close}
-            disabled={sending}
-            onClick={close}
-          >
-            <XIcon />
-          </Button>
-        </InputGroupAddon>
-        {selection && (
-          <InputGroupAddon align="block-start">
-            <InputGroupButton
-              variant={color ? "ghost" : "secondary"}
-              aria-pressed={!color}
-              disabled={sending}
-              onClick={() => {
-                const { styleFrames: _, ...target } = selection;
-                switchTarget(target);
-              }}
+    <div className="rounded-5xl bg-popover shadow-md ring-1 ring-foreground/10">
+      <PendingPointers />
+      {!!attachments.length && (
+        <p className="truncate px-3.5 pt-2 text-xs text-muted-foreground">
+          {attachments.map((path) => path.split("/").at(-1)).join(" · ")}
+        </p>
+      )}
+      <div className="flex min-h-12 items-center gap-2 py-1.5 pr-2 pl-1">
+        <div className="relative flex min-w-0 flex-1 items-center">
+          <InputGroupTextarea
+            ref={input}
+            name="prompt"
+            maxLength={MAX_PROMPT_CHARACTERS}
+            rows={1}
+            className="max-h-[calc(4lh+1rem)] min-w-0"
+            aria-label={placeholder}
+            title={text ? undefined : placeholder}
+            value={text}
+            readOnly={sending}
+            onChange={(e) => dispatch({ type: "write", text: e.target.value })}
+            onKeyDown={sendOnEnter({
+              onEnter: send,
+              onEscape: (event) => {
+                event.preventDefault();
+                dispatch({ type: "cancel" });
+              },
+            })}
+          />
+          {!text && (
+            <span
+              aria-hidden
+              className="pointer-events-none absolute inset-x-2.5 truncate text-base text-muted-foreground md:text-sm"
             >
-              {t.story.notes}
-            </InputGroupButton>
-            <InputGroupButton
-              variant={color ? "secondary" : "ghost"}
-              aria-pressed={color}
-              disabled={sending}
-              onClick={() => switchTarget({ ...selection, styleFrames: true })}
-            >
-              <PaletteIcon />
-              {t.story.color}
-            </InputGroupButton>
-            {color && scope && first !== undefined && (
-              <InputGroupButton
-                className="ml-auto"
-                disabled={sending}
-                onClick={() => switchTarget({ selected: [first, ...others], styleFrames: true })}
-              >
-                {rest ? t.story.colorRest(missing.length) : t.story.colorScope(shots.length)}
-              </InputGroupButton>
-            )}
-          </InputGroupAddon>
-        )}
-        <PendingPointers />
-        {!!attachments.length && (
-          <InputGroupAddon align="block-start">
-            <span className="truncate">
-              {attachments.map((path) => path.split("/").at(-1)).join(" · ")}
+              {placeholder}
             </span>
-          </InputGroupAddon>
-        )}
-        <InputGroupTextarea
-          ref={input}
-          maxLength={MAX_PROMPT_CHARACTERS}
-          rows={1}
-          className="max-h-24"
-          aria-label={t.story.ask}
-          placeholder={color ? t.story.colorAsk : t.story.ask}
-          value={text}
-          readOnly={sending}
-          onChange={(e) => dispatch({ type: "write", text: e.target.value })}
-          onKeyDown={sendOnEnter({
-            onEnter: send,
-            onEscape: (event) => {
-              event.preventDefault();
-              close();
-            },
-          })}
-        />
-        <InputGroupAddon align="block-end">
-          <span className="text-xs">
-            {agent === "queue" ? t.story.copyMode : agentLabel(agent)}
-          </span>
-          {running !== undefined ? (
-            <InputGroupButton variant="secondary" size="sm" className="ml-auto" disabled>
-              <Spinner />
-              {t.canvas.applyingCuts(runningNumbers)}
-            </InputGroupButton>
-          ) : (
-            adoptCuts !== undefined && (
-              <InputGroupButton
-                variant="secondary"
-                size="sm"
-                className="ml-auto"
-                disabled={sending || blocked || adoptLoading}
-                onClick={() => void openAdopt()}
-              >
-                {adoptLoading && <Spinner />}
-                {t.adopt.action}
-              </InputGroupButton>
-            )
           )}
-          <InputGroupButton
-            variant="default"
-            className={adoptCuts === undefined && running === undefined ? "ml-auto" : undefined}
-            size={color ? "sm" : "icon-sm"}
-            aria-label={agent === "queue" ? t.composer.queue : color ? colorLabel : t.story.send}
-            disabled={!ready}
-            onClick={send}
-          >
-            {color && agent !== "queue" && colorLabel}
-            {sending ? <Spinner /> : <ArrowUpIcon />}
-          </InputGroupButton>
-        </InputGroupAddon>
-      </InputGroup>
-      {color && <p className="px-3 pb-3 text-xs text-muted-foreground">{t.story.colorHint}</p>}
+        </div>
+        <span
+          className="max-w-1/4 truncate text-xs text-muted-foreground"
+          title={agent === "queue" ? t.story.copyMode : undefined}
+        >
+          {agent === "queue" ? t.composer.queue : agentLabel(agent)}
+        </span>
+        <InputGroupButton
+          variant="default"
+          size={color && agent !== "queue" ? "sm" : "icon-sm"}
+          aria-label={sendLabel}
+          title={sendLabel}
+          disabled={!ready}
+          onClick={send}
+        >
+          {color && agent !== "queue" && colorLabel}
+          {sending ? <Spinner /> : <ArrowUpIcon />}
+        </InputGroupButton>
+      </div>
       {error !== undefined && (
         <p
           role="alert"
-          className="max-h-16 overflow-auto px-3 pb-2 text-xs text-destructive select-text"
+          className="overflow-x-auto px-3.5 pb-2 text-xs whitespace-nowrap text-destructive select-text"
         >
           {errorText(error)}
         </p>
@@ -317,19 +281,18 @@ export function StoryPrompt({
     </div>
   );
 
-  if (state.context.ends.length) return form;
+  if (ends.length) {
+    return (
+      <div className="flex min-w-0 shrink-0 flex-col gap-2">
+        {bar}
+        {form}
+      </div>
+    );
+  }
 
   return (
-    <div
-      className="pointer-events-none absolute inset-y-2 left-(--x) z-10 flex w-[min(22rem,calc(100%-1rem))] flex-col data-[above=true]:flex-col-reverse"
-      data-above={flip}
-      style={{
-        "--x": Math.max(8, Math.min(center - 176, width - 360)) + "px",
-        "--offset": offset + "px",
-      }}
-    >
-      <div className="h-(--offset)" />
+    <FloatingPrompt bounds={bounds} selectionKey={draftKey} bar={bar}>
       {form}
-    </div>
+    </FloatingPrompt>
   );
 }

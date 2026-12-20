@@ -119,6 +119,12 @@ export function StoryPlayer({
 
   const isolate = state.context.layer;
 
+  function close() {
+    // Cancel clears an active mark first, leaving the player paused.
+    if (state.matches({ ready: "asking" })) dispatch({ type: "cancel" });
+    dispatch({ type: "cancel" });
+  }
+
   function mark(target: StoryTarget | undefined) {
     if (!isolate || !target) return choose(target);
     choose({ ...target, subjects: isolate, region: target.region ?? { x: 0, y: 0, w: 1, h: 1 } });
@@ -147,7 +153,8 @@ export function StoryPlayer({
         className="absolute top-3 right-3 z-10"
         aria-label={t.close}
         title={t.close}
-        onClick={() => dispatch({ type: "cancel" })}
+        disabled={state.matches("submitting")}
+        onClick={close}
       >
         <XIcon />
       </Button>

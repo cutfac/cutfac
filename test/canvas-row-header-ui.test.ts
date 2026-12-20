@@ -17,6 +17,9 @@ function renderHeader(overrides: Partial<Parameters<typeof CanvasRowHeader>[0]> 
       kind: "temp",
       row: undefined,
       title: "A row",
+      rename: undefined,
+      detailed: true,
+      painted: 1,
       titleFont: 14,
       titleScaled: false,
       canDrag: false,
@@ -156,19 +159,48 @@ describe("canvas row header actions", () => {
     expect(allowed.match(/<header\b[^>]*>/)?.[0] ?? "").not.toContain("pointer-events-auto");
   });
 
-  test("status badges are plain text and not buttons", () => {
-    const html = renderHeader({ working: true });
+  test("a viewed row keeps one version label and pending actions without hover", () => {
+    const html = renderHeader({ detailed: false, versionLabel: "v5" });
+
+    expect(html.match(/v5/g)).toHaveLength(1);
+    expect(html).toContain("Viewing v5");
+    expect(html).not.toContain(en.canvas.tempRow);
+    expect(html).not.toContain("Copy · from v2");
+    expect(html).not.toContain(en.story.color);
+    expectOrder(html, [
+      en.canvas.applyRowChanges(2),
+      en.creative.currentVersion,
+      en.canvas.bringOver,
+    ]);
+  });
+
+  test("only inactive rows repeat bar totals; the shown row still reports frame progress", () => {
+    const html = renderHeader({ versionLabel: "v5" });
+    const totals = `6${en.story.seconds} · 2${en.story.shots}`;
+
+    expect(html).toContain(`${en.story.color} 1/2`);
+    expect(renderHeader({ painted: 0 })).not.toContain(en.story.color);
+    expect(html).not.toContain(totals);
+    expect(html.match(/v5/g)).toHaveLength(1);
+    expect(renderHeader({ kind: "inactive", viewing: false })).toContain(totals);
+  });
+
+  test("status badges are plain text and the working dot has an accessible name", () => {
+    const html = renderHeader();
     const texts = buttonTexts(html);
 
     for (const badge of [
       en.canvas.tempRow,
-      en.canvas.viewing,
+      en.canvas.viewing(undefined),
       en.creative.current,
       "Copy · from v2",
     ])
       expect(texts.some((text) => text.includes(badge))).toBe(false);
     expect(html).toContain(`>${en.canvas.tempRow}<`);
-    expect(html).toContain(`>${en.canvas.viewing}<`);
-    expect(html).toContain(`>${en.creative.current}<`);
+    expect(html).toContain(`>${en.canvas.viewing(undefined)}<`);
+    const working = renderHeader({ viewing: false, working: true, detailed: false });
+    expect(working).toContain(`aria-label="${en.creative.current}"`);
+    expect(working).toContain(`title="${en.creative.current}"`);
+    expect(working).not.toContain(`>${en.creative.current}<`);
   });
 });

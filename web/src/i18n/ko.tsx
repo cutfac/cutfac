@@ -1,9 +1,12 @@
 import { adoptKo } from "./adopt-ko.ts";
 import { approvalKo } from "./approval-ko.tsx";
 import { boardKo } from "./board-ko.tsx";
+import { canvasBarKo } from "./canvas-bar-ko.ts";
 import { canvasChangeKo } from "./canvas-change-ko.ts";
 import { canvasCommandsKo } from "./canvas-commands-ko.ts";
 import { canvasKo } from "./canvas-ko.ts";
+import { canvasSelectKo } from "./canvas-select-ko.ts";
+import { canvasToolsKo } from "./canvas-tools-ko.ts";
 import { chatKo } from "./chat-ko.tsx";
 import { composerKo } from "./composer-ko.tsx";
 import { creativeKo } from "./creative-ko.ts";
@@ -33,7 +36,10 @@ export const ko: Messages = {
   ...chatKo,
   creative: creativeKo,
   canvas: canvasKo,
+  canvasBar: canvasBarKo,
+  canvasTools: canvasToolsKo,
   canvasCommands: canvasCommandsKo,
+  canvasSelect: canvasSelectKo,
   canvasChange: canvasChangeKo,
   strip: stripKo,
   ...composerKo,

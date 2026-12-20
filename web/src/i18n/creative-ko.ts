@@ -87,7 +87,6 @@ export const creativeKo: typeof creativeEn = {
   askAgent: "에이전트 채팅",
   detach: "새 창에서 열기",
   showWindow: "캔버스 창 보기",
-  dock: "본창에 합치기",
   detached: "별도 창에서 편집 중",
   popupBlocked: "캔버스 창이 차단됐어요. 이 사이트의 팝업을 허용하고 다시 시도해 주세요.",
   history: "기획 기록",

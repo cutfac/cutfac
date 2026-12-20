@@ -4,7 +4,6 @@ export const composerEn = {
     sketch: "Symbols",
     color: "Style frames",
     expand: (n: number) => "Inspect shot " + n,
-    notes: "Shot notes",
     colorAsk: "Describe the palette or texture, or leave blank to use the plan.",
     colorBody:
       "Create production-ready color style frames for the selected shots. Separate the background and moving subjects. Match the palette and texture across shots.",
@@ -82,7 +81,6 @@ export const composerEn = {
     draft: "Send the production request to keep your edits in chat.",
     retry: "Could not read this storyboard. Try asking for another plan.",
     again: "Plan again",
-    name: "Title",
     add: "Add shot",
     remove: "Delete shot",
     preview: "Preview timing is approximate. Speech stops at each cut.",

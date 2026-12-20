@@ -7,7 +7,6 @@ export const composerKo: ComposerMessages = {
     sketch: "그림 기호",
     color: "컬러 시안",
     expand: (n) => n + "번 컷 크게 보기",
-    notes: "컷 내용",
     colorAsk: "원하는 색감과 질감을 적어 주세요. 비우면 기획에 맞춰 그려요.",
     colorBody:
       "선택한 컷을 실제 영상에 쓸 수 있도록 컬러 시안으로 그려 줘. 배경과 움직일 소재를 분리하고 다른 컷과 색감, 질감이 이어지게 해 줘.",
@@ -84,7 +83,6 @@ export const composerKo: ComposerMessages = {
     draft: "수정한 내용은 제작 요청을 보내면 대화에 남아요.",
     retry: "콘티를 읽지 못했어요. 다시 기획을 요청해 보세요.",
     again: "다시 기획하기",
-    name: "제목",
     add: "컷 추가",
     remove: "이 컷 삭제",
     preview: "컷 길이에 맞춰 재생해요. 임시 음성은 다음 컷에서 끊겨요.",

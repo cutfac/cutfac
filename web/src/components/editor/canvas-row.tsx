@@ -40,7 +40,7 @@ import { ReadOnlyCut } from "./canvas-cut.tsx";
 import { rowPlan } from "./canvas-data.ts";
 import { CanvasRowControls } from "./canvas-row-controls.tsx";
 import { CanvasRowExtras } from "./canvas-row-extras.tsx";
-import { CanvasRowHeader } from "./canvas-row-header.tsx";
+import { CanvasRowHeader, RowPrimary } from "./canvas-row-header.tsx";
 import type { CreativePage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
 import { useRowHeaderLayout } from "./use-row-header-layout.ts";
@@ -104,6 +104,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const toolbar = zoom < 0.8;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
+  const detailed = hovered || focused || selected;
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const focusTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latest = useRef({ canvas, page });
@@ -368,6 +369,19 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     place: place !== undefined,
   });
 
+  const pinnedExtras =
+    layout.extras === "toolbar" &&
+    (missingHeader !== undefined || (applyVisible && selectWorking !== undefined));
+
+  const primary = {
+    layout,
+    changed: changed.length,
+    applying,
+    actionsDisabled: locked || disabled || making,
+    onSelectWorking: selectWorking,
+    onApply: versionId !== undefined ? () => adoptRow(versionId) : undefined,
+  };
+
   return (
     <>
       <div
@@ -402,17 +416,26 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
               "hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:ring-2 focus-visible:ring-selection",
             selected
               ? "border-brand ring-2 ring-brand/40"
-              : active &&
-                  (working
-                    ? "border-brand/50 ring-2 ring-brand/25"
-                    : "border-foreground/20 ring-2 ring-foreground/10"),
-            recent && !selected && "border-selection ring-2 ring-selection/60",
+              : active && "border-foreground/20 ring-2 ring-foreground/10",
+            recent && !selected && "border-foreground/50 ring-2 ring-foreground/30",
           )}
         >
           <CanvasRowHeader
+            key={versionId}
             kind={kind}
             row={row}
             title={title}
+            rename={
+              active && !locked && page.kind === "board"
+                ? {
+                    value: page.plan.title,
+                    commit: (value) =>
+                      change({ kind: "board", plan: { ...page.plan, title: value } }),
+                  }
+                : undefined
+            }
+            detailed={detailed}
+            painted={shots.filter((shot) => shot.frame).length}
             titleFont={titleFont}
             titleScaled={titleScaled}
             canDrag={canDrag}
@@ -424,20 +447,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             total={total}
             shotCount={shots.length}
             missing={missingHeader}
-            changed={changed.length}
-            applying={applying}
-            actionsDisabled={locked || disabled || making}
-            layout={layout}
+            {...primary}
             controls={layout.controls === "header" ? controls : undefined}
             onBringOver={bringOver}
-            onSelectWorking={selectWorking}
-            onApply={
-              versionId !== undefined
-                ? () => {
-                    adoptRow(versionId);
-                  }
-                : undefined
-            }
           />
           {kind === "inactive" && (
             <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
@@ -453,7 +465,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
       {showToolbar && (
         <NodeToolbar
           nodeId={id}
-          isVisible={hovered || focused || selected}
+          isVisible={detailed || pinnedExtras || layout.floatPrimary === true}
           position={Position.Top}
           align="end"
           data-direct
@@ -464,6 +476,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
           onBlur={focusOut}
           className="flex items-center gap-1 rounded-2xl border bg-card p-1 text-card-foreground shadow-md nopan"
         >
+          {layout.floatPrimary && <RowPrimary {...primary} />}
           {layout.extras === "toolbar" && (
             <CanvasRowExtras
               workingRow={applyVisible ? selectWorking : undefined}
@@ -472,7 +485,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
               actionsDisabled={locked || disabled || making}
             />
           )}
-          {layout.controls === "toolbar" && controls}
+          {detailed && layout.controls === "toolbar" && controls}
         </NodeToolbar>
       )}
     </>

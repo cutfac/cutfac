@@ -254,7 +254,7 @@ export function StoryStage() {
 
   return (
     <Suspense fallback={<Spinner className="m-auto" />}>
-      {page.version && <PlanningBar />}
+      {page.version && (page.kind === "ideas" || page.kind === "outline") && <PlanningBar />}
       {content()}
       {custom && <ProductionDialog close={() => setCustom(false)} />}
     </Suspense>

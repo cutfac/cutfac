@@ -57,6 +57,7 @@ export function useRowHeaderLayout(params: RowHeaderLayoutParams): RowHeaderLayo
   const c = messages.canvas;
   const cr = messages.creative;
   const shots = params.plan?.shots ?? [];
+  const painted = shots.filter((shot) => shot.frame).length;
 
   const running =
     params.versionId === undefined
@@ -99,7 +100,7 @@ export function useRowHeaderLayout(params: RowHeaderLayoutParams): RowHeaderLayo
     params.row === undefined ? 0 : chipCount(item.doc.feedback, canvas, page, params.row);
 
   const layout = rowHeaderLayout({
-    width: params.rowWidth * params.zoom,
+    width: params.rowWidth * Math.min(1, params.zoom),
     zoom: params.zoom,
     titleFont: params.titleFont,
     grip: params.row !== undefined,
@@ -108,7 +109,7 @@ export function useRowHeaderLayout(params: RowHeaderLayoutParams): RowHeaderLayo
       originBadge: params.originBadge,
       tempLabel: params.kind === "temp" ? c.tempRow : undefined,
       workingLabel: params.working ? cr.current : undefined,
-      viewingLabel: params.viewing ? c.viewing : undefined,
+      viewingLabel: params.viewing ? c.viewing(params.versionLabel) : undefined,
       applyingLabel: applying === undefined ? undefined : c.applyingCuts(applying),
       applyLabel: applyVisible ? c.applyRowChanges(params.changed.length) : undefined,
       applyCompactLabel: applyVisible ? c.applyRowChangesShort(params.changed.length) : undefined,
@@ -120,8 +121,13 @@ export function useRowHeaderLayout(params: RowHeaderLayoutParams): RowHeaderLayo
       placeLabel: params.place ? c.placeOnCanvas : undefined,
       duplicateLabel: params.row === undefined ? undefined : c.duplicateRow,
       removeLabel: params.row === undefined ? undefined : c.removeRow,
-      statsLabel: `${params.total}${messages.story.seconds} · ${shots.length}${messages.story.shots}`,
-      versionLabel: params.versionLabel,
+      statsLabel: [
+        ...(params.kind === "inactive"
+          ? [`${params.total}${messages.story.seconds} · ${shots.length}${messages.story.shots}`]
+          : []),
+        ...(painted > 0 ? [`${messages.story.color} ${painted}/${shots.length}`] : []),
+      ].join("  "),
+      versionLabel: params.viewing ? undefined : params.versionLabel,
       chips: Array.from({ length: chips }, () => 148),
     },
   });

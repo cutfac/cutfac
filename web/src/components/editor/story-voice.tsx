@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 
-export function StoryVoice({ shot, index }: { shot: Shot | undefined; index: number }) {
+export function useStoryVoice(shot: Shot | undefined, index: number) {
   const t = useMessages().creative;
   const lang = useLocale();
   const [enabled, enable] = useState(false);
@@ -39,15 +39,19 @@ export function StoryVoice({ shot, index }: { shot: Shot | undefined; index: num
     return () => speech.cancel();
   }, [speech, enabled, voice, line, shot, index, spoken]);
 
+  return { enabled, disabled: !voices.length, label, toggle: () => enable((value) => !value) };
+}
+
+export function StoryVoice({ enabled, disabled, label, toggle }: ReturnType<typeof useStoryVoice>) {
   return (
     <Button
       size="icon-sm"
       variant={enabled ? "secondary" : "ghost"}
       aria-label={label}
       title={label}
-      disabled={!voices.length}
+      disabled={disabled}
       aria-pressed={enabled}
-      onClick={() => enable(!enabled)}
+      onClick={toggle}
     >
       {enabled ? <Volume2Icon /> : <VolumeXIcon />}
     </Button>

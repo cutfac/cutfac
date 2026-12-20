@@ -3,12 +3,11 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CloudCheckIcon,
-  Columns2Icon,
   GitBranchIcon,
   RotateCcwIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { SelectionArea } from "@/components/selection-area";
 import { Button } from "@/components/ui/button";
@@ -26,54 +25,61 @@ import { compareShots, timeline, validPlan, productionRequest } from "../../lib/
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { CompareBoards, PlanPreview } from "./plan-preview.tsx";
 import { usePlanning } from "./planning-context.ts";
-import { useStoryInteraction } from "./story-interaction.tsx";
-
-function ancestry(versions: readonly PlanVersion[], leaf: PlanVersion) {
-  const steps = [leaf];
-  const seen = new Set<string>();
-  let next = leaf.parent;
-
-  while (next && !seen.has(next)) {
-    seen.add(next);
-    const previous = versions.find((v) => v.id === next);
-
-    if (!previous) break;
-
-    if (!steps.some((step) => step.value.kind === previous.value.kind)) steps.unshift(previous);
-    next = previous.parent;
-  }
-
-  return steps;
-}
+import {
+  PlanningBreadcrumb,
+  usePlanningVersions,
+  type PlanningVersions,
+} from "./planning-version-menu.tsx";
 
 export function PlanningBar() {
-  const t = useMessages().creative;
+  const menu = usePlanningVersions();
+
+  return (
+    <div className="@container/bar mb-1 flex min-w-0 shrink-0 flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap">
+      <PlanningBreadcrumb menu={menu} />
+      <PlanningActions menu={menu} />
+    </div>
+  );
+}
+
+function useSaveFlash(saved: boolean) {
+  const [visible, setVisible] = useState(false);
+  const previous = useRef(saved);
+
+  useEffect(() => {
+    const show = saved && !previous.current;
+    previous.current = saved;
+    setVisible(show);
+
+    if (!show) return;
+    const timer = setTimeout(() => setVisible(false), 2000);
+
+    return () => clearTimeout(timer);
+  }, [saved]);
+
+  return saved && visible;
+}
+
+export function PlanningActions({
+  menu,
+  previewing = false,
+}: {
+  menu: PlanningVersions;
+  previewing?: boolean;
+}) {
+  const { creative: t, canvasBar } = useMessages();
   const { page, save, writer, show, select, disabled } = usePlanning()!;
-  const [compare, setCompare] = useState(false);
-  const { state, dispatch } = useStoryInteraction();
+  const { version, dirty, compare, sameStage, close, error } = menu;
+  const saved = useSaveFlash(save === "saved");
 
-  function openCompare() {
-    if (state.matches({ ready: "playing" })) dispatch({ type: "cancel" });
-    setCompare(true);
-  }
-
-  const version = page.version!;
-  const { current, versions } = page.book;
-  const sameStage = versions.filter((v) => v.value.kind === version.value.kind);
-  const number = versions.indexOf(version) + 1;
-  const active = current === version.id || workingRow(page.book) === version.id;
-  const dirty = !!page.saved && page.kind !== "ideas";
+  if (!version) return null;
 
   const valid =
     (page.kind !== "board" || validPlan(page.plan)) &&
     (page.kind !== "outline" || validOutline(page.outline));
 
-  const error =
-    save === "idle" || save === "saving" || save === "saved" ? undefined : errorText(save.error);
-
   const waiting = save === "saving";
-  const canCompare = sameStage.length > 1 || dirty;
-  const latest = versions.at(-1);
+  const latest = page.book.versions.at(-1);
 
   const changed =
     page.kind === "board"
@@ -91,41 +97,16 @@ export function PlanningBar() {
   const arrived = latest && latest !== version && latest.parent === version.id && !latest.manual;
 
   return (
-    <div className="mb-1 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
-      <nav
-        className="mr-auto flex min-w-0 items-center gap-0.5 text-xs text-muted-foreground"
-        aria-label={t.history}
-      >
-        {ancestry(versions, version).map((v) =>
-          v.id === version.id ? (
-            <span
-              key={v.id}
-              className="inline-flex items-center gap-1.5 px-1 font-medium text-foreground"
-              aria-current="step"
-            >
-              {t[v.value.kind]}
-              <span className="text-muted-foreground tabular-nums">{t.version(number)}</span>
-              {active && <CheckIcon className="size-3 text-brand" aria-label={t.current} />}
-            </span>
-          ) : (
-            <span className="inline-flex items-center" key={v.id}>
-              <Button size="xs" variant="quiet" onClick={() => show(v)}>
-                {t[v.value.kind]}
-              </Button>
-              <ChevronRightIcon className="size-3" />
-            </span>
-          ),
-        )}
-      </nav>
+    <>
       {arrived && (
         <Button size="xs" variant="soft" title={t.waitLater} onClick={() => show(latest)}>
           {t.revised}
         </Button>
       )}
-      {error ? (
+      {error !== undefined ? (
         <span
           role="alert"
-          className="flex max-w-full flex-wrap items-center gap-1 text-xs text-muted-foreground"
+          className="flex items-center gap-1 text-xs text-muted-foreground select-text"
           title={error}
         >
           <TriangleAlertIcon className="size-3.5" />
@@ -140,50 +121,37 @@ export function PlanningBar() {
           )}
           <DiscardDraft local />
         </span>
-      ) : (
-        <output
-          className="inline-flex items-center gap-1 text-xs text-muted-foreground"
-          title={status.text}
-        >
-          {waiting ? <Spinner className="size-3" /> : <CloudCheckIcon className="size-3.5" />}
-          <span className="hidden lg:inline">{status.text}</span>
-        </output>
-      )}
-      {canCompare && !error && (
-        <Button size="xs" variant="quiet" disabled={waiting} onClick={openCompare}>
-          <Columns2Icon />
-          {t.compare}
-        </Button>
-      )}
-      {dirty && !error && !waiting && <DiscardDraft />}
-      {dirty && !error ? (
-        <Button
-          variant="outline"
-          size="xs"
-          disabled={waiting || disabled || !valid}
-          title={status.hint}
-          onClick={() => void select("checkpoint")}
-        >
-          <GitBranchIcon />
-          {status.action}
-        </Button>
-      ) : (
-        !active &&
-        !error && (
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={disabled || waiting}
-            onClick={() => void select("select")}
-          >
-            {t.currentVersion}
-          </Button>
-        )
-      )}
-      {compare && (
-        <CompareVersions versions={sameStage} version={version} close={() => setCompare(false)} />
-      )}
-    </div>
+      ) : !previewing ? (
+        <>
+          {(waiting || saved) && (
+            <output className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              {waiting ? <Spinner className="size-3" /> : <CloudCheckIcon className="size-3.5" />}
+              {waiting ? status.text : canvasBar.saved}
+            </output>
+          )}
+          {dirty && (
+            <>
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {changed ? canvasBar.edits(changed) : t.edited}
+              </span>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={waiting || disabled || !valid}
+                aria-label={status.action}
+                title={status.hint}
+                onClick={() => void select("checkpoint")}
+              >
+                <GitBranchIcon />
+                <span className="@max-2xl/bar:sr-only">{status.action}</span>
+              </Button>
+              {!waiting && <DiscardDraft />}
+            </>
+          )}
+        </>
+      ) : null}
+      {compare && <CompareVersions versions={sameStage} version={version} close={close} />}
+    </>
   );
 }
 
@@ -211,7 +179,7 @@ function DiscardDraft({ local = false }: { local?: boolean }) {
         }
       >
         <RotateCcwIcon />
-        {!local && t.discardEdits}
+        {!local && <span className="@max-2xl/bar:sr-only">{t.discardEdits}</span>}
       </DialogTrigger>
       {open && (
         <DialogContent container={view.document.body}>
@@ -322,7 +290,7 @@ function CompareVersions({
               right === version &&
               (v.id === page.book.current || v.id === workingRow(page.book)) ? (
                 <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                  <CheckIcon className="size-3 text-brand" />
+                  <CheckIcon className="size-3" />
                   {t.current}
                 </span>
               ) : (

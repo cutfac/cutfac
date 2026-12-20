@@ -41,6 +41,7 @@ export interface HeaderFitInput {
 }
 
 export interface HeaderLayout {
+  readonly floatPrimary?: boolean;
   readonly controls: "header" | "toolbar";
   readonly extras: "header" | "toolbar";
   readonly stats: boolean;
@@ -114,10 +115,10 @@ export function headerFit(input: HeaderFitInput): HeaderLayout {
   if (fits(applying, 0, short, 0, 0, false))
     return headerLayout("toolbar", "toolbar", false, false, compact);
 
-  if (fits(applying, 0, primary, 0, 0, false))
-    return headerLayout("toolbar", "toolbar", false, false, false);
-
-  return headerLayout("toolbar", "toolbar", false, false, compact);
+  return {
+    ...headerLayout("toolbar", "toolbar", false, false, compact),
+    floatPrimary: applying > 0 || primary > 0,
+  };
 }
 
 export interface RowHeaderTexts {
@@ -166,15 +167,8 @@ export function rowHeaderLayout(input: RowHeaderMeasureInput): HeaderLayout {
   const applying =
     texts.applyingLabel === undefined ? 0 : 28 + headerTextWidth(texts.applyingLabel, 12);
 
-  const badges = rowWidth(
-    [
-      badge(texts.originBadge),
-      badge(texts.tempLabel),
-      badge(texts.workingLabel),
-      badge(texts.viewingLabel),
-    ],
-    HEADER_GAP,
-  );
+  const badges = rowWidth([badge(texts.originBadge), badge(texts.tempLabel)], HEADER_GAP);
+  const titleSpace = input.titleFont * 3 + (texts.workingLabel === undefined ? 0 : input.titleFont);
 
   const apply = texts.applyLabel === undefined ? 0 : buttonSm(texts.applyLabel);
 
@@ -211,7 +205,7 @@ export function rowHeaderLayout(input: RowHeaderMeasureInput): HeaderLayout {
   );
 
   return headerFit({
-    width: input.width,
+    width: input.width - titleSpace - badge(texts.viewingLabel) * scale,
     scale,
     grip: input.grip,
     forceControlsToolbar: input.forceControlsToolbar,

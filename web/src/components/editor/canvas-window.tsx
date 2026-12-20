@@ -9,6 +9,18 @@ import { useMessages } from "../../i18n/index.ts";
 
 export const CanvasSidebar = createContext<(open: boolean | undefined) => void>(() => {});
 
+export interface CanvasDetach {
+  readonly detached: boolean;
+  readonly open: () => void;
+  readonly dock: () => void;
+}
+
+export const CanvasDetachContext = createContext<CanvasDetach | undefined>(undefined);
+
+export function useCanvasDetach(): CanvasDetach | undefined {
+  return use(CanvasDetachContext);
+}
+
 const CanvasWindow = createContext<Window | undefined>(undefined);
 
 export const useCanvasWindow = () => use(CanvasWindow) ?? window;
@@ -87,6 +99,7 @@ export function useDetachedCanvas(title: string) {
   }, [child, title]);
 
   function open() {
+    if (child) return;
     const popup = window.open("about:blank", "cutfac-story-canvas", "popup,width=1180,height=780");
 
     if (!popup || popup.closed) {
@@ -119,7 +132,7 @@ export function CanvasExit({ close }: { close: () => void }) {
   ) : (
     <Button size="sm" variant="ghost" onClick={() => view.close()}>
       <PanelsTopLeftIcon />
-      {t.creative.dock}
+      {t.canvasBar.dock}
     </Button>
   );
 }
