@@ -40,6 +40,7 @@ export const canvasKo: typeof canvasEn = {
   compareMine: "내 수정 전",
   compareAgent: "AI 수정 전",
   backToNow: "지금 보기",
+  changedCut: "바뀐 컷",
   filmRow: "영상에서 새 줄",
   filmRowWorking: "줄 만드는 중…",
   filmRowHint: "지금 영상에서 장면마다 컷을 하나씩 만들어 새 줄을 만들어요",

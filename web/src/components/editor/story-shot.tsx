@@ -1,7 +1,6 @@
 import { useViewportStore, type Node, type NodeProps } from "@xyflow/react";
 import {
   ArrowRightIcon,
-  CheckIcon,
   ExpandIcon,
   GripVerticalIcon,
   PencilIcon,
@@ -170,7 +169,15 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {data.changed && (
-            <CheckIcon className="size-3 text-selection" aria-label={t.updated(String(number))} />
+            <span
+              // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- a CSS dot has no image source
+              role="img"
+              aria-label={canvas.changedCut}
+              title={canvas.changedCut}
+              className="flex size-3 shrink-0 items-center justify-center"
+            >
+              <span className="size-2 rounded-full bg-selection" aria-hidden />
+            </span>
           )}
           {!editing && !tiny && (
             <Button

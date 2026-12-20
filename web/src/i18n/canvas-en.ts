@@ -41,6 +41,7 @@ export const canvasEn = {
   compareMine: "Before my edit",
   compareAgent: "Before AI edit",
   backToNow: "Back to now",
+  changedCut: "Changed cut",
   filmRow: "Row from the video",
   filmRowWorking: "Making row…",
   filmRowHint: "Make a new storyboard row from the current video, one cut per scene",
