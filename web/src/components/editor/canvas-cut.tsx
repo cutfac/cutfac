@@ -1,8 +1,10 @@
 import { cn } from "@/lib/utils";
 
 import { useMessages } from "../../i18n/index.ts";
+import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
-import type { Shot } from "../../lib/storyboard.ts";
+import type { Concept, Shot } from "../../lib/storyboard.ts";
+import { usePlanning } from "./planning-context.ts";
 import { StoryDrawing } from "./story-shot.tsx";
 
 export function ReadOnlyCut({
@@ -10,15 +12,25 @@ export function ReadOnlyCut({
   number,
   start,
   end,
+  plan,
   className,
 }: {
   shot: Shot;
   number?: number;
   start?: number;
   end?: number;
+  plan?: Concept | undefined;
   className?: string;
 }) {
   const s = useMessages().story;
+  const planning = usePlanning();
+  const film = usePlanFilm(planning?.item, plan);
+
+  const time =
+    start === undefined || end === undefined
+      ? undefined
+      : cutTimeLabels(shotPlaces(film, shot), start, end, s);
+
   const heading = shotHeadline(shot);
   const hasLine = shot.line.trim() !== "";
   const picture = shot.still ?? shot.frame;
@@ -34,13 +46,12 @@ export function ReadOnlyCut({
     >
       {number !== undefined && (
         <header className="mb-2 flex items-center gap-2 text-xs tabular-nums">
-          <span className="rounded-lg bg-muted px-2 py-1 font-semibold">
+          <span className="shrink-0 rounded-lg bg-muted px-2 py-1 font-semibold">
             {String(number).padStart(2, "0")}
           </span>
-          {start !== undefined && end !== undefined && (
-            <span className="mr-auto text-muted-foreground" title={start + "–" + end + s.seconds}>
-              {start}–{end}
-              {s.seconds}
+          {time !== undefined && (
+            <span className="mr-auto min-w-0 truncate text-muted-foreground" title={time.title}>
+              {time.label}
             </span>
           )}
         </header>

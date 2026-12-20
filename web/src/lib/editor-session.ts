@@ -202,6 +202,10 @@ export class EditorSession {
     } else this.#selection = Option.getOrUndefined(rememberTarget(doc, this.#fields));
   }
   rememberComposition(value: LiveComposition | null) {
+    const changed =
+      (this.composition == null) !== (value == null) ||
+      this.composition?.revision !== value?.revision;
+
     const previous = this.composition?.revision;
     const mergeFilm = this.#fields.mergeFilm;
 
@@ -222,6 +226,8 @@ export class EditorSession {
       const { awaitingRevision: _, ...draft } = edit;
       this.set("caption", { ...draft, base: { ...value, id, dir } });
     }
+
+    if (changed) for (const listener of this.#listeners) listener();
   }
   clearView() {
     this.item = undefined;

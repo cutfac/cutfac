@@ -6,8 +6,10 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 import { useMessages } from "../../i18n/index.ts";
+import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import type { Beat, StoryTarget } from "../../lib/storyboard.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import { usePlanning } from "./planning-context.ts";
 import { AreaMark } from "./stage-marks.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
 import { useStorySelection } from "./story-selection.ts";
@@ -17,9 +19,16 @@ import { StyleArtwork, StyleLayers } from "./style-artwork.tsx";
 function Playhead({ beats }: { beats: readonly Beat[] }) {
   const t = useMessages().story;
   const { state, dispatch } = useStoryInteraction();
+  const { page, item } = usePlanning()!;
   const view = useCanvasWindow();
   const { index, origin, position } = state.context;
   const playing = state.matches({ ready: "playing" });
+  const comparing = state.matches({ ready: "comparing" });
+
+  const shown =
+    page.kind === "board" ? (comparing && page.edit ? page.edit.plan : page.plan) : undefined;
+
+  const film = usePlanFilm(item, shown);
   const beat = beats[index]!;
   const [now, setNow] = useState(() => performance.now());
 
@@ -52,31 +61,35 @@ function Playhead({ beats }: { beats: readonly Beat[] }) {
         aria-label={t.pacing}
         className="flex min-w-0 flex-1 gap-1 overflow-x-auto py-1"
       >
-        {beats.map(({ number, shot, start, end }, i) => (
-          <button
-            type="button"
-            key={shot.id ?? number}
-            ref={index === i ? current : undefined}
-            title={t.seek(number) + " · " + start + "–" + end + t.seconds}
-            aria-label={t.seek(number)}
-            aria-current={i === index ? "step" : undefined}
-            onClick={() => dispatch({ type: "seek", index: i })}
-            className={cn(
-              "relative h-8 min-w-8 grow-(--length) basis-0 overflow-hidden rounded-lg text-xs font-medium tabular-nums outline-none hover:bg-foreground/15 focus-visible:ring-2 focus-visible:ring-selection focus-visible:ring-inset",
-              i === index ? "bg-brand/25" : "bg-foreground/5",
-            )}
-            style={{ "--length": shot.seconds }}
-          >
-            <span>{String(number).padStart(2, "0")}</span>
-            {i <= index && (
-              <span
-                aria-hidden
-                className="absolute inset-x-0 bottom-0 h-1 origin-left scale-x-(--fraction) bg-brand"
-                style={{ "--fraction": i < index ? 1 : fraction }}
-              />
-            )}
-          </button>
-        ))}
+        {beats.map(({ number, shot, start, end }, i) => {
+          const time = cutTimeLabels(shotPlaces(film, shot), start, end, t);
+
+          return (
+            <button
+              type="button"
+              key={shot.id ?? number}
+              ref={index === i ? current : undefined}
+              title={t.seek(number) + " · " + time.title}
+              aria-label={t.seek(number)}
+              aria-current={i === index ? "step" : undefined}
+              onClick={() => dispatch({ type: "seek", index: i })}
+              className={cn(
+                "relative h-8 min-w-8 grow-(--length) basis-0 overflow-hidden rounded-lg text-xs font-medium tabular-nums outline-none hover:bg-foreground/15 focus-visible:ring-2 focus-visible:ring-selection focus-visible:ring-inset",
+                i === index ? "bg-brand/25" : "bg-foreground/5",
+              )}
+              style={{ "--length": shot.seconds }}
+            >
+              <span>{String(number).padStart(2, "0")}</span>
+              {i <= index && (
+                <span
+                  aria-hidden
+                  className="absolute inset-x-0 bottom-0 h-1 origin-left scale-x-(--fraction) bg-brand"
+                  style={{ "--fraction": i < index ? 1 : fraction }}
+                />
+              )}
+            </button>
+          );
+        })}
       </fieldset>
       <span className="shrink-0 text-sm tabular-nums">
         {seconds.toFixed(1)} / {total}
@@ -99,8 +112,15 @@ export function StoryPlayer({
 }) {
   const t = useMessages().story;
   const { state, dispatch } = useStoryInteraction();
+  const { page, item } = usePlanning()!;
   const beat = beats[state.context.index];
   const paused = state.matches({ ready: "paused" }) || state.matches({ ready: "asking" });
+  const comparing = state.matches({ ready: "comparing" });
+
+  const shown =
+    page.kind === "board" ? (comparing && page.edit ? page.edit.plan : page.plan) : undefined;
+
+  const film = usePlanFilm(item, shown);
 
   const isolate = state.context.layer;
 
@@ -120,6 +140,7 @@ export function StoryPlayer({
 
   if (!beat) return null;
   const { shot, number, start, end } = beat;
+  const time = cutTimeLabels(shotPlaces(film, shot), start, end, t);
   const picture = shot.frame && isolate ? shot.frame : (shot.still ?? shot.frame);
   const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
 
@@ -182,13 +203,16 @@ export function StoryPlayer({
             className="grid min-h-0 content-start gap-3 overflow-auto text-sm leading-relaxed wrap-anywhere break-keep"
           >
             <p className="flex items-center gap-2 text-muted-foreground tabular-nums">
-              <span className="rounded-lg bg-brand px-2 py-0.5 font-semibold text-brand-foreground">
+              <span className="shrink-0 rounded-lg bg-brand px-2 py-0.5 font-semibold text-brand-foreground">
                 {t.selection(String(number))}
               </span>
-              {start}–{end}
-              {t.seconds}
+              <span className="min-w-0 truncate" title={time.title}>
+                {time.label}
+              </span>
               {shot.frame && (
-                <span className="ml-auto text-xs">{t.layerCount(shot.frame.layers.length)}</span>
+                <span className="ml-auto shrink-0 text-xs">
+                  {t.layerCount(shot.frame.layers.length)}
+                </span>
               )}
             </p>
             {shot.line && <p className="text-xl font-semibold whitespace-pre-wrap">{shot.line}</p>}

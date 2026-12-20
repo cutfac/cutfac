@@ -19,11 +19,14 @@ import { fileUrl } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { Box } from "../../lib/box.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
+import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
+import { usePlanning } from "./planning-context.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
 import { AreaMark } from "./stage-marks.tsx";
+import { useStoryInteraction } from "./story-interaction.tsx";
 import { ItemDir, StyleArtwork } from "./style-artwork.tsx";
 
 const symbols = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -100,10 +103,19 @@ export function StoryDrawing({ shot }: { shot: Shot }) {
 function ShotCard({ data }: NodeProps<ShotNode>) {
   const t = useMessages().story;
   const canvas = useMessages().canvas;
+  const { page, item } = usePlanning()!;
+  const { state } = useStoryInteraction();
   const compact = useViewportStore((s) => s.transform[2] < 0.65);
   const small = useViewportStore((s) => s.transform[2] < 0.43);
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked, canDrag } = data;
+  const comparing = state.matches({ ready: "comparing" });
+
+  const shown =
+    page.kind === "board" ? (comparing && page.edit ? page.edit.plan : page.plan) : undefined;
+
+  const film = usePlanFilm(item, shown);
+  const time = cutTimeLabels(shotPlaces(film, shot), start, end, t);
   const heading = shotHeadline(shot);
   const hasLine = shot.line.trim() !== "";
   const picture = shot.still ?? shot.frame;
@@ -134,7 +146,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         </span>
         <span
           className={cn(
-            "rounded-lg px-2 py-1 font-semibold",
+            "shrink-0 rounded-lg px-2 py-1 font-semibold",
             compact && "text-2xl",
             small && "text-4xl",
             tiny && "text-6xl",
@@ -145,15 +157,14 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         </span>
         <span
           className={cn(
-            "mr-auto text-muted-foreground",
+            "mr-auto min-w-0 truncate text-muted-foreground",
             compact && "text-xl",
             small && "text-3xl",
             tiny && "hidden",
           )}
-          title={start + "–" + end + t.seconds}
+          title={time.title}
         >
-          {small ? shot.seconds : start + "–" + end}
-          {t.seconds}
+          {small ? `${shot.seconds}${t.seconds}` : time.label}
         </span>
         {data.changed && (
           <CheckIcon className="size-4 text-selection" aria-label={t.updated(String(number))} />

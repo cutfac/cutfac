@@ -68,6 +68,11 @@ export const composerEn = {
     silent: "None",
     purpose: "Shot purpose",
     seconds: "s",
+    planSpan: (start: number, end: number) => `Plan ${start}–${end}s`,
+    planTime: "Time set in the plan",
+    filmSpan: (start: string, end: string) => `Video ${start}–${end}`,
+    filmPiece: (index: number, count: number, start: string, end: string) =>
+      `Video ${start}–${end} · piece ${index}/${count}`,
     all: "Full script and storyboard",
     handoff: "Add to production request",
     make: "Make a video from this plan, following the shot timing, dialogue and visuals.",

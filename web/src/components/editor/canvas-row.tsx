@@ -422,7 +422,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
               {beats.map(({ shot, number, start, end }) => (
                 <div key={shot.id ?? number} className="h-[312px] w-[266px] shrink-0">
-                  <ReadOnlyCut shot={shot} number={number} start={start} end={end} />
+                  <ReadOnlyCut shot={shot} number={number} start={start} end={end} plan={plan} />
                 </div>
               ))}
             </div>
