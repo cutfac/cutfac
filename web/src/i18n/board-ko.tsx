@@ -3,7 +3,7 @@ import type { BoardMessages } from "./board-en.tsx";
 
 export const boardKo: BoardMessages = {
   status: {
-    drafting: "제작 중",
+    drafting: "작업 중",
     review: "검토",
     done: "완료",
     archived: "보관",

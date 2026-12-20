@@ -16,6 +16,7 @@ export const editorEn = {
     asking: (agent: string, question: boolean) =>
       `${agent} is waiting for your ${question ? "answer" : "OK"}`,
     status: "Status",
+    statusHint: "For organizing the board · doesn't export anything",
     noMediaTitle: "No video yet",
     noMediaBody: "Drop footage or an image here if you have some to start from.",
     making: (agent: string) => `${agent} is making the first version`,

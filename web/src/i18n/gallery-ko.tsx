@@ -6,7 +6,7 @@ export const galleryKo: GalleryMessages = {
   halted: "멈춤",
   approval: "허락을 기다려요",
   question: "답을 기다려요",
-  working: "작업 중",
+  working: "에이전트 작업 중",
   result: "새 결과",
   compare: "비교하러 가기",
 };

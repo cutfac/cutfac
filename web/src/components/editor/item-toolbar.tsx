@@ -194,10 +194,17 @@ export function Toolbar({
               if (status !== null) api.updateItem(item.id, { status }).then(onItem, sendFailed);
             }}
           >
-            <SelectTrigger size="sm" variant="ghost" aria-label={t.item.status}>
-              <StatusDot status={item.doc.status} />
-              <SelectValue className="@max-5xl/title:sr-only" />
-            </SelectTrigger>
+            <Hint label={t.item.statusHint}>
+              <SelectTrigger
+                size="sm"
+                variant="ghost"
+                aria-label={t.item.status}
+                aria-description={t.item.statusHint}
+              >
+                <StatusDot status={item.doc.status} />
+                <SelectValue className="@max-5xl/title:sr-only" />
+              </SelectTrigger>
+            </Hint>
             <SelectContent alignItemWithTrigger={false}>
               {statuses.map((option) => (
                 <SelectItem key={option.value} value={option.value}>
