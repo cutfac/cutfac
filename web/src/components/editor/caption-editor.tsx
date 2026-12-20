@@ -119,32 +119,36 @@ export function AddOverlay({ file, player }: { file: Footage; player: Player }) 
 export function CaptionEditor({
   edit,
   doc,
+  past,
   onFilm,
 }: {
   edit: CaptionEdit;
-  doc: LiveFilm;
+  doc: LiveFilm | undefined;
+  past: boolean;
   onFilm: (saved: LiveComposition) => void;
 }) {
   const session = useEditorSession();
   const [, setEdit] = useSessionField("caption");
-  const t = useMessages().render;
+  const { render: t, preview } = useMessages();
   const { caption, range, base, pending } = edit;
   const { fps } = base.film;
   const input = useRef<HTMLTextAreaElement>(null);
-  const conflict = !matchesCaptionBase(edit, doc);
+  const conflict = !doc || !matchesCaptionBase(edit, doc);
   const empty = !caption.text.trim();
   const remove = empty && edit.shot !== undefined;
   const invalid = !empty && !validTitle(edit);
-  const blocked = conflict || invalid || pending || (empty && !remove);
+  const disabled = past || pending;
+  const blocked = disabled || conflict || invalid || (empty && !remove);
   useLayoutEffect(() => {
+    if (past) return;
     input.current?.focus();
     input.current?.select();
-  }, []);
+  }, [past]);
 
   const change = (next: Partial<Caption>) => setEdit({ ...edit, caption: { ...caption, ...next } });
 
   const cancel = () => {
-    if (pending) return;
+    if (disabled) return;
     session.cancelCaption();
   };
 
@@ -171,7 +175,7 @@ export function CaptionEditor({
         <Textarea
           ref={input}
           rows={1}
-          disabled={pending}
+          disabled={disabled}
           maxLength={600}
           aria-label={t.editCaption}
           value={caption.text}
@@ -194,7 +198,7 @@ export function CaptionEditor({
         />
         <input
           type="color"
-          disabled={pending}
+          disabled={disabled}
           className="size-6 shrink-0"
           aria-label={t.color}
           value={caption.color}
@@ -204,7 +208,7 @@ export function CaptionEditor({
           size="icon-xs"
           variant="ghost"
           aria-label={t.smaller}
-          disabled={pending || caption.size <= 4}
+          disabled={disabled || caption.size <= 4}
           onClick={() => change({ size: Math.max(4, caption.size - 4) })}
         >
           <MinusIcon />
@@ -214,7 +218,7 @@ export function CaptionEditor({
           size="icon-xs"
           variant="ghost"
           aria-label={t.larger}
-          disabled={pending || caption.size >= 512}
+          disabled={disabled || caption.size >= 512}
           onClick={() => change({ size: Math.min(512, caption.size + 4) })}
         >
           <PlusIcon />
@@ -222,7 +226,7 @@ export function CaptionEditor({
         <Button
           size="icon-xs"
           variant="ghost"
-          disabled={pending}
+          disabled={disabled}
           aria-label={t.cancel}
           onClick={cancel}
         >
@@ -239,7 +243,11 @@ export function CaptionEditor({
           {pending ? t.saving : remove ? t.deleteCaption : t.apply}
         </Button>
       </div>
-      {conflict || invalid ? (
+      {past ? (
+        <output className="text-center text-xs text-muted-foreground">
+          {preview.captionLocked}
+        </output>
+      ) : conflict || invalid ? (
         <span className="text-xs text-destructive" role="alert">
           {conflict ? t.stale : t.tooLong}
         </span>

@@ -109,6 +109,7 @@ export const editorKo: EditorMessages = {
   },
   preview: {
     previewing: "미리보는 중",
+    captionLocked: "이전 버전을 보는 중에는 자막을 고칠 수 없어요.",
   },
   shortcuts: {
     open: "키보드 단축키",

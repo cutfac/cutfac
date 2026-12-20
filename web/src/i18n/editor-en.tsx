@@ -114,6 +114,7 @@ export const editorEn = {
   /** Above the player while a preview locks editing. */
   preview: {
     previewing: "Previewing",
+    captionLocked: "You can't edit captions while viewing an earlier version.",
   },
   shortcuts: {
     open: "Keyboard shortcuts",

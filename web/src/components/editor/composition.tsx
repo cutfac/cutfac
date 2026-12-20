@@ -154,14 +154,24 @@ export function CompositionBar({
   const [edit] = useSessionField("caption");
   const [target, setTarget] = useSessionField("target");
 
-  if (error)
+  const caption =
+    edit && (past || (doc && !locked && !error)) ? (
+      <CaptionEditor doc={doc} edit={edit} past={past} onFilm={onFilm} />
+    ) : null;
+
+  if (caption || error)
     return (
-      <SelectionArea>
-        <p className="line-clamp-2 text-xs text-destructive" role="alert" title={error}>
-          <CircleAlertIcon className="mr-1 inline size-3" />
-          {t.invalid} {error}
-        </p>
-      </SelectionArea>
+      <>
+        {caption}
+        {error && (
+          <SelectionArea>
+            <p className="line-clamp-2 text-xs text-destructive" role="alert" title={error}>
+              <CircleAlertIcon className="mr-1 inline size-3" />
+              {t.invalid} {error}
+            </p>
+          </SelectionArea>
+        )}
+      </>
     );
 
   if (target.lost && !edit)
@@ -187,7 +197,6 @@ export function CompositionBar({
       <div className="min-h-7" />
     ) : null;
 
-  if (edit && !locked) return <CaptionEditor doc={doc} edit={edit} onFilm={onFilm} />;
   const { film, changes, published } = doc;
   const ranges = reviewRanges(changes);
 
