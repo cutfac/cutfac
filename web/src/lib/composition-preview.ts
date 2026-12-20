@@ -10,7 +10,7 @@ import {
 import { playbackUrl } from "../api/client.ts";
 import { Clip, sourceUrl, type LiveFilm } from "./composition-clip.ts";
 import { CompositionImages, loadBitmap, PREVIEW_BYTES } from "./composition-images.ts";
-import { cover, drawLayer, plan, type PreparedShot } from "./composition-paint.ts";
+import { drawLayer, plan, type PreparedShot } from "./composition-paint.ts";
 import type { EditorPreviews } from "./editor-previews.ts";
 import { FrameSeeker } from "./frame-seeker.ts";
 import { notePainted, notePlan, timingEnabled } from "./paint-timing.ts";
@@ -419,10 +419,7 @@ export class CompositionPreview {
     if (cached) ctx.drawImage(cached, 0, 0, width, height);
     else if (temporary) drawScrubFrame(ctx, temporary, width, height);
     else if (scene.video) {
-      const staged = exact ?? exactFrame;
-
-      if (staged === undefined) cover(ctx, this.#video.element, width, height);
-      else this.#surface.draw(ctx, staged, width, height, w, h);
+      this.#surface.draw(ctx, exact ?? exactFrame ?? this.#video.element, width, height, w, h);
 
       if (videoKey && (!dragging || exact)) this.#still.remember(videoKey, canvas);
     }
@@ -488,6 +485,7 @@ export class CompositionPreview {
     this.#scrub?.dispose();
     this.#seeker?.dispose();
     this.#exact?.dispose();
+    this.#surface.dispose();
     this.#video.release();
     this.#audio.release();
     this.#sound.release();

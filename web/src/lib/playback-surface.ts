@@ -7,8 +7,8 @@ export interface SurfaceContext extends SurfaceTarget {
 }
 
 export interface SurfaceCanvas {
-  readonly width: number;
-  readonly height: number;
+  width: number;
+  height: number;
   readonly image: CanvasImageSource;
   getContext(type: "2d", options: { alpha: false }): SurfaceContext | null;
 }
@@ -17,19 +17,39 @@ export type SurfaceFactory = (width: number, height: number) => SurfaceCanvas | 
 
 const offscreen: SurfaceFactory = (width, height) => {
   if (typeof OffscreenCanvas === "undefined") return undefined;
-  const canvas = new OffscreenCanvas(width, height);
 
-  return {
-    width,
-    height,
-    image: canvas,
-    getContext: (type, options) => canvas.getContext(type, options),
-  };
+  try {
+    const canvas = new OffscreenCanvas(width, height);
+
+    return {
+      get width() {
+        return canvas.width;
+      },
+      set width(value: number) {
+        canvas.width = value;
+      },
+      get height() {
+        return canvas.height;
+      },
+      set height(value: number) {
+        canvas.height = value;
+      },
+      image: canvas,
+      getContext: (type, options) => canvas.getContext(type, options),
+    };
+  } catch {
+    return undefined;
+  }
 };
 
-const drawCover = (ctx: SurfaceTarget, source: VideoFrame, width: number, height: number) => {
-  const sw = source.displayWidth;
-  const sh = source.displayHeight;
+const drawCover = (
+  ctx: SurfaceTarget,
+  source: HTMLVideoElement | VideoFrame,
+  width: number,
+  height: number,
+) => {
+  const sw = "videoWidth" in source ? source.videoWidth : source.displayWidth;
+  const sh = "videoHeight" in source ? source.videoHeight : source.displayHeight;
   const scale = Math.max(width / sw, height / sh);
   const w = sw * scale;
   const h = sh * scale;
@@ -47,23 +67,22 @@ export class FrameSurface {
 
   draw(
     ctx: SurfaceTarget,
-    source: VideoFrame,
+    source: HTMLVideoElement | VideoFrame,
     width: number,
     height: number,
     w: number,
     h: number,
   ) {
-    let canvas = this.#canvas;
-    let context = this.#context;
+    if ("videoWidth" in source) {
+      drawCover(ctx, source, width, height);
 
-    if (canvas === undefined || this.#width !== w || this.#height !== h) {
-      canvas = this.create(w, h);
-      this.#canvas = canvas;
-      this.#width = w;
-      this.#height = h;
-      context = canvas?.getContext("2d", { alpha: false });
-      this.#context = context;
+      return;
     }
+
+    if (this.#width !== w || this.#height !== h) this.#resize(w, h);
+
+    const canvas = this.#canvas;
+    const context = this.#context;
 
     if (canvas === undefined || context === undefined || context === null) {
       drawCover(ctx, source, width, height);
@@ -74,5 +93,42 @@ export class FrameSurface {
     context.setTransform(w / width, 0, 0, h / height, 0, 0);
     drawCover(context, source, width, height);
     ctx.drawImage(canvas.image, 0, 0, width, height);
+  }
+
+  dispose() {
+    const canvas = this.#canvas;
+
+    if (canvas !== undefined) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+
+    this.#canvas = undefined;
+    this.#context = undefined;
+    this.#width = 0;
+    this.#height = 0;
+  }
+
+  #resize(width: number, height: number) {
+    const canvas = this.#canvas;
+
+    if (canvas !== undefined) {
+      canvas.width = width;
+      canvas.height = height;
+    } else {
+      try {
+        const created = this.create(width, height);
+
+        if (created !== undefined) {
+          this.#canvas = created;
+          this.#context = created.getContext("2d", { alpha: false });
+        }
+      } catch {
+        this.#canvas = undefined;
+      }
+    }
+
+    this.#width = width;
+    this.#height = height;
   }
 }
