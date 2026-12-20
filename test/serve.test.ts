@@ -29,11 +29,13 @@ async function untilAnswers(url: string) {
   throw new Error(`${url} never answered`);
 }
 
-test("the server stops soon after SIGTERM while the board listens for changes", async () => {
+test("the server stops cleanly after SIGTERM while the board listens for changes", async () => {
   const home = await mkdtemp(join(tmpdir(), "cutfac-serve-"));
   const workspace = join(home, "ws");
   const env = { ...process.env, HOME: home };
   const port = String(freePort());
+
+  let killServer: (() => Promise<void>) | undefined;
 
   try {
     await Bun.spawn(["bun", CLI, "init", "--no-connect", workspace], { env, stdout: "ignore" })
@@ -41,12 +43,23 @@ test("the server stops soon after SIGTERM while the board listens for changes", 
 
     const server = Bun.spawn(
       ["bun", CLI, "serve", "--workspace", workspace, "--port", port, "--host", "127.0.0.1"],
-      { env, stdout: "ignore", stderr: "ignore" },
+      { env, stdout: "ignore", stderr: "pipe" },
     );
+
+    killServer = async () => {
+      server.kill("SIGKILL");
+      await server.exited;
+    };
 
     await untilAnswers(`http://127.0.0.1:${port}/api/health`);
 
-    expect((await fetch(`http://127.0.0.1:${port}/api/events`)).ok).toBe(true);
+    const events = await fetch(`http://127.0.0.1:${port}/api/events`);
+
+    expect(events.ok).toBe(true);
+
+    const reader = events.body!.getReader();
+
+    expect((await reader.read()).done).toBe(false);
 
     server.kill("SIGTERM");
 
@@ -55,10 +68,18 @@ test("the server stops soon after SIGTERM while the board listens for changes", 
       Bun.sleep(2500).then(() => "still running"),
     ]);
 
-    server.kill("SIGKILL");
+    if (stopped !== "stopped") {
+      server.kill("SIGKILL");
+      await server.exited;
+    }
 
+    const stderr = await new Response(server.stderr).text();
+
+    expect(stderr).toBe("");
+    expect((await reader.read()).done).toBe(true);
     expect(stopped).toBe("stopped");
   } finally {
+    await killServer?.();
     await rm(home, { recursive: true, force: true });
   }
 }, 30_000);

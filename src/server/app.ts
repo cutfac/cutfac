@@ -33,6 +33,7 @@ import { previewRoutes } from "./previews.ts";
 import { renderRoutes } from "./render.ts";
 import { reportRoutes } from "./reports.ts";
 import { sampleRoutes } from "./samples.ts";
+import { withServerShutdown } from "./sse.ts";
 import { styleCheckRoutes } from "./styleCheck.ts";
 import { workspaceRoutes } from "./workspace.ts";
 
@@ -128,21 +129,23 @@ const runtime = (options: ListenOptions) =>
 
 /** The board and its API on a local port. Needs the workspace; brings everything else. */
 export const serverLayer = (options: ListenOptions) =>
-  HttpRouter.serve(Layer.merge(routes(options), requestGuard(options.hostname)), {
-    disableLogger: true,
-  }).pipe(
-    Layer.provide(Layer.mergeAll(runtime(options), ImportRuns.layer)),
-    Layer.provide(FetchHttpClient.layer),
-    Layer.provide(
-      BunHttpServer.layer({
-        port: options.port,
-        hostname: options.hostname,
-        maxRequestBodySize: MAX_UPLOAD_BYTES,
-        // Uploads, ffmpeg-backed requests, and event streams all outlast Bun's 10 s default.
-        idleTimeout: 0,
-        // The board's event stream never ends by itself, so a stop that waited on it would hold the
-        // app's quit until the app killed the server, before it stopped its agents and renders.
-        gracefulShutdownTimeout: "1 second",
-      }),
+  withServerShutdown(
+    HttpRouter.serve(Layer.merge(routes(options), requestGuard(options.hostname)), {
+      disableLogger: true,
+    }).pipe(
+      Layer.provide(Layer.mergeAll(runtime(options), ImportRuns.layer)),
+      Layer.provide(FetchHttpClient.layer),
+      Layer.provide(
+        BunHttpServer.layer({
+          port: options.port,
+          hostname: options.hostname,
+          maxRequestBodySize: MAX_UPLOAD_BYTES,
+          // Uploads, ffmpeg-backed requests, and event streams all outlast Bun's 10 s default.
+          idleTimeout: 0,
+          // Backstop for requests still open after ServerShutdown ends the event streams, so a stop
+          // can't hold the app's quit before it stops its agents and renders.
+          gracefulShutdownTimeout: "1 second",
+        }),
+      ),
     ),
   );
