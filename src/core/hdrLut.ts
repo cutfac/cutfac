@@ -11,6 +11,7 @@ export type HdrSource = {
   readonly transfer: HdrTransfer;
   readonly primaries: "bt2020" | "bt709";
   readonly matrix: "bt2020" | "bt709" | "bt601";
+  readonly range: "limited" | "full";
 };
 
 export const HDR_LUT_VERSION = 1;
@@ -23,6 +24,7 @@ export const hdrSource = (color: SourceColor): Option.Option<HdrSource> => {
     transfer: color.transfer,
     primaries: color.primaries === "bt709" ? "bt709" : "bt2020",
     matrix: color.matrix === "bt709" || color.matrix === "bt601" ? color.matrix : "bt2020",
+    range: color.range,
   });
 };
 
@@ -155,7 +157,7 @@ export function hdrToSdr(
 ): [number, number, number] {
   const source: HdrSource =
     input === "hlg" || input === "pq"
-      ? { transfer: input, primaries: "bt2020", matrix: "bt2020" }
+      ? { transfer: input, primaries: "bt2020", matrix: "bt2020", range: "limited" }
       : input;
 
   const linear = toReferenceWhite(source, rgb[0], rgb[1], rgb[2]);
@@ -219,4 +221,4 @@ export const hdrLut: (
 
 /** FFmpeg filter chain fragment that maps decoded HLG/PQ video to RGB in BT.709 SDR. */
 export const hdrFilter = (lutPath: string, source: HdrSource) =>
-  `scale=in_color_matrix=${source.matrix}:in_range=tv:flags=bilinear+accurate_rnd+full_chroma_int,format=gbrp16le,lut3d=file=${filterPath(lutPath)}:interp=tetrahedral`;
+  `scale=in_color_matrix=${source.matrix}:in_range=${source.range === "full" ? "pc" : "tv"}:flags=bilinear+accurate_rnd+full_chroma_int,format=gbrp16le,lut3d=file=${filterPath(lutPath)}:interp=tetrahedral`;

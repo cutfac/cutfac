@@ -14,12 +14,14 @@ export type SourceColor = {
   readonly transfer: "sdr" | "hlg" | "pq";
   readonly primaries: "bt709" | "bt2020" | "other";
   readonly matrix: "bt709" | "bt2020" | "bt601" | "other";
+  readonly range: "limited" | "full";
 };
 
 export interface ColorFields {
   readonly color_transfer?: string | undefined;
   readonly color_primaries?: string | undefined;
   readonly color_space?: string | undefined;
+  readonly color_range?: string | undefined;
 }
 
 const TRANSFER = Schema.Literals(["arib-std-b67", "smpte2084"]);
@@ -27,6 +29,8 @@ const TRANSFER = Schema.Literals(["arib-std-b67", "smpte2084"]);
 const PRIMARIES = Schema.Literals(["bt709", "bt2020"]);
 
 const MATRIX = Schema.Literals(["bt709", "bt2020nc", "bt2020c", "smpte170m", "bt470bg"]);
+
+const RANGE = Schema.Literals(["tv", "pc"]);
 
 const lower = (value: string | undefined) => value?.toLowerCase() ?? "";
 
@@ -59,6 +63,7 @@ const mapMatrix = (raw: string | undefined): SourceColor["matrix"] => {
 /** The source's color description from ffprobe's stream fields; absent or unknown values are SDR. */
 export function sourceColor(fields: ColorFields | undefined): SourceColor {
   const transfer = Schema.decodeUnknownOption(TRANSFER)(lower(fields?.color_transfer));
+  const range = Schema.decodeUnknownOption(RANGE)(lower(fields?.color_range));
 
   return {
     transfer: Option.match(transfer, {
@@ -67,6 +72,11 @@ export function sourceColor(fields: ColorFields | undefined): SourceColor {
     }),
     primaries: mapPrimaries(fields?.color_primaries),
     matrix: mapMatrix(fields?.color_space),
+    // YUV video defaults to limited range when H.273 leaves it unspecified.
+    range: Option.match(range, {
+      onNone: () => "limited",
+      onSome: (value) => (value === "pc" ? "full" : "limited"),
+    }),
   };
 }
 
