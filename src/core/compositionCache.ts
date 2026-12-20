@@ -12,7 +12,13 @@ import {
   type Shot,
 } from "./composition.ts";
 import { soundtrack, encodeAudio } from "./compositionAudio.ts";
-import { type Assets, type Part, encodePart, filterThreads } from "./compositionEncode.ts";
+import {
+  ENCODE_REVISION,
+  type Assets,
+  type Part,
+  encodePart,
+  filterThreads,
+} from "./compositionEncode.ts";
 import { materialize, CACHE, type Priority } from "./compositionScheduler.ts";
 import { sha256 } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
@@ -240,7 +246,7 @@ export type Report = (line: string) => Effect.Effect<void>;
 
 export const engineVersion = Effect.map(
   runChecked("ffmpeg", ["-version"]),
-  (version) => "cutfac-7:" + version.slice(0, 4096),
+  (version) => "cutfac-" + ENCODE_REVISION + ":" + version.slice(0, 4096),
 );
 
 export const encodeParts = Effect.fn("composition.encodeParts")(

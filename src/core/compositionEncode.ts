@@ -26,7 +26,7 @@ import {
 import { probeSource } from "./compositionSource.ts";
 import { sha256 } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
-import { hdrFilter, hdrLut, hdrSource } from "./hdrLut.ts";
+import { HDR_LUT_VERSION, hdrFilter, hdrLut, hdrSource } from "./hdrLut.ts";
 import { ffmpeg, mediaOptions } from "./media.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -47,6 +47,8 @@ export interface Part {
 }
 
 export const filterThreads = Math.max(2, Math.min(4, Math.floor(availableParallelism() / 3)));
+
+export const ENCODE_REVISION = `8.lut${HDR_LUT_VERSION}`;
 
 const tags = "setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
 
