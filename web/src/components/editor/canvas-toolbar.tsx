@@ -5,7 +5,6 @@ import {
   FileIcon,
   FolderIcon,
   ImageIcon,
-  MessageSquarePlusIcon,
   PaletteIcon,
   StickyNoteIcon,
 } from "lucide-react";
@@ -251,13 +250,12 @@ export function CanvasToolbar({
       )}
       <Button
         variant="ghost"
-        size="icon-sm"
+        size="sm"
         disabled={locked || !valid}
-        aria-label={t.handoff}
-        title={t.handoff}
+        title={c.handoff}
         onClick={handoff}
       >
-        <MessageSquarePlusIcon />
+        {labels.makeWithRequest}
       </Button>
       <Button size="sm" disabled={locked || !valid || making} title={c.handoff} onClick={make}>
         {making ? (

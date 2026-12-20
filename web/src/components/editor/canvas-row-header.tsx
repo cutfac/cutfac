@@ -91,19 +91,54 @@ export function CanvasRowHeader({
         onPointerDown={(event) => event.stopPropagation()}
       >
         {originBadge !== undefined && (
-          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5" title={originBadge}>
+          <span
+            className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap"
+            title={originBadge}
+          >
             {originBadge}
           </span>
         )}
         {kind === "temp" && (
-          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5">{c.tempRow}</span>
+          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap">
+            {c.tempRow}
+          </span>
         )}
         {working && (
-          <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium text-brand">
+          <span className="shrink-0 rounded-lg bg-brand/15 px-1.5 py-0.5 font-medium whitespace-nowrap text-brand">
             {cr.current}
           </span>
         )}
-        {viewing && <span className="shrink-0">{c.viewing}</span>}
+        {viewing && (
+          <span className="shrink-0 rounded-lg bg-muted px-1.5 py-0.5 whitespace-nowrap">
+            {c.viewing}
+          </span>
+        )}
+        {onApply !== undefined && changed > 0 && (
+          <Button
+            size="sm"
+            variant="default"
+            disabled={actionsDisabled}
+            onClick={(event) => {
+              event.stopPropagation();
+              onApply();
+            }}
+          >
+            {c.applyRowChanges(changed)}
+          </Button>
+        )}
+        {viewing && onSelectWorking !== undefined && (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={actionsDisabled}
+            onClick={(event) => {
+              event.stopPropagation();
+              onSelectWorking();
+            }}
+          >
+            {cr.currentVersion}
+          </Button>
+        )}
         {missing !== undefined && (
           <span className="flex shrink-0 items-center gap-1">
             <span className="text-sm font-medium whitespace-nowrap text-brand">
@@ -122,41 +157,17 @@ export function CanvasRowHeader({
             </Button>
           </span>
         )}
-        {viewing && onSelectWorking !== undefined && (
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={actionsDisabled}
-            onClick={(event) => {
-              event.stopPropagation();
-              onSelectWorking();
-            }}
-          >
-            {cr.currentVersion}
-          </Button>
-        )}
-        {onApply !== undefined && changed > 0 && (
-          <Button
-            size="sm"
-            variant="default"
-            disabled={actionsDisabled}
-            onClick={(event) => {
-              event.stopPropagation();
-              onApply();
-            }}
-          >
-            {c.applyRowChanges(changed)}
-          </Button>
-        )}
+        {controls}
       </div>
-      <span className="shrink-0 tabular-nums">
+      <span className="shrink-0 whitespace-nowrap tabular-nums">
         {total}
         {s.seconds} · {shotCount}
         {s.shots}
       </span>
-      {versionLabel !== undefined && <span className="shrink-0 tabular-nums">{versionLabel}</span>}
+      {versionLabel !== undefined && (
+        <span className="shrink-0 whitespace-nowrap tabular-nums">{versionLabel}</span>
+      )}
       {row !== undefined && <ProductionChips row={row} />}
-      {controls}
     </header>
   );
 }

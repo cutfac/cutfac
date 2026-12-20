@@ -33,6 +33,7 @@ export const canvasKo: typeof canvasEn = {
   onlyCut: "줄에서 꺼내기는 컷이 두 개 이상일 때만 돼요",
   noReferences: "아직 참고 자료가 없어요",
   making: "만드는 중…",
+  makeWithRequest: "요청 덧붙여 만들기…",
   filmRow: "영상에서 새 줄",
   filmRowWorking: "줄 만드는 중…",
   filmRowHint: "지금 영상에서 장면마다 컷을 하나씩 만들어 새 줄을 만들어요",

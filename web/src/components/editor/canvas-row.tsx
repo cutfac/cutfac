@@ -7,10 +7,8 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import { Option } from "effect";
-import { CopyIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 
-import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 import {
@@ -34,6 +32,7 @@ import {
 } from "./canvas-board.ts";
 import { ReadOnlyCut } from "./canvas-cut.tsx";
 import { rowPlan } from "./canvas-data.ts";
+import { CanvasRowControls } from "./canvas-row-controls.tsx";
 import { CanvasRowHeader } from "./canvas-row-header.tsx";
 import type { CreativePage } from "./creative-page.ts";
 import { usePlanning } from "./planning-context.ts";
@@ -291,51 +290,14 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   }
 
   const controls = (
-    <>
-      {place !== undefined && (
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={locked}
-          onClick={(event) => {
-            event.stopPropagation();
-            place();
-          }}
-        >
-          {c.placeOnCanvas}
-        </Button>
-      )}
-      {row !== undefined && (
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          disabled={locked || forking}
-          aria-label={c.duplicateRow}
-          title={c.duplicateRow}
-          onClick={(event) => {
-            event.stopPropagation();
-            duplicate();
-          }}
-        >
-          <CopyIcon />
-        </Button>
-      )}
-      {row !== undefined && (
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          disabled={locked || !canRemove}
-          aria-label={c.removeRow}
-          title={c.removeRow}
-          onClick={(event) => {
-            event.stopPropagation();
-            void sendOps([{ op: "remove", id: row.id }]);
-          }}
-        >
-          <Trash2Icon />
-        </Button>
-      )}
-    </>
+    <CanvasRowControls
+      place={place}
+      duplicate={row === undefined ? undefined : duplicate}
+      remove={row === undefined ? undefined : () => void sendOps([{ op: "remove", id: row.id }])}
+      canRemove={canRemove}
+      locked={locked}
+      forking={forking}
+    />
   );
 
   return (

@@ -206,6 +206,9 @@ alternatives, and a row's videos stay attached to it.
   sizes and grouping without rewriting text, removing items or adding notes; with one note or loose
   cut selected it rewrites that item's text in place. Words in the request that say otherwise win.
   An added note whose text is already on the canvas is skipped, so asking again converges.
+- The canvas toolbar's 요청 덧붙여 만들기… (Add a request and make…) button opens the production dialog,
+  with the plan and the user's edits going along, so extra requests can be added first; the filled
+  make button stays the primary action.
 - 시안으로 영상 만들기 and the production dialog's make button show a spinner and 만드는 중… and stay
   disabled while the production request is being placed. An open production whose run finished
   without a film or a question offers "Claude로 다시 시도" on its request card. One whose run already
@@ -220,6 +223,9 @@ alternatives, and a row's videos stay attached to it.
   into a toolbar above the row that keeps its screen size and shows while the row is pointed at,
   selected or holds keyboard focus, and while the pointer is on the toolbar. Pressing its padding
   or a disabled button neither starts a marquee nor clears the selection.
+- Every row action shows its words; 줄 복제 and 줄 빼기 keep their icons beside them. The primary
+  action comes first (바뀐 컷 N개 영상에 적용, else 작업 줄로 쓰기), then 가져오기, then 캔버스에
+  놓기, 줄 복제 and 줄 빼기. Origin, 임시 줄, 작업 줄 and 보는 중 stay text badges, not buttons.
 - New notes and references land in free space inside the visible view, clear of rows and other
   items; when the view has no free spot, they land at its center even if they overlap something. A
   duplicated row lands directly below its source, items in its way (also one overlapping the

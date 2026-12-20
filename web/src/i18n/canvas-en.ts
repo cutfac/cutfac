@@ -34,6 +34,7 @@ export const canvasEn = {
   onlyCut: "You can take a cut out only when the row has more than one.",
   noReferences: "No reference files yet",
   making: "Making…",
+  makeWithRequest: "Add a request and make…",
   filmRow: "Row from the video",
   filmRowWorking: "Making row…",
   filmRowHint: "Make a new storyboard row from the current video, one cut per scene",
