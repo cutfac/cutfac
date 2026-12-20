@@ -283,7 +283,7 @@ export const summaryMd = (
     "- SSIM is luma with sliding 8×8 windows, stride 4; PSNR is over rgb24; diff triptychs use 4× absolute RGB difference.",
     "- Export and reference frames convert YUV to RGB with swscale `flags=full_chroma_int+accurate_rnd` so 4:2:0 chroma interpolation and rounding track the preview canvas; swscale's default upsampling understated PSNR by ~9 dB on testsrc2.",
     `- ${strict ? (failures === 0 ? "Strict result: PASS" : `Strict result: FAIL (${failures} failures)`) : failures === 0 ? "No threshold failures." : `${failures} threshold failures (reported only; use --strict to fail).`}`,
-    "- `sourceExpected` is `pictureAt()` in the film timebase. Sources with a different fps than the film (fps24, fps2997) convert by file timestamp, so their decoded barcode can differ from `sourceExpected` by design.",
+    "- `sourceExpected` is the source frame index at `pictureAt()`'s film-aligned time, the same mapping the playback check uses, so sources with a different fps than the film (fps24, fps2997, speed24) are expected to match it too.",
     "- Flash and fade frames can mask the barcode in the top 64 rows; a full-white flash decodes as 4095.",
     "- Audio A/V maps WAV sample 0 to `audioStart`; capture and output-device latency are included. Per-scene RMS is compared after cross-correlation lag alignment; pure-tone sources (fps24, speed) make lag periodic and prone to scene-alignment aliasing, so use sync/audio for latency.",
     "- Playback samples only see the canvas on rAF; GPU presentation is approximated by rAF timestamps and `requestVideoFrameCallback` `expectedDisplayTime`.",

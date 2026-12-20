@@ -131,6 +131,25 @@ function sceneFrames(start: number, frames: number) {
 
 const speedFrames = [...sceneFrames(0, 60), ...sceneFrames(60, 60), ...sceneFrames(120, 45)];
 
+const speed24 = film("speed24", [
+  defineScene({
+    id: "fast24",
+    frames: 60,
+    background: "#000000",
+    video: { src: "bar24.mp4", speed: 1.5 },
+    layers: [],
+  }),
+  defineScene({
+    id: "slow24",
+    frames: 60,
+    background: "#000000",
+    video: { src: "bar24.mp4", speed: 0.5, phase: 0.5 },
+    layers: [],
+  }),
+]);
+
+const speed24Frames = [...sceneFrames(0, 60), ...sceneFrames(60, 60)];
+
 const fade = film("fade", [singleVideoScene("fade", 90, "bar30.mp4", { fadeIn: 15, fadeOut: 15 })]);
 
 const fadeFrames = [0, 3, 7, 14, 15, 45, 74, 75, 80, 86, 89];
@@ -308,6 +327,14 @@ export const CASES: ReadonlyArray<ParityCase> = [
     film: speed,
     frames: speedFrames,
     playback: { seconds: 5.5 },
+  },
+  {
+    name: "speed24",
+    title: "Parity speed24",
+    media: ["bar24.mp4"],
+    film: speed24,
+    frames: speed24Frames,
+    playback: { seconds: 4 },
   },
   {
     name: "fade",

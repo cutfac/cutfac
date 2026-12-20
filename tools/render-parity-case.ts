@@ -1,20 +1,11 @@
 import { Console, Effect, FileSystem, Path, Result } from "effect";
 
-import {
-  frameAt,
-  layerBounds,
-  pictureAt,
-  placement,
-  secondsAt,
-  sourceAt,
-  timeline,
-  totalFrames,
-  type Track,
-} from "../src/core/composition.ts";
+import { layerBounds, placement, timeline } from "../src/core/composition.ts";
 import { analyzeAudioFile } from "./render-parity-audio.ts";
 import type { ParityBrowser, PreviewFrame } from "./render-parity-browser.ts";
-import { sourceFpsFor, type OverlaySpec, type ParityCase } from "./render-parity-cases.ts";
+import type { OverlaySpec, ParityCase } from "./render-parity-cases.ts";
 import { failure } from "./render-parity-error.ts";
+import { playbackExpectation, sourceFrameAt } from "./render-parity-expectation.ts";
 import { decodePng, exportCase, writeTriptych } from "./render-parity-export.ts";
 import {
   analyzePlayback,
@@ -22,6 +13,7 @@ import {
   decodeBoxLeft,
   imageStats,
 } from "./render-parity-metrics.ts";
+import { playbackProblems } from "./render-parity-playback.ts";
 import {
   formatNumber,
   type AudioRow,
@@ -76,7 +68,11 @@ export const runCase = Effect.fnUntraced(function* (
 
     const local = frame - shot.from;
     const hasVideo = shot.scene.video !== undefined;
-    const sourceExpected = shot.scene.video ? pictureAt(shot.scene.video, local) : null;
+
+    const sourceExpected = shot.scene.video
+      ? sourceFrameAt(spec.film.fps, shot.scene.video, local)
+      : null;
+
     let overlayExpected: number | null = null;
     let overlayUnit = "";
 
@@ -233,13 +229,12 @@ export const runCase = Effect.fnUntraced(function* (
             (((playback.samples.at(-1)?.t ?? 0) - (playback.samples[0]?.t ?? 0)) / 1000)
           : Number.NaN;
 
-      const problems: string[] = [];
-
-      if (spec.overlayModulus !== undefined) {
-        if (analysis.videoOverlay.count === 0) problems.push("no-overlay-samples");
-        else if (analysis.videoOverlay.p95 > 0)
-          problems.push(`videoOverlayP95=${formatNumber(analysis.videoOverlay.p95, 2)}`);
-      }
+      const problems = [
+        ...(spec.overlayModulus !== undefined && analysis.videoOverlay.count === 0
+          ? ["no-overlay-samples"]
+          : []),
+        ...playbackProblems(analysis),
+      ];
 
       playbackRow = {
         caseName: spec.name,
@@ -285,69 +280,3 @@ export const runCase = Effect.fnUntraced(function* (
 
   return { spec, frameRows, playbackRow, audioRow } satisfies CaseResult;
 });
-
-export interface PlaybackExpectation {
-  readonly filmFrames: number;
-  readonly fpsNum: number;
-  readonly fpsDen: number;
-  readonly expectedSource: (clockSeconds: number) => number | null;
-  readonly filmFrameOfSource: (source: number, clockSeconds: number) => number | null;
-  readonly unwrapOverlay?: (raw: number, clockFrame: number) => number | null;
-}
-
-export function playbackExpectation(spec: ParityCase): PlaybackExpectation {
-  const { film } = spec;
-  const shots = timeline(film);
-  const rate = film.fps.num / film.fps.den;
-  const total = totalFrames(film);
-
-  const shotAt = (clockSeconds: number) => {
-    const frame = Math.min(total - 1, Math.max(0, frameAt(film.fps, clockSeconds)));
-
-    return shots.find((shot) => frame >= shot.from && frame < shot.until) ?? shots.at(-1);
-  };
-
-  const trackFps = (track: Track) => sourceFpsFor(track.src, film.fps);
-
-  const expectation: PlaybackExpectation = {
-    filmFrames: total,
-    fpsNum: film.fps.num,
-    fpsDen: film.fps.den,
-    expectedSource: (clockSeconds) => {
-      const shot = shotAt(clockSeconds);
-      const track = shot?.scene.video;
-
-      if (shot === undefined || track === undefined) return null;
-
-      const sourceFps = trackFps(track);
-      const start = secondsAt(film.fps, sourceAt(track, 0));
-      const lastLocal = secondsAt(film.fps, shot.until - 1 - shot.from);
-      const local = Math.min(Math.max(0, clockSeconds - secondsAt(film.fps, shot.from)), lastLocal);
-      const seconds = start + local * (track.speed ?? 1);
-
-      return Math.max(0, Math.floor(seconds * (sourceFps.num / sourceFps.den) + 1e-6));
-    },
-    filmFrameOfSource: (source, clockSeconds) => {
-      const shot = shotAt(clockSeconds);
-      const track = shot?.scene.video;
-
-      if (shot === undefined || track === undefined) return null;
-
-      const sourceFps = trackFps(track);
-      const sourceSeconds = (source * sourceFps.den) / sourceFps.num;
-      const start = secondsAt(film.fps, sourceAt(track, 0));
-      const local = (sourceSeconds - start) / (track.speed ?? 1);
-
-      return Math.round(shot.from + local * rate);
-    },
-  };
-
-  if (spec.overlayModulus === undefined) return expectation;
-
-  const modulus = spec.overlayModulus;
-
-  return {
-    ...expectation,
-    unwrapOverlay: (raw, clockFrame) => raw + modulus * Math.round((clockFrame - raw) / modulus),
-  };
-}

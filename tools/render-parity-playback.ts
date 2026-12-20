@@ -75,8 +75,11 @@ export function analyzePlayback(
 
   for (const sample of samples) {
     const clockFrame = frameAt(sample.clock);
+    // The canvas shows the composition's frame for `clockFrame`; its source frame is the one at
+    // that frame's timestamp, not at whatever fraction of the frame the sample landed on.
+    const frameClock = (clockFrame * spec.fpsDen) / spec.fpsNum;
     const source = sample.flash ? null : sample.source;
-    const expected = spec.expectedSource(sample.clock);
+    const expected = spec.expectedSource(frameClock);
 
     clockFrames.add(clockFrame);
     maxClockFrame = Math.max(maxClockFrame, clockFrame);
@@ -95,12 +98,14 @@ export function analyzePlayback(
         ? spec.unwrapOverlay(sample.overlay, clockFrame)
         : null;
 
-    const videoFrame = source !== null ? spec.filmFrameOfSource(source, sample.clock) : null;
+    const videoFrame = source !== null ? spec.filmFrameOfSource(source, frameClock) : null;
+    const expectedFrame = expected !== null ? spec.filmFrameOfSource(expected, frameClock) : null;
 
     if (videoFrame !== null && overlayFrame !== null)
       overlayOffsets.push(videoFrame - overlayFrame);
 
-    if (videoFrame !== null) clockOffsets.push(videoFrame - clockFrame);
+    if (videoFrame !== null && expectedFrame !== null)
+      clockOffsets.push(videoFrame - expectedFrame);
 
     const observed = overlayFrame ?? videoFrame;
 
@@ -152,4 +157,25 @@ export function analyzePlayback(
     flashTimes,
     overlayFlashTimes,
   };
+}
+
+const percent = (value: number) => (Number.isNaN(value) ? "" : String(Number(value.toFixed(2))));
+
+/**
+ * `sourceMismatch` is the exact-frame gate: `videoClock` is only the observed frame's film-frame
+ * distance from the expected source frame, so it is a diagnostic column rather than a second
+ * requirement. `droppedFrames` covers rAF coverage and `videoOverlay` covers layer alignment.
+ */
+export function playbackProblems(analysis: PlaybackAnalysis): string[] {
+  const problems: string[] = [];
+
+  if (analysis.droppedFrames > 0) problems.push(`dropped=${analysis.droppedFrames}`);
+
+  if (analysis.sourceMismatches > 0)
+    problems.push(`sourceMismatch=${analysis.sourceMismatches}/${analysis.sourceSamples}`);
+
+  if (analysis.videoOverlay.count > 0 && analysis.videoOverlay.p95 > 0)
+    problems.push(`videoOverlayP95=${percent(analysis.videoOverlay.p95)}`);
+
+  return problems;
 }
