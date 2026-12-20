@@ -128,8 +128,9 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
         id={id}
         width={sidebarWidth}
         onWidth={setSidebarWidth}
+        collapsible={canvasSidebar === undefined ? "icon" : "offcanvas"}
       />
-      <SidebarInset className="min-h-0 min-w-0">
+      <SidebarInset className="min-h-0 min-w-0 md:peer-data-[collapsible=offcanvas]:ml-1.5">
         <TitleBar
           lead={
             editing !== undefined && ws ? (

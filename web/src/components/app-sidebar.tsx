@@ -250,10 +250,22 @@ interface AppSidebarProps {
   /** The sidebar's width in pixels, which its right edge drags. */
   width: number;
   onWidth: (width: number) => void;
+  /** Folded to icons, or out of the window entirely, as while the planning canvas fills it. */
+  collapsible: "icon" | "offcanvas";
 }
 
-export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: AppSidebarProps) {
+export function AppSidebar({
+  sessions,
+  ws,
+  plan,
+  view,
+  id,
+  width,
+  onWidth,
+  collapsible,
+}: AppSidebarProps) {
   const t = useMessages();
+  const { open, isMobile } = useSidebar();
   const live = usePointerItems();
   const items = live.data ?? [];
   const drafts = useSyncExternalStore(sessions.subscribe, sessions.drafts);
@@ -273,7 +285,9 @@ export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: App
 
   return (
     <Sidebar
-      collapsible="icon"
+      collapsible={collapsible}
+      // Out of the window, its rows stay out of the tab order and the pointer's reach.
+      inert={collapsible === "offcanvas" && !open && !isMobile}
       // The sidebar frames the content beside it, which sits in it as a card. On macOS it sits under
       // the title bar, on the window's sidebar material.
       variant="inset"
