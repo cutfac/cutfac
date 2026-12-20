@@ -8,9 +8,10 @@ import type { Planning, PlanVersion } from "../src/core/planning.ts";
 import type { ShotRef } from "../src/core/shotRef.ts";
 import type { Concept, Shot } from "../src/core/storyboard.ts";
 import type { Feedback, ItemDetail } from "../web/src/api.ts";
-import { cutOnCanvas } from "../web/src/lib/cut-canvas.ts";
+import { cutOnCanvas, selectedCutCanvasOpen } from "../web/src/lib/cut-canvas.ts";
 import { productionFor, type Production } from "../web/src/lib/cut-lineage.ts";
 import { cutMap, pieceOf } from "../web/src/lib/cut-map.ts";
+import type { Target } from "../web/src/lib/target.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 
@@ -244,5 +245,96 @@ describe("cutOnCanvas", () => {
       ],
       ["speed change", { production: "prod", shot: "a", number: 1 }, expected],
     ]);
+  });
+});
+
+const cutTarget = (cut: ShotRef, start = 0, end = 1): Target => ({
+  start,
+  end,
+  cut: { ...cut, start, end },
+});
+
+describe("selectedCutCanvasOpen", () => {
+  const unlocked = { blocked: false, history: false, caption: false, merging: false };
+
+  const detail = item(
+    [production("prod", "v1")],
+    book([version("v1", ["a", "b", "c"], { feedbackId: "plan-1", index: 1 })]),
+  );
+
+  test("opens the plan version with the cut's shots selected", () => {
+    expect(
+      Option.getOrUndefined(
+        selectedCutCanvasOpen(
+          detail,
+          cutTarget({ production: "prod", shot: "b", number: 5 }),
+          unlocked,
+        ),
+      ),
+    ).toEqual({
+      pick: { id: "plan-1", index: 1, version: "v1" },
+      jump: { version: "v1", target: { selected: [2], shotIds: ["b"] } },
+    });
+  });
+
+  test("selects every cut's shot for a multi-cut row and a split piece", () => {
+    const multi = selectedCutCanvasOpen(
+      detail,
+      cutTarget({
+        production: "prod",
+        shot: "c",
+        number: 3,
+        rest: [{ shot: "a", number: 1 }],
+      }),
+      unlocked,
+    );
+
+    expect(Option.getOrUndefined(multi)?.jump.target).toEqual({
+      selected: [1, 3],
+      shotIds: ["a", "c"],
+    });
+
+    const piece = selectedCutCanvasOpen(
+      detail,
+      cutTarget({
+        production: "prod",
+        shot: "a",
+        number: 1,
+        piece: { index: 2, count: 2 },
+      }),
+      unlocked,
+    );
+
+    expect(Option.getOrUndefined(piece)?.jump.target).toEqual({ selected: [1], shotIds: ["a"] });
+  });
+
+  test("is none while an edit, preview, history, caption or merge locks the editor", () => {
+    const selected = cutTarget({ production: "prod", shot: "a", number: 1 });
+
+    expect(Option.isSome(selectedCutCanvasOpen(detail, selected, unlocked))).toBe(true);
+
+    for (const lock of ["blocked", "history", "caption", "merging"] as const)
+      expect(
+        Option.isNone(selectedCutCanvasOpen(detail, selected, { ...unlocked, [lock]: true })),
+      ).toBe(true);
+  });
+
+  test("is none with no cut selected, a range moved off the cut, or a cut the plan version lacks", () => {
+    const selected = cutTarget({ production: "prod", shot: "a", number: 1 });
+
+    expect(Option.isNone(selectedCutCanvasOpen(detail, {}, unlocked))).toBe(true);
+    expect(Option.isNone(selectedCutCanvasOpen(detail, { start: 1, end: 2 }, unlocked))).toBe(true);
+    expect(
+      Option.isNone(selectedCutCanvasOpen(detail, { ...selected, start: 0.5 }, unlocked)),
+    ).toBe(true);
+    expect(
+      Option.isNone(
+        selectedCutCanvasOpen(
+          item([production("prod", "v1")], book([version("v1", ["b"])])),
+          selected,
+          unlocked,
+        ),
+      ),
+    ).toBe(true);
   });
 });

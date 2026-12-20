@@ -1,7 +1,8 @@
 import { Option } from "effect";
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, PanelsTopLeftIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 import { secondsAt, totalFrames, type Composition } from "../../../../src/core/composition.ts";
@@ -28,6 +29,7 @@ import { PlanningEntryButton } from "./planning-entry.tsx";
 import { StoryDrawing } from "./story-shot.tsx";
 import { stripSegmentLabel } from "./story-strip-labels.ts";
 import { StripCompareButton } from "./strip-compare-button.tsx";
+import { useOpenCutOnCanvas } from "./use-open-cut.ts";
 
 const STORAGE_KEY = "cutfac.storyStrip";
 
@@ -287,6 +289,7 @@ function StoryStripView({
   }
 
   const selected = segments.find((segment, index) => isSelectedAt(index, segment));
+  const openCut = useOpenCutOnCanvas(item, target, editing || previewing);
 
   return (
     <section aria-label={t.strip} className="flex min-w-0 shrink-0 flex-col gap-1 select-none">
@@ -309,12 +312,19 @@ function StoryStripView({
           <StripCompareButton number={selected.number} compare={() => compareSegment(selected)} />
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          <PlanningEntryButton
-            item={item}
-            size="xs"
-            variant="ghost"
-            blocked={editing || merging || previewing}
-          />
+          {Option.isSome(openCut) ? (
+            <Button size="xs" variant="ghost" title={t.openOnCanvasTip} onClick={openCut.value}>
+              <PanelsTopLeftIcon />
+              {t.openOnCanvas}
+            </Button>
+          ) : (
+            <PlanningEntryButton
+              item={item}
+              size="xs"
+              variant="ghost"
+              blocked={editing || merging || previewing}
+            />
+          )}
           <FilmRowButton
             item={item}
             live={live}
