@@ -13,6 +13,7 @@ const Toaster = (props: ToasterProps) => (
     theme="dark"
     position="top-center"
     offset={{ top: 60 }}
+    toastOptions={{ classNames: { title: "break-keep", description: "break-keep" } }}
     className="group select-text [--border-radius:var(--radius-2xl)] [--normal-bg:var(--popover)] [--normal-border:var(--border)] [--normal-text:var(--popover-foreground)]"
     icons={{
       success: <CircleCheckIcon className="size-4" />,
