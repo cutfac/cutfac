@@ -12,6 +12,7 @@ import type {
 } from "../api.ts";
 import type { Approval } from "../approvalsApi.ts";
 import type { NamedSettings } from "./models.ts";
+import { replyText } from "./reply-emphasis.ts";
 
 export type RunStep =
   | { readonly kind: "text"; readonly text: string }
@@ -238,9 +239,13 @@ export function closingReply(
   const index = steps.findLastIndex((step) => step.kind === "text");
   const last = steps[index];
 
+  if (last?.kind !== "text") return { steps, reply: text };
+
+  const previous = last.text.trim();
+
   const repeated =
-    last?.kind === "text" &&
-    last.text.trim().replaceAll("\u2060", "") === text.value.replaceAll("\u2060", "");
+    previous === text.value ||
+    (previous.length === text.value.length && replyText(previous) === replyText(text.value));
 
   return { steps: repeated ? steps.toSpliced(index, 1) : steps, reply: text };
 }

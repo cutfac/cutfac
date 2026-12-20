@@ -219,7 +219,7 @@ describe("run transcript", () => {
     });
   });
 
-  test("moves a reply the renderer rewrote out of the steps too", () => {
+  test("the import chat shows a reply only once when its bold delimiters moved", () => {
     const raw = "정리하면 **'두 창 모두 확인'**으로 갑니다.";
     const shown = replyMarkdown(raw);
 

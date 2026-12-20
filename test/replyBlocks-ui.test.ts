@@ -6,6 +6,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { replyText } from "../web/src/lib/reply-emphasis.ts";
+import { timeHref, timeSpans } from "../web/src/lib/reply-times.ts";
 import { replyBlocks, replyMarkdown } from "../web/src/lib/replyBlocks.ts";
 
 const renderMarkdown = (markdown: string) =>
@@ -110,17 +111,32 @@ describe("a reply in a chat that doesn't draw the board's blocks", () => {
 
 describe("bold quoted punctuation that meets a particle in a chat reply", () => {
   const quoted = [
-    ["**'두 창 모두 확인'**으로", /^<p><strong>.*두 창 모두 확인.*<\/strong>으로<\/p>$/],
-    ["**「봄밤」**을", /^<p><strong>「봄밤」.*<\/strong>을<\/p>$/],
-    ["이건**'예시'** 입니다", /^<p>이건<strong>.*예시.*<\/strong> 입니다<\/p>$/],
+    ["**'두 창 모두 확인'**으로", "'", "두 창 모두 확인", "'으로"],
+    ["**「봄밤」**을", "「", "봄밤", "」을"],
+    ["이건**'예시'** 입니다", "이건'", "예시", "' 입니다"],
+    ["이건**'확인'**이다", "이건'", "확인", "'이다"],
+    ["**확인!**으로", "", "확인", "!으로"],
+    ['**"(a)"**로', '"(', "a", ')"로'],
+    ["**【“확인…”】**으로", "【“", "확인", "…”】으로"],
   ] as const;
 
-  for (const [reply, expected] of quoted) {
-    test(reply, () => {
-      const html = renderReply(reply);
+  for (const [reply, before, bold, after] of quoted) {
+    test(`${reply} renders bold without adding characters to the text`, () => {
+      const expected = createElement("p", null, before, createElement("strong", null, bold), after);
 
-      expect(html).toMatch(expected);
-      expect(html).not.toContain("**");
+      expect(renderReply(reply)).toBe(renderToStaticMarkup(expected));
+    });
+  }
+
+  for (const [reply, href] of [
+    ["**구간:**0:03–0:10", "#t=3,10"],
+    ["구간**「도입」:**0:03", "#t=3"],
+    ["**장면 1:**0:03", "#t=3"],
+    ["**컷 2.**1:30", "#t=90"],
+    ["**참고.**1:30부터", "#t=90"],
+  ] as const) {
+    test(`${reply} keeps the time link after a bold label`, () => {
+      expect(timeSpans(replyMarkdown(reply)).map(timeHref)).toEqual([href]);
     });
   }
 
@@ -134,7 +150,7 @@ describe("bold quoted punctuation that meets a particle in a chat reply", () => 
     for (const reply of replies) {
       const html = renderReply(reply);
 
-      expect(html).toMatch(/<strong>.*a.*<\/strong>으로/);
+      expect(html).toContain("&#x27;<strong>a</strong>&#x27;으로");
       expect(html).not.toContain("**");
     }
   });
@@ -142,7 +158,7 @@ describe("bold quoted punctuation that meets a particle in a chat reply", () => 
   test("in a nested list item indented two spaces", () => {
     const html = renderReply("- a\n  - **'b'**으로");
 
-    expect(html).toMatch(/<strong>.*b.*<\/strong>으로/);
+    expect(html).toContain("&#x27;<strong>b</strong>&#x27;으로");
     expect(html).not.toContain("**");
   });
 
@@ -166,12 +182,12 @@ describe("bold quoted punctuation that meets a particle in a chat reply", () => 
     const html = renderMarkdown(blocks.text);
 
     expect(blocks.question?.question).toBe("Which one?");
-    expect(html).toMatch(/^<p>Bold <strong>.*확인.*<\/strong>으로\.<\/p>$/);
+    expect(html).toBe("<p>Bold &#x27;<strong>확인</strong>&#x27;으로.</p>");
     expect(html).not.toContain("**");
   });
 
-  test("fixing a reply that is already fixed inserts nothing more", () => {
-    for (const reply of ["**'두 창 모두 확인'**으로", "**「봄밤」**을", "이건**'예시'** 입니다"]) {
+  test("fixing a reply twice leaves the delimiters in the same place", () => {
+    for (const [reply] of quoted) {
       const fixed = replyText(reply);
 
       expect(fixed).not.toBe(reply);
@@ -207,6 +223,18 @@ describe("bold quoted punctuation that meets a particle in a chat reply", () => 
 
 describe("markdown the bold fix must leave byte-for-byte", () => {
   const untouched = [
+    ["an HTML entity", "**&amp;**x"],
+    ["an entity at the end of a phrase", "**A &amp;**x"],
+    ["a semicolon that would complete an entity", "&amp**;확인**으로"],
+    ["a semicolon that would complete a numeric entity", "&#39**;확인!**으로"],
+    ["a table cell boundary inside the pair", "| **a|**b |"],
+    ["underscore emphasis", "**_a_**b"],
+    ["strikethrough", "**~~a~~**b"],
+    ["a heading marker", "**#a**b"],
+    ["a heading marker opposite a movable exclamation mark", "**#a!**b"],
+    ["math delimiters", "**$a$**b"],
+    ["a symbol beside the closing delimiter", "**출발🚀**로"],
+    ["an underscore among closing quotes", "**'a_!'**b"],
     ["a CRLF tilde fence", "~~~\r\n**'두 창'**으로\r\n~~~\r\n"],
     ["a longer closing tilde fence", "~~~\n**'두 창'**으로\n~~~~~\n"],
     ["a fence in a blockquote", "> ~~~\n> **'두 창'**으로\n> ~~~\n"],
@@ -294,6 +322,10 @@ describe("markdown the bold fix must leave byte-for-byte", () => {
 
 describe("bold the prose-only fix leaves alone", () => {
   const unfixed = [
+    ["punctuation without a word", "**?!**으로"],
+    ["a space inside the opening quote", "**' 확인'**으로"],
+    ["a space inside the closing quote", "이건**'확인 '** 입니다"],
+    ["a quoted phrase that already parses", "**'확인'** 입니다"],
     ["a code span inside the bold phrase", "**'두 창 `ffmpeg` 확인'**으로"],
     ["a leading code span inside the bold phrase", "**`ffmpeg` 잘 돌아가요.**라고"],
     ["an escaped star inside the bold phrase", "**'a\\*b'**으로"],
@@ -328,13 +360,15 @@ describe("bold the prose-only fix leaves alone", () => {
 
     const large =
       prose.repeat(Math.ceil((120 * 1024) / prose.length)) +
-      dense.repeat(Math.ceil((120 * 1024) / dense.length));
+      dense.repeat(Math.ceil((120 * 1024) / dense.length)) +
+      "&amp**;가**".repeat(32000);
 
     const started = performance.now();
     const result = replyText(large);
     const elapsed = performance.now() - started;
 
-    expect(result.length).toBeGreaterThan(large.length);
+    expect(result).toStartWith("정리하면 '**두 창 모두 확인**'으로. ");
+    expect(result.length).toBe(large.length);
     expect(elapsed).toBeLessThan(1000);
   });
 });

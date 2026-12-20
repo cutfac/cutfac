@@ -1,6 +1,4 @@
-const PUNCTUATION = /^[\p{P}\p{S}]$/u;
-
-const WORD = /^[\p{L}\p{N}]$/u;
+const LETTER = /^\p{L}$/u;
 
 const LINE_PREFIX = /^[ \t>*+0-9.)-]+/;
 
@@ -8,8 +6,12 @@ const UNSAFE = /[`\\@[\]]|:\/\/|www\./i;
 
 const STRONG = /(?<!\*)\*\*([^\s*](?:[^*]*[^\s*])?)\*\*(?!\*)/g;
 
-/** CommonMark classifies this as neither whitespace nor punctuation, so it lets a delimiter flank. */
-const WORD_JOINER = "\u2060";
+/** From the first to the last character that CommonMark doesn't classify as punctuation. */
+const BODY = /[^\p{P}\p{S}](?:.*[^\p{P}\p{S}])?/su;
+
+const MOVABLE = /^['"‘’“”«»‹›「」『』〈〉《》()（）【】〔〕［］.,!?:;…·。、！？：；，．]*$/u;
+
+const ENTITY = /&(?:[a-z][a-z0-9]*|#\d+|#x[\da-f]+)$/i;
 
 function codePointAt(text: string, index: number): string {
   const code = text.codePointAt(index);
@@ -27,16 +29,31 @@ function codePointBefore(text: string, index: number): string {
 
 function rewriteLine(line: string): string {
   return line.replace(STRONG, (match: string, inner: string, offset: number) => {
-    const opening =
-      PUNCTUATION.test(codePointAt(line, offset + 2)) && WORD.test(codePointBefore(line, offset));
+    if (inner.includes("|")) return match;
 
-    const closing =
-      PUNCTUATION.test(codePointBefore(line, offset + match.length - 2)) &&
-      WORD.test(codePointAt(line, offset + match.length));
+    const body = BODY.exec(inner);
+
+    if (!body || body[0].trim() !== body[0]) return match;
+
+    const before = inner.slice(0, body.index);
+    const after = inner.slice(body.index + body[0].length);
+    const next = codePointAt(line, offset + match.length);
+    const opening = before !== "" && LETTER.test(codePointBefore(line, offset));
+    const closing = after !== "" && LETTER.test(next);
 
     if (!opening && !closing) return match;
 
-    return `${opening ? `**${WORD_JOINER}` : "**"}${inner}${closing ? `${WORD_JOINER}**` : "**"}`;
+    if (!MOVABLE.test(before) || !MOVABLE.test(after)) return match;
+
+    if (/[.:]$/.test(after) && /\d/.test(next)) return match;
+
+    // The longest HTML entity name is 31 characters; never rescan the whole line.
+    if (before.startsWith(";") && ENTITY.test(line.slice(Math.max(0, offset - 40), offset)))
+      return match;
+
+    if (after.startsWith(";") && ENTITY.test(body[0])) return match;
+
+    return `${before}**${body[0]}**${after}`;
   });
 }
 
