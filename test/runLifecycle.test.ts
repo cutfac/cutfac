@@ -1,11 +1,12 @@
 import { describe, expect } from "bun:test";
 import { join } from "node:path";
 
-import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Ref } from "effect";
+import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Ref, Stream } from "effect";
 import type { Crypto } from "effect";
 
+import type { RunEvent } from "../src/core/agentParse.ts";
 import { type RunInput, editRuns, runEdit } from "../src/core/agentRun.ts";
-import { type Ask, refuse } from "../src/core/approval.ts";
+import { refuse } from "../src/core/approval.ts";
 import { EditMaterial } from "../src/core/editMaterial.ts";
 import { waitingLine } from "../src/core/editWaiting.ts";
 import { readHistory } from "../src/core/historyStore.ts";
@@ -17,19 +18,15 @@ import {
   mutateItem,
   updateFeedback,
 } from "../src/core/items.ts";
-import {
-  type Emit,
-  type Runner,
-  type Runs,
-  type Steer,
-  makeRunRegistry,
-} from "../src/core/runRegistry.ts";
+import { type Runner, type Runs, makeRunRegistry } from "../src/core/runRegistry.ts";
 import type { AgentRun } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("Run lifecycle"), fakeAgents));
+
+type Gate = Deferred.Deferred<void>;
 
 const DONE = `head -n 1 >/dev/null
 echo '{"type":"result","subtype":"success","session_id":"s1","result":"Done."}'
@@ -55,23 +52,6 @@ const waitingMaterial = (ready: Deferred.Deferred<void>, entered: Deferred.Defer
     resume: Effect.void,
   });
 
-const gatedRunner =
-  (gate: Deferred.Deferred<void>, entered: Deferred.Deferred<void>) =>
-  (input: RunInput, emit: Emit, ask: Ask, ready?: Deferred.Deferred<Steer>) =>
-    runEdit(undefined)(
-      input,
-      (event) =>
-        event.type === "start"
-          ? Effect.gen(function* () {
-              yield* Deferred.succeed(entered, undefined);
-              yield* Deferred.await(gate);
-              yield* emit(event);
-            })
-          : emit(event),
-      ask,
-      ready,
-    );
-
 const gatedEditSetup = () =>
   Effect.gen(function* () {
     const item = yield* createItem({ title: "Clip" });
@@ -96,10 +76,26 @@ const gatedEditSetup = () =>
     return { item, feedback, input, gate, entered };
   });
 
-const gatedRegistry = (gate: Deferred.Deferred<void>, entered: Deferred.Deferred<void>) =>
-  makeRunRegistry(editRuns(gatedRunner(gate, entered))).pipe(
-    Effect.provideService(EditMaterial, material()),
-  );
+/** Board runs whose `held` event waits at `gate`, once it signals `entered`. */
+const gatedRegistry = (gate: Gate, entered: Gate, held: RunEvent["type"] = "start") =>
+  makeRunRegistry(
+    editRuns((input, emit, ask, ready, settle) =>
+      runEdit(undefined)(
+        input,
+        (event) =>
+          event.type === held
+            ? Effect.gen(function* () {
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(gate);
+                yield* emit(event);
+              })
+            : emit(event),
+        ask,
+        ready,
+        settle,
+      ),
+    ),
+  ).pipe(Effect.provideService(EditMaterial, material()));
 
 const expectNotNextWaiting = (itemId: string, input: RunInput, skipped: string) =>
   Effect.gen(function* () {
@@ -427,6 +423,34 @@ describe("stopping a run", () => {
       expect(saved.run?.status).toBe("done");
       expect(saved.run?.reply).toBe("Done.");
       expect(saved.run?.finishedAt).toBeDefined();
+    }),
+  );
+
+  it.live("a stop between the saved result and its event leaves the run done everywhere", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      yield* fakes.bin("claude", DONE);
+      const { item, feedback, input, gate, entered } = yield* gatedEditSetup();
+      const registry = yield* gatedRegistry(gate, entered, "done");
+      const { events } = yield* registry.subscribe(item.id);
+      const ends = new Set<RunEvent["type"]>(["done", "stopped", "error"]);
+
+      const end = yield* Effect.forkChild(
+        Stream.runHead(Stream.filter(events, (event) => ends.has(event.type))),
+      );
+
+      yield* registry.start(input);
+      yield* Deferred.await(entered);
+      const stopped = yield* registry.stop(item.id);
+      yield* Deferred.succeed(gate, undefined);
+      const board = Option.getOrUndefined(yield* Fiber.join(end))?.type;
+      const saved = yield* findFeedback(yield* getItem(item.id), feedback.id);
+
+      expect({ stopped, board, disk: saved.run?.status }).toEqual({
+        stopped: false,
+        board: "done",
+        disk: "done",
+      });
     }),
   );
 });

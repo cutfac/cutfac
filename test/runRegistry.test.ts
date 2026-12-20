@@ -417,9 +417,7 @@ describe("run registry", () => {
       const finish = yield* Deferred.make<void>();
 
       const registry = yield* makeRunRegistry(
-        itemRuns((run, emit, ask) =>
-          Effect.uninterruptible(heldRunner(started, finish)(run, emit, ask)),
-        ),
+        itemRuns((...args) => Effect.uninterruptible(heldRunner(started, finish)(...args))),
       );
 
       const subscription = yield* registry.subscribe("item");

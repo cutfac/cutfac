@@ -8,9 +8,11 @@ import {
   Predicate,
   Ref,
   Schedule,
+  identity,
 } from "effect";
 
 import { agentBin, agentInvocation } from "./agentCommand.ts";
+import type { RunEvent } from "./agentParse.ts";
 import { runPermissions } from "./agentPermissions.ts";
 import {
   type CliEntry,
@@ -44,6 +46,7 @@ import {
   type RunSpec,
   type Runner,
   type Runs,
+  type Settle,
   type Steer,
   firstLine,
   runsLayer,
@@ -65,6 +68,12 @@ type RunState = Pick<
 
 /** Saves the run as it stands now, with what every save of it carries. */
 type RecordRun = (state: RunState) => ReturnType<typeof setRun>;
+
+/** How a run that got to the end of its work ended: what to save, and the event that reports it. */
+interface RunEnd {
+  readonly state: RunState;
+  readonly event: RunEvent;
+}
 
 const saveSession = (itemId: string, agent: AgentName, sessionId: string | undefined) =>
   mutateItem(itemId, (doc) =>
@@ -216,15 +225,16 @@ const performEdit = Effect.fnUntraced(function* (
   const result = editReply(reply);
 
   if (failure !== undefined) {
-    yield* record({
-      status: "failed",
-      error: failure,
-      signedOut,
-      reply: result.reply === "" ? undefined : result.reply,
-      effortKeepsCache,
-    });
-
-    return yield* emit({ type: "error", error: failure, signedOut });
+    return {
+      state: {
+        status: "failed",
+        error: failure,
+        signedOut,
+        reply: result.reply === "" ? undefined : result.reply,
+        effortKeepsCache,
+      },
+      event: { type: "error", error: failure, signedOut },
+    } satisfies RunEnd;
   }
 
   const planned =
@@ -242,14 +252,18 @@ const performEdit = Effect.fnUntraced(function* (
     planned || isPlanning(f) ? Option.none<string>() : yield* settleFeedback(input, result.reply);
 
   const completed = Option.isSome(draft) ? { ...result, suggestion: draft.value } : result;
-  yield* record({ status: "done", ...completed, effortKeepsCache });
-  yield* emit({ type: "done", ...completed });
+
+  return {
+    state: { status: "done", ...completed, effortKeepsCache },
+    event: { type: "done", ...completed },
+  } satisfies RunEnd;
 });
 
 /**
  * Run one edit request through the user's agent CLI, with `ask` taking what the agent asks
  * before a tool. Failures are recorded on the request and reported as an
- * `error` event; a stop keeps whatever the agent already wrote as the "after" side.
+ * `error` event; a stop keeps whatever the agent already wrote as the "after" side. The run's
+ * end is saved and reported through `settle`, so a stop can't fall between the two.
  */
 export const runEdit = (cli: CliEntry | undefined) =>
   Effect.fn("agentRun.runEdit")(function* (
@@ -257,6 +271,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
     report: Emit,
     ask: Ask,
     ready?: Deferred.Deferred<Steer>,
+    settle: Settle = identity,
   ) {
     const { itemId, feedbackId, agent, model, effort } = input;
     const startedAt = yield* nowIso;
@@ -293,10 +308,14 @@ export const runEdit = (cli: CliEntry | undefined) =>
         return yield* setRun(itemId, feedbackId, { ...run, compacted: yield* compacted });
       });
 
+    const finish = ({ state, event }: RunEnd) => settle(Effect.andThen(record(state), emit(event)));
+
     const recordFailure = (error: CutfacError) =>
-      Effect.andThen(
-        record({ status: "failed", error: error.message }).pipe(Effect.ignore({ log: true })),
-        emit({ type: "error", error: error.message }),
+      settle(
+        Effect.andThen(
+          record({ status: "failed", error: error.message }).pipe(Effect.ignore({ log: true })),
+          emit({ type: "error", error: error.message }),
+        ),
       );
 
     const refusal = yield* adoptionRefusal(itemId, feedbackId);
@@ -326,6 +345,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
     }).pipe(Effect.ignore({ log: true }));
 
     yield* performEdit(cli, runId, input, emit, record, ask, ready, began).pipe(
+      Effect.flatMap(finish),
       Effect.catch(recordFailure),
       Effect.onInterrupt(() => recordStop),
     );
