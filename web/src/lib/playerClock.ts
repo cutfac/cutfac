@@ -30,8 +30,11 @@ export const stepClock = (clock: {
 
   let origin = clock.origin;
 
-  // Media clocks advance in blocks. Keep the display cadence while correcting drift.
-  if (Math.abs(drift) > 0.008 && Math.abs(drift) < 0.2) {
+  // currentTime can trail the picture available to drawImage. Don't move the
+  // frame boundary back a refresh to follow a late audio block.
+  const lagTolerance = Math.max(0.008, Math.min(clock.period / 2, 1 / 60));
+
+  if ((drift < -lagTolerance - 1e-9 || drift > 0.008) && Math.abs(drift) < 0.2) {
     origin -= Math.max(-2, Math.min(2, drift * 140));
   }
 

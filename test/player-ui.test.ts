@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { frameAt } from "../src/core/composition.ts";
 import { Player, type ScrubDisplay } from "../web/src/lib/player.ts";
 
 function useFakeFrames() {
@@ -129,6 +130,41 @@ test("a paused preview owns the playhead until native playback takes over at the
   player.play();
   expect(video.currentTime).toBeCloseTo(2, 4);
 });
+
+test.each([
+  [30, 60, 15, 6],
+  [50, 120, 10, 0],
+])(
+  "%i fps at %i Hz tolerates %i ms of music lag but follows larger drift",
+  (fps, hz, latency, phase) => {
+    const clock = useFakeFrames();
+
+    try {
+      const player = new Player();
+      let lag = latency;
+      const music = () => Math.max(0, (performance.now() - lag) / 1000);
+      const detach = player.attachComposition(music);
+      player.updateComposition(10, 16 / 9, 1 / fps);
+      player.play();
+      clock.advance(phase);
+
+      for (let refresh = 1; refresh <= 60; refresh++) {
+        clock.advance(1000 / hz);
+        expect(frameAt({ num: fps, den: 1 }, player.getState().time)).toBe(
+          Math.floor((refresh * fps) / hz),
+        );
+      }
+
+      lag = 75;
+
+      for (let refresh = 0; refresh < 60; refresh++) clock.advance(1000 / hz);
+      expect(Math.abs(player.getState().time - music())).toBeLessThan(1 / fps);
+      detach();
+    } finally {
+      clock.restore();
+    }
+  },
+);
 
 test("a playing composition keeps playing across a detach and re-attach of its canvas", () => {
   const clock = useFakeFrames();
