@@ -198,7 +198,16 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
       : "",
   ].join("");
 
-  const phase = fades !== "" ? `setpts=PTS+${zero + part.from},${fades}setpts=PTS-STARTPTS,` : "";
+  // The preview fades clipped RGB. A YUV fade scales out-of-gamut values first and comes out brighter.
+  const rgb =
+    "scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int,format=gbrp";
+
+  const yuv =
+    "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p";
+
+  const phase =
+    fades !== "" ? `setpts=PTS+${zero + part.from},${rgb},${fades}${yuv},setpts=PTS-STARTPTS,` : "";
+
   graph.push(`${label(scene.layers.length)}${phase}format=yuv420p,${tags}[out]`);
   yield* ffmpeg([
     ...args,
