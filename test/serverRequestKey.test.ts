@@ -2,11 +2,23 @@ import { describe, expect } from "bun:test";
 
 import { Effect, Fiber, Layer, Option, Queue, Schema, Stream } from "effect";
 
-import { addFeedback, getItem, resolveFeedback } from "../src/core/items.ts";
+import { acceptEdit } from "../src/core/editAccept.ts";
+import {
+  addFeedback,
+  createItem,
+  getItem,
+  type Item,
+  resolveFeedback,
+  updateItem,
+} from "../src/core/items.ts";
+import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
+import { setRun } from "../src/core/runQueue.ts";
+import { Workspace } from "../src/core/workspace.ts";
 import { eventually, testEffect } from "./effect.ts";
 import { ask, asked, endings, ended, fakeClaude } from "./fakeAgent.ts";
+import { openBoard } from "./filmRowFixtures.ts";
 import { type BoardServer, boardServer, decodedOf } from "./routeSupport.ts";
-import { fakeAgents, tempWorkspace } from "./support.ts";
+import { fakeAgents, tempWorkspace, type TestServices } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("Request keys"), fakeAgents));
 
@@ -48,7 +60,132 @@ const expectSteeredOnce = Effect.fnUntraced(function* (
   expect(seen.filter((event) => event.type === "follow-up")).toHaveLength(1);
 });
 
+const interleavedServer = Effect.fnUntraced(function* <E>(
+  item: Item,
+  change: Effect.Effect<void, E, TestServices>,
+) {
+  const ws = yield* Workspace;
+  const services = yield* Effect.context<TestServices>();
+  const once = yield* Effect.cached(change.pipe(Effect.provideContext(services), Effect.orDie));
+
+  return yield* boardServer().pipe(
+    Effect.provideService(Workspace, {
+      ...ws,
+      readYaml: (path, schema) =>
+        ws
+          .readYaml(path, schema)
+          .pipe(Effect.tap(() => (path === `${item.dir}/item.yaml` ? once : Effect.void))),
+    }),
+  );
+});
+
 describe("request keys", () => {
+  it.live("media removed during dispatch rejects both sends without recording an answer", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Clip" });
+      const { feedback } = yield* addFeedback(item.id, { body: "Reduce the noise" });
+
+      yield* setRun(item.id, feedback.id, {
+        agent: "claude",
+        status: "done",
+        startedAt: feedback.at,
+        reply: "Which file?",
+      });
+      const before = yield* updateItem(item.id, { status: "done" });
+      const file = `${item.dir}/a.mp4`;
+
+      yield* ws.writeText(file, "video");
+      const server = yield* interleavedServer(item, ws.remove(file));
+
+      const send = () =>
+        server.sendJson("POST", `/api/item/edit?id=${item.id}`, {
+          agent: "queue",
+          body: "This file",
+          media: "a.mp4",
+          requestKey: "media",
+        });
+
+      expect((yield* send()).status).toBe(400);
+      expect((yield* send()).status).toBe(400);
+      expect((yield* getItem(item.id)).doc).toStrictEqual(before.doc);
+    }),
+  );
+
+  it.live("a concurrent duplicate wins even when its canvas selection has since disappeared", () =>
+    Effect.gen(function* () {
+      const item = yield* createItem({ title: "Canvas" });
+
+      yield* changePlanning(item.id, {
+        kind: "canvas",
+        ops: [{ op: "add", item: { kind: "note", id: "n1", x: 0, y: 0, text: "note" } }],
+      });
+      const input = { body: "Change", requestKey: "canvas", canvas: { selected: ["n1"] } };
+
+      const server = yield* interleavedServer(
+        item,
+        Effect.gen(function* () {
+          yield* acceptEdit(item.id, input);
+          yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "remove", id: "n1" }] });
+        }),
+      );
+
+      const response = yield* server.sendJson("POST", `/api/item/edit?id=${item.id}`, {
+        ...input,
+        agent: "queue",
+      });
+
+      expect(response.status).toBe(200);
+      const receipt = yield* decodedOf(Receipt, response);
+
+      expect((yield* getItem(item.id)).doc.feedback).toMatchObject([
+        { id: receipt.feedbackId, requestKey: input.requestKey },
+      ]);
+    }),
+  );
+
+  it.live("a concurrent duplicate leaves a newer storyboard draft uncommitted", () =>
+    Effect.gen(function* () {
+      const { item, base, parent, plan } = yield* openBoard();
+
+      const input = {
+        body: "Revise",
+        requestKey: "revise",
+        creative: { kind: "board" as const, base, parent },
+      };
+
+      const server = yield* interleavedServer(
+        item,
+        Effect.gen(function* () {
+          yield* acceptEdit(item.id, input);
+          yield* changePlanning(item.id, {
+            kind: "draft",
+            base,
+            expected: null,
+            value: { kind: "board", plan: { ...plan, title: "Next idea" } },
+          });
+        }),
+      );
+
+      const response = yield* server.sendJson("POST", `/api/item/edit?id=${item.id}`, {
+        ...input,
+        agent: "queue",
+      });
+
+      expect(response.status).toBe(200);
+      const receipt = yield* decodedOf(Receipt, response);
+      const stored = yield* getItem(item.id);
+      const book = yield* readPlanning(stored);
+
+      expect(stored.doc.feedback.filter((f) => f.requestKey === input.requestKey)).toMatchObject([
+        { id: receipt.feedbackId },
+      ]);
+      expect(book.versions).toHaveLength(1);
+      expect(book.current).toBe(base);
+      expect(book.drafts).toMatchObject([{ base, value: { plan: { title: "Next idea" } } }]);
+    }),
+  );
+
   it.live(
     "a repeated POST with the same requestKey returns the first request and dispatches once",
     () =>

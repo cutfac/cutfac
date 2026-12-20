@@ -12,6 +12,24 @@ import { fakeAgents, tempWorkspace } from "./support.ts";
 const it = testEffect(Layer.merge(tempWorkspace("Line"), fakeAgents));
 
 describe("routes", () => {
+  it.live("trimming a storyboard command cannot bypass a stale film selection", () =>
+    Effect.gen(function* () {
+      const { sendJson } = yield* boardServer();
+      const item = yield* createItem({ title: "Clip" });
+
+      const response = yield* sendJson("POST", `/api/item/edit?id=${item.id}`, {
+        agent: "queue",
+        body: "  /storyboard",
+        media: "missing.mp4",
+        timecode: 2,
+        revision: "wrong-revision",
+      });
+
+      expect(response.status).toBe(409);
+      expect((yield* getItem(item.id)).doc.feedback).toHaveLength(0);
+    }),
+  );
+
   it.live("queues an edit request with a copyable prompt", () =>
     Effect.gen(function* () {
       const { send, sendJson } = yield* boardServer();

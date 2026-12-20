@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { Effect, Fiber, FileSystem, Layer, Option } from "effect";
+import { Effect, Exit, Fiber, FileSystem, Layer, Option } from "effect";
 
 import { type Composition, defineVideo } from "../src/core/composition.ts";
 import { exportComposition, exportPlan } from "../src/core/compositionExport.ts";
@@ -19,8 +19,10 @@ import {
   resolveFeedback,
 } from "../src/core/items.ts";
 import { runChecked } from "../src/core/process.ts";
+import { setRun } from "../src/core/runQueue.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect, eventually } from "./effect.ts";
+import { openBoard } from "./filmRowFixtures.ts";
 import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(tempWorkspace());
@@ -358,6 +360,50 @@ exit 0
 });
 
 describe("the before side", () => {
+  it.effect.each([{ selection: true }, { selection: false }])(
+    "a storyboard answer keeps its baseline and question after interruption (selection: $selection)",
+    ({ selection }) =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const { item, base, parent, plan } = yield* openBoard();
+        const { feedback } = yield* addFeedback(item.id, { body: "Revise the board" });
+
+        yield* setRun(item.id, feedback.id, {
+          agent: "claude",
+          status: "done",
+          startedAt: feedback.at,
+          reply: "Which shot?",
+        });
+
+        const input = {
+          body: selection ? "Change the opening" : "  /storyboard",
+          requestKey: "opening",
+          storyboard: selection ? { base, parent, plan, selected: [1] as const } : undefined,
+        };
+
+        const interrupted = yield* acceptEdit(item.id, input).pipe(
+          Effect.provideService(Workspace, {
+            ...ws,
+            writeYaml: (path, schema, value) =>
+              Effect.andThen(
+                ws.writeYaml(path, schema, value),
+                path === `${item.dir}/item.yaml` ? Effect.interrupt : Effect.void,
+              ),
+          }),
+          Effect.exit,
+        );
+
+        expect(Exit.hasInterrupts(interrupted)).toBe(true);
+        const retry = yield* acceptEdit(item.id, input);
+
+        expect(retry.duplicate).toBe(true);
+        expect(retry.feedback.body).toBe(input.body.trim());
+        expect(retry.feedback.baseline).toBeDefined();
+        expect(retry.feedback.answers).toBe(feedback.id);
+        expect((yield* findFeedback(retry.item, feedback.id)).status).toBe("resolved");
+      }),
+  );
+
   it.live("a waiting request saves what a later run starts from and a retry keeps it", () =>
     Effect.gen(function* () {
       const item = yield* createItem({ title: "Waiting" });

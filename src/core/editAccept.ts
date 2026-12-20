@@ -1,4 +1,4 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Predicate, Result } from "effect";
 
 import { checkAdoption } from "./adoption.ts";
 import { prepareCanvasRequest } from "./canvasEdit.ts";
@@ -47,8 +47,24 @@ export interface EditAccepted {
   readonly duplicate?: true;
 }
 
+const planningOrCanvas = (input: FeedbackInput) =>
+  input.canvas !== undefined || isPlanning({ ...input, body: input.body.trim() });
+
+export const skipsMedia = (input: FeedbackInput) => {
+  // Trimming alone must not turn a message with a media selection into a command that ignores it.
+  if (
+    input.media !== undefined ||
+    input.timecode !== undefined ||
+    input.region !== undefined ||
+    input.revision !== undefined
+  )
+    return input.canvas !== undefined || isPlanning(input);
+
+  return planningOrCanvas(input);
+};
+
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
-  if (isPlanning(input) || input.canvas !== undefined) return undefined;
+  if (skipsMedia(input)) return undefined;
   const current = yield* liveComposition(item);
 
   if (
@@ -135,29 +151,8 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
   });
 });
 
-/**
- * Record an edit request: fix its film revision and selection, and mark `preparing` when the
- * range or frame must be made later. A request without media is about the item as a whole, such
- * as making its first video. A request `waiting` for the board's agent gets its "before" side
- * when its turn comes, so it starts from what the requests before it left.
- */
-export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
-  id: string,
-  input: FeedbackInput,
-  waiting?: AgentPick,
-) {
-  const current = yield* getItem(id);
-  const existing = feedbackForKey(current, input.requestKey);
-
-  if (Option.isSome(existing))
-    return {
-      item: current,
-      feedback: existing.value,
-      warnings: [],
-      live: undefined,
-      duplicate: true,
-    } satisfies EditAccepted;
-
+const selectEdit = Effect.fnUntraced(function* (current: Item, input: FeedbackInput) {
+  const { id } = current;
   const media = yield* editMedia(current, input);
 
   const prepared =
@@ -167,10 +162,61 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
       ? yield* preparePlanning(id, input)
       : input;
 
+  if ("duplicate" in prepared) return prepared;
   const adopted = prepared.creative;
 
   if (adopted?.adopt !== undefined) yield* checkAdoption(current, adopted);
 
+  const canvas =
+    input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas);
+
+  return { media, prepared, canvas };
+});
+
+const duplicate = (item: Item, feedback: Feedback): EditAccepted => ({
+  item,
+  feedback,
+  warnings: [],
+  live: undefined,
+  duplicate: true,
+});
+
+const priorRequest = (item: Item, key: string | undefined) =>
+  Option.map(feedbackForKey(item, key), (feedback) => duplicate(item, feedback));
+
+/**
+ * Record an edit request: fix its film revision and selection, and mark `preparing` when the
+ * range or frame must be made later. A request without media is about the item as a whole, such
+ * as making its first video. A request `waiting` for the board's agent gets its "before" side
+ * when its turn comes, so it starts from what the requests before it left.
+ */
+export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
+  target: string | Item,
+  input: FeedbackInput,
+  waiting?: AgentPick,
+) {
+  const current = Predicate.isString(target) ? yield* getItem(target) : target;
+  const { id } = current;
+  const existing = priorRequest(current, input.requestKey);
+
+  if (Option.isSome(existing)) return existing.value;
+
+  const selection = yield* Effect.result(selectEdit(current, input));
+
+  if (Result.isFailure(selection)) {
+    if (input.requestKey !== undefined) {
+      const concurrent = priorRequest(yield* getItem(id), input.requestKey);
+
+      if (Option.isSome(concurrent)) return concurrent.value;
+    }
+
+    return yield* selection.failure;
+  }
+
+  if ("duplicate" in selection.success)
+    return duplicate(selection.success.item, selection.success.feedback);
+
+  const { media, prepared, canvas } = selection.success;
   const film = media?.live;
   let fixed: EditContext | undefined;
 
@@ -196,19 +242,22 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
 
   if (makesFiles) fixed = { ...fixed, preparing: true };
 
-  const canvas =
-    input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas);
+  // Media snapshots take the history lock before the item lease and can fail after acceptance.
+  const startAtAcceptance =
+    waiting === undefined && prepared.creative?.kind !== "produce" && planningOrCanvas(prepared);
 
-  const fresh = yield* addFeedback(id, { ...prepared, media: media?.name }, waiting, fixed, canvas);
+  const fresh = yield* addFeedback(
+    id,
+    { ...prepared, media: media?.name },
+    waiting,
+    fixed,
+    canvas,
+    startAtAcceptance,
+  );
 
-  if ("duplicate" in fresh && fresh.duplicate === true)
-    return {
-      item: fresh.item,
-      feedback: fresh.feedback,
-      warnings: [],
-      live: undefined,
-      duplicate: true,
-    } satisfies EditAccepted;
+  if (fresh.duplicate === true) return duplicate(fresh.item, fresh.feedback);
+
+  if (startAtAcceptance) return { ...fresh, warnings: [], live: film } satisfies EditAccepted;
 
   const warnings = yield* freezeProduction(fresh.item, fresh.feedback).pipe(
     Effect.match({

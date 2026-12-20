@@ -10,6 +10,7 @@ import { creativeFor, type Planning, type PlanVersion } from "./planning.ts";
 import { advanceRows, canvasOf, rowOf } from "./planningCanvas.ts";
 import { readPlanning, writePlanning } from "./planningFile.ts";
 import { PlanValue } from "./planningResult.ts";
+import { feedbackForKey } from "./requestKey.ts";
 import type { Feedback, FeedbackInput } from "./schema.ts";
 import { Concept } from "./storyboard.ts";
 import { checkArtwork } from "./styleFrameStore.ts";
@@ -78,22 +79,25 @@ export const preparePlanning = Effect.fn("planning.prepare")(
     const base = target?.base;
     const row = input.creative?.kind === "produce" ? input.creative.row : undefined;
 
-    if (target === undefined || base === undefined) {
-      if (row !== undefined) {
-        const item = yield* getItem(id);
-        const original = yield* readPlanning(item);
+    if (base === undefined && row === undefined) return input;
+    const item = yield* getItem(id);
+    const existing = feedbackForKey(item, input.requestKey);
 
-        if (Option.isNone(rowOf(canvasOf(original), original.versions, { row })))
-          return yield* invalid(
-            "That storyboard row was removed. Pick a row to make the video from.",
-          );
-      }
+    // A draft made after the first send must not be checkpointed by its retry.
+    if (Option.isSome(existing))
+      return { duplicate: true as const, item, feedback: existing.value };
+
+    const original = yield* readPlanning(item);
+
+    if (target === undefined || base === undefined) {
+      if (row !== undefined && Option.isNone(rowOf(canvasOf(original), original.versions, { row })))
+        return yield* invalid(
+          "That storyboard row was removed. Pick a row to make the video from.",
+        );
 
       return input;
     }
 
-    const item = yield* getItem(id);
-    const original = yield* readPlanning(item);
     const from = yield* versionOf(original, base);
 
     if (target.parent !== from.feedbackId) return yield* conflict();

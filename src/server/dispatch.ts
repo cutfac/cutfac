@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect";
 
 import { RunRegistry } from "../core/agentRun.ts";
-import { acceptEdit, steerEdit } from "../core/editAccept.ts";
+import { acceptEdit, skipsMedia, steerEdit } from "../core/editAccept.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
 import { leftLine, waitingLine, waitingPick } from "../core/editWaiting.ts";
 import { findFeedback, getItem } from "../core/items.ts";
@@ -116,7 +116,8 @@ export const sendEdit = Effect.fnUntraced(function* (
   }
 
   const accept = Effect.fnUntraced(function* (pick?: AgentPick) {
-    const accepted = yield* acceptEdit(id, input, pick);
+    const target = via === "queue" && skipsMedia(input) ? item : id;
+    const accepted = yield* acceptEdit(target, input, pick);
 
     if (accepted.duplicate !== true)
       yield* material.prepare(id, accepted.feedback.id, accepted.live);

@@ -174,6 +174,22 @@ describe("items in a workspace", () => {
     }),
   );
 
+  it.live("adding multiline feedback returns the item as it reads back from YAML", () =>
+    Effect.gen(function* () {
+      const { id } = yield* createItem({ title: "Opening" });
+
+      const body =
+        "First\n  - a line\n    \n" +
+        "a long description of the subject in the foreground and background ".repeat(2);
+
+      const added = yield* addFeedback(id, { body });
+      const stored = yield* getItem(id);
+
+      expect(added.item).toStrictEqual(stored);
+      expect(stored.doc.feedback).toStrictEqual([added.feedback]);
+    }),
+  );
+
   it.live("a caption from an earlier version moves into the notes and stays there", () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;

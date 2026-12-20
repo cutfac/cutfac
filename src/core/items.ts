@@ -341,61 +341,63 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   waiting?: AgentPick,
   context?: EditContext,
   preparedCanvas?: CanvasRequest,
+  startAtAcceptance: boolean = false,
 ) {
-  const current = yield* getItem(id);
-  const stored = feedbackForKey(current, input.requestKey);
+  const feedbackId = yield* shortId;
 
-  if (Option.isSome(stored))
-    return { item: current, feedback: stored.value, duplicate: true as const };
+  const item = yield* mutateItem(id, (doc, current) =>
+    Effect.gen(function* () {
+      if (Option.isSome(feedbackForKey(current, input.requestKey))) return doc;
 
-  const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
+      const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
 
-  const canvas =
-    preparedCanvas ??
-    (input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas));
+      const canvas =
+        preparedCanvas ??
+        (input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas));
 
-  const entry: Feedback = {
-    ...(yield* feedbackMessage(id, input, yield* shortId)),
-    author: input.author ?? "you",
-    storyboard: input.storyboard,
-    creative: input.creative,
-    shot,
-    canvas,
-    requestKey: input.requestKey,
-    locale: input.locale,
-    variants:
-      input.variants === undefined || input.variants < 2
-        ? undefined
-        : { wanted: input.variants, media: input.media, saved: [] },
-    waiting: waiting?.agent,
-    model: waiting?.model,
-    effort: waiting?.effort,
-    context,
-    status: "open",
-  };
+      const message = yield* feedbackMessage(id, input, feedbackId);
 
-  const item = yield* mutateItem(id, (doc) =>
-    Option.isSome(feedbackForKey({ doc }, input.requestKey))
-      ? Effect.succeed(doc)
-      : Effect.succeed({
-          ...doc,
-          title:
-            doc.feedback[0]?.creative?.placeholder === doc.title
-              ? (input.creative?.plan?.title ??
-                input.creative?.outline?.title ??
-                (input.creative?.ideas?.length === 1
-                  ? input.creative.ideas[0]?.title
-                  : undefined) ??
-                doc.title)
-              : doc.title,
-          feedback: [...doc.feedback, entry],
-          status: doc.status === "done" ? "review" : doc.status,
-        }),
+      const entry: Feedback = {
+        ...message,
+        author: input.author ?? "you",
+        storyboard: input.storyboard,
+        creative: input.creative,
+        shot,
+        canvas,
+        requestKey: input.requestKey,
+        locale: input.locale,
+        variants:
+          input.variants === undefined || input.variants < 2
+            ? undefined
+            : { wanted: input.variants, media: input.media, saved: [] },
+        waiting: waiting?.agent,
+        model: waiting?.model,
+        effort: waiting?.effort,
+        context,
+        baseline: startAtAcceptance ? message.at : undefined,
+        status: "open",
+      };
+
+      const added: ItemDoc = {
+        ...doc,
+        title:
+          doc.feedback[0]?.creative?.placeholder === doc.title
+            ? (input.creative?.plan?.title ??
+              input.creative?.outline?.title ??
+              (input.creative?.ideas?.length === 1 ? input.creative.ideas[0]?.title : undefined) ??
+              doc.title)
+            : doc.title,
+        feedback: [...doc.feedback, entry],
+        status: doc.status === "done" ? "review" : doc.status,
+      };
+
+      return startAtAcceptance ? withAnswers(added, feedbackId, message.at) : added;
+    }),
   );
 
-  const { feedback, duplicate } = feedbackForRequest(item, input.requestKey, entry);
+  const { feedback } = feedbackForRequest(item, input.requestKey, item.doc.feedback.at(-1)!);
 
-  return { item, feedback, ...(duplicate && { duplicate: true as const }) };
+  return { item, feedback, ...(feedback.id !== feedbackId && { duplicate: true as const }) };
 });
 
 export const resolveFeedback = (
@@ -433,30 +435,28 @@ const asked = (doc: ItemDoc, feedbackId: string) =>
  * A new request is the user's answer to what the agent asked: the requests that waited on it are
  * settled, and the new one says which it answers, the latest, so its prompt can carry the question.
  */
+function withAnswers(doc: ItemDoc, feedbackId: string, resolvedAt: string): ItemDoc {
+  const questions = asked(doc, feedbackId);
+  const answers = questions.at(-1)?.id;
+
+  if (answers === undefined) return doc;
+
+  const answer = (entry: Feedback): Feedback => {
+    if (entry.id === feedbackId) return { ...entry, answers };
+
+    return questions.includes(entry)
+      ? { ...entry, status: "resolved", resolution: "Answered in a later request", resolvedAt }
+      : entry;
+  };
+
+  return { ...doc, feedback: doc.feedback.map(answer) };
+}
+
 export const answerQuestions = (item: Item, feedbackId: string) =>
   asked(item.doc, feedbackId).length === 0
     ? Effect.succeed(item)
     : Effect.flatMap(nowIso, (resolvedAt) =>
-        mutateItem(item.id, (doc) => {
-          const questions = asked(doc, feedbackId);
-          const answers = questions.at(-1)?.id;
-
-          const answer = (entry: Feedback): Feedback => {
-            if (entry.id === feedbackId)
-              return answers === undefined ? entry : { ...entry, answers };
-
-            return questions.includes(entry)
-              ? {
-                  ...entry,
-                  status: "resolved",
-                  resolution: "Answered in a later request",
-                  resolvedAt,
-                }
-              : entry;
-          };
-
-          return Effect.succeed({ ...doc, feedback: doc.feedback.map(answer) });
-        }),
+        mutateItem(item.id, (doc) => Effect.succeed(withAnswers(doc, feedbackId, resolvedAt))),
       );
 
 export interface OpenFeedback {
