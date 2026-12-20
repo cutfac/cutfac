@@ -1,6 +1,12 @@
 import { Option, Schema } from "effect";
 
-import { AgentName, Effort, ModelName, ModelSettings } from "../../../src/core/schema.ts";
+import {
+  AgentChoice,
+  AgentName,
+  Effort,
+  ModelName,
+  ModelSettings,
+} from "../../../src/core/schema.ts";
 import type { AgentStatus } from "../api.ts";
 import { modelPicks, type PickModel } from "./models.ts";
 import { readStored, removeStored, writeStored } from "./storage.ts";
@@ -13,7 +19,7 @@ const decodeEffort = Schema.decodeUnknownOption(Effort);
 
 const decodeChoice = Schema.decodeUnknownOption(
   Schema.fromJsonString(
-    Schema.Struct({ agent: AgentName, settings: Schema.optionalKey(ModelSettings) }),
+    Schema.Struct({ agent: AgentChoice, settings: Schema.optionalKey(ModelSettings) }),
   ),
 );
 
@@ -43,11 +49,9 @@ export function modelPreferences(root?: string, id?: string) {
   };
 
   const save: PickModel = (agent, settings) => {
-    if (agent === "queue") return;
-
     if (key !== undefined) writeStored(key, JSON.stringify({ agent, settings }));
 
-    if (settings === undefined) return;
+    if (agent === "queue" || settings === undefined) return;
 
     for (const part of ["model", "effort"] as const) {
       const value = settings[part];

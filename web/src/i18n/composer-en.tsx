@@ -83,6 +83,7 @@ export const composerEn = {
   composer: {
     /** The agent choice that sends nothing and copies the prompt instead. */
     queue: "Copy prompt",
+    queueHint: "Doesn't run an agent",
     /** Starting points for the common edits, so the first request is one click and a tweak away. */
     ideas: {
       range: ["Cut this part", "Speed this part up", "Add a caption here", "Make this brighter"],

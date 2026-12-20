@@ -85,6 +85,7 @@ export const composerKo: ComposerMessages = {
   },
   composer: {
     queue: "프롬프트 복사",
+    queueHint: "에이전트 실행 안 함",
     ideas: {
       range: ["이 부분 잘라내기", "이 부분 빠르게", "여기에 자막 넣기", "더 밝게"],
       box: ["박스 부분 확대", "이 영역 흐리게", "여기에 화살표 표시"],

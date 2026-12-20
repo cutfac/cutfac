@@ -40,36 +40,67 @@ const claude: AgentStatus = {
   efforts: [],
 };
 
+function withStorage(run: (entries: Map<string, string>) => void) {
+  const entries = new Map<string, string>();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+  Object.assign(globalThis, {
+    localStorage: {
+      getItem: (key: string) => entries.get(key) ?? null,
+      setItem: (key: string, value: string) => entries.set(key, value),
+      removeItem: (key: string) => entries.delete(key),
+    },
+  });
+
+  try {
+    run(entries);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+}
+
+const open = (root: string, id: string) => {
+  const { chosen, picks } = modelPreferences(root, id);
+  const current = { agent: "claude", model: "sonnet" } as const;
+  const next = chatSelection(chosen, "claude", picks([codex]), current, []);
+
+  return { agent: next.agent, ...next.picks[next.agent] };
+};
+
 describe("picking a model and effort", () => {
   test("a switch before sending survives reopening only that workspace's video", () => {
-    const entries = new Map<string, string>();
-    const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-
-    Object.assign(globalThis, {
-      localStorage: {
-        getItem: (key: string) => entries.get(key) ?? null,
-        setItem: (key: string, value: string) => entries.set(key, value),
-        removeItem: (key: string) => entries.delete(key),
-      },
-    });
-
-    try {
-      const open = (root: string, id: string) => {
-        const { chosen, picks } = modelPreferences(root, id);
-        const current = { agent: "claude", model: "sonnet" } as const;
-        const next = chatSelection(chosen, "claude", picks([codex]), current, []);
-
-        return { agent: next.agent, ...next.picks[next.agent] };
-      };
-
+    withStorage(() => {
       modelPreferences("/one", "clip").save("codex", { model: "gpt-a", effort: "high" });
       modelPreferences("/one", "other").save("codex", { model: "gpt-b", effort: "low" });
       expect(open("/one", "clip")).toEqual({ agent: "codex", model: "gpt-a", effort: "high" });
       expect(open("/two", "clip")).toMatchObject({ agent: "claude", model: "sonnet" });
-    } finally {
-      if (original) Object.defineProperty(globalThis, "localStorage", original);
-      else Reflect.deleteProperty(globalThis, "localStorage");
-    }
+    });
+  });
+
+  test("a video switched back to Copy prompt stays there when reopened", () => {
+    withStorage(() => {
+      modelPreferences("/one", "clip").save("codex", { model: "gpt-a", effort: "high" });
+      modelPreferences("/one", "clip").save("queue", undefined);
+
+      const reopened = modelPreferences("/one", "clip");
+      const lastRun = { agent: "codex", model: "gpt-a", effort: "high" } as const;
+
+      const selected = chatSelection(
+        reopened.chosen,
+        "claude",
+        reopened.picks([codex]),
+        lastRun,
+        [],
+      );
+
+      expect(reopened.chosen).toBe("queue");
+      expect(selected.agent).toBe("queue");
+      // Codex keeps its pick for when the video goes back to it.
+      expect(reopened.picks([codex]).codex).toEqual({ model: "gpt-a", effort: "high" });
+      // Another video is untouched.
+      expect(modelPreferences("/one", "other").chosen).toBeUndefined();
+    });
   });
 
   test("the efforts offered follow the picked model, else suit the agent's own pick", () => {

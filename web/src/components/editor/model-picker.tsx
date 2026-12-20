@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { CheckIcon, ChevronDownIcon, RefreshCwIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, ClipboardCopyIcon, RefreshCwIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { AgentLogo } from "@/components/agent-logo";
@@ -88,6 +88,11 @@ export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps
     setOpen(false);
   }
 
+  function chooseQueue() {
+    onPick("queue", undefined);
+    setOpen(false);
+  }
+
   return (
     <>
       <Popover open={open} onOpenChange={setOpen}>
@@ -102,78 +107,100 @@ export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps
           side="top"
           align="end"
           tight
-          aria-label={m.model}
+          aria-label={t.composer.agent}
           initialFocus={search}
           className="max-h-(--available-height) w-80 max-w-(--available-width)"
         >
-          <Tabs key={initial} defaultValue={initial} className="min-h-0">
-            <TabsList aria-label={t.composer.agent} className="w-full shrink-0">
-              {AGENTS.map(({ agent: runner, label }) => (
-                <TabsTrigger
-                  key={runner}
-                  value={runner}
-                  disabled={!agentInstalled(statuses, runner)}
-                >
-                  <AgentLogo agent={runner} className="size-3.5" />
-                  {label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-            {AGENTS.map(({ agent: runner, label }) => {
-              if (!agentInstalled(statuses, runner)) return null;
+          <div className="flex flex-col gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-auto w-full justify-start text-left whitespace-normal"
+              aria-pressed={agent === "queue"}
+              onClick={chooseQueue}
+            >
+              <span className="flex min-w-0 flex-1 items-center gap-2 py-0.5">
+                <ClipboardCopyIcon
+                  className={agent === "queue" ? "text-foreground" : "text-muted-foreground"}
+                />
+                <span className="flex min-w-0 flex-1 flex-col items-start">
+                  <span className="font-medium">{t.composer.queue}</span>
+                  <span className="text-xs font-normal text-muted-foreground">
+                    {t.composer.queueHint}
+                  </span>
+                </span>
+              </span>
+              {agent === "queue" ? <CheckIcon /> : null}
+            </Button>
+            <Tabs key={initial} defaultValue={initial} className="min-h-0">
+              <TabsList aria-label={t.composer.agent} className="w-full shrink-0">
+                {AGENTS.map(({ agent: runner, label }) => (
+                  <TabsTrigger
+                    key={runner}
+                    value={runner}
+                    disabled={!agentInstalled(statuses, runner)}
+                  >
+                    <AgentLogo agent={runner} className="size-3.5" />
+                    {label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              {AGENTS.map(({ agent: runner, label }) => {
+                if (!agentInstalled(statuses, runner)) return null;
 
-              const known = statuses?.find((entry) => entry.agent === runner);
-              const selected = agent === runner ? settings.model : undefined;
+                const known = statuses?.find((entry) => entry.agent === runner);
+                const selected = agent === runner ? settings.model : undefined;
 
-              return (
-                <TabsContent key={runner} value={runner} className="min-h-0">
-                  {known === undefined || known.models.length === 0 ? (
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="flex-1"
-                        onClick={() => choose(runner)}
+                return (
+                  <TabsContent key={runner} value={runner} className="min-h-0">
+                    {known === undefined || known.models.length === 0 ? (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="flex-1"
+                          onClick={() => choose(runner)}
+                        >
+                          {known?.defaultModel ?? m.defaultModel}
+                        </Button>
+                        <CheckAgain />
+                      </div>
+                    ) : (
+                      <Command
+                        label={m.search(label)}
+                        defaultValue={selected ?? ""}
+                        filter={matchModel}
                       >
-                        {known?.defaultModel ?? m.defaultModel}
-                      </Button>
-                      <CheckAgain />
-                    </div>
-                  ) : (
-                    <Command
-                      label={m.search(label)}
-                      defaultValue={selected ?? ""}
-                      filter={matchModel}
-                    >
-                      <CommandInput ref={search} placeholder={m.search(label)} />
-                      <CommandList className="mt-1 h-60">
-                        <CommandEmpty>{t.palette.empty}</CommandEmpty>
-                        {known.models.map(({ id, label: name }) => (
-                          <CommandItem
-                            key={id}
-                            value={id}
-                            title={id}
-                            keywords={[name]}
-                            aria-current={id === selected}
-                            onSelect={() => choose(runner, id)}
-                          >
-                            <span className="truncate">{name}</span>
-                            {id === selected ? <CheckIcon className="ml-auto" /> : null}
-                          </CommandItem>
-                        ))}
-                      </CommandList>
-                    </Command>
-                  )}
-                </TabsContent>
-              );
-            })}
-            {initial === undefined ? (
-              <div className="flex items-center justify-between gap-1 pl-2">
-                <span className="text-sm text-muted-foreground">{t.setup.agentMissing}</span>
-                <CheckAgain />
-              </div>
-            ) : null}
-          </Tabs>
+                        <CommandInput ref={search} placeholder={m.search(label)} />
+                        <CommandList className="mt-1 h-60">
+                          <CommandEmpty>{t.palette.empty}</CommandEmpty>
+                          {known.models.map(({ id, label: name }) => (
+                            <CommandItem
+                              key={id}
+                              value={id}
+                              title={id}
+                              keywords={[name]}
+                              aria-current={id === selected}
+                              onSelect={() => choose(runner, id)}
+                            >
+                              <span className="truncate">{name}</span>
+                              {id === selected ? <CheckIcon className="ml-auto" /> : null}
+                            </CommandItem>
+                          ))}
+                        </CommandList>
+                      </Command>
+                    )}
+                  </TabsContent>
+                );
+              })}
+              {initial === undefined ? (
+                <div className="flex items-center justify-between gap-1 pl-2">
+                  <span className="text-sm text-muted-foreground">{t.setup.agentMissing}</span>
+                  <CheckAgain />
+                </div>
+              ) : null}
+            </Tabs>
+          </div>
         </PopoverContent>
       </Popover>
       {agent !== "queue" && efforts.length > 0 ? (
