@@ -9,7 +9,7 @@ const arg = (name) => {
 const url = arg("--url");
 const port = arg("--port");
 const userData = arg("--user-data");
-const mode = arg("--mode") ?? "hidden";
+const mode = arg("--mode") ?? (process.env.CUTFAC_PARITY_SHOW === "1" ? "shown" : "hidden");
 
 if (url === undefined || port === undefined || userData === undefined) {
   console.error(
@@ -23,6 +23,9 @@ if (port === "9222") {
   process.exit(2);
 }
 
+if (process.env.CUTFAC_PARITY_NO_SANDBOX === "1") app.commandLine.appendSwitch("no-sandbox");
+if (process.env.CUTFAC_PARITY_FAKE_AUDIO === "1")
+  app.commandLine.appendSwitch("disable-audio-output");
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("mute-audio");

@@ -143,6 +143,12 @@ export const openParityBrowser = (
 
     const binary = path.join(root, "node_modules", ".bin", "electron");
     const script = path.join(root, "tools", "render-parity-electron.mjs");
+    const mode = process.env.CUTFAC_PARITY_SHOW === "1" ? "shown" : "hidden";
+
+    const switches = [
+      ...(process.env.CUTFAC_PARITY_NO_SANDBOX === "1" ? ["--no-sandbox"] : []),
+      ...(process.env.CUTFAC_PARITY_FAKE_AUDIO === "1" ? ["--disable-audio-output"] : []),
+    ];
 
     let cdpPort = freePort();
 
@@ -161,7 +167,8 @@ export const openParityBrowser = (
             "--user-data",
             userData,
             "--mode",
-            "hidden",
+            mode,
+            ...switches,
           ],
           {
             cwd: root,

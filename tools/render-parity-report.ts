@@ -191,15 +191,23 @@ export const audioCsv = (results: ReadonlyArray<CaseResult>) =>
     }),
   );
 
+export type PlaybackCheck = "strict" | "report";
+
 export const summaryMd = (
   results: ReadonlyArray<CaseResult>,
   strict: boolean,
   noBrowser: boolean,
+  playback: PlaybackCheck = "strict",
 ) => {
+  const playbackStrict = playback === "strict";
+
+  const reportOnly = (problems: ReadonlyArray<string>) =>
+    `${playbackStrict ? "" : "report only: "}${problems.join("; ")}`;
+
   const lines = [
     "# Render parity",
     "",
-    `Strict: ${strict} · Browser: ${noBrowser ? "skipped" : "used"} · Cases: ${results.map((r) => r.spec.name).join(", ")}`,
+    `Strict: ${strict} · Browser: ${noBrowser ? "skipped" : "used"} · Playback: ${playbackStrict ? "checked" : "report-only"} · Cases: ${results.map((r) => r.spec.name).join(", ")}`,
     "",
     "## Frame comparison (preview vs export, rgb24)",
     "",
@@ -250,9 +258,9 @@ export const summaryMd = (
 
     const analysis = row.analysis;
 
-    failures += row.pass ? 0 : 1;
+    if (playbackStrict) failures += row.pass ? 0 : 1;
     lines.push(
-      `| ${row.caseName} | ${formatNumber(row.rafHz, 1)} | ${analysis.shownFrames}/${analysis.expectedFrames} | ${analysis.droppedFrames} | ${analysis.repeatedFrames} | ${analysis.sourceMismatches}/${analysis.sourceSamples} | ${formatNumber(analysis.sourceOffset.p50, 2)}/${formatNumber(analysis.sourceOffset.p95, 2)}/${formatNumber(analysis.sourceOffset.max, 2)} | ${formatNumber(analysis.videoOverlay.p50, 2)}/${formatNumber(analysis.videoOverlay.p95, 2)}/${formatNumber(analysis.videoOverlay.max, 2)} | ${formatNumber(analysis.videoClock.p50, 2)}/${formatNumber(analysis.videoClock.p95, 2)}/${formatNumber(analysis.videoClock.max, 2)} | ${analysis.flashTimes.length}/${analysis.overlayFlashTimes.length} | ${row.callbacks} (${row.callbackElements} el) | ${row.pass ? "ok" : row.problems.join("; ")} |`,
+      `| ${row.caseName} | ${formatNumber(row.rafHz, 1)} | ${analysis.shownFrames}/${analysis.expectedFrames} | ${analysis.droppedFrames} | ${analysis.repeatedFrames} | ${analysis.sourceMismatches}/${analysis.sourceSamples} | ${formatNumber(analysis.sourceOffset.p50, 2)}/${formatNumber(analysis.sourceOffset.p95, 2)}/${formatNumber(analysis.sourceOffset.max, 2)} | ${formatNumber(analysis.videoOverlay.p50, 2)}/${formatNumber(analysis.videoOverlay.p95, 2)}/${formatNumber(analysis.videoOverlay.max, 2)} | ${formatNumber(analysis.videoClock.p50, 2)}/${formatNumber(analysis.videoClock.p95, 2)}/${formatNumber(analysis.videoClock.max, 2)} | ${analysis.flashTimes.length}/${analysis.overlayFlashTimes.length} | ${row.callbacks} (${row.callbackElements} el) | ${row.pass ? "ok" : reportOnly(row.problems)} |`,
     );
   }
 
@@ -269,9 +277,9 @@ export const summaryMd = (
 
     if (row === undefined) continue;
 
-    failures += row.pass ? 0 : 1;
+    if (playbackStrict) failures += row.pass ? 0 : 1;
     lines.push(
-      `| ${row.caseName} | ${formatNumber(row.captureDurationS, 2)} | ${formatNumber(row.lagMs, 2)} | ${formatNumber(row.correlation, 3)} | ${formatNumber(row.overallDb, 2)} | ${row.sceneDb} | ${formatInt(row.bursts)}/${formatInt(row.flashes)} | ${formatInt(row.avPairs)} | ${formatNumber(row.avOffsetMs, 2)} | ${formatNumber(row.avOffsetMaxAbsMs, 2)} (${formatNumber(row.avOffsetFrames, 2)}) | ${row.pass ? "ok" : row.problems.join("; ")} |`,
+      `| ${row.caseName} | ${formatNumber(row.captureDurationS, 2)} | ${formatNumber(row.lagMs, 2)} | ${formatNumber(row.correlation, 3)} | ${formatNumber(row.overallDb, 2)} | ${row.sceneDb} | ${formatInt(row.bursts)}/${formatInt(row.flashes)} | ${formatInt(row.avPairs)} | ${formatNumber(row.avOffsetMs, 2)} | ${formatNumber(row.avOffsetMaxAbsMs, 2)} (${formatNumber(row.avOffsetFrames, 2)}) | ${row.pass ? "ok" : reportOnly(row.problems)} |`,
     );
   }
 
@@ -280,6 +288,7 @@ export const summaryMd = (
     "## Thresholds and notes",
     "",
     "- All frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`, `pq`) frames compare against Chromium/Skia's RWTMO tone mapping through the BT.2100→BT.709 SDR LUT; the LUT itself matches the preview above 46 dB. Measured end-to-end margins over the 35 dB floor: `hlg` ~40.7 dB and `pq` ~35.9 dB (0.9 dB), the latter because the `pq` 100% bars lose ~10 dB more than `hlg` at 4:2:0 chroma edges in the export re-encode.",
+    `- Playback ${playbackStrict ? "failures count toward the strict result" : "is report-only: rAF, canvas sampling and audio-device latency are host-scheduling dependent, so only frame comparison gates the strict result"}.`,
     "- SSIM is luma with sliding 8×8 windows, stride 4; PSNR is over rgb24; diff triptychs use 4× absolute RGB difference.",
     "- Export and reference frames convert YUV to RGB with swscale `flags=full_chroma_int+accurate_rnd` so 4:2:0 chroma interpolation and rounding track the preview canvas; swscale's default upsampling understated PSNR by ~9 dB on testsrc2.",
     `- ${strict ? (failures === 0 ? "Strict result: PASS" : `Strict result: FAIL (${failures} failures)`) : failures === 0 ? "No threshold failures." : `${failures} threshold failures (reported only; use --strict to fail).`}`,

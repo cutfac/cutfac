@@ -11,24 +11,35 @@ import { openParityBrowser } from "./render-parity-browser.ts";
 import { runCase } from "./render-parity-case.ts";
 import { CASES, type ParityCase } from "./render-parity-cases.ts";
 import { failure } from "./render-parity-error.ts";
-import { audioCsv, framesCsv, playbackCsv, summaryMd } from "./render-parity-report.ts";
+import {
+  audioCsv,
+  framesCsv,
+  playbackCsv,
+  summaryMd,
+  type PlaybackCheck,
+} from "./render-parity-report.ts";
 import { startServices } from "./render-parity-server.ts";
 
 const USAGE =
-  "Usage: bun tools/render-parity.ts <new empty folder> [--case <name>]... [--strict] [--no-browser] [--keep]";
+  "Usage: bun tools/render-parity.ts <new empty folder> [--case <name>]... [--strict] [--playback strict|report] [--no-browser] [--keep]";
 
 interface Args {
   readonly root: string;
   readonly cases: ReadonlyArray<ParityCase>;
   readonly strict: boolean;
+  readonly playback: PlaybackCheck;
   readonly noBrowser: boolean;
   readonly keep: boolean;
 }
+
+const parsePlayback = (value: string | undefined): PlaybackCheck | undefined =>
+  value === "strict" || value === "report" ? value : undefined;
 
 const parseArgs = Effect.fn("renderParity.args")(function* (argv: ReadonlyArray<string>) {
   const positional: string[] = [];
   const names: string[] = [];
   let strict = false;
+  let playback: PlaybackCheck = "strict";
   let noBrowser = false;
   let keep = false;
 
@@ -40,6 +51,13 @@ const parseArgs = Effect.fn("renderParity.args")(function* (argv: ReadonlyArray<
 
       if (value === undefined) return yield* failure(`--case needs a value\n${USAGE}`);
       names.push(value);
+      index++;
+    } else if (arg === "--playback") {
+      const value = parsePlayback(argv[index + 1]);
+
+      if (value === undefined)
+        return yield* failure(`--playback must be strict or report\n${USAGE}`);
+      playback = value;
       index++;
     } else if (arg === "--strict") strict = true;
     else if (arg === "--no-browser") noBrowser = true;
@@ -66,7 +84,7 @@ const parseArgs = Effect.fn("renderParity.args")(function* (argv: ReadonlyArray<
     if (!cases.includes(found)) cases.push(found);
   }
 
-  return { root: folder, cases, strict, noBrowser, keep } satisfies Args;
+  return { root: folder, cases, strict, playback, noBrowser, keep } satisfies Args;
 });
 
 const execute = Effect.gen(function* () {
@@ -123,7 +141,7 @@ const execute = Effect.gen(function* () {
     }),
   );
 
-  const summary = summaryMd(results, args.strict, args.noBrowser);
+  const summary = summaryMd(results, args.strict, args.noBrowser, args.playback);
 
   yield* fs.writeFileString(path.join(resultsDir, "frames.csv"), framesCsv(results));
   yield* fs.writeFileString(path.join(resultsDir, "playback.csv"), playbackCsv(results));
