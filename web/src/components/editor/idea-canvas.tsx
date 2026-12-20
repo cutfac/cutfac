@@ -191,6 +191,8 @@ const types = { pitch: Card };
 
 const fit = { padding: 18, maxZoom: 1.1 };
 
+const proOptions = { hideAttribution: true };
+
 interface Props {
   ideas: readonly Pitch[];
   recommendation: Extract<CreativePage, { kind: "ideas" }>["recommendation"];
@@ -301,6 +303,7 @@ function Canvas({
             fitViewOptions={fit}
             minZoom={0.2}
             maxZoom={2}
+            proOptions={proOptions}
           >
             <Background
               gap={22}

@@ -35,6 +35,8 @@ import {
 
 const nodeTypes = { ...shotTypes, ...rowTypes, ...freeTypes };
 
+const proOptions = { hideAttribution: true };
+
 interface Props {
   itemId: string;
   nodes: CanvasFlowNode[];
@@ -305,6 +307,7 @@ export function CanvasFlow({
       {...(focus === undefined && initial !== undefined && { defaultViewport: initial })}
       minZoom={0.12}
       maxZoom={2.5}
+      proOptions={proOptions}
       onMoveEnd={(_, viewport) => rememberViewport(itemId, viewport)}
       onNodeDrag={onNodeDrag}
       onNodeDragStop={onNodeDragStop}
