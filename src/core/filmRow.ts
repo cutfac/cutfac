@@ -111,10 +111,10 @@ export const deriveFilmRow = Effect.fn("filmRow.derive")(function* (
           : planShots.find((shot) => shot.id === entry.artworkFrom)?.frame;
 
       const digest = yield* sceneDigest(scene);
-      const { scene: _scene, frame: _frame, artworkFrom: _artworkFrom, ...text } = entry;
+      const { scene: _scene, frame: _frame, artworkFrom: _artworkFrom, ...content } = entry;
 
       return {
-        ...text,
+        ...content,
         id: scene.id,
         seconds: shotSeconds(scene.frames, film.fps),
         ...(styled !== undefined && { frame: styled }),

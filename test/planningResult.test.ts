@@ -43,11 +43,13 @@ const baseShot = {
   seconds: 2,
 };
 
+const subject = { id: "plant", kind: "rect", x: 0.2, y: 0.1, w: 0.3, h: 0.6 } as const;
+
 const plan: Concept = {
   title: "Return",
   why: "Waiting",
   shots: [
-    { ...baseShot, id: "s1", frame, still },
+    { ...baseShot, id: "s1", frame, still, figures: [subject] },
     { ...baseShot, id: "s2", line: "Stay", still: { ...still, scene: "s2" } },
     { ...baseShot, id: "s3", line: "Bye" },
   ],
@@ -74,6 +76,47 @@ const plans = (text: string) =>
 
 const titles = (text: string) =>
   plans(text).map((value) => (value.kind === "board" ? value.plan.title : undefined));
+
+test("a text revision keeps the user's figures, but a replacement concept starts fresh", () => {
+  const [revised] = plans(JSON.stringify({ changes: [change(1, "Wait")] }));
+
+  if (revised?.kind !== "board") throw new Error("Missing revision");
+  expect(revised.plan.shots[0]).toMatchObject({ line: "Wait", figures: [subject] });
+
+  const [replacement] = plansFrom(
+    { body: "Start again", creative: { kind: "board", plan } },
+    { concepts: [{ ...plan, shots: [{ ...baseShot, id: "s1" }] }] },
+  );
+
+  if (replacement?.kind !== "board") throw new Error("Missing replacement");
+  expect(replacement.plan.shots[0]?.figures).toBeUndefined();
+});
+
+test("each alternative inherits the submitted figures independently, and replacing or clearing them keeps the frame", () => {
+  const moved = { ...subject, x: 0.6 };
+  const cut = change(1, baseShot.line);
+
+  const boards = plans(
+    JSON.stringify({
+      alternatives: [
+        { changes: [{ ...cut, figures: [moved] }] },
+        { changes: [change(1, "Wait")] },
+        { changes: [{ ...cut, figures: [] }] },
+        { changes: [change(1, "Stay")] },
+      ],
+    }),
+  );
+
+  const shots = boards.map((value) => {
+    if (value.kind !== "board") throw new Error("Missing board");
+
+    return value.plan.shots[0]!;
+  });
+
+  expect(shots.map((shot) => shot.figures)).toEqual([[moved], [subject], [], [subject]]);
+
+  for (const shot of shots) expect(shot.frame).toEqual(frame);
+});
 
 test("storyboard alternatives return one board per option when every option is a complete revision", () => {
   expect(Option.isNone(planningResult(JSON.stringify(alternatives("Option A"))))).toBe(true);
@@ -163,7 +206,7 @@ test("a storyboard alternative that redraws a cut keeps its id and drops its fra
     if (value.kind !== "board") throw new Error("Missing board");
     const [first, second, third] = value.plan.shots;
 
-    expect(first).toMatchObject({ id: "s1", line: options[index]!.line });
+    expect(first).toMatchObject({ id: "s1", line: options[index]!.line, figures: [subject] });
     expect(first?.frame).toBeUndefined();
     expect(first?.still).toBeUndefined();
     expect(second).toEqual(plan.shots[1]!);

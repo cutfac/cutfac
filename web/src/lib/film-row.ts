@@ -61,7 +61,9 @@ export function filmRowShots(
   const checks = checksOf(styleCheck);
 
   return timeline(film).map(({ scene, from, until }, index) => {
-    const at = segmentIndex(segments, (secondsAt(film.fps, from) + secondsAt(film.fps, until)) / 2);
+    const start = secondsAt(film.fps, from);
+    const end = secondsAt(film.fps, until);
+    const at = segmentIndex(segments, (start + end) / 2);
     const segment = segments[at];
     const shot = segment !== undefined && segment.kind !== "extra" ? segment.shot : undefined;
     const shotId = shot?.id;
@@ -95,11 +97,14 @@ export function filmRowShots(
     }
 
     if (segment.kind === "cut") {
-      const id = segment.shot.id;
+      const { id, figures } = segment.shot;
+      // The cut map joins adjacent split scenes into one segment.
+      const whole = segment.from === start && segment.until === end;
 
       return {
         ...base,
         ...copiedText(segment.shot, segment.shot.purpose),
+        ...(whole && figures !== undefined && { figures }),
         ...(id !== undefined && id === scene.id && { artworkFrom: id }),
       };
     }

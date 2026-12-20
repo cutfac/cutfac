@@ -1,4 +1,6 @@
+import { isFigure } from "./canvasFigure.ts";
 import { freeItemSize, rowSize, type Size } from "./canvasLayout.ts";
+import { storedFigureBounds } from "./figureAdapt.ts";
 import {
   MAX_CANVAS_ITEMS,
   ROW_STEP,
@@ -25,7 +27,11 @@ export interface Rect extends Place {
   readonly height: number;
 }
 
-export interface SizedItem extends Rect {
+interface ItemSize extends Size {
+  readonly boundsOrigin?: Place;
+}
+
+export interface SizedItem extends Place, ItemSize {
   readonly id: string;
 }
 
@@ -45,12 +51,19 @@ export interface StackPlacement {
   readonly moves: ReadonlyArray<DuplicateMove>;
 }
 
-export function itemSize(item: Exclude<CanvasItem, { kind: "row" }>): Size {
-  return freeItemSize(item);
+export function itemSize(item: Exclude<CanvasItem, { kind: "row" }>): ItemSize {
+  if (item.kind !== "arrow" && item.kind !== "line") return freeItemSize(item);
+  const { x, y, w, h } = storedFigureBounds(item);
+
+  return { width: w, height: h, boundsOrigin: { x, y } };
 }
 
-export function temporaryRowPlace(items: ReadonlyArray<Place>): Place {
-  const top = items.reduce((y, item) => Math.min(y, item.y), 0);
+export function temporaryRowPlace(items: ReadonlyArray<Place | CanvasItem>): Place {
+  const top = items.reduce((y, item) => {
+    const bounds = "kind" in item && isFigure(item) ? storedFigureBounds(item) : item;
+
+    return Math.min(y, bounds.y);
+  }, 0);
 
   return { x: 0, y: top - ROW_STEP };
 }
@@ -71,18 +84,16 @@ export function stackBelow(
   const first = places[0];
 
   if (first === undefined) return { places, moves: [] };
-  const stackBottom = next - DUPLICATE_GAP;
   const shift = next - first.y;
 
   const moves = items.flatMap((item) => {
     if (item.id === source.id) return [];
 
-    const inBand = sizes.some(
-      (size) => item.x < source.x + size.width && item.x + item.width > source.x,
-    );
+    const { x, y } = item.boundsOrigin ?? item;
+    const inBand = sizes.some((size) => x < source.x + size.width && x + item.width > source.x);
 
-    return inBand && item.y + item.height > first.y
-      ? [{ id: item.id, x: item.x, y: Math.max(item.y + shift, stackBottom + DUPLICATE_GAP) }]
+    return inBand && y + item.height > first.y
+      ? [{ id: item.id, x: item.x, y: item.y + Math.max(shift, next - y) }]
       : [];
   });
 

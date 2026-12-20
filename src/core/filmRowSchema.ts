@@ -9,6 +9,7 @@ export const FilmRowShot = Schema.Struct({
   frame: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   sketch: SketchShot.fields.sketch,
   drawing: SketchShot.fields.drawing,
+  figures: SketchShot.fields.figures,
   visual: SketchShot.fields.visual,
   line: SketchShot.fields.line,
   purpose: SketchShot.fields.purpose,

@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
+import { Schema } from "effect";
+
 import { sliceClip } from "../src/core/clipSlice.ts";
 import { defineVideo, type Composition, type Scene } from "../src/core/composition.ts";
+import { FilmRowRequest } from "../src/core/filmRowSchema.ts";
 import type { Concept, Shot } from "../src/core/storyboard.ts";
 import type { StyleCheckView } from "../src/core/styleCheckSchema.ts";
 import { canvasEn } from "../web/src/i18n/canvas-en.ts";
@@ -14,6 +17,7 @@ const shot = (id: string, purpose: string): Shot => ({
   seconds: 2,
   sketch: "🌱",
   drawing: "M0 0L10 10",
+  figures: [{ id, kind: "ellipse", x: 0.4, y: 0.2, w: 0.2, h: 0.5 }],
   visual: `Visual ${id}`,
   line: `Line ${id}`,
   purpose,
@@ -67,7 +71,7 @@ const checkView = (frames: Readonly<Record<string, number>>): StyleCheckView => 
 });
 
 describe("film row plan", () => {
-  test("copies a cut, suffixes changed pieces and reads extra scene captions", () => {
+  test("the film row carries figures for a matched cut, not changed pieces or extra scenes", () => {
     const film = video([
       scene("a", 30),
       scene("b-one", 30, { id: "b", from: 0, until: 30 }),
@@ -75,14 +79,20 @@ describe("film row plan", () => {
       scene("b-two", 30, { id: "b", from: 0, until: 30 }),
     ]);
 
-    const shots = filmRowShots(
-      film,
-      production(plan(shot("a", "Beat a"), shot("b", "Beat b"))),
-      null,
-      canvasEn.sceneName,
+    const source = shot("a", "Beat a");
+    const content = production(plan(source, shot("b", "Beat b")));
+
+    const shots = Schema.decodeSync(FilmRowRequest.fields.shots)(
+      filmRowShots(film, content, null, canvasEn.sceneName),
     );
 
     expect(shots.map((entry) => entry.scene)).toEqual(["a", "b-one", "loose", "b-two"]);
+    expect(shots.map((entry) => entry.figures)).toEqual([
+      source.figures,
+      undefined,
+      undefined,
+      undefined,
+    ]);
     expect(shots[0]).toMatchObject({
       scene: "a",
       sketch: "🌱",
@@ -111,7 +121,7 @@ describe("film row plan", () => {
     expect(shots[3]?.artworkFrom).toBeUndefined();
   });
 
-  test("sets artworkFrom only on an adjacent split piece whose scene id matches the shot", () => {
+  test("adjacent split scenes keep artwork on the matching scene but neither inherits figures", () => {
     const source = scene("a", 60);
     const film = video([sliceClip(source, 0, 30, "a"), sliceClip(source, 30, 60, "a-tail")]);
     const shots = filmRowShots(film, production(plan(shot("a", "Beat a"))), null);
@@ -120,6 +130,7 @@ describe("film row plan", () => {
     expect(shots.map((entry) => entry.purpose)).toEqual(["Beat a", "Beat a"]);
     expect(shots[0]?.artworkFrom).toBe("a");
     expect(shots[1]?.artworkFrom).toBeUndefined();
+    expect(shots.map((entry) => entry.figures)).toEqual([undefined, undefined]);
   });
 
   test("names an uncaptioned extra scene in the board language", () => {

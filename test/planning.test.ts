@@ -8,6 +8,7 @@ import { fileKey } from "../src/core/fileName.ts";
 import { readHistory } from "../src/core/historyStore.ts";
 import { createItem, getItem, resolveFeedback } from "../src/core/items.ts";
 import { Planning } from "../src/core/planning.ts";
+import { ProductionCopy } from "../src/core/planningProduction.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { newestPlanning } from "../web/src/lib/creative.ts";
@@ -93,6 +94,64 @@ const openBoard = Effect.fnUntraced(function* () {
 
   return { item, parent: feedback.id, base: version.id, plan: version.value.plan };
 });
+
+it.effect(
+  "cut figures survive a checkpoint, a row fork and choosing the saved version over its draft for production",
+  () =>
+    Effect.gen(function* () {
+      const { item, parent, base, plan } = yield* openBoard();
+      const figures = [{ id: "label", kind: "text", x: 0.1, y: 0.8, text: "Here" }] as const;
+      const shots = plan.shots.with(0, { ...plan.shots[0]!, figures });
+
+      const draft = yield* changePlanning(item.id, {
+        kind: "draft",
+        base,
+        expected: null,
+        value: { kind: "board", plan: { ...plan, shots } },
+      });
+
+      const saved = yield* changePlanning(item.id, {
+        kind: "checkpoint",
+        base,
+        expected: draft.drafts[0]!.token,
+      });
+
+      const fork = yield* changePlanning(item.id, {
+        kind: "fork",
+        base: saved.current!,
+        value: saved.versions.at(-1)!.value,
+        row: { id: "copy", x: 0, y: 440 },
+      });
+
+      const copy = fork.versions.at(-1)!;
+
+      yield* changePlanning(item.id, {
+        kind: "draft",
+        base: copy.id,
+        expected: null,
+        value: { kind: "board", plan },
+      });
+      yield* changePlanning(item.id, { kind: "select", base: copy.id, expected: saved.current! });
+      const book = yield* readPlanning(item);
+      const chosen = book.versions.find((v) => v.id === book.current);
+
+      if (chosen?.value.kind !== "board") throw new Error("Missing selected version");
+      expect(chosen.value.plan.shots[0]?.figures).toEqual(figures);
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Produce the copy",
+        creative: { kind: "produce", base: chosen.id, parent, plan: chosen.value.plan },
+      });
+
+      const ws = yield* Workspace;
+
+      const frozen = yield* Schema.decodeEffect(Schema.fromJsonString(ProductionCopy))(
+        yield* ws.readText(`${item.dir}/history/planning/${fileKey(feedback.id)}.json`),
+      );
+
+      expect(frozen.creative.plan?.shots[0]?.figures).toEqual(figures);
+    }),
+);
 
 it.effect(
   "a late revision keeps the newer choice and never applies a change to the wrong shot",

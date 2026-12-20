@@ -101,7 +101,7 @@ function revise(
     const next = patch.get(i + 1);
 
     if (next === undefined) return before;
-    const { id: _, ...content } = next;
+    const { id: _, figures = before.figures, ...content } = next;
 
     const redrawn =
       alternative &&
@@ -112,6 +112,7 @@ function revise(
     return {
       ...content,
       ...(before.id !== undefined && { id: before.id }),
+      ...(figures !== undefined && { figures }),
       ...(!redrawn && before.frame && { frame: before.frame }),
     };
   });

@@ -57,6 +57,50 @@ const twoOptions = (plan: Concept) => {
 };
 
 it.effect(
+  "at 399 items both alternatives are saved but a connector moves down for just the one row that fits",
+  () =>
+    Effect.gen(function* () {
+      const { item, parent, base, plan } = yield* openBoard();
+
+      const line = {
+        id: "line",
+        kind: "line",
+        x: -100,
+        y: 0,
+        start: { x: 120, y: ROW_STEP },
+        end: { x: 160, y: ROW_STEP + 20 },
+      } as const;
+
+      yield* changePlanning(item.id, {
+        kind: "canvas",
+        ops: [
+          { op: "add", item: line },
+          ...Array.from({ length: 397 }, (_, i) => ({
+            op: "add" as const,
+            item: note(`note-${i}`),
+          })),
+        ],
+      });
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Two options",
+        storyboard: { parent, base, plan, selected: [1] },
+      });
+
+      const resolved = yield* resolveEdit(item.id, feedback.id, "Two", undefined, twoOptions(plan));
+      const book = yield* readPlanning(resolved);
+      const added = book.versions.filter((v) => v.feedbackId === feedback.id);
+
+      expect(added).toHaveLength(2);
+      expect(rowsOf(book.canvas!).map((row) => row.version)).toEqual([base, added[0]!.id]);
+      expect(book.canvas!.items.find((entry) => entry.id === line.id)).toMatchObject({
+        ...line,
+        y: ROW_STEP,
+      });
+    }),
+);
+
+it.effect(
   "alternatives that push an existing note down keep its revision and an earlier agent change can still be undone",
   () =>
     Effect.gen(function* () {

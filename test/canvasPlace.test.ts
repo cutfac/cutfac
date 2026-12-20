@@ -4,12 +4,41 @@ import { rowSize } from "../src/core/canvasLayout.ts";
 import {
   DUPLICATE_GAP,
   duplicatePlace,
+  itemSize,
   stackBelow,
   temporaryRowPlace,
 } from "../src/core/canvasPlace.ts";
 import { ROW_STEP } from "../src/core/planningCanvas.ts";
 
 const size = rowSize(2);
+
+test("a duplicate clears a box and an overlapping arrow by moving its origin, not its terminals", () => {
+  const source = { id: "row", x: 0, y: 0, ...size };
+  const box = { id: "box", kind: "rect", x: 20, y: ROW_STEP, w: 80, h: 30 } as const;
+
+  const arrow = {
+    id: "arrow",
+    kind: "arrow",
+    x: size.width + 40,
+    y: ROW_STEP + 40,
+    start: { x: -100, y: -60 },
+    end: { x: -60, y: -20 },
+  } as const;
+
+  const beside = { ...arrow, id: "beside", x: 10, start: { x: -120, y: -60 } };
+
+  const items = [box, arrow, beside].map((item) => ({
+    id: item.id,
+    x: item.x,
+    y: item.y,
+    ...itemSize(item),
+  }));
+
+  expect(duplicatePlace(items, source).moves).toEqual([
+    { id: box.id, x: box.x, y: ROW_STEP * 2 },
+    { id: arrow.id, x: arrow.x, y: ROW_STEP * 2 + 60 },
+  ]);
+});
 
 test("stacking rows places each one directly below the previous row in the source column", () => {
   const source = { id: "row-src", x: 100, y: 20, ...size };
@@ -60,6 +89,17 @@ test("a temporary row sits one row above the topmost canvas item", () => {
     ]),
   ).toEqual({ x: 0, y: -ROW_STEP });
   expect(temporaryRowPlace([{ x: 0, y: -120 }])).toEqual({ x: 0, y: -120 - ROW_STEP });
+
+  const line = {
+    id: "line",
+    kind: "line",
+    x: 0,
+    y: 30,
+    start: { x: 0, y: 0 },
+    end: { x: 80, y: -150 },
+  } as const;
+
+  expect(temporaryRowPlace([line]).y).toBe(-120 - ROW_STEP);
 });
 
 test("an item straddling the source's bottom edge moves below the copy with a gap instead of overlapping it", () => {
