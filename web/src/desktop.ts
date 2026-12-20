@@ -283,12 +283,11 @@ export interface CutfacDesktop {
    * root.
    */
   startDrag: (path: string) => void;
-  /**
-   * Save a copy of a workspace file where the user picks, starting in Downloads, and show it in
-   * Finder. `path` is from the workspace's root, and `name` is what to suggest saving it as.
-   * Resolves whether it was saved.
-   */
-  downloadFile: (path: string, name: string) => Promise<boolean>;
+  /** Only the main process knows the destination. The token permits one workspace copy. */
+  chooseDownload: (name: string) => Promise<{ token: string; name: string } | null>;
+  downloadFile: (path: string, token: string) => Promise<void>;
+  cancelDownload: (token: string) => Promise<void>;
+  revealDownload: (token: string) => Promise<void>;
   /**
    * The language the app saved. A page's own storage belongs to its address, and the first launch
    * and a workspace's board load from different ones, so this is the choice both share.

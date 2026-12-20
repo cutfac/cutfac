@@ -7,13 +7,14 @@ import {
   type WebContents,
 } from "electron";
 
+import { watchDownloadDocument } from "./boardDocument.ts";
 import { onboardingStep, originOf } from "./boardPages.ts";
 import { License } from "./license.ts";
 import { showTextMenu } from "./menu.ts";
 import { MESSAGES } from "./messages.ts";
 import { keepInsideApp } from "./navigation.ts";
 import { sandboxed } from "./permissions.ts";
-import { appState, boardWindow, forkInMain, readNow } from "./runtime.ts";
+import { appState, boardWindow, forkInMain, readNow, runNow } from "./runtime.ts";
 import { saveOnboarding, savePage, saveWindowPlace } from "./settings.ts";
 import { SystemAccess } from "./systemAccess.ts";
 import { placeWindow, type WindowPlace } from "./windowPlace.ts";
@@ -141,6 +142,7 @@ export function createBoardWindow(
   created.on("page-title-updated", (event) => event.preventDefault());
 
   keepInsideApp(webContents, isAppUrl);
+  watchDownloadDocument(webContents, runNow);
   followPages(webContents);
   webContents.on("context-menu", (_event, params) =>
     showTextMenu(created, params, MESSAGES[readNow(appState.locale)]),

@@ -1,109 +1,65 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
-import { frameAt, LiveComposition, totalFrames } from "../../../src/core/composition.ts";
+import { LiveComposition } from "../../../src/core/composition.ts";
 import { fileUrl, q, request, send } from "../api/client.ts";
-import type { ItemSummary } from "../api/items.ts";
 import { desktop } from "../desktop.ts";
 import { messages } from "../i18n/index.ts";
-import { exportName } from "./exportName.ts";
+import { deliver, type ExportSource } from "./deliver.ts";
+import { createExportQueue, type ExportTarget } from "./exportQueue.ts";
 import { sendFailed } from "./notify.ts";
 
 const Delivery = Schema.Struct({ file: Schema.NullOr(Schema.String) });
 
-const pending = new Set<string>();
+async function downloadFile(source: ExportSource, name: string, start: () => void) {
+  if (desktop) {
+    const result = await deliver(desktop, name, source, start);
 
-const changes = new EventTarget();
+    if (Option.isNone(result)) return false;
 
-function subscribe(listener: () => void) {
-  changes.addEventListener("change", listener);
+    const saved = result.value;
+    const text = messages().render;
+    toast.success(text.saved(saved.name), {
+      action: { label: text.showInFinder, onClick: () => void saved.reveal().catch(sendFailed) },
+    });
 
-  return () => changes.removeEventListener("change", listener);
-}
+    return true;
+  }
 
-async function downloadFile(path: string, name: string) {
-  if (desktop) return desktop.downloadFile(path, name);
+  const path = "path" in source ? source.path : await source.render();
+
+  if (!path) return false;
 
   const link = document.createElement("a");
   link.href = fileUrl(path);
   link.download = name;
   link.click();
+  toast.success(messages().render.saved(name));
 
   return true;
 }
 
-interface ExportTarget {
-  title: string;
-  media: ItemSummary["media"];
-  source: { path: string } | { doc: LiveComposition; time: number } | { latest: true };
-  onSaved?: (output: string) => void;
-}
+const queue = createExportQueue({
+  chooseFirst: !!desktop,
+  load: (id) => request(LiveComposition, "/api/item/composition" + q(id)),
+  current: (id) => request(Schema.NullOr(LiveComposition), "/api/item/composition" + q(id)),
+  render: async (id, revision, focus) => {
+    const { file } = await send(Delivery, "POST", "/api/item/composition/download" + q(id), {
+      revision,
+      focus,
+    });
 
-/** The desktop save dialog lets people rename the file and reports only whether it saved. */
-function confirmSaved(name: string) {
-  const text = messages().render;
-
-  if (desktop) toast.success(text.savedVideo, { description: text.shownInFinder });
-  else toast.success(text.saved(name));
-}
-
-async function save(id: string, { title, media, source, onSaved }: ExportTarget) {
-  if ("path" in source) {
-    const name = exportName(title, source.path, media.length > 1);
-
-    if (await downloadFile(source.path, name)) {
-      confirmSaved(name);
-      onSaved?.(source.path);
-    }
-
-    return;
-  }
-
-  const endpoint = "/api/item/composition" + q(id);
-  const doc = "doc" in source ? source.doc : await request(LiveComposition, endpoint);
-  const { film, revision } = doc;
-
-  const focus = Math.min(
-    totalFrames(film) - 1,
-    frameAt(film.fps, "time" in source ? source.time : 0),
-  );
-
-  const { file } = await send(Delivery, "POST", "/api/item/composition/download" + q(id), {
-    revision,
-    focus,
-  });
-
-  if (!file) return;
-
-  const name = exportName(
-    title,
-    film.output,
-    media.some((m) => m.name !== film.output),
-  );
-
-  if (!(await downloadFile(file, name))) return;
-  confirmSaved(name);
-
-  if (!onSaved) return;
-  const current = await request(Schema.NullOr(LiveComposition), endpoint);
-
-  if (current?.published && current.revision === revision) onSaved(film.output);
-}
+    return file;
+  },
+  download: downloadFile,
+});
 
 export function useDownload(id: string | undefined) {
-  const busy = useSyncExternalStore(subscribe, () => id !== undefined && pending.has(id));
+  const busy = useSyncExternalStore(queue.subscribe, () => queue.busy(id));
 
   function start(target: ExportTarget) {
-    if (id === undefined || pending.has(id)) return;
-    pending.add(id);
-    changes.dispatchEvent(new Event("change"));
-    void save(id, target)
-      .catch(sendFailed)
-      .finally(() => {
-        pending.delete(id);
-        changes.dispatchEvent(new Event("change"));
-      });
+    void queue.start(id, target).catch(sendFailed);
   }
 
   return { busy, start };

@@ -2,7 +2,7 @@ import path from "node:path";
 
 import { Effect, Layer, ManagedRuntime, Option, Predicate, Ref } from "effect";
 import type { PlatformError } from "effect/PlatformError";
-import { app } from "electron";
+import { app, shell } from "electron";
 
 import { AppData } from "../src/core/appData.ts";
 import { LogDir, logToFile } from "../src/core/logFile.ts";
@@ -10,6 +10,7 @@ import { errorReports } from "../src/errorReports.ts";
 import { AgentFixes } from "./agents.ts";
 import { AppState } from "./appState.ts";
 import { devLaunchOf, type DevLaunch } from "./devEnv.ts";
+import { Downloads } from "./downloads.ts";
 import { FirstWorkspace } from "./firstWorkspace.ts";
 import { LICENSE_CHANGE_CHANNEL } from "./ipc.ts";
 import { License } from "./license.ts";
@@ -22,6 +23,7 @@ import { SystemAccess } from "./systemAccess.ts";
 import { ThisMac } from "./thisMac.ts";
 import { boardNotices, updateFeed } from "./updateFeed.ts";
 import { Updates } from "./updates.ts";
+import { chooseDownload } from "./workspaceFiles.ts";
 import { WorkspaceServer } from "./workspaceServer.ts";
 
 // The packaged app ignores what the dev runner launches with, so another program can't open it on a
@@ -85,6 +87,11 @@ const license = Layer.unwrap(
 const updates = Updates.layer(boardNotices(boardWindow));
 
 export const appServices = Layer.mergeAll(
+  Downloads.layer({
+    downloads: () => app.getPath("downloads"),
+    choose: (suggestion) => chooseDownload(boardWindow(), suggestion),
+    reveal: (file) => shell.showItemInFolder(file),
+  }),
   FirstWorkspace.layer,
   AgentFixes.layer,
   SystemAccess.layer,

@@ -5,8 +5,12 @@ import { Delivery } from "../src/core/schema.ts";
 import { LOCALES } from "../web/src/i18n/locale.ts";
 import { isFromApp } from "./boardWindow.ts";
 import { pickSource } from "./dialogs.ts";
+import { Downloads } from "./downloads.ts";
 import {
+  CANCEL_DOWNLOAD_CHANNEL,
+  CHOOSE_DOWNLOAD_CHANNEL,
   DOWNLOAD_FILE_CHANNEL,
+  REVEAL_DOWNLOAD_CHANNEL,
   FOLLOW_UP_CHANNEL,
   LOAD_EDITORS_CHANNEL,
   LOCALE_CHANNEL,
@@ -26,12 +30,16 @@ import { MESSAGES } from "./messages.ts";
 import { appState, boardWindow, readNow } from "./runtime.ts";
 import { saveFollowUp, saveLocale, Settings } from "./settings.ts";
 import type { Updates } from "./updates.ts";
-import { downloadFile, dragOut, revealInWorkspace } from "./workspaceFiles.ts";
+import { dragOut, revealInWorkspace } from "./workspaceFiles.ts";
 
 const PATH = { schema: Schema.String.check(Schema.isMaxLength(4096)), what: "path" };
 
+const TOKEN = { schema: Schema.String.check(Schema.isUUID(4)), what: "download token" };
+
+const NAME = { schema: Schema.String.check(Schema.isMaxLength(255)), what: "file name" };
+
 const DOWNLOAD = {
-  schema: Schema.Struct({ path: PATH.schema, name: Schema.String.check(Schema.isMaxLength(255)) }),
+  schema: Schema.Struct({ path: PATH.schema, token: TOKEN.schema }),
   what: "file to export",
 };
 
@@ -89,8 +97,17 @@ export function registerAppIpc(host: AppIpcHost): void {
   listen(START_DRAG_CHANNEL, isFromApp, PATH, (target, event) =>
     Effect.ignore(dragOut(Option.getOrUndefined(openWorkspace()), event.sender, target)),
   );
-  answer(DOWNLOAD_FILE_CHANNEL, isFromApp, DOWNLOAD, ({ path, name }) =>
-    downloadFile(Option.getOrUndefined(openWorkspace()), boardWindow(), path, name),
+  answer(CHOOSE_DOWNLOAD_CHANNEL, fromBoard, NAME, (name, event) =>
+    Downloads.use((downloads) => downloads.choose(event.sender.id, name)),
+  );
+  answer(DOWNLOAD_FILE_CHANNEL, fromBoard, DOWNLOAD, ({ path, token }, event) =>
+    Downloads.use((downloads) => downloads.copy(event.sender.id, token, path)),
+  );
+  answer(CANCEL_DOWNLOAD_CHANNEL, fromBoard, TOKEN, (token, event) =>
+    Downloads.use((downloads) => downloads.cancel(event.sender.id, token)),
+  );
+  answer(REVEAL_DOWNLOAD_CHANNEL, fromBoard, TOKEN, (token, event) =>
+    Downloads.use((downloads) => downloads.reveal(event.sender.id, token)),
   );
   answer(PICK_PATH_CHANNEL, isFromApp, ANY_INPUT, () =>
     Effect.map(pickSource(boardWindow(), messages().chooseSource), Option.getOrUndefined),

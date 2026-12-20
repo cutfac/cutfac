@@ -7,6 +7,7 @@ import { app, type BrowserWindow } from "electron";
 import { describeError } from "../src/core/errors.ts";
 import type { AppCommand, EditCommand, OnboardingStep } from "../web/src/desktop.ts";
 import { closeNotifications } from "./attention.ts";
+import { changingWorkspace } from "./boardDocument.ts";
 import { BOARD_URL, boardPage, itemPage, onboardingPage, originOf } from "./boardPages.ts";
 import { bringToFront, createBoardWindow, isAppUrl } from "./boardWindow.ts";
 import { handleDevTools } from "./devTools.ts";
@@ -74,32 +75,30 @@ const show = Effect.fn("main.show")(function* (url: string, title: string) {
   window.webContents.navigationHistory.clear();
 });
 
-export const open = Effect.fn("main.open")(
-  function* (workspace: string, entry: "setup" | "editor" = "setup") {
-    yield* Ref.set(appState.switching, true);
+export const open = Effect.fn("main.open")(function* (
+  workspace: string,
+  entry: "setup" | "editor" = "setup",
+) {
+  const served = yield* Effect.flatMap(WorkspaceServer, (server) => server.serve(workspace));
 
-    const served = yield* Effect.flatMap(WorkspaceServer, (server) => server.serve(workspace));
+  if (Option.isNone(served)) return false;
 
-    if (Option.isNone(served)) return false;
+  yield* Ref.set(appState.workspace, Option.some(workspace));
+  yield* closeNotifications();
+  yield* saveWorkspace(workspace, entry);
 
-    yield* Ref.set(appState.workspace, Option.some(workspace));
-    yield* closeNotifications();
-    yield* saveWorkspace(workspace, entry);
+  const page =
+    entry === "editor" ? "#/new/skip" : Option.getOrElse(yield* loadPage(workspace), () => "");
 
-    const page =
-      entry === "editor" ? "#/new/skip" : Option.getOrElse(yield* loadPage(workspace), () => "");
+  const origin = Option.getOrElse(devUrl, () => served.value.url);
 
-    const origin = Option.getOrElse(devUrl, () => served.value.url);
+  yield* show(
+    boardPage(origin, page, app.getVersion(), served.value.playbackId),
+    path.basename(workspace),
+  );
 
-    yield* show(
-      boardPage(origin, page, app.getVersion(), served.value.playbackId),
-      path.basename(workspace),
-    );
-
-    return true;
-  },
-  Effect.ensuring(Ref.set(appState.switching, false)),
-);
+  return true;
+}, changingWorkspace);
 
 /** Closes the workspace, if one is open, and shows the first launch on `step`. */
 export const showOnboarding = Effect.fn("main.showOnboarding")(function* (step: OnboardingStep) {
@@ -107,7 +106,7 @@ export const showOnboarding = Effect.fn("main.showOnboarding")(function* (step: 
   yield* Ref.set(appState.workspace, Option.none());
   yield* closeNotifications();
   yield* show(boardPage(boardUrl, onboardingPage(step), app.getVersion()), "Cutfac");
-});
+}, changingWorkspace);
 
 export const activate = (workspace: string) =>
   open(workspace).pipe(

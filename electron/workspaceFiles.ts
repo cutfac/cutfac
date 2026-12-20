@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, Option, Path } from "effect";
 import { app, dialog, nativeImage, shell, type BrowserWindow, type WebContents } from "electron";
 
 import { NotAWorkspacePath, inWorkspace, workspaceRoot } from "./workspacePath.ts";
@@ -38,37 +38,15 @@ export const dragOut = Effect.fn("dragOut")(function* (
   sender.startDrag({ file, icon });
 });
 
-/** A copy the user asked for that couldn't be written where they chose. */
-export class DownloadFailed extends Schema.TaggedError<DownloadFailed>()("DownloadFailed", {
-  message: Schema.String,
-}) {}
-
-/**
- * Saves a copy of a workspace file where the user picks, starting in Downloads under its name
- * without the aspect tag, then shows the copy in Finder. Resolves whether it was saved.
- */
-export const downloadFile = Effect.fn("downloadFile")(function* (
-  root: string | undefined,
+export const chooseDownload = Effect.fn("chooseDownload")(function* (
   owner: BrowserWindow | undefined,
-  target: string,
-  name: string,
+  defaultPath: string,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const file = yield* inWorkspace(workspaceRoot(root), target);
-  // The board's suggestion stays a name in Downloads, however it is spelled.
-  const options = { defaultPath: path.join(app.getPath("downloads"), path.basename(name)) };
+  const options = { defaultPath };
 
-  const { canceled, filePath } = yield* Effect.promise(() =>
+  const { canceled, filePath } = yield* Effect.tryPromise(() =>
     owner ? dialog.showSaveDialog(owner, options) : dialog.showSaveDialog(options),
   );
 
-  if (canceled || filePath === undefined || filePath === "") return false;
-
-  yield* fs
-    .copyFile(file, filePath)
-    .pipe(Effect.mapError((error) => new DownloadFailed({ message: error.message })));
-  shell.showItemInFolder(filePath);
-
-  return true;
+  return canceled || !filePath ? Option.none<string>() : Option.some(filePath);
 });
