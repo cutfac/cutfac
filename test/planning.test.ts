@@ -233,6 +233,42 @@ it.effect("a stale selection cannot silently send a different idea to production
   }),
 );
 
+const resolveIdea = Effect.fnUntraced(function* (basis: string) {
+  const { id } = yield* createItem({ title: "Garden" });
+  const { feedback } = yield* requestEdit(id, { body: "Suggest", creative: { kind: "ideas" } });
+
+  const idea = {
+    title: "Spring",
+    premise: "New growth",
+    hook: "Bud",
+    why: "A first-time viewer would stay to see it open",
+    basis,
+    seconds: 4,
+  };
+
+  return yield* resolveEdit(id, feedback.id, JSON.stringify({ ideas: [idea] }));
+});
+
+it.effect(
+  "an idea's basis survives the planning result decode and the planning.json round-trip",
+  () =>
+    Effect.gen(function* () {
+      const basis = "learned/garden/learned.yaml: the first buds open in March";
+      const resolved = yield* resolveIdea(basis);
+      const [version] = (yield* readPlanning(resolved)).versions;
+
+      if (version?.value.kind !== "ideas") throw new Error("Missing ideas");
+      expect(version.value.ideas[0]?.basis).toBe(basis);
+    }),
+);
+
+it.effect("an empty basis does not prevent an idea from resolving", () =>
+  Effect.gen(function* () {
+    const resolved = yield* resolveIdea("");
+    expect(resolved.doc.feedback[0]?.status).toBe("resolved");
+  }),
+);
+
 it.live(
   "a damaged plan leaves the video editor accessible without overwriting the workspace file",
   () =>

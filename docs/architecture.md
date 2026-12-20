@@ -122,7 +122,8 @@ An agent reads the request via `list_open_feedback` and its context via `get_ite
 canvas request, `list_open_feedback` adds the selected items as they are now, the ones gone, and
 the ones changed since the request. Return one
 result in `resolve_feedback.planning` using `ideas`, `outline`, `concepts` or `changes`. The same
-decoder accepts older fenced replies. Each idea can describe a production approach. A
+decoder accepts older fenced replies. Each idea can describe a production approach and a
+`basis`: what it takes from the workspace's material, with the source of each point. A
 recommendation points to a 1-based choice and explains the tradeoff. It never selects
 a card on the user's behalf. Results are keyed by request and alternative. An
 identical retry is safe. A late proposal remains a separate version if the user has moved on.

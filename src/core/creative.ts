@@ -15,6 +15,7 @@ export const Pitch = Schema.Struct({
   hook: filled,
   premise: filled,
   why: filled,
+  basis: Schema.optionalKey(Schema.String),
   approach: Schema.optionalKey(filled),
   seconds: Schema.Finite.check(Schema.isGreaterThan(0)),
   sketch: Schema.optionalKey(Schema.String),
@@ -78,7 +79,7 @@ export const planningOnly = (request: CreativeRequest | undefined) =>
   request !== undefined && request.kind !== "auto" && request.kind !== "produce";
 
 const ideaExample =
-  '{"ideas":[{"title":"Short title","hook":"First visible action or line","premise":"What happens and how it ends","why":"Why viewers would stay","approach":"How to make this with available material","seconds":15,"sketch":"🎬","sources":[{"label":"Example","url":"https://..."}]}],"recommendation":{"number":1,"reason":"Why to start here given the brief and resources"}}';
+  '{"ideas":[{"title":"Short title","hook":"First visible action or line","premise":"What happens and how it ends","why":"Your read of why this audience would keep watching","basis":"learned/<id>/learned.yaml: what the source says that this idea uses","approach":"How to make this with available material","seconds":15,"sketch":"🎬","sources":[{"label":"Example","url":"https://..."}]}],"recommendation":{"number":1,"reason":"Why to start here given the brief and resources"}}';
 
 const outlineExample =
   '{"outline":{"title":"Working title","hook":"Opening","cast":"Characters or subjects and roles","story":"Beginning, turn and payoff","look":"Art direction and framing","sound":"Voice, music and sound cues","script":"Complete spoken lines and captions in order, separated by line breaks","drawing":"M 0 0 ..."}}';
@@ -88,9 +89,9 @@ const drawing =
 
 const explore = [
   "Give three distinct ideas unless the user asks otherwise. Vary the viewing experience, opening action and payoff. Use the brief, learned material and references when present. If the workspace is empty, invent stand-alone subjects now. Avoid repeating earlier ideas.",
-  "Make the first image easy to picture. Each premise must reveal the actual ending. Explain in why what makes a specific audience keep watching. Keep each field concise, with no repeated hook or generic performance claims.",
+  "Make the first image easy to picture. Each premise must reveal the actual ending. In why, give your read of what would make a specific audience keep watching, worded as a read rather than a fact. In basis, list only what you actually saw in the brief, about.md, learned material, attachments or references, naming each point's source (a learned entry, path, title, link or time in a video) and what is there; omit basis when the idea uses no material. Keep each field concise, with no repeated hook or generic performance claims.",
   "For each idea provide approach, one short production method with the material needed. If assets are missing, offer an original treatment you can make immediately. Do not assume access to footage, family photos or performers. Recommend one starting point by 1-based number with a concrete reason it beats the others for this brief.",
-  "If a reference is accessible, identify what makes it work and use that principle for an original direction. Distinguish observations from assumptions. Only include sources for examples you actually verified, using real http(s) links. Otherwise omit sources. Never invent evidence or metrics.",
+  "If a reference is accessible, identify what makes it work and use that principle for an original direction. Never cite something you did not open. Only include sources for http(s) links you actually opened; otherwise omit sources. Never invent evidence or metrics.",
 ];
 
 const develop =

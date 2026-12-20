@@ -205,6 +205,12 @@ export function PlanPreview({
               <span className="mr-2 font-medium">{t.explain}</span>
               {idea.why}
             </p>
+            {idea.basis && (
+              <p>
+                <span className="mr-2 font-medium">{t.basis}</span>
+                {idea.basis}
+              </p>
+            )}
             {idea.approach && (
               <p>
                 <span className="mr-2 font-medium">{t.approach}</span>

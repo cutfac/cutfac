@@ -98,6 +98,7 @@ export const creativeEn = {
   make: "Make video",
   makeBody: "Make the video using this approved plan.",
   explain: "Why people will watch",
+  basis: "From your material",
   approach: "How to make it",
   recommended: "Top pick",
   recommendation: (n: number) => "Start with idea " + n,

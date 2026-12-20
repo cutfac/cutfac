@@ -101,6 +101,7 @@ export const creativeKo: typeof creativeEn = {
   make: "영상 만들기",
   makeBody: "확정한 기획과 수정한 내용을 반영해서 영상을 만들어 줘.",
   explain: "시선을 끄는 이유",
+  basis: "자료에서 가져온 것",
   approach: "만드는 방법",
   recommended: "추천",
   recommendation: (n) => n + "번을 먼저 추천해요",

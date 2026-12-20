@@ -72,6 +72,12 @@ function Details({ idea, chosen, toggle }: IdeaNode["data"]) {
               <h4 className="font-semibold">{c.explain}</h4>
               {idea.why}
             </div>
+            {idea.basis && (
+              <div>
+                <h4 className="font-semibold">{c.basis}</h4>
+                {idea.basis}
+              </div>
+            )}
             {idea.approach && (
               <div>
                 <h4 className="font-semibold">{c.approach}</h4>

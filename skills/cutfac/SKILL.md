@@ -137,7 +137,7 @@ A user can start with no topic, link, script or direct request. In an empty work
 
 Check `list_open_feedback` or `get_item` and use its saved snapshot even over a newer draft. Leave files alone while planning except requested color artwork. `resolve_feedback` takes a short resolution and one `planning` result.
 
-- `ideas`: distinct openings, payoffs and reasons to watch; each with a practical `approach`, an original treatment you can make from scratch, and a `recommendation` (1-based `number`, `reason` tied to brief/material).
+- `ideas`: vary the openings and payoffs. For each idea, give `why` (your read of why viewers would stay), `basis` (what it takes from the material, citing each source; omit if it uses none) and a practical `approach` (an original treatment you can make from scratch). Return one top-level `recommendation` for the set: a 1-based `number` and a `reason` tied to the brief or material.
 - `outline`: one complete script; keep the chosen approach, separate dialogue, captions and silent actions, describe sound or intentional silence.
 - `board`: `concepts` (storyboard in shot order; lengths in seconds).
 - `storyboard.styleFrames`: still artwork for selected shots only — new PNG/WebP/JPEG layers in `artwork/<feedbackId>/` under the item folder. Return `frames`: per shot, number, width, height, background and image layers in drawing order (`id`, item-relative `src`, optional center `x`/`y`; omit size/position for full-canvas images). Reuse pinned `src` paths from the approved board for shared content; keep text separate; leave the film and earlier artwork untouched.
