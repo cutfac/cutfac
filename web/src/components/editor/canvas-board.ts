@@ -231,6 +231,92 @@ export function visibleRect(
   };
 }
 
+export interface MovedFrameItem {
+  readonly id: string;
+  readonly before: Rect;
+  readonly after: Rect;
+}
+
+export interface DuplicateFrameInput {
+  readonly source: Rect;
+  readonly copy: Rect;
+  readonly moved: readonly MovedFrameItem[];
+  readonly visible: Rect;
+  readonly viewport: Size;
+  readonly zoom: number;
+  readonly minZoom: number;
+}
+
+export interface DuplicateFrame {
+  readonly bounds: Rect;
+  readonly minZoom: number;
+  readonly maxZoom: number;
+}
+
+function unionRect(a: Rect, b: Rect): Rect {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+
+  return {
+    x,
+    y,
+    width: Math.max(a.x + a.width, b.x + b.width) - x,
+    height: Math.max(a.y + a.height, b.y + b.height) - y,
+  };
+}
+
+const centerDistance = (a: Rect, b: Rect) => {
+  const dx = a.x + a.width / 2 - (b.x + b.width / 2);
+  const dy = a.y + a.height / 2 - (b.y + b.height / 2);
+
+  return dx * dx + dy * dy;
+};
+
+function boundsFitZoom(bounds: Rect, viewport: Size): number {
+  if (viewport.width <= 0 || viewport.height <= 0) return Number.POSITIVE_INFINITY;
+
+  if (bounds.width <= 0 || bounds.height <= 0) return Number.POSITIVE_INFINITY;
+
+  return Math.min(viewport.width / bounds.width, viewport.height / bounds.height);
+}
+
+export function duplicateFrame({
+  source,
+  copy,
+  moved,
+  visible,
+  viewport,
+  zoom,
+  minZoom,
+}: DuplicateFrameInput): DuplicateFrame {
+  const ceiling = zoom > 0 ? zoom : minZoom;
+  const floor = Math.min(minZoom, ceiling);
+  const base = unionRect(source, copy);
+
+  const visibleMoved = moved
+    .filter((item) => centerInside(visible, item.before))
+    .toSorted(
+      (a, b) =>
+        centerDistance(a.after, copy) - centerDistance(b.after, copy) || a.id.localeCompare(b.id),
+    );
+
+  const union = visibleMoved.reduce((bounds, item) => unionRect(bounds, item.after), base);
+
+  if (boundsFitZoom(union, viewport) >= floor)
+    return { bounds: union, minZoom: floor, maxZoom: ceiling };
+
+  let bounds = base;
+
+  for (const item of visibleMoved) {
+    const next = unionRect(bounds, item.after);
+
+    if (boundsFitZoom(next, viewport) < floor) continue;
+    bounds = next;
+  }
+
+  return { bounds, minZoom: floor, maxZoom: ceiling };
+}
+
 export function newItemsToFrame(
   seen: ReadonlySet<string>,
   items: ReadonlyArray<SizedItem>,

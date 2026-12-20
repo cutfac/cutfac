@@ -9,6 +9,7 @@ import {
   cutPosition,
   defaultItemSize,
   DUPLICATE_GAP,
+  duplicateFrame,
   duplicatePlace,
   insertIndex,
   insertShot,
@@ -17,6 +18,8 @@ import {
   MAX_READABLE_FONT,
   moveShot,
   NOTE_FONT,
+  NOTE_HEIGHT,
+  NOTE_WIDTH,
   NOTE_LABEL_FONT,
   NOTE_LABEL_MIN_SCREEN_FONT,
   NOTE_MIN_SCREEN_FONT,
@@ -294,6 +297,134 @@ test("a new note in a fractional, zoomed view lands on whole coordinates inside 
   expect(place.y).toBeGreaterThanOrEqual(visible.y);
   expect(place.y + note.height).toBeLessThanOrEqual(visible.y + visible.height);
   expect(occupied.every((rect) => !overlaps({ ...place, ...note }, rect))).toBe(true);
+});
+
+const covers = (outer: Box, inner: Box) =>
+  inner.x >= outer.x &&
+  inner.y >= outer.y &&
+  inner.x + inner.width <= outer.x + outer.width &&
+  inner.y + inner.height <= outer.y + outer.height;
+
+test("duplicating frames moved notes that were visible before, at their new positions", () => {
+  const source = { id: "row-src", x: 0, y: 0, ...rowSize(2) };
+  const copy = { id: "row-copy", x: 0, y: source.height + DUPLICATE_GAP, ...rowSize(2) };
+  const before = { x: 40, y: source.height + 20, width: NOTE_WIDTH, height: NOTE_HEIGHT };
+  const after = { ...before, y: copy.y + copy.height + DUPLICATE_GAP };
+  const visible = { x: -50, y: -50, width: 1400, height: 1200 };
+  const viewport = { width: 1400, height: 1200 };
+
+  expect(covers({ x: 0, y: 0, width: source.width, height: copy.y + copy.height }, after)).toBe(
+    false,
+  );
+
+  const frame = duplicateFrame({
+    source,
+    copy,
+    moved: [{ id: "note-1", before, after }],
+    visible,
+    viewport,
+    zoom: 1,
+    minZoom: 0.66,
+  });
+
+  expect(covers(frame.bounds, after)).toBe(true);
+  expect(frame.maxZoom).toBe(1);
+  expect(frame.minZoom).toBe(0.66);
+});
+
+test("a moved item counts as visible only when its center was in view before the duplicate", () => {
+  const source = { id: "row-src", x: 0, y: 0, ...rowSize(2) };
+  const copy = { id: "row-copy", x: 0, y: source.height + DUPLICATE_GAP, ...rowSize(2) };
+  const before = { x: 1390, y: source.height + 20, width: NOTE_WIDTH, height: NOTE_HEIGHT };
+  const after = { ...before, x: 40, y: copy.y + copy.height + DUPLICATE_GAP };
+  const visible = { x: 0, y: 0, width: 1500, height: 1200 };
+
+  const frame = duplicateFrame({
+    source,
+    copy,
+    moved: [{ id: "note-edge", before, after }],
+    visible,
+    viewport: { width: 1400, height: 1200 },
+    zoom: 1,
+    minZoom: 0.66,
+  });
+
+  expect(covers(frame.bounds, after)).toBe(false);
+});
+
+test("the fallback keeps a farther moved item that still fits when a nearer one doesn't", () => {
+  const source = { id: "row-src", x: 0, y: 0, ...rowSize(2) };
+  const copy = { id: "row-copy", x: 0, y: source.height + DUPLICATE_GAP, ...rowSize(2) };
+  const visible = { x: -2000, y: -100, width: 6000, height: 2000 };
+  const nearBefore = { x: -1300, y: 300, width: 2800, height: 100 };
+  const farBefore = { x: 200, y: 1000, width: NOTE_WIDTH, height: NOTE_HEIGHT };
+
+  const frame = duplicateFrame({
+    source,
+    copy,
+    moved: [
+      { id: "near", before: nearBefore, after: nearBefore },
+      { id: "far", before: farBefore, after: farBefore },
+    ],
+    visible,
+    viewport: { width: 900, height: 800 },
+    zoom: 1,
+    minZoom: 0.66,
+  });
+
+  expect(covers(frame.bounds, farBefore)).toBe(true);
+  expect(covers(frame.bounds, nearBefore)).toBe(false);
+});
+
+test("a duplicate at a zoom below 0.66 keeps the current zoom instead of zooming in", () => {
+  const source = { id: "row-src", x: 0, y: 0, ...rowSize(2) };
+  const copy = { id: "row-copy", x: 0, y: source.height + DUPLICATE_GAP, ...rowSize(2) };
+  const before = { x: 40, y: source.height + 20, width: NOTE_WIDTH, height: NOTE_HEIGHT };
+  const after = { ...before, y: copy.y + copy.height + DUPLICATE_GAP };
+
+  const frame = duplicateFrame({
+    source,
+    copy,
+    moved: [{ id: "note-1", before, after }],
+    visible: { x: -50, y: -50, width: 1400, height: 1200 },
+    viewport: { width: 1400, height: 1200 },
+    zoom: 0.5,
+    minZoom: 0.66,
+  });
+
+  expect(frame.minZoom).toBe(0.5);
+  expect(frame.maxZoom).toBe(0.5);
+  expect(covers(frame.bounds, after)).toBe(true);
+});
+
+test("a duplicate drops far moved notes to stay at readable zoom, framing the nearest ones", () => {
+  const source = { id: "row-src", x: 0, y: 0, ...rowSize(2) };
+  const copy = { id: "row-copy", x: 0, y: source.height + DUPLICATE_GAP, ...rowSize(2) };
+  const nearBefore = { x: 40, y: source.height + 20, width: NOTE_WIDTH, height: NOTE_HEIGHT };
+  const nearAfter = { ...nearBefore, y: copy.y + copy.height + DUPLICATE_GAP };
+  const farBefore = { x: 3000, y: 40, width: NOTE_WIDTH, height: NOTE_HEIGHT };
+  const farAfter = { ...farBefore, y: 900 };
+  const visible = { x: -50, y: -50, width: 3600, height: 1400 };
+  const viewport = { width: 900, height: 800 };
+
+  const frame = duplicateFrame({
+    source,
+    copy,
+    moved: [
+      { id: "note-far", before: farBefore, after: farAfter },
+      { id: "note-near", before: nearBefore, after: nearAfter },
+    ],
+    visible,
+    viewport,
+    zoom: 1,
+    minZoom: 0.66,
+  });
+
+  expect(covers(frame.bounds, nearAfter)).toBe(true);
+  expect(covers(frame.bounds, farAfter)).toBe(false);
+  expect(
+    Math.min(viewport.width / frame.bounds.width, viewport.height / frame.bounds.height),
+  ).toBeGreaterThanOrEqual(0.66);
 });
 
 test("the visible flow rect covers the viewport at its pan and zoom", () => {

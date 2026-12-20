@@ -235,8 +235,10 @@ alternatives, and a row's videos stay attached to it.
 - New notes and references land in free space inside the visible view, clear of rows and other
   items; when the view has no free spot, they land at its center even if they overlap something. A
   duplicated row lands directly below its source, items in its way (also one overlapping the
-  source's bottom edge) move clear of it in one step, and the view frames both rows. Retrying a
-  duplicate whose copy already reached the canvas leaves that copy where it is.
+  source's bottom edge) move clear of it in one step, and the view frames both rows together with
+  the moved items that were visible, without zooming in past the current zoom or below readable
+  zoom (66%); when they can't all fit at that zoom it frames the copy and the nearest moved items
+  first. Retrying a duplicate whose copy already reached the canvas leaves that copy where it is.
 - A cut's 크게 보기 has a close button in its top-right corner as well as Esc.
 - Removing a row from the canvas keeps its versions in planning history. A version that is not on
   any row, such as one opened from history or a pending edit, waits in a temporary row above the

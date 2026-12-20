@@ -1,7 +1,9 @@
 import {
+  getViewportForBounds,
   NodeToolbar,
   Position,
   useReactFlow,
+  useReactFlowStoreApi,
   useViewportStore,
   type Node,
   type NodeProps,
@@ -17,10 +19,12 @@ import {
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { READABLE_ZOOM } from "../../lib/canvas-viewport.ts";
 import { carryEdits, missingEdits, rowOrigin, rowTitle, workingRow } from "../../lib/row-meta.ts";
 import { timeline, type Concept } from "../../lib/storyboard.ts";
 import {
   DUPLICATE_GAP,
+  duplicateFrame,
   duplicatePlace,
   itemSize,
   readableFontSize,
@@ -28,6 +32,8 @@ import {
   ROW_TITLE_MIN_SCREEN_FONT,
   rowSize,
   temporaryRowPlace,
+  visibleRect,
+  type MovedFrameItem,
   type SizedItem,
 } from "./canvas-board.ts";
 import { ReadOnlyCut } from "./canvas-cut.tsx";
@@ -86,12 +92,14 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   } = usePlanning()!;
 
   const flow = useReactFlow();
+  const { viewportStore } = useReactFlowStoreApi();
   const { kind, working, row, plan, locked, canDrag, selected } = data;
   const shots = plan?.shots ?? [];
   const beats = timeline(shots);
   const total = beats.at(-1)?.end ?? 0;
   const size = rowSize(shots.length);
-  const toolbar = useViewportStore((state) => state.transform[2] < 0.8);
+  const zoom = useViewportStore((state) => state.transform[2]);
+  const toolbar = zoom < 0.8;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -259,7 +267,17 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
       const items = sizedCanvasItems(snapshot.canvas, snapshot.page);
       const sourceBox = items.find((item) => item.id === sourceId) ?? source;
 
+      const copy = {
+        id: placed.id,
+        x: placed.x,
+        y: placed.y,
+        width: size.width,
+        height: size.height,
+      };
+
       // A replayed fork already has its row on the canvas; leave it and the items below it in place.
+      let moved: MovedFrameItem[] = [];
+
       if (!before.has(placed.id)) {
         const landed = {
           id: sourceId,
@@ -274,18 +292,45 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
           landed,
         );
 
+        moved = moves.flatMap((move) => {
+          const old = items.find((item) => item.id === move.id);
+
+          return old === undefined
+            ? []
+            : [{ id: move.id, before: old, after: { ...old, x: move.x, y: move.y } }];
+        });
+
         if (moves.length > 0)
           void sendOps(
             moves.map((move) => ({ op: "move" as const, id: move.id, x: move.x, y: move.y })),
           );
       }
 
-      const x = Math.min(sourceBox.x, placed.x);
-      const y = Math.min(sourceBox.y, placed.y);
-      const width = Math.max(sourceBox.x + sourceBox.width, placed.x + size.width) - x;
-      const height = Math.max(sourceBox.y + sourceBox.height, placed.y + size.height) - y;
+      const view = viewportStore.getState();
+      const viewport = flow.getViewport();
+      const pane = { width: view.width, height: view.height };
+      const visible = visibleRect(viewport, pane);
 
-      void flow.fitBounds({ x, y, width, height }, { padding: 0.15, duration: 250 });
+      const frame = duplicateFrame({
+        source: sourceBox,
+        copy,
+        moved,
+        visible,
+        viewport: pane,
+        zoom: viewport.zoom,
+        minZoom: READABLE_ZOOM,
+      });
+
+      const next = getViewportForBounds(
+        frame.bounds,
+        pane.width,
+        pane.height,
+        frame.minZoom,
+        frame.maxZoom,
+        24,
+      );
+
+      void flow.setViewport(next, { duration: 250 });
     });
   }
 
