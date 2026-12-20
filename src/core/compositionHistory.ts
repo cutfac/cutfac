@@ -167,14 +167,16 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
         ? request
         : undefined;
 
+  const restore = edit?.cause === "restore";
+
   const baseline =
     edit === undefined && request !== undefined && Option.isSome(before)
       ? yield* reviewBase(item, request, before.value)
-      : edit?.cause === "restore"
+      : restore
         ? undefined
         : origin?.context?.beforeRevision;
 
-  const write = writeReviewedFilm(item, before, next, text, baseline);
+  const write = writeReviewedFilm(item, before, next, text, baseline, restore);
 
   if (pending) {
     yield* rememberRevision(item, next);

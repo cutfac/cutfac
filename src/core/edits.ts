@@ -3,7 +3,8 @@ import { Effect } from "effect";
 import type { CanvasApplied, CanvasEdit } from "./canvasChange.ts";
 import { applyAgentCanvas } from "./canvasEdit.ts";
 import { chooseRevision } from "./compositionEdits.ts";
-import { restoreComposition } from "./compositionStore.ts";
+import { clearReview } from "./compositionReview.ts";
+import { restoreComposition, withFilmLock } from "./compositionStore.ts";
 import { acceptEdit, type EditRequested } from "./editAccept.ts";
 import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { keptFile, itemRel, variantCodeDir } from "./editFiles.ts";
@@ -195,7 +196,7 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
   if (f.context?.beforeRevision === undefined) yield* restoreCode(item, feedbackId);
   const now = yield* nowIso;
 
-  return yield* mutateItem(id, (doc) =>
+  const restored = mutateItem(id, (doc) =>
     updateFeedback(doc, id, feedbackId, (entry) => {
       if (entry.variants === undefined) return withDecision(entry, "restored", now);
       const { combined: _, part: _part, ...variants } = entry.variants;
@@ -203,6 +204,10 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
       return withDecision({ ...entry, variants }, "restored", now);
     }),
   );
+
+  return yield* f.context?.beforeRevision !== undefined && asItWas
+    ? withFilmLock(item, clearReview(item, restored))
+    : restored;
 });
 
 /**

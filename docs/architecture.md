@@ -236,6 +236,8 @@ with independent video segments and a continuous soundtrack. Only an explicit ex
 builds the full MP4. A download pins the requested revision and keeps the verified file
 by digest so a later edit cannot change the copy being saved. The latest published film and
 the review ranges for the last edit or request live separately under `history/compositions/`.
+Rolling a request back (이전으로 되돌리기), including with pending versions, clears the review
+ranges, since it returns to a film the user has already seen.
 
 The editor starts the playable file through `/files/` with HTTP byte ranges. A separate
 `/api/item/preview` request supplies the poster, 16 timeline frames, dimensions, duration and
