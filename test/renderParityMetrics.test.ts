@@ -185,7 +185,7 @@ describe("audio helpers", () => {
 });
 
 describe("playback summary", () => {
-  test("counts dropped clock frames, repeated pictures and flash display times", () => {
+  test("counts dropped clock frames, repeated pictures, flash times and video-vs-expected offsets", () => {
     const samples = [
       { t: 0, clock: 0, source: 0, overlay: null, flash: true, overlayFlash: false },
       { t: 16, clock: 0.0167, source: null, overlay: null, flash: true, overlayFlash: false },
@@ -209,7 +209,7 @@ describe("playback summary", () => {
     expect(result.sourceSamples).toBe(3);
     expect(result.sourceMismatches).toBe(1);
     expect(result.flashTimes).toEqual([0]);
-    expect(result.videoClock.p95).toBe(1);
+    expect(result.videoExpected.p95).toBe(1);
   });
 
   test("measures video-vs-overlay offsets over modulo-wrapped layers", () => {

@@ -45,7 +45,7 @@ export interface PlaybackAnalysis {
   readonly sourceMismatches: number;
   readonly sourceOffset: Distribution;
   readonly videoOverlay: Distribution;
-  readonly videoClock: Distribution;
+  readonly videoExpected: Distribution;
   readonly flashTimes: number[];
   readonly overlayFlashTimes: number[];
 }
@@ -63,7 +63,7 @@ export function analyzePlayback(
   const clockFrames = new Set<number>();
   const sourceOffsets: number[] = [];
   const overlayOffsets: number[] = [];
-  const clockOffsets: number[] = [];
+  const expectedOffsets: number[] = [];
   const flashTimes: number[] = [];
   const overlayFlashTimes: number[] = [];
   let previousFlash = false;
@@ -105,7 +105,7 @@ export function analyzePlayback(
       overlayOffsets.push(videoFrame - overlayFrame);
 
     if (videoFrame !== null && expectedFrame !== null)
-      clockOffsets.push(videoFrame - expectedFrame);
+      expectedOffsets.push(videoFrame - expectedFrame);
 
     const observed = overlayFrame ?? videoFrame;
 
@@ -153,7 +153,7 @@ export function analyzePlayback(
     sourceMismatches,
     sourceOffset: distribution(sourceOffsets),
     videoOverlay: distribution(overlayOffsets),
-    videoClock: distribution(clockOffsets),
+    videoExpected: distribution(expectedOffsets),
     flashTimes,
     overlayFlashTimes,
   };
@@ -162,9 +162,8 @@ export function analyzePlayback(
 const percent = (value: number) => (Number.isNaN(value) ? "" : String(Number(value.toFixed(2))));
 
 /**
- * `sourceMismatch` is the exact-frame gate: `videoClock` is only the observed frame's film-frame
- * distance from the expected source frame, so it is a diagnostic column rather than a second
- * requirement. `droppedFrames` covers rAF coverage and `videoOverlay` covers layer alignment.
+ * `sourceMismatch` is the exact-frame gate; `videoExpected` is a diagnostic column rather than a
+ * second requirement. `droppedFrames` covers rAF coverage and `videoOverlay` covers layer alignment.
  */
 export function playbackProblems(analysis: PlaybackAnalysis): string[] {
   const problems: string[] = [];

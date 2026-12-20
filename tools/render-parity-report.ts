@@ -114,7 +114,7 @@ export const framesCsv = (results: ReadonlyArray<CaseResult>) =>
 
 export const playbackCsv = (results: ReadonlyArray<CaseResult>) =>
   csv(
-    "case,samples,seconds,rafHz,measuredRafHz,expectedFrames,shownFrames,droppedFrames,repeatedFrames,sourceSamples,sourceMismatch,sourceOffsetP50,sourceOffsetP95,sourceOffsetMax,videoOverlayCount,videoOverlayP50,videoOverlayP95,videoOverlayMax,videoClockCount,videoClockP50,videoClockP95,videoClockMax,flashCount,overlayFlashCount,rvfcCallbacks,rvfcElements,rvfcMediaSpanS,rvfcMaxPresented,pass,problems",
+    "case,samples,seconds,rafHz,measuredRafHz,expectedFrames,shownFrames,droppedFrames,repeatedFrames,sourceSamples,sourceMismatch,sourceOffsetP50,sourceOffsetP95,sourceOffsetMax,videoOverlayCount,videoOverlayP50,videoOverlayP95,videoOverlayMax,videoExpectedCount,videoExpectedP50,videoExpectedP95,videoExpectedMax,flashCount,overlayFlashCount,rvfcCallbacks,rvfcElements,rvfcMediaSpanS,rvfcMaxPresented,pass,problems",
     results.flatMap((result) => {
       const row = result.playbackRow;
 
@@ -142,10 +142,10 @@ export const playbackCsv = (results: ReadonlyArray<CaseResult>) =>
           formatNumber(analysis.videoOverlay.p50, 2),
           formatNumber(analysis.videoOverlay.p95, 2),
           formatNumber(analysis.videoOverlay.max, 2),
-          analysis.videoClock.count,
-          formatNumber(analysis.videoClock.p50, 2),
-          formatNumber(analysis.videoClock.p95, 2),
-          formatNumber(analysis.videoClock.max, 2),
+          analysis.videoExpected.count,
+          formatNumber(analysis.videoExpected.p50, 2),
+          formatNumber(analysis.videoExpected.p95, 2),
+          formatNumber(analysis.videoExpected.max, 2),
           analysis.flashTimes.length,
           analysis.overlayFlashTimes.length,
           row.callbacks,
@@ -247,7 +247,7 @@ export const summaryMd = (
     "",
     "## Playback",
     "",
-    "| case | rafHz | frames shown/expected | dropped | repeated | source mismatch | source offset P50/P95/max | video−overlay P50/P95/max | video−clock P50/P95/max | flashes | rVFC | pass |",
+    "| case | rafHz | frames shown/expected | dropped | repeated | source mismatch | source offset P50/P95/max | video−overlay P50/P95/max | video−expected P50/P95/max | flashes | rVFC | pass |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   );
 
@@ -260,7 +260,7 @@ export const summaryMd = (
 
     if (playbackStrict) failures += row.pass ? 0 : 1;
     lines.push(
-      `| ${row.caseName} | ${formatNumber(row.rafHz, 1)} | ${analysis.shownFrames}/${analysis.expectedFrames} | ${analysis.droppedFrames} | ${analysis.repeatedFrames} | ${analysis.sourceMismatches}/${analysis.sourceSamples} | ${formatNumber(analysis.sourceOffset.p50, 2)}/${formatNumber(analysis.sourceOffset.p95, 2)}/${formatNumber(analysis.sourceOffset.max, 2)} | ${formatNumber(analysis.videoOverlay.p50, 2)}/${formatNumber(analysis.videoOverlay.p95, 2)}/${formatNumber(analysis.videoOverlay.max, 2)} | ${formatNumber(analysis.videoClock.p50, 2)}/${formatNumber(analysis.videoClock.p95, 2)}/${formatNumber(analysis.videoClock.max, 2)} | ${analysis.flashTimes.length}/${analysis.overlayFlashTimes.length} | ${row.callbacks} (${row.callbackElements} el) | ${row.pass ? "ok" : reportOnly(row.problems)} |`,
+      `| ${row.caseName} | ${formatNumber(row.rafHz, 1)} | ${analysis.shownFrames}/${analysis.expectedFrames} | ${analysis.droppedFrames} | ${analysis.repeatedFrames} | ${analysis.sourceMismatches}/${analysis.sourceSamples} | ${formatNumber(analysis.sourceOffset.p50, 2)}/${formatNumber(analysis.sourceOffset.p95, 2)}/${formatNumber(analysis.sourceOffset.max, 2)} | ${formatNumber(analysis.videoOverlay.p50, 2)}/${formatNumber(analysis.videoOverlay.p95, 2)}/${formatNumber(analysis.videoOverlay.max, 2)} | ${formatNumber(analysis.videoExpected.p50, 2)}/${formatNumber(analysis.videoExpected.p95, 2)}/${formatNumber(analysis.videoExpected.max, 2)} | ${analysis.flashTimes.length}/${analysis.overlayFlashTimes.length} | ${row.callbacks} (${row.callbackElements} el) | ${row.pass ? "ok" : reportOnly(row.problems)} |`,
     );
   }
 
@@ -287,11 +287,12 @@ export const summaryMd = (
     "",
     "## Thresholds and notes",
     "",
-    "- All frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`, `pq`) frames compare against Chromium/Skia's RWTMO tone mapping through the BT.2100→BT.709 SDR LUT; the LUT itself matches the preview above 46 dB. Measured end-to-end margins over the 35 dB floor: `hlg` ~40.7 dB and `pq` ~35.9 dB (0.9 dB), the latter because the `pq` 100% bars lose ~10 dB more than `hlg` at 4:2:0 chroma edges in the export re-encode.",
-    `- Playback ${playbackStrict ? "failures count toward the strict result" : "is report-only: rAF, canvas sampling and audio-device latency are host-scheduling dependent, so only frame comparison gates the strict result"}.`,
+    "- All frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`, `pq`) frames compare against Chromium/Skia's RWTMO tone mapping through the BT.2100→BT.709 SDR LUT. Measured PSNR in 2026-12-20 runs: `hlg` ~40.7 dB and `pq` ~35.9 dB (margins 5.7 and 0.9 dB over the 35 dB floor); the `pq` loss was observed as ~10 dB larger than `hlg` at the 100% bars' 4:2:0 chroma edges in the export re-encode.",
+    "- Playback failures fail the run only with `--strict` and `--playback strict`; otherwise playback is report-only because rAF, canvas sampling and audio-device latency are host-scheduling dependent.",
+    "- The `≠expected source` column counts fade and flash frames whose barcode is masked, so faded cases never read 0.",
     "- SSIM is luma with sliding 8×8 windows, stride 4; PSNR is over rgb24; diff triptychs use 4× absolute RGB difference.",
     "- Export and reference frames convert YUV to RGB with swscale `flags=full_chroma_int+accurate_rnd` so 4:2:0 chroma interpolation and rounding track the preview canvas; swscale's default upsampling understated PSNR by ~9 dB on testsrc2.",
-    `- ${strict ? (failures === 0 ? "Strict result: PASS" : `Strict result: FAIL (${failures} failures)`) : failures === 0 ? "No threshold failures." : `${failures} threshold failures (reported only; use --strict to fail).`}`,
+    `- ${strict ? (failures === 0 ? "Strict result: PASS" : `Strict result: FAIL (${failures} failures)`) : failures === 0 ? "No failures." : `${failures} failures (reported only; use --strict to fail).`}`,
     "- `sourceExpected` is the source frame index at `pictureAt()`'s film-aligned time, the same mapping the playback check uses, so sources with a different fps than the film (fps24, fps2997, speed24) are expected to match it too.",
     "- Flash and fade frames can mask the barcode in the top 64 rows; a full-white flash decodes as 4095.",
     "- Audio A/V maps WAV sample 0 to `audioStart`; capture and output-device latency are included. Per-scene RMS is compared after cross-correlation lag alignment; pure-tone sources (fps24, speed) make lag periodic and prone to scene-alignment aliasing, so use sync/audio for latency.",

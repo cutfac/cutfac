@@ -7,7 +7,7 @@ import {
   totalFrames,
   type Composition,
 } from "../src/core/composition.ts";
-import { CASES, type ParityCase } from "../tools/render-parity-cases.ts";
+import { CASES, SOURCE_FPS, type ParityCase } from "../tools/render-parity-cases.ts";
 import { playbackExpectation } from "../tools/render-parity-expectation.ts";
 import {
   analyzePlayback,
@@ -164,6 +164,15 @@ test("an overlay aligned with the exact source frame keeps the sync metrics at z
   expect(playbackProblems(analysis)).toEqual([]);
 });
 
+test("every video source used by CASES has a known source fps", () => {
+  const videoSources = new Set(
+    CASES.flatMap((entry) => entry.media).filter((media) => /\.(mp4|mov|m4v|webm)$/.test(media)),
+  );
+
+  expect(videoSources.size).toBeGreaterThan(0);
+  expect([...videoSources].filter((src) => !SOURCE_FPS.has(src))).toEqual([]);
+});
+
 test("playback problems gate source mismatches, drops and overlay offsets only", () => {
   const clean: PlaybackAnalysis = {
     expectedFrames: 1,
@@ -174,14 +183,14 @@ test("playback problems gate source mismatches, drops and overlay offsets only",
     sourceMismatches: 0,
     sourceOffset: distribution([0]),
     videoOverlay: distribution([]),
-    videoClock: distribution([0]),
+    videoExpected: distribution([0]),
     flashTimes: [],
     overlayFlashTimes: [],
   };
 
   expect(playbackProblems(clean)).toEqual([]);
   expect(playbackProblems({ ...clean, repeatedFrames: 5 })).toEqual([]);
-  expect(playbackProblems({ ...clean, videoClock: distribution([0, 0, 1]) })).toEqual([]);
+  expect(playbackProblems({ ...clean, videoExpected: distribution([0, 0, 1]) })).toEqual([]);
   expect(playbackProblems({ ...clean, droppedFrames: 2 })).toEqual(["dropped=2"]);
   expect(playbackProblems({ ...clean, sourceMismatches: 1 })).toEqual(["sourceMismatch=1/1"]);
   expect(playbackProblems({ ...clean, videoOverlay: distribution([0, 0, 2]) })).toEqual([

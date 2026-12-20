@@ -10,7 +10,7 @@ import {
 import type { MediaName } from "./render-parity-media.ts";
 import type { BoxColor } from "./render-parity-metrics.ts";
 
-const SOURCE_FPS = new Map<string, FrameRate>([
+export const SOURCE_FPS = new Map<string, FrameRate>([
   ["bar24.mp4", { num: 24, den: 1 }],
   ["bar2997.mp4", { num: 30000, den: 1001 }],
   ["bar30.mp4", { num: 30, den: 1 }],
