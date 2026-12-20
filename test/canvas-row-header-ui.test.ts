@@ -1,21 +1,9 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { en } from "../web/src/i18n/en.tsx";
-import { isLocale, LOCALES, LOCALE_NAMES } from "../web/src/i18n/locale.ts";
-
-mock.module("../web/src/i18n/index.ts", () => ({
-  isLocale,
-  LOCALES,
-  LOCALE_NAMES,
-  setLocale: () => {},
-  useLocale: () => "en",
-  useMessages: () => en,
-  currentLocale: () => "en",
-  messages: () => en,
-}));
+import { renderEnglish } from "./renderEnglish.ts";
 
 const { CanvasRowHeader } = await import("../web/src/components/editor/canvas-row-header.tsx");
 
@@ -24,7 +12,7 @@ const { CanvasRowControls } = await import("../web/src/components/editor/canvas-
 const noop = () => {};
 
 function renderHeader(overrides: Partial<Parameters<typeof CanvasRowHeader>[0]> = {}) {
-  return renderToStaticMarkup(
+  return renderEnglish(
     createElement(CanvasRowHeader, {
       kind: "temp",
       row: undefined,

@@ -1,15 +1,13 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import type { AdoptionPreview } from "../src/core/adoptionSchema.ts";
 import type { Concept } from "../src/core/storyboard.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { adoptWarnings } from "../web/src/lib/adopt.ts";
 import { shotOf } from "./adoptionFixtures.ts";
-
-mock.module("../web/src/i18n/index.ts", () => ({ useMessages: () => en }));
+import { renderEnglish } from "./renderEnglish.ts";
 
 const { AdoptDialogBody, adoptChoices } =
   await import("../web/src/components/editor/adopt-dialog.tsx");
@@ -53,7 +51,7 @@ const whole = preview({
 });
 
 function renderBody(overrides: Partial<Parameters<typeof AdoptDialogBody>[0]> = {}) {
-  return renderToStaticMarkup(
+  return renderEnglish(
     createElement(AdoptDialogBody, {
       choices,
       selected: ["s1", "s2", "s3"],
