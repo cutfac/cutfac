@@ -101,7 +101,7 @@ export function StoryDrawing({ shot }: { shot: Shot }) {
 }
 
 function ShotCard({ data }: NodeProps<ShotNode>) {
-  const { story: t, strip } = useMessages();
+  const { story: t } = useMessages();
   const canvas = useMessages().canvas;
   const { page, item } = usePlanning()!;
   const { state } = useStoryInteraction();
@@ -257,7 +257,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
               {t.colorOriginal}
             </Button>
           )}
-          <ShotFields shot={shot} update={data.update} story={t} strip={strip} />
+          <ShotFields shot={shot} update={data.update} story={t} />
         </div>
       ) : (
         <div className={cn("flex min-h-0 flex-1 gap-2 overflow-hidden", !portrait && "flex-col")}>

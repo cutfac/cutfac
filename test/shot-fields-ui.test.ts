@@ -20,7 +20,6 @@ const props = (messages: typeof en, source: Fields = shot) => ({
   shot: source,
   update: () => {},
   story: messages.story,
-  strip: messages.strip,
 });
 
 const render = (messages: typeof en) =>

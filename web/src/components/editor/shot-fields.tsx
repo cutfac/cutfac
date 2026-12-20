@@ -11,12 +11,10 @@ export function ShotFields({
   shot,
   update,
   story,
-  strip,
 }: {
   shot: Pick<Shot, "visual" | "line" | "purpose">;
   update: (patch: Partial<Shot>) => void;
   story: Messages["story"];
-  strip: Pick<Messages["strip"], "shotPicture" | "shotPictureHint">;
 }) {
   const id = useId();
 
@@ -24,8 +22,8 @@ export function ShotFields({
     <div className="grid gap-1">
       {fields.map((field) => {
         const picture = field === "visual";
-        const label = picture ? strip.shotPicture : story[field];
-        const hint = picture ? strip.shotPictureHint : undefined;
+        const label = story[field];
+        const hint = picture ? story.visualHint : undefined;
         const fieldId = `${id}-${field}`;
         const hintId = `${fieldId}-hint`;
 

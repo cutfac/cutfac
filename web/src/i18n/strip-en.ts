@@ -31,8 +31,6 @@ export const stripEn = {
   show: "Show",
   hide: "Hide",
   cutLabel: (n: number) => `Cut ${n}`,
-  shotPicture: "Picture",
-  shotPictureHint: "What we see and hear",
   cutsLabel: (cut: ShotRef) =>
     `${cut.rest === undefined ? "Cut" : "Cuts"} ${cutNumbers(cut)}${cut.piece === undefined ? "" : ` · ${piece(cut.piece)}`}`,
   piece,
