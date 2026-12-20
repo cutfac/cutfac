@@ -5,10 +5,14 @@ import { EditorPreviews } from "./editor-previews.ts";
 import { EditorSession } from "./editor-session.ts";
 import {
   hasDraft,
+  promptOverflow,
   readSessions,
   readTabRoutes,
   readTabs,
+  withoutAcceptedPrompt,
+  withoutPrompts,
   writeSessions,
+  type AcceptedPrompt,
   type EditorSnapshot,
 } from "./editor-snapshot.ts";
 import {
@@ -24,9 +28,11 @@ import {
 
 export class EditorSessions {
   readonly #items = new Map<string, EditorSession>();
+  readonly #generations = new Map<string, WeakRef<EditorSession>>();
   readonly #previews = new EditorPreviews();
   dispose = () => this.#previews.dispose();
   readonly #listeners = new Set<() => void>();
+  readonly #attachmentListeners = new Set<(id: string, paths: readonly string[]) => void>();
   #drafts: ReadonlySet<string> = new Set();
   #busy: Option.Option<ReadonlySet<string>> = Option.none();
   #trimOwed = false;
@@ -45,6 +51,7 @@ export class EditorSessions {
       this.#views.set(view.id, view);
     }
 
+    this.#trimPrompts();
     this.#drafts = new Set([...this.#views.values()].flatMap((v) => (hasDraft(v) ? [v.id] : [])));
     this.#tabs = restoreTabs(readTabs(workspace, saved), readTabRoutes(workspace, saved));
   }
@@ -66,8 +73,60 @@ export class EditorSessions {
     const view = session.snapshot();
 
     if (!view) return;
+    const previous = this.#views.get(id);
     this.#views.set(id, view);
+
+    if (view.attachments !== previous?.attachments)
+      for (const notify of this.#attachmentListeners) notify(id, view.attachments);
+
+    if (
+      (view.storyPromptDrafts || view.storyRequests) &&
+      !previous?.storyPromptDrafts &&
+      !previous?.storyRequests
+    )
+      this.#trimPrompts();
+
     this.#persist();
+  }
+
+  #trimPrompts() {
+    for (const view of promptOverflow([...this.#views.values()])) {
+      const active = this.#generations.get(view.id)?.deref();
+
+      if (active) active.clearPrompts();
+      else this.#replaceClosed(view.id, withoutPrompts(view));
+    }
+  }
+
+  #replaceClosed(id: string, view: EditorSnapshot) {
+    this.#generations.delete(id);
+    this.#views.set(id, view);
+    this.#markDraft(id, hasDraft(view));
+  }
+
+  #acceptPrompt(id: string, sent: AcceptedPrompt) {
+    const active = this.#generations.get(id)?.deref();
+
+    if (active) return active.removePrompt(sent);
+    const view = this.#views.get(id);
+
+    if (!view) return;
+    const next = withoutAcceptedPrompt(view, sent);
+
+    if (next === view) return;
+    this.#replaceClosed(id, next);
+    this.#persist();
+  }
+
+  #markDraft(id: string, draft: boolean) {
+    if (draft === this.#drafts.has(id)) return;
+    const next = new Set(this.#drafts);
+
+    if (draft) next.add(id);
+    else next.delete(id);
+    this.#drafts = next;
+
+    for (const listener of this.#listeners) listener();
   }
 
   #keep = (id: string) =>
@@ -200,42 +259,48 @@ export class EditorSessions {
 
   open(id: string) {
     const existing = this.#items.get(id);
-    const active = existing ?? new EditorSession(this.#previews, this.#views.get(id));
 
-    if (!existing) {
-      if (this.write) {
-        let last = 0;
-        active.player.subscribe(() => {
-          const owner = this.#items.get(id);
+    if (existing) return existing;
 
-          if (owner !== undefined && owner !== active) return;
-          const { duration, paused } = active.player.getState();
+    const active = new EditorSession(
+      this.#previews,
+      this.#views.get(id),
+      (sent) => this.#acceptPrompt(id, sent),
+      (notify) => {
+        const watch = (route: string, paths: readonly string[]) => {
+          if (route === id) notify(paths);
+        };
 
-          if (!duration || active.waiting()) return;
-          const now = performance.now();
+        this.#attachmentListeners.add(watch);
 
-          if ((!paused || active.player.scrubbing) && now - last < 500) return;
-          last = now;
-          this.#save(id, active);
-        });
-      }
+        return () => this.#attachmentListeners.delete(watch);
+      },
+    );
 
-      active.subscribe(() => {
-        const owner = this.#items.get(id);
+    // A closed tab can still flush work until another session replaces it.
+    const generation = new WeakRef(active);
+    this.#generations.set(id, generation);
 
-        if (owner !== undefined && owner !== active) return;
+    if (this.write) {
+      let last = 0;
+      active.player.subscribe(() => {
+        if (this.#generations.get(id) !== generation) return;
+        const { duration, paused } = active.player.getState();
+
+        if (!duration || active.waiting()) return;
+        const now = performance.now();
+
+        if ((!paused || active.player.scrubbing) && now - last < 500) return;
+        last = now;
         this.#save(id, active);
-
-        if (active.draft === this.#drafts.has(id)) return;
-        const next = new Set(this.#drafts);
-
-        if (active.draft) next.add(id);
-        else next.delete(id);
-        this.#drafts = next;
-
-        for (const listener of this.#listeners) listener();
       });
     }
+
+    active.subscribe(() => {
+      if (this.#generations.get(id) !== generation) return;
+      this.#save(id, active);
+      this.#markDraft(id, active.draft);
+    });
 
     this.#items.set(id, active);
 

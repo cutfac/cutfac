@@ -8,6 +8,7 @@ import type { TimelineWindow } from "./timeline-window.ts";
 
 export interface SessionFields {
   storyRequests: ReadonlyMap<string, StoryRequest>;
+  storyPromptDrafts: ReadonlyMap<string, ReadonlyMap<string, string>>;
   draftTokens: ReadonlyMap<string, string | null>;
   storyPick: StoryPick | null | undefined;
   storyJump: { version: string; target: StoryTarget } | undefined;
@@ -38,6 +39,7 @@ export interface SessionFields {
 
 export const initialFields = (): SessionFields => ({
   storyRequests: new Map(),
+  storyPromptDrafts: new Map(),
   draftTokens: new Map(),
   storyPick: undefined,
   storyJump: undefined,

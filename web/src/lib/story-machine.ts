@@ -1,3 +1,4 @@
+import { Option, Schema } from "effect";
 import { assign, assertEvent, fromPromise, setup, type SnapshotFrom } from "xstate";
 
 import type { StoryTarget } from "./storyboard.ts";
@@ -17,6 +18,8 @@ interface Context {
   selection: StoryTarget | undefined;
   items: readonly string[];
   text: string;
+  draftKey: string | undefined;
+  waitingKey: string | undefined;
   drafts: ReadonlyMap<string, string>;
   error: unknown;
   index: number;
@@ -28,8 +31,15 @@ interface Context {
 
 type StoryEvent =
   | { type: "mark" }
-  | { type: "lost" }
-  | { type: "select"; target?: StoryTarget | undefined; items?: readonly string[]; text?: string }
+  | { type: "lost"; fromKey?: string | undefined }
+  | { type: "syncDrafts"; drafts: Context["drafts"] }
+  | {
+      type: "select";
+      target?: StoryTarget | undefined;
+      items?: readonly string[];
+      text?: string;
+      fromKey?: string;
+    }
   | { type: "write"; text: string }
   | { type: "submit"; send: SubmitStory }
   | { type: "edit"; index: number }
@@ -51,14 +61,46 @@ interface Submission {
   items: readonly string[];
 }
 
+interface StoryInput {
+  readonly drafts?: ReadonlyMap<string, string>;
+  readonly waitingKey?: string | undefined;
+}
+
 interface StoryTypes {
   context: Context;
   events: StoryEvent;
+  input: StoryInput | undefined;
 }
 
-function draftKey(target: StoryTarget, items: readonly string[] = []) {
+export const MAX_PROMPT_CHARACTERS = 128 * 1024;
+
+export const MAX_PROMPT_DRAFTS = 20;
+
+export function keepPrompt(text: string) {
+  return text.length <= MAX_PROMPT_CHARACTERS && text.trim() !== "";
+}
+
+export function validDrafts(drafts: Context["drafts"], previous: Context["drafts"] | undefined) {
+  const kept = new Map<string, string>();
+
+  for (const [key, text] of drafts) {
+    const body = text.length > MAX_PROMPT_CHARACTERS ? previous?.get(key) : text;
+
+    if (body && keepPrompt(body)) kept.set(key, body);
+  }
+
+  return kept;
+}
+
+export function sameDrafts(left: Context["drafts"], right: Context["drafts"]) {
+  return left.size === right.size && [...left].every(([key, text]) => right.get(key) === text);
+}
+
+export function selectionDraftKey(target: StoryTarget | undefined, items: readonly string[] = []) {
+  if (!target) return JSON.stringify(["items", items.toSorted()]);
+
   const key = JSON.stringify([
-    target.shotIds ?? target.selected,
+    target.shotIds?.toSorted() ?? target.selected,
     target.region,
     target.subjects,
     target.styleFrames,
@@ -67,21 +109,55 @@ function draftKey(target: StoryTarget, items: readonly string[] = []) {
   return items.length === 0 ? key : JSON.stringify([key, items.toSorted()]);
 }
 
-function selectionDraftKey(selection: StoryTarget | undefined, items: readonly string[]) {
-  return selection === undefined
-    ? JSON.stringify(["items", items.toSorted()])
-    : draftKey(selection, items);
+const shotKey = Schema.Tuple([
+  Schema.Array(Schema.String),
+  Schema.Unknown,
+  Schema.Unknown,
+  Schema.Unknown,
+]);
+
+const decodeKey = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Union([
+      shotKey,
+      Schema.Tuple([Schema.fromJsonString(shotKey), Schema.Array(Schema.String)]),
+    ]),
+  ),
+);
+
+export function restoredDraftKey(key: string) {
+  const decoded = decodeKey(key);
+
+  if (Option.isNone(decoded)) return key;
+  const value = decoded.value;
+  const [ids, ...fields] = value.length === 4 ? value : value[0];
+  const stable = JSON.stringify([ids.toSorted(), ...fields]);
+
+  return value.length === 4 ? stable : JSON.stringify([stable, value[1]]);
 }
 
-function draftsAfter({ selection, items, text, drafts }: Context) {
-  if (!selection && items.length === 0) return drafts;
-  const next = new Map(drafts);
-  const key = selectionDraftKey(selection, items);
+function filePrompt(drafts: Context["drafts"], key: string, text: string) {
+  if (text.length > MAX_PROMPT_CHARACTERS) return drafts;
+  const keep = keepPrompt(text);
 
-  if (text.trim()) next.set(key, text);
-  else next.delete(key);
+  if (drafts.get(key) === (keep ? text : undefined)) return drafts;
+  const next = new Map(drafts);
+
+  next.delete(key);
+
+  if (keep) next.set(key, text);
+
+  if (next.size > MAX_PROMPT_DRAFTS) next.delete(next.keys().next().value!);
 
   return next;
+}
+
+function writePrompt({ draftKey, drafts }: Context, text: string) {
+  return {
+    text,
+    drafts: draftKey ? filePrompt(drafts, draftKey, text) : drafts,
+    error: undefined,
+  };
 }
 
 export const storyMachine = setup({
@@ -103,24 +179,50 @@ export const storyMachine = setup({
         performance.now() - context.origin,
       ),
     })),
-    release: assign(({ context }) => ({
-      drafts: draftsAfter(context),
+    release: assign({
       selection: undefined,
       items: [],
+      draftKey: undefined,
       text: "",
       error: undefined,
-    })),
+    }),
     select: assign(({ event, context }) => {
       assertEvent(event, "select");
 
       const items = event.items ?? context.items;
-      const drafts = draftsAfter(context);
-      const unassigned = !context.selection && context.items.length === 0 && context.text;
+      const key = selectionDraftKey(event.target, items);
+      const stored = context.drafts.get(key);
+      const from = event.fromKey ?? (event.target && context.waitingKey) ?? context.draftKey;
 
-      const text =
-        event.text ?? (unassigned || drafts.get(selectionDraftKey(event.target, items)) || "");
+      const carry =
+        from && from === context.waitingKey ? event.target && context.drafts.get(from) : event.text;
 
-      return { selection: event.target, items, drafts, text, error: undefined };
+      const text = stored ?? carry?.slice(0, MAX_PROMPT_CHARACTERS) ?? "";
+
+      const move =
+        carry !== undefined &&
+        from !== undefined &&
+        from !== key &&
+        context.drafts.get(from) === carry &&
+        (stored === undefined || (event.fromKey !== undefined && stored === carry));
+
+      const drafts = filePrompt(
+        move ? filePrompt(context.drafts, from, "") : context.drafts,
+        key,
+        text,
+      );
+
+      const waitingKey = event.target ? undefined : context.waitingKey;
+
+      return {
+        selection: event.target,
+        items,
+        draftKey: key,
+        waitingKey,
+        drafts,
+        text,
+        error: undefined,
+      };
     }),
     seek: assign(({ context, event }) => {
       assertEvent(event, "seek");
@@ -141,24 +243,46 @@ export const storyMachine = setup({
 }).createMachine({
   id: "story",
   initial: "ready",
-  context: {
+  context: ({ input }) => ({
     selection: undefined,
     items: [],
+    draftKey: undefined,
+    waitingKey:
+      input?.waitingKey && input.drafts?.has(input.waitingKey) ? input.waitingKey : undefined,
     text: "",
-    drafts: new Map(),
+    drafts: input?.drafts ? new Map(input.drafts) : new Map(),
     error: undefined,
     index: 0,
     ends: [],
     origin: 0,
     position: 0,
     layer: undefined,
-  },
+  }),
   states: {
     ready: {
       initial: "idle",
       on: {
         cancel: ".idle",
         mark: ".marking",
+        lost: ".lost",
+        syncDrafts: [
+          {
+            guard: ({ context, event }) =>
+              context.draftKey !== undefined &&
+              context.drafts.has(context.draftKey) &&
+              !event.drafts.has(context.draftKey),
+            target: ".idle",
+            actions: assign({ drafts: ({ event }) => event.drafts }),
+          },
+          {
+            actions: assign(({ context, event }) => ({
+              drafts: event.drafts,
+              text: context.draftKey
+                ? (event.drafts.get(context.draftKey) ?? context.text)
+                : context.text,
+            })),
+          },
+        ],
         select: { target: ".asking", actions: "select" },
         edit: { target: ".editing", actions: assign({ index: ({ event }) => event.index }) },
         pan: ".panning",
@@ -190,7 +314,24 @@ export const storyMachine = setup({
       states: {
         idle: { entry: ["release", assign({ ends: [], layer: undefined })] },
         marking: {},
-        lost: { entry: assign({ selection: undefined, items: [], ends: [], layer: undefined }) },
+        lost: {
+          on: { cancel: { target: "idle", actions: assign({ waitingKey: undefined }) } },
+          entry: assign(({ context, event }) => {
+            assertEvent(event, "lost");
+            const draftKey = event.fromKey ?? context.draftKey;
+            const text = draftKey ? (context.drafts.get(draftKey) ?? "") : "";
+
+            return {
+              selection: undefined,
+              items: [],
+              draftKey,
+              waitingKey: draftKey,
+              text,
+              ends: [],
+              layer: undefined,
+            };
+          }),
+        },
         panning: {},
         comparing: {},
         script: {},
@@ -235,8 +376,10 @@ export const storyMachine = setup({
         asking: {
           on: {
             cancel: { target: "paused", guard: ({ context }) => context.ends.length > 0 },
-            lost: { target: "lost" },
-            write: { actions: assign({ text: ({ event }) => event.text, error: undefined }) },
+            write: {
+              guard: ({ event }) => event.text.length <= MAX_PROMPT_CHARACTERS,
+              actions: assign(({ context, event }) => writePrompt(context, event.text)),
+            },
             submit: {
               target: "#story.submitting",
               guard: ({ context }) =>
@@ -247,6 +390,7 @@ export const storyMachine = setup({
       },
     },
     submitting: {
+      on: { syncDrafts: { actions: assign({ drafts: ({ event }) => event.drafts }) } },
       invoke: {
         src: "submit",
         input: ({ context, event }) => {
@@ -263,7 +407,11 @@ export const storyMachine = setup({
           {
             guard: ({ event }) => event.output,
             target: "ready.idle",
-            actions: assign({ text: "" }),
+            actions: assign(({ context }) =>
+              context.draftKey && context.drafts.get(context.draftKey) === context.text
+                ? writePrompt(context, "")
+                : {},
+            ),
           },
           { target: "ready.asking" },
         ],

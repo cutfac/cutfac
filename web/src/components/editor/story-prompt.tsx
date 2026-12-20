@@ -19,8 +19,13 @@ import { adoptableCuts, runningAdopt } from "../../lib/adopt.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
-import type { StorySend, StoryState, SubmitStory } from "../../lib/story-machine.ts";
-import { shotNumbers } from "../../lib/storyboard.ts";
+import {
+  MAX_PROMPT_CHARACTERS,
+  type StorySend,
+  type StoryState,
+  type SubmitStory,
+} from "../../lib/story-machine.ts";
+import { shotNumbers, type StoryTarget } from "../../lib/storyboard.ts";
 import { requestAdopt, trimPromptAdopt, useAdoptFlow, useBoardFilm } from "./adopt-flow.tsx";
 import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
@@ -130,6 +135,10 @@ export function StoryPrompt({
 
   const close = () => dispatch({ type: "cancel" });
 
+  function switchTarget(target: StoryTarget) {
+    dispatch({ type: "select", target, text });
+  }
+
   function openAdopt() {
     if (
       adoptCuts === undefined ||
@@ -208,7 +217,7 @@ export function StoryPrompt({
               disabled={sending}
               onClick={() => {
                 const { styleFrames: _, ...target } = selection;
-                dispatch({ type: "select", target, text });
+                switchTarget(target);
               }}
             >
               {t.story.notes}
@@ -217,9 +226,7 @@ export function StoryPrompt({
               variant={color ? "secondary" : "ghost"}
               aria-pressed={color}
               disabled={sending}
-              onClick={() =>
-                dispatch({ type: "select", target: { ...selection, styleFrames: true }, text })
-              }
+              onClick={() => switchTarget({ ...selection, styleFrames: true })}
             >
               <PaletteIcon />
               {t.story.color}
@@ -228,13 +235,7 @@ export function StoryPrompt({
               <InputGroupButton
                 className="ml-auto"
                 disabled={sending}
-                onClick={() =>
-                  dispatch({
-                    type: "select",
-                    target: { selected: [first, ...others], styleFrames: true },
-                    text,
-                  })
-                }
+                onClick={() => switchTarget({ selected: [first, ...others], styleFrames: true })}
               >
                 {rest ? t.story.colorRest(missing.length) : t.story.colorScope(shots.length)}
               </InputGroupButton>
@@ -250,6 +251,7 @@ export function StoryPrompt({
         )}
         <InputGroupTextarea
           ref={input}
+          maxLength={MAX_PROMPT_CHARACTERS}
           rows={1}
           className="max-h-24"
           aria-label={t.story.ask}

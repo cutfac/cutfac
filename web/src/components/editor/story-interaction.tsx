@@ -1,9 +1,24 @@
 import { useMachine } from "@xstate/react";
 import { Option } from "effect";
-import { createContext, use, useLayoutEffect, useState, type ReactNode } from "react";
+import {
+  createContext,
+  use,
+  useCallback,
+  useEffectEvent,
+  useLayoutEffect,
+  useState,
+  type ReactNode,
+} from "react";
 
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
-import { storyMachine, type StorySend, type StoryState } from "../../lib/story-machine.ts";
+import {
+  keepPrompt,
+  sameDrafts,
+  selectionDraftKey,
+  storyMachine,
+  type StorySend,
+  type StoryState,
+} from "../../lib/story-machine.ts";
 import { followShots } from "../../lib/storyboard.ts";
 import { filterCanvasIds } from "./canvas-data.ts";
 import { usePlanning } from "./planning-context.ts";
@@ -15,20 +30,88 @@ interface Interaction {
 
 const StoryInteraction = createContext<Interaction | undefined>(undefined);
 
+const emptyDrafts = new Map<string, string>();
+
 export function StoryProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useMachine(storyMachine);
   const session = useEditorSession();
   const { page, canvas } = usePlanning()!;
   const key = page.key;
-  const [saved] = useState(() => session.get("storyRequests").get(key));
+  const [savedDrafts] = useState(() => session.get("storyPromptDrafts").get(key));
+
+  const [state, send, actor] = useMachine(storyMachine, {
+    input: savedDrafts && { drafts: savedDrafts, waitingKey: session.waitingKeys.get(key) },
+  });
+
   const [jump, setJump] = useSessionField("storyJump");
   const { selection, items, text } = state.context;
   const shots = page.kind === "board" ? page.plan.shots : undefined;
   const asking = state.matches({ ready: "asking" });
 
+  const dispatch = useCallback<StorySend>(
+    (event) => {
+      if (event.type !== "select" || !event.target || !shots) return send(event);
+      const resolved = followShots(shots, event.target);
+
+      if (Option.isNone(resolved)) return send({ type: "lost", fromKey: event.fromKey });
+      send({ ...event, target: resolved.value });
+    },
+    [send, shots],
+  );
+
+  const restore = useEffectEvent(() => {
+    const saved = session.get("storyRequests").get(key);
+
+    if (saved)
+      dispatch({ type: "select", ...saved, fromKey: selectionDraftKey(saved.target, saved.items) });
+  });
+
   useLayoutEffect(() => {
-    if (saved) dispatch({ type: "select", ...saved });
-  }, [dispatch, saved]);
+    let known = savedDrafts;
+    let previous = actor.getSnapshot();
+
+    const sync = () => {
+      const current = session.get("storyPromptDrafts").get(key);
+
+      if (current === known) return;
+      known = current;
+      const next = current ?? emptyDrafts;
+
+      if (!sameDrafts(actor.getSnapshot().context.drafts, next))
+        send({ type: "syncDrafts", drafts: next });
+    };
+
+    const unsubscribe = session.subscribe(sync);
+    sync();
+
+    const updates = actor.subscribe((snapshot) => {
+      if (snapshot === previous || snapshot.matches("submitting")) return;
+      const changed = previous.context.drafts !== snapshot.context.drafts;
+      previous = snapshot;
+      const { selection: target, items: selected, text: body, drafts } = snapshot.context;
+      const { waitingKey } = snapshot.context;
+
+      if (waitingKey && drafts.has(waitingKey)) session.waitingKeys.set(key, waitingKey);
+      else session.waitingKeys.delete(key);
+
+      if (snapshot.matches({ ready: "lost" })) return;
+
+      if (!target && selected.length === 0) session.rememberRequest(key);
+      else if (snapshot.matches({ ready: "asking" }))
+        session.rememberRequest(
+          key,
+          keepPrompt(body) ? { text: body, ...(target && { target }), items: selected } : undefined,
+        );
+
+      if (changed) session.rememberPromptDrafts(key, drafts);
+    });
+
+    restore();
+
+    return () => {
+      unsubscribe();
+      updates.unsubscribe();
+    };
+  }, [actor, session, key, savedDrafts, send]);
 
   useLayoutEffect(() => {
     if (jump === undefined) return;
@@ -43,19 +126,14 @@ export function StoryProvider({ children }: { children: ReactNode }) {
     const adjusted = followShots(shots, selection);
 
     if (Option.isNone(adjusted)) {
-      dispatch({ type: "lost" });
+      send({ type: "lost" });
 
       return;
     }
 
-    if (adjusted.value !== selection) {
-      dispatch({ type: "select", target: adjusted.value, ...(text && { text }) });
-
-      return;
-    }
-
-    session.rememberRequest(key, text.trim() ? { target: selection, text } : undefined);
-  }, [session, key, asking, shots, selection, text, dispatch]);
+    if (adjusted.value !== selection)
+      send({ type: "select", target: adjusted.value, ...(text && { text }) });
+  }, [asking, shots, selection, text, send]);
 
   useLayoutEffect(() => {
     if (items.length === 0) return;
@@ -78,10 +156,6 @@ export function StoryProvider({ children }: { children: ReactNode }) {
       });
     else dispatch({ type: "select", items: remaining, ...(text && { text }) });
   }, [canvas.items, items, selection, text, dispatch]);
-
-  useLayoutEffect(() => {
-    if (!selection) session.rememberRequest(key);
-  }, [selection, key, session]);
 
   return <StoryInteraction value={{ state, dispatch }}>{children}</StoryInteraction>;
 }

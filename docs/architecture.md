@@ -111,12 +111,19 @@ the versions shown on a canvas row.
 The board saves partial edits with `POST /api/item/planning`. Each draft names its base
 version and the token the writer saw. Another writer changing that token causes a conflict.
 The author can keep a separate version or reload. A document revision orders incoming saves.
-The editor session keeps unacknowledged changes and unsent prompts locally. A shot selection
-follows stable IDs across insertions. Removing a selected shot pauses the request until the
-user chooses a new target. In a pacing preview, marking a region pauses the shot in place.
-The prompt stays next to the frame. Closing it leaves playback paused at that position.
-The open request survives reloads. Within a session, returning to the same shot IDs and
-region also restores a dismissed draft.
+The editor session keeps unacknowledged changes and unsent prompt text locally, keyed by
+page and selection. The selection includes shot IDs, region, subjects, selected canvas items
+and whether the prompt targets cut content or color frames. Switching tabs or widening the
+selection moves the text. If the destination already has a draft, both drafts stay separate.
+The editor removes the draft when the user clears the text or the server accepts the request.
+A failed send keeps the draft.
+Open requests and dismissed drafts survive leaving the item and reloading, subject to local
+storage limits. Each item keeps up to 20 prompt drafts of at most 131,072 characters each.
+A shot selection follows stable IDs across insertions. A draft follows the selected cuts
+regardless of their order on the board. Removing a selected cut pauses the request until
+the user chooses another cut. The text moves to that cut unless it already has its own draft.
+In a pacing preview, marking a region pauses the shot in place. The prompt stays next to the
+frame. Closing it leaves playback paused at that position.
 
 An agent reads the request via `list_open_feedback` and its context via `get_item`. For a
 canvas request, `list_open_feedback` adds the selected items as they are now, the ones gone, and

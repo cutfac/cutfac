@@ -9,13 +9,20 @@ import { StorySelection } from "../../../src/core/storyboard.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import { tabRouteFits } from "./editor-tabs.ts";
 import { SavedSelection, selected } from "./selection-memory.ts";
+import {
+  keepPrompt,
+  MAX_PROMPT_DRAFTS,
+  MAX_PROMPT_CHARACTERS,
+  restoredDraftKey,
+  selectionDraftKey,
+} from "./story-machine.ts";
 import type { Target } from "./target.ts";
 
 const seconds = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 
 const versions = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_VARIANTS }));
 
-const text = Schema.String.check(Schema.isMaxLength(128 * 1024));
+const text = Schema.String.check(Schema.isMaxLength(MAX_PROMPT_CHARACTERS));
 
 const zoom = Schema.Struct({ start: seconds, end: seconds }).check(
   Schema.makeFilter((v) => v.end > v.start),
@@ -60,19 +67,169 @@ export function saveCaption(edit: CaptionEdit, previous: Target): CaptionDraft {
   };
 }
 
-const savedRequest = Schema.Struct({ text, target: StorySelection });
+const savedRequest = Schema.Struct({
+  text: Schema.String,
+  target: Schema.optionalKey(StorySelection),
+  items: Schema.optionalKey(Schema.Array(Schema.String)),
+});
 
 export type StoryRequest = typeof savedRequest.Type;
 
-export function planningSnapshot(fields: {
-  storyRequests: ReadonlyMap<string, StoryRequest>;
-  draftTokens: ReadonlyMap<string, string | null>;
-  storyPick: EditorSnapshot["storyPick"];
-  storyDrafts: ReadonlyMap<string, typeof DraftPlan.Type>;
-  outlineDrafts: ReadonlyMap<string, typeof DraftOutline.Type>;
-}) {
+export type PromptDraft = readonly [page: string, key: string, text: string];
+
+export type AcceptedPrompt = Pick<EditorSnapshot, "id" | "created"> & {
+  readonly attachments?: readonly string[];
+  readonly prompt?: PromptDraft;
+};
+
+function overflow<A>(values: readonly A[], limit: number, open: (value: A) => boolean) {
+  if (values.length <= limit) return new Set<A>();
+  const oldestFirst = values.toSorted((a, b) => Number(open(a)) - Number(open(b)));
+
+  return new Set(oldestFirst.slice(0, -limit));
+}
+
+function isOpen(requests: ReadonlyMap<string, StoryRequest>, [page, key]: PromptDraft) {
+  const request = requests.get(page);
+
+  return request !== undefined && selectionDraftKey(request.target, request.items) === key;
+}
+
+export function limitPromptDrafts(
+  entries: PromptDraft[],
+  requests: ReadonlyMap<string, StoryRequest>,
+) {
+  if (entries.length <= MAX_PROMPT_DRAFTS) return entries;
+  const dropped = overflow(entries, MAX_PROMPT_DRAFTS, (entry) => isOpen(requests, entry));
+
+  return entries.filter((entry) => !dropped.has(entry));
+}
+
+export function promptPages(entries: readonly PromptDraft[]) {
+  const pages = new Map<string, Map<string, string>>();
+
+  for (const [page, key, body] of entries) {
+    const drafts = pages.get(page) ?? new Map<string, string>();
+
+    drafts.set(key, body);
+    pages.set(page, drafts);
+  }
+
+  return pages;
+}
+
+function orderedPrompts(item: EditorSnapshot) {
+  const saved: PromptDraft[] = [];
+
+  for (const [page, drafts] of item.storyPromptDrafts ?? []) {
+    for (const [key, body] of drafts) {
+      if (keepPrompt(body)) saved.push([page, key, body]);
+    }
+  }
+
+  if (item.storyPromptOrder) {
+    const order = new Map(item.storyPromptOrder.map((pair, at) => [JSON.stringify(pair), at]));
+    const rank = ([page, key]: PromptDraft) => order.get(JSON.stringify([page, key])) ?? -1;
+
+    saved.sort((a, b) => rank(a) - rank(b));
+  }
+
+  const latest = new Map<string, { original: string; texts: Set<string> }>();
+  const entries: PromptDraft[] = [];
+
+  for (const [page, oldKey, body] of saved.toReversed()) {
+    const key = restoredDraftKey(oldKey);
+    const id = JSON.stringify([page, key]);
+    const newer = latest.get(id);
+
+    if (!newer) {
+      latest.set(id, { original: oldKey, texts: new Set([body]) });
+      entries.push([page, key, body]);
+    } else if (!newer.texts.has(body)) {
+      newer.texts.add(body);
+      entries.push([page, oldKey === key ? newer.original : oldKey, body]);
+    }
+  }
+
+  return entries.toReversed();
+}
+
+export function savedPrompts(item: EditorSnapshot) {
+  const entries = orderedPrompts(item);
+  const requests = new Map(item.storyRequests);
+
+  // Older sessions kept the open text separately, sometimes alongside an outdated draft.
+  for (const [page, request] of requests) {
+    if (request.text.length > MAX_PROMPT_CHARACTERS) continue;
+    const key = selectionDraftKey(request.target, request.items);
+    const at = entries.findIndex(([base, id]) => base === page && id === key);
+
+    if (
+      entries.some(
+        ([base, id, body]) =>
+          base === page && body === request.text && (id === key || restoredDraftKey(id) === key),
+      )
+    )
+      continue;
+
+    if (at >= 0) entries.splice(at, 1);
+
+    if ((request.target || request.items?.length) && keepPrompt(request.text))
+      entries.push([page, key, request.text]);
+  }
+
+  return limitPromptDrafts(entries, requests);
+}
+
+export function retainedRequests(
+  requests: ReadonlyMap<string, StoryRequest>,
+  pages: ReadonlyMap<string, ReadonlyMap<string, string>>,
+) {
+  const kept = new Map<string, StoryRequest>();
+
+  for (const [page, request] of requests) {
+    if (!keepPrompt(request.text)) continue;
+    const body = pages.get(page)?.get(selectionDraftKey(request.target, request.items));
+
+    if (body !== undefined)
+      kept.set(page, body === request.text ? request : { ...request, text: body });
+  }
+
+  return kept;
+}
+
+function promptSnapshot(
+  pages: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  requests: ReadonlyMap<string, StoryRequest>,
+  history: readonly PromptDraft[],
+  waiting: ReadonlyMap<string, string>,
+) {
+  const pending = [...waiting].filter(([page, key]) => pages.get(page)?.has(key));
+
   return {
-    ...(fields.storyRequests.size && { storyRequests: [...fields.storyRequests] }),
+    ...(pending.length && { storyWaiting: pending }),
+    ...(requests.size && { storyRequests: [...requests] }),
+    ...(history.length && { storyPromptOrder: history.map(([page, key]) => [page, key] as const) }),
+    ...(pages.size && {
+      storyPromptDrafts: [...pages].map(([page, drafts]) => [page, [...drafts]] as const),
+    }),
+  };
+}
+
+export function planningSnapshot(
+  fields: {
+    storyRequests: ReadonlyMap<string, StoryRequest>;
+    storyPromptDrafts: ReadonlyMap<string, ReadonlyMap<string, string>>;
+    draftTokens: ReadonlyMap<string, string | null>;
+    storyPick: EditorSnapshot["storyPick"];
+    storyDrafts: ReadonlyMap<string, typeof DraftPlan.Type>;
+    outlineDrafts: ReadonlyMap<string, typeof DraftOutline.Type>;
+  },
+  history: readonly PromptDraft[] = [],
+  waiting: ReadonlyMap<string, string> = new Map(),
+) {
+  return {
+    ...promptSnapshot(fields.storyPromptDrafts, fields.storyRequests, history, waiting),
     ...(fields.draftTokens.size && { draftTokens: [...fields.draftTokens] }),
     ...(fields.storyPick !== undefined && { storyPick: fields.storyPick }),
     ...(fields.storyDrafts.size && { storyDrafts: [...fields.storyDrafts] }),
@@ -84,6 +241,13 @@ const index = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 const snapshot = Schema.Struct({
   storyRequests: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, savedRequest]))),
+  storyPromptOrder: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+  storyWaiting: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+  storyPromptDrafts: Schema.optionalKey(
+    Schema.Array(
+      Schema.Tuple([Schema.String, Schema.Array(Schema.Tuple([Schema.String, Schema.String]))]),
+    ),
+  ),
   draftTokens: Schema.optionalKey(
     Schema.Array(Schema.Tuple([Schema.String, Schema.NullOr(Schema.String)])),
   ),
@@ -129,6 +293,50 @@ const snapshot = Schema.Struct({
 
 export type EditorSnapshot = typeof snapshot.Type;
 
+export function withoutPrompts(item: EditorSnapshot): EditorSnapshot {
+  const {
+    storyPromptDrafts: _,
+    storyRequests: _requests,
+    storyPromptOrder: _order,
+    storyWaiting: _waiting,
+    ...rest
+  } = item;
+
+  return rest;
+}
+
+function withPrompts(item: EditorSnapshot, entries: readonly PromptDraft[]): EditorSnapshot {
+  const pages = promptPages(entries);
+  const requests = retainedRequests(new Map(item.storyRequests), pages);
+
+  return {
+    ...withoutPrompts(item),
+    ...promptSnapshot(pages, requests, entries, new Map(item.storyWaiting)),
+  };
+}
+
+export function remainingAttachments(current: readonly string[], sent: readonly string[] = []) {
+  return current.some((path) => sent.includes(path))
+    ? current.filter((path) => !sent.includes(path))
+    : current;
+}
+
+export function withoutAcceptedPrompt(item: EditorSnapshot, sent: AcceptedPrompt) {
+  if (item.id !== sent.id || item.created !== sent.created) return item;
+  const attachments = remainingAttachments(item.attachments, sent.attachments);
+  const view = attachments === item.attachments ? item : { ...item, attachments };
+
+  if (!sent.prompt) return view;
+  const [page, key, submitted] = sent.prompt;
+  const entries = savedPrompts(view);
+
+  const kept = entries.filter(
+    ([base, id, body]) => base !== page || body !== submitted || restoredDraftKey(id) !== key,
+  );
+
+  return kept.length === entries.length ? view : withPrompts(view, kept);
+}
+
 const decode = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -153,9 +361,18 @@ const readEnvelope = (workspace: string, json: string | null) => {
 export function readSessions(workspace: string, json: string | null) {
   const saved = readEnvelope(workspace, json);
 
-  return Option.isNone(saved)
-    ? []
-    : saved.value.items.flatMap((item) => Option.toArray(restore(item)));
+  if (Option.isNone(saved)) return [];
+
+  return saved.value.items.flatMap((item) => {
+    const decoded = restore(item);
+
+    if (Option.isNone(decoded)) return [];
+    const view = decoded.value;
+
+    return [
+      view.storyPromptDrafts || view.storyRequests ? withPrompts(view, savedPrompts(view)) : view,
+    ];
+  });
 }
 
 export function readTabs(workspace: string, json: string | null): ReadonlyArray<string> {
@@ -181,6 +398,7 @@ export function readTabRoutes(
 export function hasDraft(item: EditorSnapshot) {
   return (
     !!item.storyRequests?.length ||
+    !!item.storyPromptDrafts?.length ||
     !!item.storyDrafts?.length ||
     !!item.outlineDrafts?.length ||
     item.caption !== undefined ||
@@ -191,6 +409,47 @@ export function hasDraft(item: EditorSnapshot) {
   );
 }
 
+const MAX_RECENT_ITEMS = 48;
+
+const MAX_SESSION_LENGTH = 2 * 1024 * 1024;
+
+export function promptOverflow(items: readonly EditorSnapshot[]) {
+  const prompts = items.filter(
+    (item) => item.storyPromptDrafts?.length || item.storyRequests?.length,
+  );
+
+  return overflow(prompts, MAX_RECENT_ITEMS, (item) => !!item.storyRequests?.length);
+}
+
+function trimPromptsToFit(items: EditorSnapshot[], excess: number) {
+  for (const open of [false, true]) {
+    for (const [at, item] of items.entries()) {
+      if (!item.storyPromptDrafts && !item.storyRequests) continue;
+      const entries = savedPrompts(item);
+      const requests = new Map(item.storyRequests);
+      const candidates = entries.filter((entry) => isOpen(requests, entry) === open);
+
+      if (!candidates.length) continue;
+      const available = JSON.stringify(item).length - excess;
+      const minimum = available <= 0 ? candidates.length : 1;
+
+      for (let count = minimum; count <= candidates.length; count++) {
+        const removed = new Set(candidates.slice(0, count));
+
+        const next = withPrompts(
+          item,
+          entries.filter((candidate) => !removed.has(candidate)),
+        );
+
+        items[at] = next;
+        excess = JSON.stringify(next).length - available;
+
+        if (excess <= 0) return;
+      }
+    }
+  }
+}
+
 export function writeSessions(
   workspace: string,
   items: EditorSnapshot[],
@@ -198,18 +457,32 @@ export function writeSessions(
   routes: ReadonlyArray<readonly [string, string]> = [],
 ) {
   const open = new Set(tabs);
+  const dropped = promptOverflow(items);
+  const kept: EditorSnapshot[] = [];
 
-  const kept = items.filter(
-    (item, at) => at >= items.length - 48 || hasDraft(item) || open.has(videoId(item.id)),
-  );
+  for (const [at, item] of items.entries()) {
+    const view = dropped.has(item) ? withoutPrompts(item) : item;
+
+    if (at >= items.length - MAX_RECENT_ITEMS || hasDraft(view) || open.has(videoId(item.id)))
+      kept.push(view);
+  }
 
   const savedRoutes = routes.filter(([id, route]) => open.has(id) && tabRouteFits(id, route));
 
-  return JSON.stringify({
+  const envelope = {
     version: 1,
     workspace,
     items: kept,
     tabs,
     ...(savedRoutes.length > 0 && { routes: savedRoutes }),
-  });
+  };
+
+  const json = JSON.stringify(envelope);
+
+  if (json.length <= MAX_SESSION_LENGTH) return json;
+
+  // Desktop IPC limits the entire envelope, including JSON escaping and other editor state.
+  trimPromptsToFit(kept, json.length - MAX_SESSION_LENGTH);
+
+  return JSON.stringify(envelope);
 }

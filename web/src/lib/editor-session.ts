@@ -14,7 +14,17 @@ import { EditorContext } from "./editor-context.ts";
 import { type SessionFields, initialFields } from "./editor-fields.ts";
 import { EditorPreviews } from "./editor-previews.ts";
 import {
+  hasDraft,
+  limitPromptDrafts,
   planningSnapshot,
+  promptPages,
+  remainingAttachments,
+  retainedRequests,
+  savedPrompts,
+  withoutAcceptedPrompt,
+  withoutPrompts,
+  type AcceptedPrompt,
+  type PromptDraft,
   type StoryRequest,
   saveCaption,
   type CaptionDraft,
@@ -23,6 +33,7 @@ import {
 import { Player } from "./player.ts";
 import { NO_RUN, type LiveRun } from "./run.ts";
 import { followTarget, rememberTarget } from "./selection-memory.ts";
+import * as story from "./story-machine.ts";
 import { NO_TARGET, type Target } from "./target.ts";
 
 export class EditorSession {
@@ -31,6 +42,8 @@ export class EditorSession {
   composition: LiveComposition | null | undefined;
 
   #saved: EditorSnapshot | undefined;
+  #promptHistory: PromptDraft[] = [];
+  waitingKeys = new Map<string, string>();
   #selection: EditorSnapshot["selection"];
   #restoring: CaptionDraft | undefined;
   #owner: Pick<EditorSnapshot, "id" | "created"> | undefined;
@@ -40,6 +53,9 @@ export class EditorSession {
   constructor(
     readonly previews?: EditorPreviews,
     saved?: EditorSnapshot,
+    private readonly onAcceptPrompt?: (sent: AcceptedPrompt) => void,
+    readonly watchAttachments = (notify: (paths: readonly string[]) => void) =>
+      this.subscribe(() => notify(this.#fields.attachments)),
   ) {
     this.#saved = saved;
   }
@@ -91,7 +107,7 @@ export class EditorSession {
 
     return {
       ...this.#owner,
-      ...planningSnapshot(f),
+      ...planningSnapshot(f, this.#promptHistory, this.waitingKeys),
       selection: this.#selection,
       time: this.player.position,
       muted: this.player.getState().muted,
@@ -124,6 +140,8 @@ export class EditorSession {
 
     if (replaced) {
       this.#fields = initialFields();
+      this.#promptHistory = [];
+      this.waitingKeys.clear();
       this.#restoring = undefined;
       this.#selection = undefined;
       this.#previous = NO_TARGET;
@@ -151,8 +169,13 @@ export class EditorSession {
         boxAttachments,
       } = saved;
 
+      this.#promptHistory = savedPrompts(saved);
+      this.waitingKeys = new Map(saved.storyWaiting);
+      const pages = promptPages(this.#promptHistory);
+
       Object.assign(this.#fields, {
-        storyRequests: new Map(saved.storyRequests),
+        storyRequests: retainedRequests(new Map(saved.storyRequests), pages),
+        storyPromptDrafts: pages,
         draftTokens: new Map(saved.draftTokens),
         storyPick: saved.storyPick,
         storyDrafts: new Map(saved.storyDrafts),
@@ -241,11 +264,13 @@ export class EditorSession {
   }
 
   get draft() {
+    if (this.#saved) return hasDraft(this.#saved);
     const f = this.#fields;
 
     return (
       this.#restoring !== undefined ||
       f.storyRequests.size > 0 ||
+      f.storyPromptDrafts.size > 0 ||
       f.storyDrafts.size > 0 ||
       f.outlineDrafts.size > 0 ||
       f.caption !== undefined ||
@@ -306,15 +331,87 @@ export class EditorSession {
   };
 
   rememberRequest(base: string, request?: StoryRequest) {
+    if (request && request.text.length > story.MAX_PROMPT_CHARACTERS) return;
     const existing = this.#fields.storyRequests;
     const previous = existing.get(base);
 
-    if (previous?.text === request?.text && previous?.target === request?.target) return;
+    if (
+      previous?.text === request?.text &&
+      previous?.target === request?.target &&
+      previous?.items === request?.items
+    )
+      return;
     const next = new Map(existing);
 
-    if (request) next.set(base, request);
+    if (request && story.keepPrompt(request.text)) next.set(base, request);
     else next.delete(base);
     this.set("storyRequests", next);
+  }
+
+  rememberPromptDrafts(base: string, drafts: ReadonlyMap<string, string>) {
+    const previous = this.#fields.storyPromptDrafts.get(base);
+    const kept = story.validDrafts(drafts, previous);
+
+    if (previous === undefined ? kept.size === 0 : story.sameDrafts(previous, kept)) return;
+
+    const history = this.#promptHistory.filter(
+      ([page, key, text]) => page !== base || kept.get(key) === text,
+    );
+
+    for (const [key, text] of kept) {
+      if (previous?.get(key) !== text) history.push([base, key, text]);
+    }
+
+    this.#promptHistory = limitPromptDrafts(history, this.#fields.storyRequests);
+    const pages = promptPages(this.#promptHistory);
+
+    for (const [page, key] of this.waitingKeys)
+      if (!pages.get(page)?.has(key)) this.waitingKeys.delete(page);
+
+    this.#fields.storyRequests = retainedRequests(this.#fields.storyRequests, pages);
+    this.set("storyPromptDrafts", pages);
+  }
+
+  acceptPrompt(base: string, key?: string, text?: string, owner?: AcceptedPrompt) {
+    const sent = owner ?? this.#owner;
+
+    if (!sent) return;
+    const accepted = key && text ? { ...sent, prompt: [base, key, text] as const } : sent;
+
+    if (this.onAcceptPrompt) this.onAcceptPrompt(accepted);
+    else this.removePrompt(accepted);
+  }
+
+  removePrompt(sent: AcceptedPrompt) {
+    if (this.#saved) {
+      const next = withoutAcceptedPrompt(this.#saved, sent);
+
+      if (next === this.#saved) return;
+      this.#saved = next;
+
+      for (const listener of this.#listeners) listener();
+
+      return;
+    }
+
+    if (this.#owner?.id !== sent.id || this.#owner.created !== sent.created) return;
+    this.set("attachments", remainingAttachments(this.#fields.attachments, sent.attachments));
+
+    if (!sent.prompt) return;
+    const [base, key, text] = sent.prompt;
+    const drafts = new Map(this.#fields.storyPromptDrafts.get(base));
+
+    for (const [id, body] of drafts)
+      if (body === text && story.restoredDraftKey(id) === key) drafts.delete(id);
+    this.rememberPromptDrafts(base, drafts);
+  }
+
+  clearPrompts() {
+    if (this.#saved) this.#saved = withoutPrompts(this.#saved);
+    this.#promptHistory = [];
+    this.waitingKeys.clear();
+    this.#fields.storyRequests = new Map();
+    this.set("storyPromptDrafts", new Map());
   }
 
   get<K extends keyof SessionFields>(key: K) {

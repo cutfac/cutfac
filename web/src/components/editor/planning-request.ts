@@ -11,7 +11,7 @@ import {
   startPlanningSend,
 } from "../../lib/planning-timing.ts";
 import type { OnRun } from "../../lib/run.ts";
-import type { StorySelection } from "../../lib/story-machine.ts";
+import { selectionDraftKey, type StorySelection } from "../../lib/story-machine.ts";
 import { followShots, type StoryTarget, type StoryboardEdit } from "../../lib/storyboard.ts";
 import { filterCanvasIds, type Payload } from "./canvas-data.ts";
 import { sendRequest } from "./composer.tsx";
@@ -69,9 +69,24 @@ export function planningRequests({
   onItem,
   onRun,
 }: PlanningRequestDeps) {
-  async function submit(body: string, payload: Payload, before?: () => Promise<void>) {
+  async function submit(
+    body: string,
+    payload: Payload,
+    before?: () => Promise<void>,
+    selection?: StorySelection,
+  ) {
     if (disabled || session.get("sending")) return false;
     const current = session.get("storyPick");
+    const key = selection && selectionDraftKey(selection.target, selection.items);
+    const draft = key && session.get("storyPromptDrafts").get(page.key)?.get(key);
+    const owner = { id: item.id, created: item.doc.created };
+    const retained = new Set(attachments);
+
+    const stop =
+      attachments.length &&
+      session.watchAttachments((paths) => {
+        for (const path of retained) if (!paths.includes(path)) retained.delete(path);
+      });
 
     const chatWithCanvas =
       "creative" in payload && payload.creative.kind !== "produce" && payload.canvas !== undefined;
@@ -98,17 +113,15 @@ export function planningRequests({
           feedbackId = id;
           requestKey = next.doc.feedback.find((entry) => entry.id === id)?.requestKey;
 
-          if ("storyboard" in payload) session.rememberRequest(page.key);
+          session.acceptPrompt(page.key, key, draft?.trim() === body ? draft : undefined, {
+            ...owner,
+            attachments: [...retained],
+          });
           onItem(
             next.planning
               ? { ...next, planning: newestPlanning(session.item?.planning, next.planning) }
               : next,
           );
-
-          if (attachments.length)
-            session.set("attachments", (existing) =>
-              existing.filter((path) => !attachments.includes(path)),
-            );
 
           if (session.get("storyPick") !== current) return;
 
@@ -135,6 +148,7 @@ export function planningRequests({
 
       return sent === "item";
     } finally {
+      if (stop) stop();
       session.set("sending", false);
     }
   }
@@ -152,7 +166,7 @@ export function planningRequests({
 
       if (storyboard === undefined) return Promise.reject(new Error(lost));
 
-      return submit(body.trim() || story.colorBody, { storyboard });
+      return submit(body.trim() || story.colorBody, { storyboard }, undefined, selection);
     }
 
     let storyboard: StoryboardEdit | undefined;
@@ -172,6 +186,7 @@ export function planningRequests({
       target !== undefined ? body.trim() || story.colorBody : body.trim(),
       payload,
       waitForOps,
+      selection,
     );
   }
 
