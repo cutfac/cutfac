@@ -131,7 +131,12 @@ Opening older items derives versions from feedback until the first planning writ
 plan reports an error and leaves the video editor available.
 
 Production checks the submitted material against the saved plan. A complete draft becomes a
-version first. The new feedback contains the chosen material, instructions and attachments,
+version first. A production uses the supplied working material (`creative`) and only references
+the user attached or named in this request or an earlier request it builds on. `get_item` lists
+what's available, not what to use. The agent ignores other planning versions, ideas the user
+didn't pick and canvas notes not selected for this request. It keeps files it makes outside
+`references/`.
+The new feedback contains the chosen material, instructions and attachments,
 with a recovery copy in `history/planning/`. A full film saved through `compose` can name that
 production `feedbackId`. Its media history then points back to the exact request. For a
 one-to-one shot and scene, keep the shot ID as the scene ID. The production plan can jump

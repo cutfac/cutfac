@@ -153,7 +153,8 @@ const attachmentLines = Effect.fnUntraced(function* (item: Item, f: FollowUp) {
 const referenceLines = Effect.fnUntraced(function* (item: Item) {
   return [
     "The current media and selection give context. Only create or edit media when asked. This also applies to follow-ups.",
-    `Reference folder: ${yield* itemAbs(item, REFERENCES)}. Use get_item to find earlier links and reuse existing references. To download a video here, call add_video_reference with this item's id and the URL.`,
+    `Reference folder: ${yield* itemAbs(item, REFERENCES)}. It holds the user's material. Never write your own files there; keep them in another item folder such as sound/.`,
+    "Use get_item to find earlier links. It lists what's available, not what to use. Reuse only references the user attached or named in this request or an earlier request it builds on. To download a video here, call add_video_reference with this item's id and the URL.",
     "For a download, comparison or question alone, leave the cut and its code untouched. The board shows references separately. Do not render, create another item or put downloads in the item root.",
     "",
   ];
