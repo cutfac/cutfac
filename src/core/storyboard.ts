@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 
+import { CutFigureId, CutFigures } from "./cutFigure.ts";
 import { FrameBox, insideFrame } from "./schemaFields.ts";
 import { StyleFrame } from "./styleFrame.ts";
 
@@ -15,6 +16,7 @@ export const SketchShot = Schema.Struct({
   seconds: Schema.Finite.check(Schema.isBetween({ minimum: 0.01, maximum: 3600 })),
   sketch: Schema.String,
   drawing: Schema.optionalKey(Schema.String),
+  figures: Schema.optionalKey(CutFigures),
   visual: required,
   line: Schema.String,
   purpose: Schema.String,
@@ -53,13 +55,21 @@ export const Concept = Schema.Struct({
 
 export type Concept = typeof Concept.Type;
 
-export const StorySelection = Schema.Struct({
+const selection = Schema.Struct({
   styleFrames: Schema.optionalKey(Schema.Literal(true)),
   shotIds: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
   selected: Schema.NonEmptyArray(Schema.Int.check(Schema.isGreaterThan(0))),
+  figures: Schema.optionalKey(Schema.NonEmptyArray(CutFigureId)),
   region: Schema.optionalKey(FrameBox.check(insideFrame)),
   subjects: Schema.optionalKey(Schema.String),
 });
+
+const oneCutForFigures = Schema.makeFilter(
+  ({ figures, selected }: typeof selection.Type) =>
+    figures === undefined || selected.length === 1 || "Select figures in exactly one cut",
+);
+
+export const StorySelection = selection.check(oneCutForFigures);
 
 export const StoryboardEdit = Schema.Struct({
   ...StorySelection.fields,
@@ -67,6 +77,7 @@ export const StoryboardEdit = Schema.Struct({
   parent: Schema.optionalKey(Schema.String),
   plan: Concept,
 }).check(
+  oneCutForFigures,
   Schema.makeFilter(
     ({ plan, selected, region, subjects, shotIds }) =>
       (selected.every(

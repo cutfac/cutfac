@@ -2,7 +2,7 @@ import { Option, Schema } from "effect";
 
 import { CanvasChangeRecord, MAX_CANVAS_CHANGES } from "./canvasChange.ts";
 import { Outline, type CreativeRequest } from "./creative.ts";
-import { CanvasOp, PlanningCanvas, RowPlace } from "./planningCanvas.ts";
+import { CanvasOp, MAX_CANVAS_ITEMS, PlanningCanvas, RowPlace } from "./planningCanvas.ts";
 import { identifyShots, PlanValue, replyPlans } from "./planningResult.ts";
 import type { Feedback } from "./schema.ts";
 import { Concept, Shot } from "./storyboard.ts";
@@ -88,7 +88,7 @@ export const PlanningChange = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("select"), base: id, expected: Schema.NullOr(id) }),
   Schema.Struct({
     kind: Schema.Literal("canvas"),
-    ops: Schema.NonEmptyArray(CanvasOp).check(Schema.isMaxLength(64)),
+    ops: Schema.NonEmptyArray(CanvasOp).check(Schema.isMaxLength(MAX_CANVAS_ITEMS * 2)),
   }),
   Schema.Struct({ kind: Schema.Literal("canvas-undo"), feedback: id }),
 ]);

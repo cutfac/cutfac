@@ -1,6 +1,8 @@
 import { Option, Schema } from "effect";
 
 import type { CanvasRequest } from "./canvasChange.ts";
+import { FigureKind, isFigure } from "./canvasFigure.ts";
+import { storedFigureBounds } from "./figureAdapt.ts";
 import { lineOverrun } from "./lineTiming.ts";
 import type { Planning } from "./planning.ts";
 import { canvasOf, type CanvasItem } from "./planningCanvas.ts";
@@ -44,6 +46,12 @@ export function cutPosition(index: number) {
 
 /** Size of a free item; a note may carry its own w/h. Rows depend on their cut count, see rowSize. */
 export function freeItemSize(item: Exclude<CanvasItem, { kind: "row" }>): Size {
+  if (isFigure(item)) {
+    const { w, h } = storedFigureBounds(item);
+
+    return { width: w, height: h };
+  }
+
   switch (item.kind) {
     case "note":
       return { width: item.w ?? NOTE_WIDTH, height: item.h ?? NOTE_HEIGHT };
@@ -74,6 +82,7 @@ export const LayoutItem = Schema.Union([
     path: Schema.String,
   }),
   Schema.Struct({ id: Schema.String, kind: Schema.Literal("cut"), ...box, shot: LayoutShot }),
+  Schema.Struct({ id: Schema.String, kind: FigureKind, ...box }),
   Schema.Struct({
     id: Schema.String,
     kind: Schema.Literal("row"),
@@ -131,6 +140,8 @@ function rowPlan(book: Planning, versionId: string) {
 }
 
 function layoutItem(book: Planning, item: CanvasItem): LayoutItem {
+  if (isFigure(item)) return { id: item.id, kind: item.kind, ...storedFigureBounds(item) };
+
   switch (item.kind) {
     case "note": {
       const size = freeItemSize(item);

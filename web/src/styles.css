@@ -138,6 +138,14 @@
   /* Where a section being moved can go. It shows only during the move, so it never competes with
      the selection. */
   --dock: oklch(0.62 0.19 255);
+  --figure-ink: var(--foreground);
+  --figure-grey: oklch(0.53 0.02 255);
+  --figure-red: oklch(0.55 0.19 24);
+  --figure-orange: oklch(0.57 0.15 49);
+  --figure-yellow: oklch(0.56 0.115 89);
+  --figure-green: oklch(0.52 0.12 155);
+  --figure-blue: oklch(0.52 0.16 255);
+  --figure-violet: oklch(0.52 0.16 300);
 }
 
 /* Dark tones as the Codex app has them: a soft charcoal rather than black, the sidebar a frame a
@@ -176,6 +184,14 @@
   --sidebar-ring: oklch(0.556 0 0);
   --brand: oklch(0.82 0.16 85);
   --dock: oklch(0.7 0.16 255);
+  --figure-ink: var(--foreground);
+  --figure-grey: oklch(0.74 0.02 255);
+  --figure-red: oklch(0.75 0.15 24);
+  --figure-orange: oklch(0.79 0.14 55);
+  --figure-yellow: oklch(0.86 0.15 92);
+  --figure-green: oklch(0.78 0.14 155);
+  --figure-blue: oklch(0.76 0.13 255);
+  --figure-violet: oklch(0.76 0.13 300);
 }
 
 /* The macOS app, over the system's sidebar material (see desktop.ts): the sidebar paints nothing of

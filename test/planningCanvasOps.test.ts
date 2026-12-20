@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { Option, Result, Schema } from "effect";
 
 import { CreativeRequest } from "../src/core/creative.ts";
+import { Planning } from "../src/core/planning.ts";
 import {
   applyCanvasOps,
   CanvasReference,
@@ -10,6 +11,7 @@ import {
   ROW_STEP,
   rowOf,
   rowsOf,
+  type CanvasOp,
   type PlanningCanvas,
 } from "../src/core/planningCanvas.ts";
 
@@ -34,6 +36,131 @@ const versions = [
   { id: "v2", parent: "v1", value: { kind: "board" } },
   { id: "v3", parent: "v2", value: { kind: "board" } },
 ];
+
+const box = { id: "box", kind: "rect", x: 10, y: 20, w: 80, h: 60 } as const;
+
+test("put preserves the stack on replacement and stamps an explicit change in stacking order", () => {
+  const canvas: PlanningCanvas = { items: [note("a"), note("b")] };
+
+  const inserted = Result.getOrThrow(
+    applyCanvasOps(
+      canvas,
+      [{ op: "put", item: box, index: 1, expected: { absent: true } }],
+      versions,
+      4,
+    ),
+  );
+
+  expect(inserted.items).toEqual([note("a"), { ...box, rev: 4 }, note("b")]);
+  const wider = { ...box, w: 110 };
+
+  const replaced = Result.getOrThrow(
+    applyCanvasOps(inserted, [{ op: "put", item: wider, expected: { rev: 4 } }], versions, 5),
+  );
+
+  expect(replaced.items).toEqual([note("a"), { ...wider, rev: 5 }, note("b")]);
+
+  const toFront = [{ op: "put", item: wider, index: 99 }] as const;
+  const moved = Result.getOrThrow(applyCanvasOps(replaced, toFront, versions, 6));
+  expect(moved.items).toEqual([note("a"), note("b"), { ...wider, rev: 6 }]);
+  expect(Result.getOrThrow(applyCanvasOps(moved, toFront, versions, 7))).toBe(moved);
+});
+
+test("put cannot create or overwrite a row, or reuse an id for another item kind", () => {
+  const canvas = { items: [canvasRow("main", "v1"), box] };
+
+  for (const item of [
+    canvasRow("second", "v2"),
+    note("main"),
+    note("box"),
+    { ...box, kind: "ellipse" as const },
+  ]) {
+    const result = applyCanvasOps(canvas, [{ op: "put", item }], versions);
+    expect(Result.getOrThrow(Result.flip(result)).conflict).toBe(false);
+  }
+});
+
+test("guarded put, remove, move and write distinguish an absent item from an unstamped one and reject stale revisions", () => {
+  const canvas = {
+    items: [note("old"), { ...box, rev: 5 }, { ...canvasRow("main", "v1"), rev: 3 }],
+  };
+
+  const stale: CanvasOp[] = [
+    { op: "put", item: box, expected: { rev: 4 } },
+    { op: "put", item: box, expected: { absent: true } },
+    { op: "put", item: note("gone"), expected: { rev: 0 } },
+    { op: "remove", id: "box", expected: { rev: 4 } },
+    { op: "remove", id: "old", expected: { absent: true } },
+    { op: "remove", id: "gone", expected: { rev: 0 } },
+    { op: "move", id: "box", x: 1, y: 1, expected: { rev: 4 } },
+    { op: "move", id: "main", x: 1, y: 1, expected: { rev: 2 } },
+    { op: "move", id: "gone", x: 1, y: 1, expected: { rev: 0 } },
+    { op: "write", id: "old", text: "new", expected: { rev: 1 } },
+    { op: "write", id: "gone", text: "new", expected: { rev: 0 } },
+  ];
+
+  for (const op of stale) {
+    const result = applyCanvasOps(canvas, [op], versions);
+    expect(Result.getOrThrow(Result.flip(result))).toEqual({
+      conflict: true,
+      message: "That item changed on the board.",
+    });
+  }
+
+  const guarded = applyCanvasOps(
+    canvas,
+    [
+      { op: "remove", id: "old", expected: { rev: 0 } },
+      { op: "move", id: "main", x: 40, y: 0, expected: { rev: 3 } },
+      { op: "move", id: "box", x: 1, y: 2, expected: { rev: 5 } },
+    ],
+    versions,
+  );
+
+  expect(Result.getOrThrow(guarded).items).toEqual([
+    { ...box, x: 1, y: 2, rev: 5 },
+    { ...canvasRow("main", "v1", 40), rev: 3 },
+  ]);
+});
+
+test("planning.json keeps canvas labels, bindings and the relative ends of a moved arrow", () => {
+  const arrow = {
+    id: "pointer",
+    kind: "arrow",
+    x: 1,
+    y: 2,
+    start: { x: 0, y: 25, bind: { to: box.id, at: { x: 0.2, y: 0.7 }, exact: true } },
+    end: { x: 80, y: 0, bind: { to: { row: "main", cut: "opening" } } },
+    text: "Go",
+    bend: -12,
+    color: "red",
+  } as const;
+
+  const canvas = Result.getOrThrow(
+    applyCanvasOps(
+      { items: [box] },
+      [
+        { op: "put", item: arrow },
+        { op: "move", id: arrow.id, x: 30, y: -20 },
+      ],
+      versions,
+      9,
+    ),
+  );
+
+  const json = Schema.fromJsonString(Planning);
+
+  const written = Schema.encodeSync(json)({
+    version: 1,
+    created: "",
+    versions: [],
+    drafts: [],
+    canvas,
+  });
+
+  const read = Schema.decodeSync(json)(written);
+  expect(read.canvas?.items).toEqual([box, { ...arrow, x: 30, y: -20, rev: 9 }]);
+});
 
 test("applyCanvasOps returns the same canvas object when no op changes it", () => {
   const canvas: PlanningCanvas = { items: [canvasRow("main", "v1"), note("n1", "text", 5, 6)] };

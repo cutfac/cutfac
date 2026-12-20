@@ -1,5 +1,7 @@
 import type { canvasEn } from "./canvas-en.ts";
 
+const figures = (n: number) => `도형 ${n}개`;
+
 export const canvasKo: typeof canvasEn = {
   board: "캔버스",
   row: "스토리보드 줄",
@@ -52,10 +54,12 @@ export const canvasKo: typeof canvasEn = {
   filmRowName: "영상에서 가져온 콘티",
   filmRowWhyText: "지금 영상의 장면마다 컷을 하나씩 만들었어요.",
   sceneName: (n) => `${n}번 장면`,
+  figures,
   selection: {
     notes: (n) => `메모 ${n}개`,
     references: (n) => `참고 자료 ${n}개`,
     cuts: (n) => `컷 ${n}개`,
     rows: (n) => `줄 ${n}개`,
+    figures,
   },
 };

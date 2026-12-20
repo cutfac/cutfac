@@ -31,7 +31,7 @@ export function rowPlan(book: Planning, version: string): Concept | undefined {
   return saved?.value.kind === "board" ? saved.value.plan : undefined;
 }
 
-export type SelectionItemKind = "note" | "reference" | "cut" | "row";
+export type SelectionItemKind = CanvasItem["kind"];
 
 export interface SelectionItemCount {
   readonly id: string;
@@ -44,6 +44,7 @@ export interface SelectionCounts {
   readonly references: number;
   readonly cuts: number;
   readonly rows: number;
+  readonly figures: number;
 }
 
 export interface SelectionChipLabels {
@@ -51,6 +52,7 @@ export interface SelectionChipLabels {
   references: (count: number) => string;
   cuts: (count: number) => string;
   rows: (count: number) => string;
+  figures: (count: number) => string;
 }
 
 export function selectionCounts(
@@ -63,6 +65,7 @@ export function selectionCounts(
   let references = 0;
   let cuts = storyCuts;
   let rows = 0;
+  let figures = 0;
 
   for (const item of items) {
     if (!ids.has(item.id)) continue;
@@ -81,10 +84,17 @@ export function selectionCounts(
         rows += 1;
         cuts += item.cuts ?? 0;
         break;
+      case "rect":
+      case "ellipse":
+      case "arrow":
+      case "line":
+      case "text":
+        figures += 1;
+        break;
     }
   }
 
-  return { notes, references, cuts, rows };
+  return { notes, references, cuts, rows, figures };
 }
 
 export function selectionChip(counts: SelectionCounts, labels: SelectionChipLabels): string {
@@ -97,6 +107,8 @@ export function selectionChip(counts: SelectionCounts, labels: SelectionChipLabe
   if (counts.cuts > 0) parts.push(labels.cuts(counts.cuts));
 
   if (counts.rows > 0) parts.push(labels.rows(counts.rows));
+
+  if (counts.figures > 0) parts.push(labels.figures(counts.figures));
 
   return parts.join(" · ");
 }

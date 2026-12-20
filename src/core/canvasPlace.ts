@@ -45,7 +45,7 @@ export interface StackPlacement {
   readonly moves: ReadonlyArray<DuplicateMove>;
 }
 
-export function itemSize(item: CanvasFreeItem): Size {
+export function itemSize(item: Exclude<CanvasItem, { kind: "row" }>): Size {
   return freeItemSize(item);
 }
 

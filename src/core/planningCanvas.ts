@@ -1,15 +1,12 @@
 import { Option, Result, Schema } from "effect";
 
+import { CanvasCoordinate, CanvasFigure, CanvasId, placed } from "./canvasFigure.ts";
 import { slugify } from "./fileName.ts";
 import { Shot } from "./storyboard.ts";
 
-export const CanvasId = Schema.NonEmptyString.check(Schema.isMaxLength(96));
+export { CanvasCoordinate, CanvasId };
 
 const id = CanvasId;
-
-export const CanvasCoordinate = Schema.Finite.check(
-  Schema.isBetween({ minimum: -1_000_000, maximum: 1_000_000 }),
-);
 
 export const NoteText = Schema.String.check(Schema.isMaxLength(4000));
 
@@ -18,14 +15,6 @@ const coordinate = CanvasCoordinate;
 const noteText = NoteText;
 
 export const MAX_CANVAS_ITEMS = 400;
-
-const place = { id, x: coordinate, y: coordinate };
-
-/** Planning revision that last moved, resized, wrote, added or switched the item; absent before it was stamped. */
-const placed = {
-  ...place,
-  rev: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-};
 
 export const NOTE_MIN = { w: 120, h: 80 } as const;
 
@@ -78,7 +67,13 @@ export const CanvasRow = Schema.Struct({
   version: Schema.NonEmptyString,
 });
 
-export const CanvasItem = Schema.Union([CanvasNote, CanvasCut, CanvasReference, CanvasRow]);
+export const CanvasItem = Schema.Union([
+  CanvasNote,
+  CanvasCut,
+  CanvasReference,
+  CanvasRow,
+  ...CanvasFigure.members,
+]);
 
 export type CanvasItem = typeof CanvasItem.Type;
 
@@ -97,19 +92,45 @@ export const PlanningCanvas = Schema.Struct({
 
 export type PlanningCanvas = typeof PlanningCanvas.Type;
 
-export const RowPlace = Schema.Struct(place);
+export const RowPlace = Schema.Struct({ id, x: coordinate, y: coordinate });
+
+const position = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
+export const Expected = Schema.Union([
+  Schema.Struct({ rev: position }),
+  Schema.Struct({ absent: Schema.Literal(true) }),
+]);
+
+export type Expected = typeof Expected.Type;
 
 export const CanvasOp = Schema.Union([
   Schema.Struct({ op: Schema.Literal("add"), item: CanvasItem }),
-  Schema.Struct({ op: Schema.Literal("move"), id, x: coordinate, y: coordinate }),
-  Schema.Struct({ op: Schema.Literal("write"), id, text: noteText }),
+  Schema.Struct({
+    op: Schema.Literal("put"),
+    item: CanvasItem,
+    index: Schema.optionalKey(position),
+    expected: Schema.optionalKey(Expected),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("move"),
+    id,
+    x: coordinate,
+    y: coordinate,
+    expected: Schema.optionalKey(Expected),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("write"),
+    id,
+    text: noteText,
+    expected: Schema.optionalKey(Expected),
+  }),
   Schema.Struct({
     op: Schema.Literal("show"),
     id,
     version: Schema.NonEmptyString,
     expected: Schema.NonEmptyString,
   }),
-  Schema.Struct({ op: Schema.Literal("remove"), id }),
+  Schema.Struct({ op: Schema.Literal("remove"), id, expected: Schema.optionalKey(Expected) }),
 ]);
 
 export type CanvasOp = typeof CanvasOp.Type;
@@ -170,21 +191,35 @@ export function canvasOf(book: BookLike): PlanningCanvas {
 export const rowsOf = (canvas: PlanningCanvas): CanvasRow[] =>
   canvas.items.filter((item): item is CanvasRow => item.kind === "row");
 
+const sameItem = Schema.toEquivalence(CanvasItem);
+
+function matches(target: CanvasItem | undefined, expected: Expected): boolean {
+  return "absent" in expected
+    ? target === undefined
+    : target !== undefined && (target.rev ?? 0) === expected.rev;
+}
+
 function applyOne(
   items: ReadonlyArray<CanvasItem>,
   op: CanvasOp,
   versions: ReadonlyArray<VersionLike>,
   stamp: number | undefined,
 ): Result.Result<ReadonlyArray<CanvasItem>, CanvasRefusal> {
-  const index = op.op === "add" ? -1 : items.findIndex((item) => item.id === op.id);
+  const itemId = "item" in op ? op.item.id : op.id;
+  const index = items.findIndex((item) => item.id === itemId);
   const target = items[index];
 
   const stamped = <T extends CanvasItem>(item: T): T =>
     stamp === undefined ? item : { ...item, rev: stamp };
 
+  const expected = op.op === "add" || op.op === "show" ? undefined : op.expected;
+
+  if (expected !== undefined && !matches(target, expected))
+    return Result.fail({ conflict: true, message: "That item changed on the board." });
+
   switch (op.op) {
     case "add": {
-      if (items.some((item) => item.id === op.item.id)) return Result.succeed(items);
+      if (target !== undefined) return Result.succeed(items);
 
       if (op.item.kind === "row" && !isBoard(versions, op.item.version))
         return Result.fail({
@@ -193,6 +228,28 @@ function applyOne(
         });
 
       return Result.succeed([...items, stamped(op.item)]);
+    }
+
+    case "put": {
+      if (op.item.kind === "row" || target?.kind === "row")
+        return Result.fail({ conflict: false, message: "Cannot put a storyboard row." });
+
+      if (target === undefined)
+        return Result.succeed(items.toSpliced(op.index ?? items.length, 0, stamped(op.item)));
+
+      if (target.kind !== op.item.kind)
+        return Result.fail({ conflict: false, message: "Cannot change an item's kind." });
+
+      const next = Math.min(op.index ?? index, items.length - 1);
+
+      if (next !== index)
+        return Result.succeed(items.toSpliced(index, 1).toSpliced(next, 0, stamped(op.item)));
+
+      return Result.succeed(
+        sameItem({ ...target, rev: 0 }, { ...op.item, rev: 0 })
+          ? items
+          : items.with(index, stamped(op.item)),
+      );
     }
 
     case "move":

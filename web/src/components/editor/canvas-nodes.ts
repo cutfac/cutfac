@@ -1,3 +1,4 @@
+import { isFigure } from "../../../../src/core/canvasFigure.ts";
 import { temporaryRowPlace } from "../../../../src/core/canvasPlace.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
 import {
@@ -297,7 +298,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
   });
 
   const freeNodes: FreeFlowNode[] = canvas.items.flatMap((item) => {
-    if (item.kind === "row") return [];
+    if (item.kind === "row" || isFigure(item)) return [];
     const size = itemSize(item);
 
     boxes.push({ id: item.id, kind: item.kind, x: item.x, y: item.y, ...size });

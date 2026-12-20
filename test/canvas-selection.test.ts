@@ -83,7 +83,7 @@ test("marquee marks an active row as a row item only when the whole row is insid
   expect(temp.items).toEqual([]);
 });
 
-test("a selection chip counts notes, references, cuts and rows in order including active-row cuts", () => {
+test("a selection chip counts notes, references, cuts, rows and shapes in order including active-row cuts", () => {
   const items = [
     { id: "n1", kind: "note" as const },
     { id: "n2", kind: "note" as const },
@@ -91,6 +91,8 @@ test("a selection chip counts notes, references, cuts and rows in order includin
     { id: "ref", kind: "reference" as const },
     { id: "cut", kind: "cut" as const },
     { id: "row", kind: "row" as const, cuts: 1 },
+    { id: "arrow", kind: "arrow" as const },
+    { id: "label", kind: "text" as const },
   ];
 
   const counts = selectionCounts(
@@ -99,10 +101,12 @@ test("a selection chip counts notes, references, cuts and rows in order includin
     0,
   );
 
-  expect(counts).toEqual({ notes: 3, references: 1, cuts: 2, rows: 1 });
-  expect(selectionChip(counts, canvasEn.selection)).toBe("3 notes · 1 reference · 2 cuts · 1 row");
+  expect(counts).toEqual({ notes: 3, references: 1, cuts: 2, rows: 1, figures: 2 });
+  expect(selectionChip(counts, canvasEn.selection)).toBe(
+    "3 notes · 1 reference · 2 cuts · 1 row · 2 shapes",
+  );
   expect(selectionChip(counts, canvasKo.selection)).toBe(
-    "메모 3개 · 참고 자료 1개 · 컷 2개 · 줄 1개",
+    "메모 3개 · 참고 자료 1개 · 컷 2개 · 줄 1개 · 도형 2개",
   );
 
   expect(
@@ -111,7 +115,7 @@ test("a selection chip counts notes, references, cuts and rows in order includin
 
   const activeRow = selectionCounts([{ id: "n1", kind: "note" }], ["n1"], 2);
 
-  expect(activeRow).toEqual({ notes: 1, references: 0, cuts: 2, rows: 0 });
+  expect(activeRow).toEqual({ notes: 1, references: 0, cuts: 2, rows: 0, figures: 0 });
   expect(selectionChip(activeRow, canvasEn.selection)).toBe("1 note · 2 cuts");
 });
 

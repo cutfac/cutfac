@@ -1,3 +1,5 @@
+const figures = (n: number) => (n === 1 ? "1 shape" : `${n} shapes`);
+
 export const canvasEn = {
   board: "Canvas",
   row: "Storyboard row",
@@ -53,10 +55,12 @@ export const canvasEn = {
   filmRowName: "From the video",
   filmRowWhyText: "One cut per scene of the current video.",
   sceneName: (n: number) => `Scene ${n}`,
+  figures,
   selection: {
     notes: (n: number) => (n === 1 ? "1 note" : `${n} notes`),
     references: (n: number) => (n === 1 ? "1 reference" : `${n} references`),
     cuts: (n: number) => (n === 1 ? "1 cut" : `${n} cuts`),
     rows: (n: number) => (n === 1 ? "1 row" : `${n} rows`),
+    figures,
   },
 };
