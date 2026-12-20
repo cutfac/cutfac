@@ -20,10 +20,13 @@ export const APP_KEYS: Partial<Record<AppCommand, string>> = desktop
     }
   : { palette: `${MOD_KEY}K`, toggleSidebar: `${MOD_KEY}B` };
 
-const listeners = new Set<(command: AppCommand) => void>();
+/** The app commands, and opening the palette from a button, which never closes it as ⌘K does. */
+export type BoardCommand = AppCommand | "openPalette";
+
+const listeners = new Set<(command: BoardCommand) => void>();
 
 /** The palette, a new video, the sidebar or a page, asked for from the keyboard or the app menu. */
-export function onAppCommand(listener: (command: AppCommand) => void): () => void {
+export function onAppCommand(listener: (command: BoardCommand) => void): () => void {
   listeners.add(listener);
 
   return () => {
@@ -31,8 +34,12 @@ export function onAppCommand(listener: (command: AppCommand) => void): () => voi
   };
 }
 
-function dispatch(command: AppCommand) {
+function dispatch(command: BoardCommand) {
   for (const listener of listeners) listener(command);
+}
+
+export function openPalette(): void {
+  dispatch("openPalette");
 }
 
 /** In a browser only the palette's keys arrive here: ⌘K or Ctrl+K, and nothing more held. */
