@@ -5,6 +5,7 @@ import {
   FolderOpenIcon,
   PencilIcon,
   SquarePenIcon,
+  SquarePlusIcon,
 } from "lucide-react";
 
 import { type RenamePlace, startRename } from "@/components/rename-field";
@@ -38,12 +39,15 @@ export function ItemMenu({
   renameIn,
   onMove,
   onArchive,
+  onOpenInBackground,
 }: {
   items: readonly ItemSummary[];
   /** Where the title turns into a field to rename the video: the row or card clicked. */
   renameIn: RenamePlace;
   onMove: (items: readonly ItemSummary[], status: Status) => void;
   onArchive: (items: readonly ItemSummary[]) => void;
+  /** Opens the one video as a background tab, where there is a tab strip to put it in. */
+  onOpenInBackground?: (() => void) | undefined;
 }) {
   const t = useMessages();
   const single = items.length === 1 ? items[0] : undefined;
@@ -65,6 +69,12 @@ export function ItemMenu({
           <ContextMenuLabel>{t.board.selectedCount(items.length)}</ContextMenuLabel>
         </ContextMenuGroup>
       )}
+      {single && onOpenInBackground ? (
+        <ContextMenuItem onClick={onOpenInBackground}>
+          <SquarePlusIcon />
+          {t.itemActions.openInNewTab}
+        </ContextMenuItem>
+      ) : null}
       {single ? (
         <ContextMenuItem onClick={() => startRename(single.id, renameIn)}>
           <PencilIcon />

@@ -24,6 +24,7 @@ import { ItemMenu } from "@/components/item-menu";
 import { PlanCard } from "@/components/plan-card";
 import { RenameField, useRenaming } from "@/components/rename-field";
 import { SidebarResizer } from "@/components/sidebar-resizer";
+import { rowBackground, rowTitle } from "@/components/sidebar-row";
 import { StatusDot } from "@/components/status-dot";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import {
@@ -310,26 +311,28 @@ export function AppSidebar({ sessions, ws, plan, view, id, width, onWidth }: App
               <SidebarMenu>
                 {videos.map(({ item: video, work }) => {
                   const state = workText(work, t);
+                  const background = rowBackground(video.id, editing, sessions);
+                  const hint = background === undefined ? undefined : t.itemActions.newTabHint;
 
                   return (
                     <VideoRow key={video.id} item={video}>
                       <LinkRow
                         to={href("item", video.id)}
                         active={video.id === editing}
-                        title={t.nav.videoTitle(video.title, t.status[video.status], state)}
+                        title={rowTitle(
+                          t.nav.videoTitle(video.title, t.status[video.status], state),
+                          hint,
+                        )}
                         mark={tabMark(work)}
                         markLabel={state}
-                        onBackground={
-                          editing === undefined
-                            ? undefined
-                            : () => sessions.openInBackground(video.id)
-                        }
+                        onBackground={background}
                         menu={
                           <ItemMenu
                             items={[video]}
                             renameIn="sidebar"
                             onMove={(moving, status) => moveItems(live, moving, status)}
                             onArchive={(archiving) => void archiveItems(archiving, t)}
+                            onOpenInBackground={background}
                           />
                         }
                       >
