@@ -40,11 +40,11 @@ interface ExportTarget {
   onSaved?: (output: string) => void;
 }
 
-/** Confirms the finished save under the name offered for it; the app already shows the saved copy. */
+/** The desktop save dialog lets people rename the file and reports only whether it saved. */
 function confirmSaved(name: string) {
   const text = messages().render;
 
-  if (desktop) toast.success(text.saved(name), { description: text.shownInFinder });
+  if (desktop) toast.success(text.savedVideo, { description: text.shownInFinder });
   else toast.success(text.saved(name));
 }
 

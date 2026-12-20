@@ -53,6 +53,7 @@ export const renderKo: RenderMessages = {
   reviewRange: (range: string) => `${range} 변경 구간 재생`,
   exporting: "내보내는 중",
   saved: (name) => `${name} 파일을 저장했어요`,
+  savedVideo: "영상을 저장했어요",
   shownInFinder: "Finder에서 위치를 열었어요",
   stages: { preparing: "준비", frames: "프레임", encoding: "인코딩" },
   frames: (done, total) => `${done}/${total} 프레임`,
