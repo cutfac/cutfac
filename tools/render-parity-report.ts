@@ -279,7 +279,7 @@ export const summaryMd = (
     "",
     "## Thresholds and notes",
     "",
-    "- Non-HDR frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`) frames only check the source barcode.",
+    "- All frames fail below PSNR 35 dB or SSIM 0.97, or when preview and export decode different source barcodes. HDR (`hlg`, `pq`) frames compare against Chromium/Skia's RWTMO tone mapping through the BT.2100→BT.709 SDR LUT; the LUT itself matches the preview above 46 dB. Measured end-to-end margins over the 35 dB floor: `hlg` ~40.7 dB and `pq` ~35.9 dB (0.9 dB), the latter because the `pq` 100% bars lose ~10 dB more than `hlg` at 4:2:0 chroma edges in the export re-encode.",
     "- SSIM is luma with sliding 8×8 windows, stride 4; PSNR is over rgb24; diff triptychs use 4× absolute RGB difference.",
     "- Export and reference frames convert YUV to RGB with swscale `flags=full_chroma_int+accurate_rnd` so 4:2:0 chroma interpolation and rounding track the preview canvas; swscale's default upsampling understated PSNR by ~9 dB on testsrc2.",
     `- ${strict ? (failures === 0 ? "Strict result: PASS" : `Strict result: FAIL (${failures} failures)`) : failures === 0 ? "No threshold failures." : `${failures} threshold failures (reported only; use --strict to fail).`}`,

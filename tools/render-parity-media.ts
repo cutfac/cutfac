@@ -9,6 +9,7 @@ export const MEDIA_FILES = [
   "bar30.mp4",
   "bar601.mp4",
   "barhlg.mp4",
+  "barpq.mp4",
   "sync30.mp4",
   "tone.m4a",
   "badge.png",
@@ -31,6 +32,9 @@ const TAGS_601 =
 
 const TAGS_HLG =
   "setparams=range=limited:colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67";
+
+const TAGS_PQ =
+  "setparams=range=limited:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084";
 
 const X264 = [
   "-c:v",
@@ -236,14 +240,14 @@ const generateClip = (
     yield* ffmpeg(args);
   });
 
-const generateHlg = (destination: string) =>
+const generateHdr = (destination: string, tags: string) =>
   ffmpeg([
     "-f",
     "lavfi",
     "-i",
     `smptehdbars=s=${WIDTH}x${HEIGHT}:r=30:d=3`,
     "-vf",
-    `${BARCODE},format=yuv420p10le,${TAGS_HLG}`,
+    `${BARCODE},format=yuv420p10le,${tags}`,
     "-c:v",
     "libx265",
     "-preset",
@@ -305,7 +309,10 @@ export const generateMedia = Effect.fn("renderParityMedia.generate")(function* (
       });
       break;
     case "barhlg.mp4":
-      yield* generateHlg(destination);
+      yield* generateHdr(destination, TAGS_HLG);
+      break;
+    case "barpq.mp4":
+      yield* generateHdr(destination, TAGS_PQ);
       break;
     case "sync30.mp4":
       yield* generateSync(destination);

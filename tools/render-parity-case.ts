@@ -140,11 +140,9 @@ export const runCase = Effect.fnUntraced(function* (
 
     if (sourceExpected !== null && sourcePreview !== sourceExport) problems.push("sourceMismatch");
 
-    if (!spec.hdr) {
-      if (stats.psnr < 35) problems.push(`psnr=${formatNumber(stats.psnr, 2)}`);
+    if (stats.psnr < 35) problems.push(`psnr=${formatNumber(stats.psnr, 2)}`);
 
-      if (stats.ssim < 0.97) problems.push(`ssim=${formatNumber(stats.ssim, 4)}`);
-    }
+    if (stats.ssim < 0.97) problems.push(`ssim=${formatNumber(stats.ssim, 4)}`);
 
     const pass = problems.length === 0;
     let triptych = "";

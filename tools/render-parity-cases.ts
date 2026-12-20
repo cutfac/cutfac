@@ -16,6 +16,7 @@ const SOURCE_FPS = new Map<string, FrameRate>([
   ["bar30.mp4", { num: 30, den: 1 }],
   ["bar601.mp4", { num: 30, den: 1 }],
   ["barhlg.mp4", { num: 30, den: 1 }],
+  ["barpq.mp4", { num: 30, den: 1 }],
   ["sync30.mp4", { num: 30, den: 1 }],
 ]);
 
@@ -37,7 +38,6 @@ export interface ParityCase {
   readonly media: ReadonlyArray<MediaName>;
   readonly film: Composition;
   readonly frames: ReadonlyArray<number>;
-  readonly hdr?: boolean;
   readonly overlay?: OverlaySpec;
   readonly overlayModulus?: number;
   readonly playback?: { readonly seconds: number };
@@ -231,6 +231,8 @@ const bt601 = film("bt601", [singleVideoScene("bt601", 60, "bar601.mp4")]);
 
 const hlg = film("hlg", [singleVideoScene("hlg", 60, "barhlg.mp4")]);
 
+const pq = film("pq", [singleVideoScene("pq", 60, "barpq.mp4")]);
+
 const audio = film(
   "audio",
   [
@@ -342,7 +344,13 @@ export const CASES: ReadonlyArray<ParityCase> = [
     media: ["barhlg.mp4"],
     film: hlg,
     frames: [0, 30],
-    hdr: true,
+  },
+  {
+    name: "pq",
+    title: "Parity pq",
+    media: ["barpq.mp4"],
+    film: pq,
+    frames: [0, 30],
   },
   {
     name: "audio",
