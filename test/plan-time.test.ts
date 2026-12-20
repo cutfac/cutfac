@@ -55,7 +55,8 @@ describe("plan-time film spans", () => {
     expect(places).toEqual({ kind: "one", start: 3, end: 6 });
     expect(planFilm(film, feedback, history, { ...first, shots: [...first.shots] })).toBe(film);
     expect(cutTimeLabels(places, 1, 2, composerEn.story)).toEqual({
-      label: "Plan 1–2s",
+      label: "1s · plan 0:01–0:02",
+      compact: "1s · 0:01–0:02",
       title: "Video 0:03.0–0:06.0",
     });
   });
@@ -80,7 +81,8 @@ describe("plan-time film spans", () => {
       ],
     });
     expect(cutTimeLabels(places, 1, 3, composerEn.story)).toEqual({
-      label: "Plan 1–3s",
+      label: "2s · plan 0:01–0:03",
+      compact: "2s · 0:01–0:03",
       title: "Video 0:01.0–0:02.5 · piece 1/2\nVideo 0:03.5–0:05.0 · piece 2/2",
     });
     expect(cutTimeLabels(places, 1, 3, composerKo.story).title).toBe(
@@ -95,11 +97,13 @@ describe("plan-time film spans", () => {
 
     expect(places).toEqual({ kind: "none" });
     expect(cutTimeLabels(places, 1, 3, composerEn.story)).toEqual({
-      label: "Plan 1–3s",
+      label: "2s · plan 0:01–0:03",
+      compact: "2s · 0:01–0:03",
       title: "Time set in the plan",
     });
     expect(cutTimeLabels(places, 1, 3, composerKo.story)).toEqual({
-      label: "계획 1–3초",
+      label: "2초 · 계획 0:01–0:03",
+      compact: "2초 · 0:01–0:03",
       title: "기획에서 정한 시간이에요",
     });
     const anonymous = { seconds: 1, sketch: "🌱", visual: "Shot", line: "", purpose: "Beat" };
@@ -120,7 +124,8 @@ describe("plan-time film spans", () => {
     expect(
       cutTimeLabels(placed(film, feedback, history, retimed, 0), 0, 2, composerEn.story),
     ).toEqual({
-      label: "Plan 0–2s",
+      label: "2s · plan 0:00–0:02",
+      compact: "2s · 0:00–0:02",
       title: "Time set in the plan",
     });
   });
@@ -130,7 +135,8 @@ describe("plan-time film spans", () => {
 
     expect(places).toEqual({ kind: "none" });
     expect(cutTimeLabels(places, 0, 1, composerEn.story)).toEqual({
-      label: "Plan 0–1s",
+      label: "1s · plan 0:00–0:01",
+      compact: "1s · 0:00–0:01",
       title: "Time set in the plan",
     });
   });
@@ -139,12 +145,76 @@ describe("plan-time film spans", () => {
     const places = shotPlaces(video([scene("a", 270), scene("b", 30)]), shot("b"));
 
     expect(cutTimeLabels(places, 1, 2, composerEn.story)).toEqual({
-      label: "Plan 1–2s",
+      label: "1s · plan 0:01–0:02",
+      compact: "1s · 0:01–0:02",
       title: "Video 0:09.0–0:10.0",
     });
     expect(cutTimeLabels(places, 1, 2, composerKo.story)).toEqual({
-      label: "계획 1–2초",
+      label: "1초 · 계획 0:01–0:02",
+      compact: "1초 · 0:01–0:02",
       title: "영상 0:09.0–0:10.0",
+    });
+  });
+
+  test("shows a fractional cut's length and clock span in both languages", () => {
+    expect(cutTimeLabels({ kind: "none" }, 2.5, 5, composerEn.story)).toEqual({
+      label: "2.5s · plan 0:02.5–0:05",
+      compact: "2.5s · 0:02.5–0:05",
+      title: "Time set in the plan",
+    });
+    expect(cutTimeLabels({ kind: "none" }, 2.5, 5, composerKo.story)).toEqual({
+      label: "2.5초 · 계획 0:02.5–0:05",
+      compact: "2.5초 · 0:02.5–0:05",
+      title: "기획에서 정한 시간이에요",
+    });
+  });
+
+  test("shows a cut past one minute in clock time in both languages", () => {
+    expect(cutTimeLabels({ kind: "none" }, 60, 63, composerEn.story)).toEqual({
+      label: "3s · plan 1:00–1:03",
+      compact: "3s · 1:00–1:03",
+      title: "Time set in the plan",
+    });
+    expect(cutTimeLabels({ kind: "none" }, 60, 63, composerKo.story)).toEqual({
+      label: "3초 · 계획 1:00–1:03",
+      compact: "3초 · 1:00–1:03",
+      title: "기획에서 정한 시간이에요",
+    });
+  });
+
+  test("rounds length and clock span to the same tenths", () => {
+    expect(cutTimeLabels({ kind: "none" }, 0, 0.95, composerEn.story)).toEqual({
+      label: "1s · plan 0:00–0:01",
+      compact: "1s · 0:00–0:01",
+      title: "Time set in the plan",
+    });
+    expect(cutTimeLabels({ kind: "none" }, 0, 1.25, composerKo.story)).toEqual({
+      label: "1.3초 · 계획 0:00–0:01.3",
+      compact: "1.3초 · 0:00–0:01.3",
+      title: "기획에서 정한 시간이에요",
+    });
+    expect(cutTimeLabels({ kind: "none" }, 0.04, 2.06, composerEn.story)).toEqual({
+      label: "2.1s · plan 0:00–0:02.1",
+      compact: "2.1s · 0:00–0:02.1",
+      title: "Time set in the plan",
+    });
+  });
+
+  test("clamps negative and non-finite plan times while typing", () => {
+    expect(cutTimeLabels({ kind: "none" }, -1, 3, composerEn.story)).toEqual({
+      label: "3s · plan 0:00–0:03",
+      compact: "3s · 0:00–0:03",
+      title: "Time set in the plan",
+    });
+    expect(cutTimeLabels({ kind: "none" }, 0, Number.NaN, composerKo.story)).toEqual({
+      label: "0초 · 계획 0:00–0:00",
+      compact: "0초 · 0:00–0:00",
+      title: "기획에서 정한 시간이에요",
+    });
+    expect(cutTimeLabels({ kind: "none" }, 0, Number.POSITIVE_INFINITY, composerEn.story)).toEqual({
+      label: "0s · plan 0:00–0:00",
+      compact: "0s · 0:00–0:00",
+      title: "Time set in the plan",
     });
   });
 });

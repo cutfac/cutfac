@@ -129,12 +129,17 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         active || editing ? "border-brand ring-2 ring-brand/40" : "hover:border-foreground/40",
       )}
     >
-      <header className="mb-2 flex items-center gap-2 text-xs tabular-nums">
+      <header
+        className={cn(
+          "mb-2 flex items-center text-xs tabular-nums",
+          compact && !small ? "flex-wrap gap-x-1 gap-y-1" : "gap-1",
+        )}
+      >
         <span
           data-canvas-grip
           title={canDrag ? canvas.drag : undefined}
           className={cn(
-            "shrink-0",
+            "-m-1 shrink-0 p-1",
             canDrag
               ? "cursor-grab text-muted-foreground active:cursor-grabbing"
               : "cursor-default text-muted-foreground/35",
@@ -144,7 +149,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         </span>
         <span
           className={cn(
-            "shrink-0 rounded-lg px-2 py-1 font-semibold",
+            "shrink-0 rounded-lg px-1.5 py-1 font-semibold",
             compact && "text-2xl",
             small && "text-4xl",
             tiny && "text-6xl",
@@ -155,47 +160,49 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
         </span>
         <span
           className={cn(
-            "mr-auto min-w-0 truncate text-muted-foreground",
-            compact && "text-xl",
-            small && "text-3xl",
+            "min-w-0 truncate text-muted-foreground",
+            compact && !small ? "order-last basis-full text-xl" : small && "text-3xl",
             tiny && "hidden",
           )}
           title={time.title}
         >
-          {small ? `${shot.seconds}${t.seconds}` : time.label}
+          {small ? `${shot.seconds}${t.seconds}` : compact ? time.compact : time.label}
         </span>
-        {data.changed && (
-          <CheckIcon className="size-4 text-selection" aria-label={t.updated(String(number))} />
-        )}
-        {!editing && !tiny && (
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            disabled={locked}
-            aria-label={t.expand(number)}
-            title={t.expand(number)}
-            onClick={data.inspect}
-          >
-            <ExpandIcon />
-          </Button>
-        )}
-        {editing ? (
-          <Button variant="secondary" size="xs" onClick={data.edit}>
-            {t.done}
-          </Button>
-        ) : (
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            className={small ? "sr-only focus:not-sr-only" : undefined}
-            aria-label={t.edit}
-            title={t.edit}
-            onClick={data.edit}
-            disabled={locked}
-          >
-            <PencilIcon />
-          </Button>
-        )}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {data.changed && (
+            <CheckIcon className="size-3 text-selection" aria-label={t.updated(String(number))} />
+          )}
+          {!editing && !tiny && (
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              className="-mx-0.5 size-6"
+              disabled={locked}
+              aria-label={t.expand(number)}
+              title={t.expand(number)}
+              onClick={data.inspect}
+            >
+              <ExpandIcon />
+            </Button>
+          )}
+          {editing ? (
+            <Button variant="secondary" size="xs" onClick={data.edit}>
+              {t.done}
+            </Button>
+          ) : (
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              className={small ? "sr-only focus:not-sr-only" : "-mx-0.5 size-6"}
+              aria-label={t.edit}
+              title={t.edit}
+              onClick={data.edit}
+              disabled={locked}
+            >
+              <PencilIcon />
+            </Button>
+          )}
+        </div>
       </header>
       {editing ? (
         <div data-direct className="grid min-h-0 gap-2 overflow-y-auto text-xs">

@@ -201,7 +201,7 @@ export function StoryPlayer({
               <span className="shrink-0 rounded-lg bg-brand px-2 py-0.5 font-semibold text-brand-foreground">
                 {t.selection(String(number))}
               </span>
-              <span className="min-w-0 truncate" title={time.title}>
+              <span className="min-w-0" title={time.title}>
                 {time.label}
               </span>
               {shot.frame && (

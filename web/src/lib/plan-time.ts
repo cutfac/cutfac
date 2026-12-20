@@ -62,9 +62,39 @@ export function usePlanFilm(
   );
 }
 
-export interface CutTimeLabels {
-  /** The visible planned span, such as `Plan 9–11s`. */
+const tenthsOf = (seconds: number): number =>
+  Number.isFinite(seconds) ? Math.max(0, Math.round(seconds * 10)) : 0;
+
+/** A plan time in clock form: whole seconds as `0:03`, fractional as `0:02.5`. */
+function planClock(seconds: number): string {
+  const tenths = tenthsOf(seconds);
+  const whole = Math.floor(tenths / 10);
+  const fraction = tenths % 10;
+
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}${fraction === 0 ? "" : `.${fraction}`}`;
+}
+
+export interface PlanTimeLabels {
+  /** Length first, then the planned span: `3s · plan 0:00–0:03`. */
   readonly label: string;
+  /** The span without the word plan, for narrow spots: `3s · 0:00–0:03`. */
+  readonly compact: string;
+}
+
+/** A cut's planned length and clock span in the plan's own time. */
+export function planTimeLabels(start: number, end: number, t: Messages["story"]): PlanTimeLabels {
+  const seconds = (tenthsOf(end) - tenthsOf(start)) / 10;
+  const from = planClock(start);
+  const to = planClock(end);
+
+  return { label: t.planSpan(seconds, from, to), compact: t.planRange(seconds, from, to) };
+}
+
+export interface CutTimeLabels {
+  /** The visible planned span, such as `3s · plan 0:00–0:03`. */
+  readonly label: string;
+  /** The planned span without the word plan, such as `3s · 0:00–0:03`. */
+  readonly compact: string;
   /** On hover: the film time when the cut is in the video, otherwise the planned time. */
   readonly title: string;
 }
@@ -76,19 +106,19 @@ export function cutTimeLabels(
   end: number,
   t: Messages["story"],
 ): CutTimeLabels {
-  const label = t.planSpan(start, end);
+  const planned = planTimeLabels(start, end, t);
 
   switch (places.kind) {
     case "none":
-      return { label, title: t.planTime };
+      return { ...planned, title: t.planTime };
     case "one":
       return {
-        label,
+        ...planned,
         title: t.filmSpan(formatTime(places.start), formatTime(places.end)),
       };
     case "pieces":
       return {
-        label,
+        ...planned,
         title: places.pieces
           .map((piece) =>
             t.filmPiece(piece.index, piece.count, formatTime(piece.start), formatTime(piece.end)),

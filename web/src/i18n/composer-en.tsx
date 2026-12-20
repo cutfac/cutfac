@@ -68,7 +68,8 @@ export const composerEn = {
     silent: "None",
     purpose: "Shot purpose",
     seconds: "s",
-    planSpan: (start: number, end: number) => `Plan ${start}–${end}s`,
+    planSpan: (seconds: number, start: string, end: string) => `${seconds}s · plan ${start}–${end}`,
+    planRange: (seconds: number, start: string, end: string) => `${seconds}s · ${start}–${end}`,
     planTime: "Time set in the plan",
     filmSpan: (start: string, end: string) => `Video ${start}–${end}`,
     filmPiece: (index: number, count: number, start: string, end: string) =>

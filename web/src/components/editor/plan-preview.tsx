@@ -7,6 +7,7 @@ import { planTitle } from "../../../../src/core/planning.ts";
 import type { PlanValue } from "../../../../src/core/planningResult.ts";
 import type { StoryboardEdit } from "../../../../src/core/storyboard.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { planTimeLabels } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import { compareShots, timeline, type Beat, type Concept } from "../../lib/storyboard.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
@@ -45,7 +46,7 @@ function ShotCard({
       <div className="mb-1 flex justify-between gap-2 text-xs text-muted-foreground tabular-nums">
         <span className="shrink-0">{story.selection(String(beat.number))}</span>
         <span className="min-w-0 truncate" title={story.planTime}>
-          {story.planSpan(start, end)}
+          {planTimeLabels(start, end, story).label}
         </span>
       </div>
       <div
