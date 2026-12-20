@@ -1,9 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { Effect, Option } from "effect";
 
 import { probeSource, type SourceColor } from "../src/core/compositionSource.ts";
 import { filterPath } from "../src/core/filterPath.ts";
+import * as hdrModule from "../src/core/hdrLut.ts";
 import {
   HDR_LUT_VERSION,
   hdrFilter,
@@ -209,6 +210,28 @@ test("the cube is deterministic, sized and bounded", () => {
     }
   }
 });
+
+it.effect("hdrLut generates the cube once across different folders", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const cube = hdrLutCube(pq709);
+    const spy = spyOn(hdrModule, "hdrLutCube");
+    const first = yield* hdrLut("first", pq709);
+    const second = yield* hdrLut("second", pq709);
+    const generated = spy.mock.calls.length;
+
+    spy.mockRestore();
+
+    const name = `hdr-pq-bt709-to-srgb-bt709-v${HDR_LUT_VERSION}.cube`;
+
+    expect(generated).toBe(1);
+    expect(first).toBe(yield* ws.abs(`first/${name}`));
+    expect(second).toBe(yield* ws.abs(`second/${name}`));
+    expect(first).not.toBe(second);
+    expect(yield* ws.readText(`first/${name}`)).toBe(cube);
+    expect(yield* ws.readText(`second/${name}`)).toBe(cube);
+  }),
+);
 
 it.effect("hdrLut writes once per transfer and primaries with a versioned name", () =>
   Effect.gen(function* () {

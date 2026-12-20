@@ -197,7 +197,25 @@ export function hdrLutCube(source: HdrSource) {
 const lutFile = (source: HdrSource) =>
   `hdr-${source.transfer}-${source.primaries}-to-srgb-bt709-v${HDR_LUT_VERSION}.cube`;
 
-/** Writes (once) a BT.2100 → BT.709 SDR 3D LUT (.cube) under `dir` and returns its absolute path. */
+const cubes = new Map<string, string>();
+
+const cubeFor = (source: HdrSource) => {
+  const key = `${source.transfer}-${source.primaries}-v${HDR_LUT_VERSION}`;
+  const cached = cubes.get(key);
+
+  if (cached !== undefined) return cached;
+
+  const cube = hdrLutCube(source);
+
+  cubes.set(key, cube);
+
+  return cube;
+};
+
+/**
+ * Writes the BT.2100 → BT.709 SDR 3D LUT (.cube) for `source` under `dir` unless that file already
+ * exists, and returns its absolute path. The cube is generated once per transfer/primaries/version.
+ */
 export const hdrLut: (
   dir: string,
   source: HdrSource,
@@ -206,13 +224,12 @@ export const hdrLut: (
   source: HdrSource,
 ) {
   const ws = yield* Workspace;
-  const key = `${source.transfer}-${source.primaries}`;
   const file = `${dir}/${lutFile(source)}`;
 
   return yield* ws.exclusive(
-    `hdr-lut:${key}`,
+    `hdr-lut:${file}`,
     Effect.gen(function* () {
-      if (!(yield* ws.exists(file))) yield* ws.writeText(file, hdrLutCube(source));
+      if (!(yield* ws.exists(file))) yield* ws.writeText(file, cubeFor(source));
 
       return yield* ws.abs(file);
     }),
