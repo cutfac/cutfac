@@ -156,6 +156,59 @@ function anchorAt(
   return index < 0 ? undefined : index;
 }
 
+/**
+ * Shift-click anchor for a selection restored without the strip's local anchor (after a remount or
+ * returning from the canvas): the first selected cut's segment, so shift-click extends from there.
+ */
+export function anchorOf(
+  segments: readonly CutMapSegment[],
+  target: Target,
+  production: string,
+): CutAnchor | undefined {
+  const cut = target.cut;
+
+  if (
+    cut === undefined ||
+    target.lost === true ||
+    cut.production !== production ||
+    target.start !== cut.start ||
+    target.end !== cut.end
+  )
+    return undefined;
+
+  const shots = new Set(shotsOf(cut).map((entry) => entry.shot));
+
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+
+    if (
+      segment === undefined ||
+      segment.kind === "extra" ||
+      segment.shot.id === undefined ||
+      !shots.has(segment.shot.id) ||
+      segment.from < cut.start ||
+      segment.until > cut.end
+    )
+      continue;
+
+    if (cut.piece !== undefined) {
+      const piece = pieceOf(segments, index);
+
+      if (
+        segment.shot.id !== cut.shot ||
+        piece === undefined ||
+        piece.index !== cut.piece.index ||
+        piece.count !== cut.piece.count
+      )
+        continue;
+    }
+
+    return { production, shot: segment.shot.id, from: segment.from, until: segment.until };
+  }
+
+  return undefined;
+}
+
 /** Whether a shift-click still extends the selection the anchor made. */
 export function canExtend(
   segments: readonly CutMapSegment[],

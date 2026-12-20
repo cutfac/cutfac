@@ -13,6 +13,7 @@ import { useMessages } from "../../i18n/index.ts";
 import type { LiveFilm } from "../../lib/composition-clip.ts";
 import { productionFor } from "../../lib/cut-lineage.ts";
 import {
+  anchorOf,
   cutMap,
   extendRange,
   pieceOf,
@@ -215,7 +216,8 @@ function StoryStripView({
     if (segment.kind === "extra" || segment.shot.id === undefined) return;
 
     if (extend) {
-      const range = extendRange(segments, anchor, index, target);
+      const from = anchor ?? anchorOf(segments, target, production);
+      const range = extendRange(segments, from, index, target);
 
       if (range !== undefined) {
         const cut = {

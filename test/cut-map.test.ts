@@ -5,6 +5,7 @@ import { Option } from "effect";
 import { retimeClip, sliceClip } from "../src/core/clipSlice.ts";
 import { frameInFilm } from "../src/core/styleFrameCheck.ts";
 import {
+  anchorOf,
   canExtend,
   cutMap,
   cutPlaces,
@@ -278,6 +279,110 @@ describe("cut map", () => {
     });
     expect(extendRange(segments, anchor, 2, target)).toBeUndefined();
     expect(pieceOf(segments, 2)).toEqual({ index: 2, count: 2 });
+  });
+
+  test("anchorOf restores the shift-click anchor from the selection after a remount", () => {
+    const film = video([scene("a", 30), scene("b", 30), scene("c", 30), scene("d", 30)]);
+
+    const { segments } = cutMap(film, plan("a", "b", "c", "d"));
+
+    const targetB = {
+      start: 1,
+      end: 2,
+      cut: { production: "prod", shot: "b", number: 2, start: 1, end: 2 },
+    };
+
+    const anchor = anchorOf(segments, targetB, "prod");
+
+    expect(anchor).toEqual({ production: "prod", shot: "b", from: 1, until: 2 });
+    expect(extendRange(segments, anchor, 0, targetB)).toEqual({
+      start: 0,
+      end: 2,
+      first: { shot: "a", number: 1 },
+      rest: [{ shot: "b", number: 2 }],
+    });
+
+    const range = {
+      start: 1,
+      end: 4,
+      cut: {
+        production: "prod",
+        shot: "b",
+        number: 2,
+        rest: [
+          { shot: "c", number: 3 },
+          { shot: "d", number: 4 },
+        ],
+        start: 1,
+        end: 4,
+      },
+    };
+
+    const rangeAnchor = anchorOf(segments, range, "prod");
+
+    expect(rangeAnchor).toEqual({ production: "prod", shot: "b", from: 1, until: 2 });
+    expect(extendRange(segments, rangeAnchor, 0, range)).toEqual({
+      start: 0,
+      end: 2,
+      first: { shot: "a", number: 1 },
+      rest: [{ shot: "b", number: 2 }],
+    });
+  });
+
+  test("anchorOf ignores a selection that is not a current cut target", () => {
+    const film = video([scene("a", 30), scene("b", 30)]);
+    const { segments } = cutMap(film, plan("a", "b"));
+
+    const target = {
+      start: 1,
+      end: 2,
+      cut: { production: "prod", shot: "b", number: 2, start: 1, end: 2 },
+    };
+
+    expect(anchorOf(segments, {}, "prod")).toBeUndefined();
+    expect(anchorOf(segments, { ...target, lost: true }, "prod")).toBeUndefined();
+    expect(anchorOf(segments, target, "other")).toBeUndefined();
+    expect(anchorOf(segments, { ...target, start: 1.5 }, "prod")).toBeUndefined();
+    expect(
+      anchorOf(
+        segments,
+        {
+          start: 0,
+          end: 1,
+          cut: { production: "prod", shot: "gone", number: 3, start: 0, end: 1 },
+        },
+        "prod",
+      ),
+    ).toBeUndefined();
+  });
+
+  test("anchorOf lands on the selected piece of a split cut", () => {
+    const film = video([
+      scene("b-one", 30, { id: "b", from: 0, until: 30 }),
+      scene("b-two", 30, { id: "b", from: 0, until: 30 }),
+    ]);
+
+    const { segments } = cutMap(film, plan("b"));
+
+    const target = {
+      start: 1,
+      end: 2,
+      cut: {
+        production: "prod",
+        shot: "b",
+        number: 1,
+        piece: { index: 2, count: 2 },
+        start: 1,
+        end: 2,
+      },
+    };
+
+    expect(anchorOf(segments, target, "prod")).toEqual({
+      production: "prod",
+      shot: "b",
+      from: 1,
+      until: 2,
+    });
   });
 
   test("a deleted shot is reported missing instead of vanishing from the map", () => {
