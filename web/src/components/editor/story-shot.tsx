@@ -12,7 +12,6 @@ import { use } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
 import { fileUrl } from "../../api.ts";
@@ -24,6 +23,7 @@ import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
 import { usePlanning } from "./planning-context.ts";
+import { ShotFields } from "./shot-fields.tsx";
 import { Sketch, validDrawing } from "./sketch.tsx";
 import { AreaMark } from "./stage-marks.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
@@ -101,7 +101,7 @@ export function StoryDrawing({ shot }: { shot: Shot }) {
 }
 
 function ShotCard({ data }: NodeProps<ShotNode>) {
-  const t = useMessages().story;
+  const { story: t, strip } = useMessages();
   const canvas = useMessages().canvas;
   const { page, item } = usePlanning()!;
   const { state } = useStoryInteraction();
@@ -245,17 +245,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
               {t.colorOriginal}
             </Button>
           )}
-          {(["line", "visual", "purpose"] as const).map((field) => (
-            <label key={field}>
-              {t[field]}
-              <Textarea
-                className="min-h-9"
-                rows={1}
-                value={shot[field]}
-                onChange={(e) => data.update({ [field]: e.target.value })}
-              />
-            </label>
-          ))}
+          <ShotFields shot={shot} update={data.update} story={t} strip={strip} />
         </div>
       ) : (
         <div className={cn("flex min-h-0 flex-1 gap-2 overflow-hidden", !portrait && "flex-col")}>

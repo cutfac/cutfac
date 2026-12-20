@@ -10,6 +10,8 @@ export const stripKo: typeof stripEn = {
   show: "보기",
   hide: "숨기기",
   cutLabel: (n) => `${n}번 컷`,
+  shotPicture: "화면",
+  shotPictureHint: "보이는 장면과 움직임, 들리는 소리",
   cutsLabel: (cut) =>
     `${cutNumbers(cut)}번 컷${cut.piece === undefined ? "" : ` · ${piece(cut.piece)}`}`,
   piece,
