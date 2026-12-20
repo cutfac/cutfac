@@ -198,6 +198,37 @@ path of A. Create A and B under `library/workspaces/` with `bun src/cli.ts init 
 Opening the saved workspace alone misses a handler registered before its activation callback
 was initialized. Check the board's current workspace after each switch.
 
+### Planning canvas and apply smoke test
+
+Use Argent against a cold Cutfac Dev launched with a temporary `--user-data-dir`, whose
+`settings.json` points at a disposable copy of a workspace that has an item with a storyboard and a
+produced video, never a real workspace. Argent's Chromium tools reach the app through its DevTools
+port. After each step, check what is on screen and in `items/<id>/planning.json`, `item.yaml` and
+`composition.json`.
+
+1. Open the planning canvas from the editor (기획 캔버스). The working row is framed, with cut
+   descriptions readable (zoom at least 66%). The toolbar's 시안으로 영상 만들기 is the
+   primary button, and 요청 덧붙여 만들기… opens the production dialog. Each row action
+   is a labeled button: 바뀐 컷 N개 영상에 적용 or 작업 줄로 쓰기 first,
+   then 가져오기, 줄 복제 and 줄 빼기.
+2. Move or zoom the canvas, go back to the editor and reopen it: the canvas returns to where it
+   was left, also after reloading the window.
+3. Add a note under the working row, then duplicate the row: the copy appears below, and the note
+   stays in view.
+4. Edit a cut (the 화면 field first): the bar reads "수정 N개 · 자동 저장됨" and
+   `planning.json` gains a draft for that version; "vN로 저장" turns it into a new manual
+   version (`origin: "edit"`) and clears the draft; 수정 취소 drops it after confirming.
+5. The toolbar toggle reads 내 수정 전 after your edit (AI 수정 전 right after an agent
+   revision) and marks only the cuts that changed; 지금 보기 returns.
+6. Change two cuts, open 바뀐 컷 N개 영상에 적용 and uncheck one: the summary, warnings and
+   estimate follow the selection. Apply: `item.yaml` gets a feedback entry with
+   `creative.adopt.shots` listing only the checked cut. Reload the window while it runs: the row
+   header and prompt still show "N번 컷 적용 중", and another apply is refused.
+   When it finishes, the editor selects and loops the applied scenes;
+   `composition.json`'s revision moves.
+7. Undo the request (이전으로 되돌리기): the composition goes back, and the editor no longer
+   jumps to those scenes later. Check the main log and the board console for errors.
+
 ### Playback under load
 
 Launch a muted test instance (`--mute-audio`) with a temporary profile and workspace. Use Argent
