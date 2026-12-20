@@ -10,6 +10,8 @@ const server = `http://localhost:${process.env["CUTFAC_PORT"] ?? 4317}`;
 export default defineConfig({
   root: "web",
   plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss()],
+  // Vite's dependency scan doesn't follow `new Worker(new URL(...))`, so scan the workers as entries too.
+  optimizeDeps: { entries: ["**/*.html", "src/**/*-worker.ts"] },
   resolve: { alias: { "@": fileURLToPath(new URL("./web/src", import.meta.url)) } },
   build: { outDir: "../dist/web", emptyOutDir: true },
   server: {
