@@ -172,8 +172,33 @@ alternatives, and a row's videos stay attached to it.
   instructions to the plan and edits in the production dialog. In 크게 보기 the bar keeps only the
   breadcrumb, save errors and 수정본 도착. The player's × closes the large view.
 - The app icon rail hides on the canvas. ⌘B toggles the sidebar. ⌘K shows the 캔버스 group first
-  in the command palette. 새 창에서 열기 detaches the canvas; ⌘K there opens that window's own
-  palette. 다시 붙이기 brings it back.
+  in the command palette. 새 창에서 열기 moves the canvas into its own window, and the main window
+  shows the video editor beside it: player, timeline, strips and the editor chat, which talks about
+  the video. The canvas window has its own prompt and ⌘K palette. 캔버스 창 보기 in the main title
+  bar brings the window forward, and controls that open the canvas from the editor do the same.
+  다시 붙이기 (in either window) closes it and shows the canvas in the main window again; closing
+  the window itself keeps the editor, and 기획 캔버스 reopens the canvas there. The window opens
+  where it was last closed. It keeps the page it showed while the editor sends requests and while
+  a video is made from it; a video made from unsaved edits follows the version those edits were
+  saved as. Moving the canvas into its own window or back while a request, a save or a 새 줄 is on
+  its way doesn't count as moving away: what it brings still opens, and a video made from it still
+  goes back to the editor once the canvas is docked. Picking a page meanwhile, even the same one,
+  keeps that page. Work that finishes after an editor tab switch goes by the video's editor as it
+  is when it finishes. The editor open by then reads the video again from the workspace rather
+  than taking the older copy the work came back with, and opens the result, also in a canvas
+  window opened since, once what it read has it. A request from the editor's composer
+  goes by where it was sent from, even if it is taken while another tab is open: sent from a
+  planning page, it leaves that page; sent from the video, it lets the latest planning result
+  lead, unless a canvas window is open by then. A page the canvas
+  window held on its own, rather than one the user picked, stays that way after the app restarts and
+  still follows one request about notes after another. While it is open, the editor hides 기획 캔버스 and
+  the 기획 기록 menu's 편집기 item. In the canvas window, Undo and Redo act on typing in text
+  fields or on canvas changes such as drawing a figure. They never touch the video. The figure
+  tools and their keys work as on the docked canvas.
+  Both windows edit the same video and share the same chat. The editor's
+  Undo and Redo (by button, key, menu or palette) still act on the video. What agents make still
+  shows in both windows. Version history, a preview or a merge in the editor leaves the canvas
+  window as it is; a docked canvas closes for those as before.
 - The bottom pill holds 선택 (V), 이동 (H), 메모 (N), 자료, 새 줄 and ⌘K. Hold Space to pan
   temporarily. The zoom percentage opens the zoom menu: ⇧1 fits everything, ⇧2 fits the selection,
   ⇧0 returns to 100%, and + and − zoom in and out. Canvas shortcuts leave text fields and input
@@ -281,7 +306,10 @@ alternatives, and a row's videos stay attached to it.
   from the current video: one cut per scene, each showing a still of that scene (the style check's
   representative frame, else the scene's middle) with the production plan's text, marked "(1/2)"
   for split parts and named by its caption or "N번 장면" for a scene the plan didn't have. It lands
-  below the production's row, opens as the active row and the canvas frames it. The video doesn't
+  below the production's row, opens as the active row and the canvas frames it; from the editor
+  with the canvas in its own window, that window comes forward. With that window, if it was
+  closed or moved to another page meanwhile, the row is made but the canvas stays where it is.
+  A docked canvas opens the new row even then. The video doesn't
   change until cuts are applied. Without a saved video or a production behind it, while a video
   edit is still being saved, or while previewing an older version from history, the button is
   disabled and its title says why. If the video changed in the meantime it says "영상이 바뀌었어요.

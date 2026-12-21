@@ -231,8 +231,15 @@ port. After each step, check what is on screen and in `items/<id>/planning.json`
 7. Undo the request (이전으로 되돌리기): the composition goes back, and the editor no longer
    jumps to those scenes later. Check the main log and the board console for errors.
 8. Reopen the canvas. ⌘K shows the 캔버스 group first. Dismiss it, choose 새 창에서 열기 and
-   press ⌘K there: one palette opens in the detached window, none in the main window. Close it
-   and choose 다시 붙이기. H pans, V selects and holding Space while dragging pans until release.
+   press ⌘K there: one palette opens in the detached window, none in the main window. The main
+   window shows the video editor; play the video while the canvas window stays open. Edit a cut
+   in the canvas window and check the editor's storyboard strip after it saves. Both windows
+   share the same video and chat. In the editor, split a clip and press ⌘Z to undo the split.
+   In the canvas window, draw a figure and press ⌘Z: the figure disappears and the video stays
+   as it is. Open version history in the editor: the canvas window stays open.
+   Choose 다시 붙이기, detach again, move the window and close it itself: the editor stays.
+   Reopen the canvas with 기획 캔버스; 새 창에서 열기 opens the window where it was. Choose
+   다시 붙이기. H pans, V selects and holding Space while dragging pans until release.
    Double-click a card for 크게 보기, close it and press Enter on the focused card for 직접 편집.
    Finish editing the cut, double-click the viewed row's title and rename it. In the bottom pill,
    메모 focuses a new note, 자료 lets you place a reference and 새 줄 adds a row from the video.
