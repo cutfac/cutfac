@@ -45,9 +45,11 @@ export function nativeDrag(host: Host) {
     const event = new Event(type, { bubbles: true, cancelable: true });
     Object.assign(event, { dataTransfer, relatedTarget: null });
     Object.defineProperty(event, "target", { value: target });
-    await act(() => {
+    // Flush capture updates and microtasks, but don't yield to timers mid-dispatch as awaiting act does.
+    act(() => {
       document.dispatchEvent(event);
     });
+    await Promise.resolve();
 
     return type === "dragover" ? event : host.dispatch(event, target);
   };
