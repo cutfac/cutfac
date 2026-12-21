@@ -63,9 +63,11 @@ function useSaveFlash(saved: boolean) {
 export function PlanningActions({
   menu,
   previewing = false,
+  labelClassName = "@max-2xl/bar:sr-only",
 }: {
   menu: PlanningVersions;
   previewing?: boolean;
+  labelClassName?: string;
 }) {
   const { creative: t, canvasBar } = useMessages();
   const { page, save, writer, show, select, disabled } = usePlanning()!;
@@ -143,9 +145,9 @@ export function PlanningActions({
                 onClick={() => void select("checkpoint")}
               >
                 <GitBranchIcon />
-                <span className="@max-2xl/bar:sr-only">{status.action}</span>
+                <span className={labelClassName}>{status.action}</span>
               </Button>
-              {!waiting && <DiscardDraft />}
+              {!waiting && <DiscardDraft labelClassName={labelClassName} />}
             </>
           )}
         </>
@@ -155,7 +157,13 @@ export function PlanningActions({
   );
 }
 
-function DiscardDraft({ local = false }: { local?: boolean }) {
+function DiscardDraft({
+  local = false,
+  labelClassName,
+}: {
+  local?: boolean;
+  labelClassName?: string;
+}) {
   const [open, setOpen] = useState(false);
   const { writer, select, disabled } = usePlanning()!;
   const view = useCanvasWindow();
@@ -179,7 +187,7 @@ function DiscardDraft({ local = false }: { local?: boolean }) {
         }
       >
         <RotateCcwIcon />
-        {!local && <span className="@max-2xl/bar:sr-only">{t.discardEdits}</span>}
+        {!local && <span className={labelClassName}>{t.discardEdits}</span>}
       </DialogTrigger>
       {open && (
         <DialogContent container={view.document.body}>

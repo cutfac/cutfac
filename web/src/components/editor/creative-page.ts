@@ -127,11 +127,14 @@ export interface StoryPageLocks {
   readonly merging: boolean;
 }
 
-/** Whether an editor lock takes the stage, closing the planning page so its banner shows. */
+/**
+ * Whether an editor lock takes the stage, closing the planning page so its banner shows. A canvas
+ * in its own window stays open.
+ */
 export const storyPageBlocked = ({ editing, history, preview, merging }: StoryPageLocks): boolean =>
   editing || history || preview || merging;
 
-export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked: boolean) {
+export function useStoryPage(item: ItemDetail | undefined, run: LiveRun) {
   const [pick] = useSessionField("storyPick");
   const [drafts] = useSessionField("storyDrafts");
   const [outlines] = useSessionField("outlineDrafts");
@@ -146,7 +149,7 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun, blocked
 
   if (item && book) notePlanningBook(item.id, book);
 
-  if (!item || !book || item.planningError || blocked || pick === null) return;
+  if (!item || !book || item.planningError || pick === null) return;
   const { pick: activePick, last } = pageFeedback(item.doc.feedback, pick, book.versions);
   const current = book.versions.find((v) => v.id === book.current);
 

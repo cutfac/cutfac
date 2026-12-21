@@ -1,12 +1,5 @@
 import { Option } from "effect";
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import type { Adoption } from "../../../../src/core/adoptionSchema.ts";
 import type { DraftValue, Planning } from "../../../../src/core/planning.ts";
@@ -23,15 +16,25 @@ import { requestPointers, type PointerDraft } from "../../lib/pointer-draft.ts";
 import { pinFrames } from "../../lib/pointer-frames.ts";
 import type { OnRun } from "../../lib/run.ts";
 import type { Concept } from "../../lib/storyboard.ts";
-import { BoardRowAdopt, noAdoptRow, noRowChanges } from "./adopt-flow.tsx";
+import { noAdoptRow, noRowChanges } from "./adopt-flow.tsx";
 import { attachedReferences } from "./attachments.tsx";
 import { temporaryRowPlace, type RowPlace } from "./canvas-board.ts";
 import { rowPlaceIn, rowPlan } from "./canvas-data.ts";
+import { useCanvasDetach } from "./canvas-window.tsx";
 import type { CreativePage } from "./creative-page.ts";
-import { PlanningContext } from "./planning-context.ts";
+import { navigation, type Navigation } from "./pick-identity.ts";
 import { planningRequests } from "./planning-request.ts";
 import { planningVersions } from "./planning-versions.ts";
+import { useRecentRow } from "./recent-row.ts";
 import { usePlanningCanvas } from "./use-planning-canvas.ts";
+
+/** A production's row and cuts, and the videos attached and the place the user asked from. */
+interface Making {
+  readonly row?: string | undefined;
+  readonly adoption?: Adoption;
+  readonly pointers?: PointerDraft;
+  readonly asked?: Navigation | undefined;
+}
 
 export interface PlanningProps {
   page: CreativePage;
@@ -59,6 +62,7 @@ export function usePlanningController({
   const [paths] = useSessionField("attachments");
   const [uploading] = useSessionField("uploading");
   const attachments = attachedReferences(item, paths).map((ref) => ref.path);
+  const detach = useCanvasDetach();
   const [writer] = useState(() => draftWriter(session, item, page.key, onItem));
   const save = useSyncExternalStore(writer.subscribe, writer.read);
   const { show, select } = planningVersions({ page, item, session, writer });
@@ -121,8 +125,7 @@ export function usePlanningController({
   const [making, setMaking] = useState(false);
   const makingRef = useRef(false);
   const retryForks = useRef(new Map<string, string>());
-  const [recentRowId, setRecentRowId] = useState<string | undefined>(undefined);
-  const recentTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const { recentRowId, markRecent } = useRecentRow();
   const [focusNote, setFocusNote] = useState<string | undefined>(undefined);
 
   function requestNoteFocus(id: string) {
@@ -155,6 +158,7 @@ export function usePlanningController({
     latestPlan,
     onItem,
     onRun,
+    ...(detach && { isDetached: detach.isDetached }),
   });
 
   async function reloadFromServer(signal?: AbortSignal) {
@@ -180,12 +184,6 @@ export function usePlanningController({
     } catch {
       return undefined;
     }
-  }
-
-  function markRecent(id: string) {
-    setRecentRowId(id);
-    clearTimeout(recentTimer.current);
-    recentTimer.current = setTimeout(() => setRecentRowId(undefined), 1600);
   }
 
   async function settledBook() {
@@ -273,13 +271,6 @@ export function usePlanningController({
     latestBookRef.current = page.book;
   }, [page.book]);
 
-  useEffect(
-    () => () => {
-      clearTimeout(recentTimer.current);
-    },
-    [],
-  );
-
   useEffect(() => {
     writer.resume(initial);
 
@@ -308,13 +299,9 @@ export function usePlanningController({
     else if (page.version && !session.get("storyPick")?.version) show(page.version);
   }
 
-  function act(
-    kind: CreativeRequest["kind"],
-    body: string,
-    produce?: { row?: string; adoption?: Adoption; pointers?: PointerDraft },
-  ) {
+  function act(kind: CreativeRequest["kind"], body: string, made: Making = {}) {
+    const { row, adoption, pointers, asked } = made;
     const current = pageRef.current;
-    const { row, adoption, pointers } = produce ?? {};
 
     const avoid =
       kind === "ideas"
@@ -338,7 +325,7 @@ export function usePlanningController({
     const creative =
       kind === "produce" && adoption !== undefined ? { ...withRow, adopt: adoption } : withRow;
 
-    return submit(body, { creative }, pointers);
+    return submit(body, { creative }, { asked, pointers });
   }
 
   const retry = () => submit(page.feedback.body, { creative: page.creative });
@@ -368,10 +355,17 @@ export function usePlanningController({
     return row === undefined ? {} : { row };
   }
 
+  /**
+   * With a canvas window, where the user was before the row is placed, so a page picked meanwhile
+   * stays. Docked, the request goes by the pick it leaves from.
+   */
+  const askedFrom = () => (detach?.isDetached() ? navigation(session) : undefined);
+
   const make = async (instruction?: string) => {
     if (makingRef.current || session.get("sending")) return false;
     const pointers = session.get("pointers");
     const unpin = pinFrames(requestPointers(pointers));
+    const asked = askedFrom();
     makingRef.current = true;
     setMaking(true);
 
@@ -383,7 +377,7 @@ export function usePlanningController({
       return await act(
         "produce",
         instruction?.trim() ? c.makeBody + "\n" + instruction.trim() : c.makeBody,
-        { ...placed, pointers },
+        { ...placed, pointers, asked },
       );
     } finally {
       unpin();
@@ -396,6 +390,7 @@ export function usePlanningController({
     if (makingRef.current || session.get("sending")) return false;
     const pointers = session.get("pointers");
     const unpin = pinFrames(requestPointers(pointers));
+    const asked = askedFrom();
     makingRef.current = true;
     setMaking(true);
 
@@ -415,6 +410,7 @@ export function usePlanningController({
         ...placed,
         adoption,
         pointers,
+        asked,
       });
     } finally {
       unpin();
@@ -467,24 +463,4 @@ export function usePlanningController({
     reload: () => reloadFromServer(),
     activeRowId,
   };
-}
-
-export function PlanningProvider({
-  options,
-  children,
-}: {
-  options: PlanningProps;
-  children: ReactNode;
-}) {
-  const planning = usePlanningController(options);
-
-  return (
-    <PlanningContext value={planning}>
-      {options.page.kind === "board" ? (
-        <BoardRowAdopt planning={planning}>{children}</BoardRowAdopt>
-      ) : (
-        children
-      )}
-    </PlanningContext>
-  );
 }

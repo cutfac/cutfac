@@ -84,7 +84,6 @@ export const creativeEn = {
   askAgent: "Agent chat",
   detach: "Open in new window",
   showWindow: "Show canvas",
-  detached: "Editing in a separate window",
   popupBlocked: "Couldn’t open the canvas. Allow pop-ups for this site and try again.",
   history: "Planning history",
   more: "More ideas",

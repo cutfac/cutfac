@@ -13,6 +13,7 @@ export function useSelection(
   files: readonly Media[],
   media: Media | undefined,
   film: Composition | undefined,
+  isDetached: () => boolean,
 ) {
   const t = useMessages().render;
   const [target, setTarget] = useSessionField("target");
@@ -36,9 +37,12 @@ export function useSelection(
 
   const clear = () => point(() => NO_TARGET);
 
-  /** Show `name` and put the playhead at `at`, waiting for the file to load if it is another. */
+  /**
+   * Show `name` and put the playhead at `at`, waiting for the file to load if it is another. A
+   * docked canvas closes for it; one in its own window stays beside the editor.
+   */
   function goTo(name: string | undefined, at: number | undefined) {
-    setStoryPick(null);
+    if (!isDetached()) setStoryPick(null);
     const next = files.find((entry) => entry.name === name);
     const switching = next !== undefined && next.name !== media?.name;
 

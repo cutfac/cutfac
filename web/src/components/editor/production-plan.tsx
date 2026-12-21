@@ -16,6 +16,7 @@ import { cutPlaces } from "../../lib/cut-map.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import type { Beat } from "../../lib/storyboard.ts";
 import { formatTime } from "../../lib/time.ts";
+import { useCanvasDetach } from "./canvas-window.tsx";
 import { PlanPreview } from "./plan-preview.tsx";
 import type { RequestActions } from "./request-actions.ts";
 
@@ -62,6 +63,7 @@ export function ProductionPlan({
   const [check, setCheck] = useState<StyleCheckView | null | undefined>(undefined);
   const heading = useRef<HTMLHeadingElement>(null);
   const [, pick] = useSessionField("storyPick");
+  const detach = useCanvasDetach();
   const [history] = useSessionField("history");
   const [editing] = useSessionField("caption");
   const { plan, outline, ideas = [], base } = creative;
@@ -258,6 +260,7 @@ export function ProductionPlan({
                 onClick={() => {
                   setOpen(false);
                   pick({ id: version.feedbackId, index: version.index, version: version.id });
+                  detach?.reveal();
                 }}
               >
                 {draft && draft.value.kind !== "ideas" ? t.openDraft : t.open}

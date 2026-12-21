@@ -110,6 +110,7 @@ const snapshot = Schema.Struct({
             version: Schema.optionalKey(Schema.NonEmptyString),
           }),
         ),
+        pinned: Schema.optionalKey(Schema.Literal(true)),
       }),
     ),
   ),

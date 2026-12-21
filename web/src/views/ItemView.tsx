@@ -19,13 +19,14 @@ import {
   useAttachments,
 } from "../components/editor/attachments.tsx";
 import type { BoxAsk } from "../components/editor/box-prompt.tsx";
+import { CanvasDetachContext } from "../components/editor/canvas-window.tsx";
 import { Chat, ChatComposer, ChatTabs } from "../components/editor/chat.tsx";
 import { editInput, preferredAgent, sendRequest } from "../components/editor/composer.tsx";
-import { storyPageBlocked, useStoryPage } from "../components/editor/creative-page.ts";
 import { Details } from "../components/editor/details.tsx";
 import { SectionGrip } from "../components/editor/dock-grip.tsx";
 import { EditorStage } from "../components/editor/editor-stage.tsx";
 import { VersionHistory } from "../components/editor/history.tsx";
+import { useItemCanvas } from "../components/editor/item-canvas.ts";
 import { MediaStrip } from "../components/editor/item-media.tsx";
 import { Toolbar } from "../components/editor/item-toolbar.tsx";
 import { ItemDock } from "../components/editor/planning-dock.tsx";
@@ -33,7 +34,6 @@ import { MergePreviewProvider } from "../components/editor/preview-banner.tsx";
 import { RenderProvider } from "../components/editor/render-card.tsx";
 import { useSampleGuide } from "../components/editor/sample-guide.tsx";
 import { ShortcutsDialog } from "../components/editor/shortcuts.tsx";
-import { StoryStage } from "../components/editor/storyboard.tsx";
 import { ItemDir } from "../components/editor/style-artwork.tsx";
 import { useAdoptLanding } from "../components/editor/use-adopt-landing.ts";
 import { useEditorPlayback } from "../components/editor/use-editor-playback.ts";
@@ -103,25 +103,21 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
 
   const editing = captionEditing || clips.pending;
 
-  const { target, ghost, loop, setLoop, point, clear, retarget, show, pick, applied } =
-    useSelection(player, files, media, film);
-
-  const page = useStoryPage(
+  const { canvasPage, mainPage, detach, child } = useItemCanvas(
     item,
     run,
-    storyPageBlocked({
-      editing,
-      history: versionView.open,
-      preview: !!preview,
-      merging,
-    }),
+    { editing, history: versionView.open, preview: !!preview, merging },
+    reload,
   );
+
+  const { target, ghost, loop, setLoop, point, clear, retarget, show, pick, applied } =
+    useSelection(player, files, media, film, detach.isDetached);
 
   useAdoptLanding({
     item,
     film,
     previewing: preview !== undefined || merging,
-    editing: editing || page !== undefined,
+    editing: editing || mainPage !== undefined,
     player,
     media,
     setMediaName,
@@ -157,7 +153,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   }
 
   const replyTimes: ReplyTimes | undefined =
-    video && !page
+    video && !mainPage
       ? {
           duration: playback.duration,
           onPick: (from, to) => {
@@ -168,7 +164,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
       : undefined;
 
   function edit(command: EditCommand) {
-    if (item === undefined || running || editing || preview || merging || page) return;
+    if (item === undefined || running || editing || preview || merging || mainPage) return;
 
     const entry = command === "undo" ? undoable(item.history) : redoable(item.history);
 
@@ -179,7 +175,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
 
   usePlaybackKeys({
     player,
-    video: video && !page,
+    video: video && !mainPage,
     fps: playback.fps,
     target,
     point,
@@ -225,7 +221,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const fallback = preferredAgent(workspace.config.agent.default, statuses);
   const latest = run.agent === undefined ? item.active : run;
   const { agent, picks } = chatSelection(chosen, fallback, defaults, latest, item.doc.feedback);
-  const inEditor = editing || !!page;
+  const inEditor = editing || !!mainPage;
 
   const steering =
     running &&
@@ -273,45 +269,45 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   };
 
   return (
-    <ItemDir value={item?.dir}>
-      <InTitleBar>
-        <Toolbar
-          live={filmError ? undefined : live}
-          item={item}
-          editing={inEditor || preview !== undefined}
-          locked={merging}
-          planning={!!page}
-          media={inEditor || !download ? undefined : `${item.dir}/${download.name}`}
-          running={running}
-          agent={run.agent}
-          asking={askingOf(run)}
-          versions={versionView.open}
-          onItem={setData}
-          onEdit={edit}
-          onVersions={versionView.toggle}
-          onShortcuts={() => setShortcuts(true)}
-        />
-      </InTitleBar>
-      <MergePreviewProvider>
-        <ItemDock
-          planning={
-            page
-              ? {
-                  page,
-                  item,
-                  onItem: setData,
-                  onRun: session.setRun,
-                  agent,
-                  settings: picks[agent],
-                  busy: running,
-                }
-              : undefined
-          }
-          attention={!!askingOf(run)}
-          stage={
-            page ? (
-              <StoryStage />
-            ) : (
+    <CanvasDetachContext value={detach}>
+      <ItemDir value={item?.dir}>
+        <InTitleBar>
+          <Toolbar
+            live={filmError ? undefined : live}
+            item={item}
+            editing={inEditor || preview !== undefined}
+            locked={merging}
+            planning={!!mainPage}
+            media={inEditor || !download ? undefined : `${item.dir}/${download.name}`}
+            running={running}
+            agent={run.agent}
+            asking={askingOf(run)}
+            versions={versionView.open}
+            onItem={setData}
+            onEdit={edit}
+            onVersions={versionView.toggle}
+            onShortcuts={() => setShortcuts(true)}
+          />
+        </InTitleBar>
+        <MergePreviewProvider>
+          <ItemDock
+            canvas={
+              canvasPage
+                ? {
+                    page: canvasPage,
+                    item,
+                    onItem: setData,
+                    onRun: session.setRun,
+                    agent,
+                    settings: picks[agent],
+                    busy: running,
+                  }
+                : undefined
+            }
+            child={child}
+            detached={detach.detached}
+            attention={!!askingOf(run)}
+            stage={
               <EditorStage
                 item={item}
                 run={run}
@@ -352,129 +348,129 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                   setTab("chat");
                 }}
               />
-            )
-          }
-          // A strip shows once it holds something to choose from: a second file, or a file kept for agents.
-          strips={{
-            media:
-              page || media === undefined || files.length < 2 ? undefined : (
-                <MediaStrip
-                  item={item}
-                  files={files}
-                  draft={draft}
-                  shown={media}
-                  waiting={playback.waiting || playback.pending}
-                  poster={playback.cached?.poster}
-                  onPick={pick}
-                  onItem={setData}
-                  onUploaded={setMediaName}
-                />
-              ),
-            references:
-              item.references.length === 0 ? undefined : (
-                <ReferenceStrip
-                  item={item}
-                  onItem={setData}
-                  onPreview={() => player.pause()}
-                  onAttach={(path) => {
-                    chatFiles.attach(path);
-                    focusComposer();
-                  }}
-                  onDetach={(path) => detachEverywhere([chatFiles, boxFiles], path)}
-                />
-              ),
-          }}
-          chat={
-            <aside className="flex min-h-0 flex-1 flex-col">
-              {/* Kept mounted under the version history, so the chat keeps its scroll and drafts. */}
-              <div className={cn("flex min-h-0 flex-1 flex-col", versionView.open && "hidden")}>
-                <Tabs value={tab} onValueChange={setTab} className="min-h-0 flex-1">
-                  <ChatTabs details grip={!versionView.open} />
-                  {/* Kept mounted so the chat keeps its scroll and a half-written answer across tabs. */}
-                  <TabsContent value="chat" keepMounted className="flex min-h-0 flex-col">
-                    <RenderProvider value={renderView}>
-                      <ReplyTimesProvider value={replyTimes}>
-                        <Chat
-                          reuse={reuse}
-                          item={item}
-                          media={media}
-                          run={run}
-                          statuses={statuses}
-                          agent={agent}
-                          picks={picks}
-                          onAgent={(runner) => pickModel(runner, picks[runner])}
-                          inputRef={inputRef}
-                          onItem={setData}
-                          onRun={session.setRun}
-                          film={film}
-                          onShow={show}
-                          onRetarget={retarget}
-                          onCompare={() => player.pause()}
-                          onApplied={applied}
-                        />
-                      </ReplyTimesProvider>
-                    </RenderProvider>
-                  </TabsContent>
-                  <TabsContent value="details" className="min-h-0 overflow-y-auto">
-                    <SelectionArea className="p-4">
-                      <Details item={item} onItem={setData} />
-                    </SelectionArea>
-                  </TabsContent>
-                </Tabs>
-                {captionEditing && (
-                  <output className="px-3 text-center text-xs text-muted-foreground">
-                    {t.render.finishCaption}
-                  </output>
-                )}
-                <ChatComposer
-                  blocked={editing || preview !== undefined || (!page && !!target.lost)}
-                  reuse={reuse}
-                  item={item}
-                  media={preview ? rendered : media}
-                  revision={preview || merging ? undefined : live?.revision}
-                  selectionFilm={{
-                    output: filmError ? undefined : live?.film.output,
-                    editing: editing || !!live?.editing,
-                    preview: !!preview || merging,
-                    planning: !!page,
-                  }}
-                  onReveal={versionView.close}
-                  prepare={clips.prepare}
-                  hasContent={media !== undefined}
-                  target={page ? NO_TARGET : target}
-                  statuses={statuses}
-                  agent={agent}
-                  steering={steering}
-                  picks={picks}
-                  onPick={pickModel}
-                  run={run}
-                  inputRef={inputRef}
-                  files={chatFiles}
-                  onItem={setData}
-                  onRun={session.setRun}
-                  onClearTarget={clearSubmitted}
-                  onSent={() => {
-                    setTab("chat");
+            }
+            // A strip shows once it holds something to choose from: a second file, or a file kept for agents.
+            strips={{
+              media:
+                mainPage || media === undefined || files.length < 2 ? undefined : (
+                  <MediaStrip
+                    item={item}
+                    files={files}
+                    draft={draft}
+                    shown={media}
+                    waiting={playback.waiting || playback.pending}
+                    poster={playback.cached?.poster}
+                    onPick={pick}
+                    onItem={setData}
+                    onUploaded={setMediaName}
+                  />
+                ),
+              references:
+                item.references.length === 0 ? undefined : (
+                  <ReferenceStrip
+                    item={item}
+                    onItem={setData}
+                    onPreview={() => player.pause()}
+                    onAttach={(path) => {
+                      chatFiles.attach(path);
+                      focusComposer();
+                    }}
+                    onDetach={(path) => detachEverywhere([chatFiles, boxFiles], path)}
+                  />
+                ),
+            }}
+            chat={
+              <aside className="flex min-h-0 flex-1 flex-col">
+                {/* Kept mounted under the version history, so the chat keeps its scroll and drafts. */}
+                <div className={cn("flex min-h-0 flex-1 flex-col", versionView.open && "hidden")}>
+                  <Tabs value={tab} onValueChange={setTab} className="min-h-0 flex-1">
+                    <ChatTabs details grip={!versionView.open} />
+                    {/* Kept mounted so the chat keeps its scroll and a half-written answer across tabs. */}
+                    <TabsContent value="chat" keepMounted className="flex min-h-0 flex-col">
+                      <RenderProvider value={renderView}>
+                        <ReplyTimesProvider value={replyTimes}>
+                          <Chat
+                            reuse={reuse}
+                            item={item}
+                            media={media}
+                            run={run}
+                            statuses={statuses}
+                            agent={agent}
+                            picks={picks}
+                            onAgent={(runner) => pickModel(runner, picks[runner])}
+                            inputRef={inputRef}
+                            onItem={setData}
+                            onRun={session.setRun}
+                            film={film}
+                            onShow={show}
+                            onRetarget={retarget}
+                            onCompare={() => player.pause()}
+                            onApplied={applied}
+                          />
+                        </ReplyTimesProvider>
+                      </RenderProvider>
+                    </TabsContent>
+                    <TabsContent value="details" className="min-h-0 overflow-y-auto">
+                      <SelectionArea className="p-4">
+                        <Details item={item} onItem={setData} />
+                      </SelectionArea>
+                    </TabsContent>
+                  </Tabs>
+                  {captionEditing && (
+                    <output className="px-3 text-center text-xs text-muted-foreground">
+                      {t.render.finishCaption}
+                    </output>
+                  )}
+                  <ChatComposer
+                    blocked={editing || preview !== undefined || (!mainPage && !!target.lost)}
+                    reuse={reuse}
+                    item={item}
+                    media={preview ? rendered : media}
+                    revision={preview || merging ? undefined : live?.revision}
+                    selectionFilm={{
+                      output: filmError ? undefined : live?.film.output,
+                      editing: editing || !!live?.editing,
+                      preview: !!preview || merging,
+                      planning: !!mainPage,
+                    }}
+                    onReveal={versionView.close}
+                    prepare={clips.prepare}
+                    hasContent={media !== undefined}
+                    target={mainPage ? NO_TARGET : target}
+                    statuses={statuses}
+                    agent={agent}
+                    steering={steering}
+                    picks={picks}
+                    onPick={pickModel}
+                    run={run}
+                    inputRef={inputRef}
+                    files={chatFiles}
+                    onItem={setData}
+                    onRun={session.setRun}
+                    onClearTarget={clearSubmitted}
+                    onSent={() => {
+                      setTab("chat");
 
-                    if (!page) session.set("storyPick", undefined);
-                  }}
-                />
-              </div>
-              {versionView.open ? (
-                <VersionHistory
-                  item={item}
-                  running={running}
-                  previewing={preview?.id}
-                  onPreview={versionView.show}
-                  onClose={versionView.close}
-                  grip={<SectionGrip section="chat" />}
-                />
-              ) : null}
-            </aside>
-          }
-        />
-      </MergePreviewProvider>
-      <ShortcutsDialog open={shortcuts} onOpenChange={setShortcuts} />
-    </ItemDir>
+                      if (!mainPage && !detach.isDetached()) session.set("storyPick", undefined);
+                    }}
+                  />
+                </div>
+                {versionView.open ? (
+                  <VersionHistory
+                    item={item}
+                    running={running}
+                    previewing={preview?.id}
+                    onPreview={versionView.show}
+                    onClose={versionView.close}
+                    grip={<SectionGrip section="chat" />}
+                  />
+                ) : null}
+              </aside>
+            }
+          />
+        </MergePreviewProvider>
+        <ShortcutsDialog open={shortcuts} onOpenChange={setShortcuts} />
+      </ItemDir>
+    </CanvasDetachContext>
   );
 }

@@ -3,6 +3,7 @@ import { api, type ItemDetail } from "../../api.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { CreativePage } from "./creative-page.ts";
+import { navigation, stillAt } from "./pick-identity.ts";
 
 interface VersionWriter {
   readonly flush: () => Promise<void>;
@@ -30,7 +31,7 @@ export function planningVersions({
 
   async function select(kind: VersionAction, target = page.key) {
     if (!page.version || session.get("sending")) return;
-    const current = session.get("storyPick");
+    const asked = navigation(session);
     session.set("sending", true);
 
     try {
@@ -46,7 +47,7 @@ export function planningVersions({
         writer.update(copy);
         writer.clear();
 
-        if (session.get("storyPick") === current) show(copy.versions.at(-1)!);
+        if (stillAt(session, asked)) show(copy.versions.at(-1)!);
 
         return;
       }
@@ -62,7 +63,7 @@ export function planningVersions({
       writer.update(latest);
       writer.clear();
 
-      if (session.get("storyPick") !== current) return;
+      if (!stillAt(session, asked)) return;
       const next = latest.versions.find((v) => v.id === latest.current);
 
       if (next && kind !== "discard") show(next);

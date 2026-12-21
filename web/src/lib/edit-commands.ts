@@ -89,11 +89,34 @@ function fromKeyboard(this: Window, event: KeyboardEvent) {
   dispatch(command.value, this);
 }
 
+const views = new Set<Window>();
+
+/** Let Undo and Redo from the desktop menu reach `view` while it has the focus. */
+export function routeEditCommands(view: Window): () => void {
+  views.add(view);
+
+  return () => {
+    views.delete(view);
+  };
+}
+
+/**
+ * The app's window with the focus. Electron always sends the command to the opener, even if a
+ * canvas window is focused; there it reaches that window's own listeners, never the video's.
+ */
+function focusedView(): Window {
+  const canvas = canvasPaletteHost()?.view;
+  const others = canvas === undefined ? views : [canvas, ...views];
+
+  for (const view of others)
+    if (view !== window && !view.closed && view.document.hasFocus()) return view;
+
+  return window;
+}
+
 /** The desktop menu owns the keys, so text fields get their undo from here too. */
 function fromMenu(command: EditCommand) {
-  // Electron always sends the command to the opener, even if the portal's window is focused.
-  const canvas = canvasPaletteHost()?.view;
-  const view = canvas && !canvas.closed && canvas.document.hasFocus() ? canvas : window;
+  const view = focusedView();
   const doc = view.document;
 
   if (doc.activeElement?.closest(TYPING)) {
@@ -113,8 +136,10 @@ function listen(view: Window) {
 }
 
 /** Start listening for Undo and Redo; call once at startup. */
-export function installEditCommands(): () => void {
-  const stopMenu = desktop?.onEditCommand(fromMenu);
+export function installEditCommands(
+  menu: Pick<NonNullable<typeof desktop>, "onEditCommand"> | undefined = desktop,
+): () => void {
+  const stopMenu = menu?.onEditCommand(fromMenu);
   const stopKeyboard = listen(window);
 
   return () => {

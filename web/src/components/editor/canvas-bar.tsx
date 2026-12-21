@@ -9,6 +9,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
+import { cn } from "@/lib/utils";
 
 import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -61,6 +62,7 @@ export function CanvasBar({
   const { making, save } = usePlanning()!;
   const menu = usePlanningVersions();
   const detach = useCanvasDetach();
+  const fold = barFolds(menu.dirty, detach?.detached ?? false);
   const labels = { mine: canvas.compareMine, agent: canvas.compareAgent };
   const before = compareKind ? labels[compareKind] : story.compare;
 
@@ -144,7 +146,7 @@ export function CanvasBar({
           </DropdownMenuItem>
         )}
       </PlanningBreadcrumb>
-      <PlanningActions menu={menu} previewing={previewing} />
+      <PlanningActions menu={menu} previewing={previewing} labelClassName={fold.edits} />
       {!previewing && (
         <>
           {comparing && (
@@ -153,7 +155,7 @@ export function CanvasBar({
               {compareLabel}
             </Button>
           )}
-          <span className="px-1 text-xs text-muted-foreground tabular-nums @max-3xl/bar:hidden">
+          <span className={cn("px-1 text-xs text-muted-foreground tabular-nums", fold.duration)}>
             {total}
             {story.seconds} · {count}
             {story.shots}
@@ -179,9 +181,26 @@ export function CanvasBar({
               </CanvasMenuContent>
             </DropdownMenu>
           </div>
-          <CanvasExit close={close} />
+          <CanvasExit close={close} labelClassName={fold.dock} />
         </>
       )}
     </div>
   );
+}
+
+/**
+ * Below these bar widths the edit and dock labels fold to icons and the duration hides, before the
+ * breadcrumb has to shrink. Each fits the longest content for its state: English labels, a
+ * three-step breadcrumb, and in the canvas window the labelled dock button.
+ */
+function barFolds(dirty: boolean, detached: boolean) {
+  const edits = "@max-[58rem]/bar:sr-only";
+
+  if (!dirty) return { edits, dock: "@max-4xl/bar:sr-only", duration: "@max-3xl/bar:hidden" };
+
+  return {
+    edits,
+    dock: "@max-[75rem]/bar:sr-only",
+    duration: detached ? "@max-5xl/bar:hidden" : "@max-[62rem]/bar:hidden",
+  };
 }

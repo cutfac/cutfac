@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { rowOf, type CanvasRow } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { useCanvasDetach } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
 
 export function ProductionChips({ row, rowActions }: { row: CanvasRow; rowActions: boolean }) {
@@ -13,6 +14,7 @@ export function ProductionChips({ row, rowActions }: { row: CanvasRow; rowAction
   const { canvas, item, page } = usePlanning()!;
   const [, setMedia] = useSessionField("media");
   const [, setPick] = useSessionField("storyPick");
+  const detach = useCanvasDetach();
 
   const chips = item.doc.feedback.flatMap((feedback) => {
     const creative = feedback.creative;
@@ -42,7 +44,10 @@ export function ProductionChips({ row, rowActions }: { row: CanvasRow; rowAction
             event.stopPropagation();
 
             if (file !== undefined) setMedia(file);
-            setPick(null);
+
+            // The board runs in the main window's realm, so this focuses the editor.
+            if (detach?.detached) window.focus();
+            else setPick(null);
           }}
         >
           <VideoIcon />

@@ -17,11 +17,21 @@ import { selectionDraftKey, type StorySelection } from "../../lib/story-machine.
 import {
   followShots,
   type Concept,
+  type StoryPick,
   type StoryTarget,
   type StoryboardEdit,
 } from "../../lib/storyboard.ts";
 import { filterCanvasIds, type Payload } from "./canvas-data.ts";
 import type { BoardPage, CreativePage } from "./creative-page.ts";
+import { editorOn, landResult } from "./open-editor.ts";
+import {
+  navigation,
+  pageSelection,
+  pinned,
+  stillAt,
+  versionPick,
+  type Navigation,
+} from "./pick-identity.ts";
 import { sendRequest } from "./request-send.ts";
 
 export interface PlanningRequestDeps {
@@ -41,6 +51,28 @@ export interface PlanningRequestDeps {
   readonly latestPlan: () => Option.Option<Concept>;
   readonly onItem: (item: ItemDetail) => void;
   readonly onRun: OnRun;
+  /** Whether the canvas has its own window now, which a production leaves open beside the editor. */
+  readonly isDetached?: () => boolean;
+}
+
+export interface SubmitOptions {
+  /** Runs before the draft is saved; false stops the request and keeps the draft. */
+  readonly before?: () => Promise<boolean | void>;
+  readonly selection?: StorySelection;
+  /** Where the user was when they asked, if getting the request ready took a while before this. */
+  readonly asked?: Navigation | undefined;
+  /** The videos attached when the request was asked for, rather than when it goes out. */
+  readonly pointers?: PointerDraft | undefined;
+}
+
+/** The version a production checkpointed from the submitted draft, which its row now shows. */
+function checkpointed(next: ItemDetail, id: string, submitted: string | undefined) {
+  const base = next.doc.feedback.find((entry) => entry.id === id)?.creative?.base;
+
+  if (submitted === undefined || base === undefined || base === submitted) return undefined;
+  const version = next.planning?.versions.find((entry) => entry.id === base);
+
+  return version?.parent === submitted ? version : undefined;
 }
 
 type SelectionPayload =
@@ -111,30 +143,21 @@ export function planningRequests({
   latestPlan,
   onItem,
   onRun,
+  isDetached = () => false,
 }: PlanningRequestDeps) {
-  function submit(body: string, payload: Payload, pointers?: PointerDraft) {
-    return send(body, () => Option.some(payload), { pointers });
+  function submit(body: string, payload: Payload, options: SubmitOptions = {}) {
+    return send(body, () => Option.some(payload), options);
   }
 
-  /**
-   * `request` builds the payload once queued writes and the draft are saved; none sends nothing.
-   * `before` returning false stops the send and keeps the draft.
-   */
+  /** `request` builds the payload once queued writes and the draft are saved; none sends nothing. */
   async function send(
     body: string,
     request: () => Option.Option<Payload>,
-    {
-      before,
-      selection,
-      pointers: snapshot,
-    }: {
-      before?: () => Promise<boolean | void>;
-      selection?: StorySelection;
-      pointers?: PointerDraft | undefined;
-    },
+    options: SubmitOptions = {},
   ) {
     if (disabled || session.get("sending")) return false;
-    const current = session.get("storyPick");
+    const { before, selection, pointers: snapshot } = options;
+    const asked = options.asked ?? navigation(session);
     const key = selection && selectionDraftKey(selection.target, selection.items);
     const draft = key && session.get("storyPromptDrafts").get(page.key)?.get(key);
     const owner = { id: item.id, created: item.doc.created };
@@ -149,9 +172,8 @@ export function planningRequests({
           for (const path of retained) if (!paths.includes(path)) retained.delete(path);
         });
 
-      const back = page.version
-        ? { id: page.version.feedbackId, index: page.version.index, version: page.version.id }
-        : { id: page.feedback.id, index: 0 };
+      const back = pageSelection(page);
+      const begun = editorOn(session);
 
       session.set("sending", true);
       const started = startPlanningSend();
@@ -179,6 +201,24 @@ export function planningRequests({
         payload.creative.kind !== "produce" &&
         payload.canvas !== undefined;
 
+      const produce = "creative" in payload && payload.creative.kind === "produce";
+      const submitted = "creative" in payload ? payload.creative.base : undefined;
+
+      /** Where the result takes the canvas, by the canvas as it is once it lands. */
+      const resultPick = (next: ItemDetail, id: string): StoryPick | null | undefined => {
+        if (produce && isDetached()) {
+          const made = checkpointed(next, id, submitted);
+
+          return made && versionPick(made);
+        }
+
+        if ("creative" in payload || "storyboard" in payload)
+          return produce ? null : chatWithCanvas ? { id, index: 0, back } : { id, index: 0 };
+
+        // An implicit pick follows a canvas request once it has a result; a pin does so and stays one.
+        return pinned(session) ? { id, index: 0, back, pinned: true } : undefined;
+      };
+
       let feedbackId: string | undefined;
       let requestKey: string | undefined;
 
@@ -202,25 +242,28 @@ export function planningRequests({
             attachments: [...retained],
             pointerTokens: pointerTokens(taken),
           });
-          onItem(
-            next.planning
-              ? { ...next, planning: newestPlanning(session.item?.planning, next.planning) }
-              : next,
-          );
 
-          if (session.get("storyPick") !== current) return;
-
-          if ("creative" in payload || "storyboard" in payload)
-            session.set(
-              "storyPick",
-              "creative" in payload && payload.creative.kind === "produce"
-                ? null
-                : chatWithCanvas
-                  ? { id, index: 0, back }
-                  : { id, index: 0 },
+          const show = () =>
+            onItem(
+              next.planning
+                ? { ...next, planning: newestPlanning(session.item?.planning, next.planning) }
+                : next,
             );
 
-          session.set("tab", "chat");
+          landResult(session, begun, show, () => {
+            if (!stillAt(session, asked)) return undefined;
+            const pick = resultPick(next, id);
+
+            return {
+              needs: pick ?? undefined,
+              go: () => {
+                if (!stillAt(session, asked)) return;
+
+                if (pick !== undefined) session.set("storyPick", pick);
+                session.set("tab", "chat");
+              },
+            };
+          });
         },
         onRun,
       );

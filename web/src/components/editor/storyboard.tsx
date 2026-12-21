@@ -19,9 +19,10 @@ import { historyLabel, previousWork } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { replyText } from "../../lib/reply-emphasis.ts";
-import { shotNumbers } from "../../lib/storyboard.ts";
+import { shotNumbers, type StoryPick } from "../../lib/storyboard.ts";
 import { Reply } from "./agent-question.tsx";
 import { openHistoryVersion } from "./canvas-nodes.ts";
+import { useCanvasDetach, useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningProgress } from "./planning-progress.tsx";
 import { PlanningBar, ProductionDialog } from "./planning-tools.tsx";
@@ -35,6 +36,7 @@ const OutlineCanvas = lazy(() => import("./outline-canvas.tsx"));
 export function CreativeHistory({ item }: { item: ItemDetail }) {
   const t = useMessages().creative;
   const session = useEditorSession();
+  const detach = useCanvasDetach();
   const [history] = useSessionField("history");
   const [editing] = useSessionField("caption");
 
@@ -85,7 +87,10 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
           return (
             <DropdownMenuItem
               key={record.version}
-              onClick={() => openHistoryVersion(session, record)}
+              onClick={() => {
+                openHistoryVersion(session, record);
+                detach?.reveal();
+              }}
             >
               <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                 {historyLabel(record, number, parent, t)}
@@ -102,9 +107,11 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
             </DropdownMenuItem>
           );
         })}
-        <DropdownMenuItem onClick={() => session.set("storyPick", null)}>
-          {t.editor}
-        </DropdownMenuItem>
+        {!detach?.detached && (
+          <DropdownMenuItem onClick={() => session.set("storyPick", null)}>
+            {t.editor}
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -124,12 +131,18 @@ export function Storyboard({
   retry: () => void;
 }) {
   const { story: t, creative: c } = useMessages();
-  const [current, pick] = useSessionField("storyPick");
+  const [current, setPick] = useSessionField("storyPick");
+  const detach = useCanvasDetach();
   const [history] = useSessionField("history");
   const [editing] = useSessionField("caption");
   const edit = feedback.storyboard;
   const first = versions[0];
   const comment = planComment(text);
+
+  function pick(next: StoryPick) {
+    setPick(next);
+    detach?.reveal();
+  }
 
   if (!first)
     return (
@@ -194,8 +207,12 @@ export function StoryStage() {
   const { page, agent, disabled, close, make, act, revise, change, attachments } = usePlanning()!;
 
   const session = useEditorSession();
+  const docked = useCanvasWindow() === window;
   const [custom, setCustom] = useState(false);
-  useEffect(() => session.player.pause(), [session]);
+
+  useEffect(() => {
+    if (docked) session.player.pause();
+  }, [session, docked]);
 
   const produce = () => void make().catch(sendFailed);
   const board = () => void act("board", c.boardBody).catch(sendFailed);

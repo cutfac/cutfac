@@ -89,6 +89,8 @@ export interface StoryPick {
   version?: string;
   /** The page shown until this request leads the page. */
   back?: { id: string; index: number; version?: string };
+  /** Set by the canvas rather than the user: it holds the page an implicit pick showed, and still counts as implicit. */
+  pinned?: true;
 }
 
 export const validPlan = Schema.is(Concept);

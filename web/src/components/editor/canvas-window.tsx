@@ -1,18 +1,31 @@
+import { Option, Schema } from "effect";
 import { PanelsTopLeftIcon, XIcon } from "lucide-react";
-import { createContext, use, useLayoutEffect, useState, type ReactNode } from "react";
+import {
+  createContext,
+  use,
+  useEffectEvent,
+  useLayoutEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 
 import { useMessages } from "../../i18n/index.ts";
+import { routeEditCommands } from "../../lib/edit-commands.ts";
+import { readStored, writeStored } from "../../lib/storage.ts";
 
 export const CanvasSidebar = createContext<(open: boolean | undefined) => void>(() => {});
 
 export interface CanvasDetach {
   readonly detached: boolean;
+  /** Whether the canvas has its own window now, for work that finishes after it started. */
+  readonly isDetached: () => boolean;
   readonly open: () => void;
   readonly dock: () => void;
+  readonly reveal: () => void;
 }
 
 export const CanvasDetachContext = createContext<CanvasDetach | undefined>(undefined);
@@ -24,6 +37,35 @@ export function useCanvasDetach(): CanvasDetach | undefined {
 const CanvasWindow = createContext<Window | undefined>(undefined);
 
 export const useCanvasWindow = () => use(CanvasWindow) ?? window;
+
+const BOUNDS_KEY = "cutfac.canvasWindow";
+
+const length = Schema.Int.check(Schema.isGreaterThan(0));
+
+const WindowBounds = Schema.Struct({ x: Schema.Int, y: Schema.Int, width: length, height: length });
+
+const decodeBounds = Schema.decodeUnknownOption(WindowBounds);
+
+const decodeStoredBounds = Schema.decodeUnknownOption(Schema.fromJsonString(WindowBounds));
+
+/** The `window.open` features for the canvas window: where it last was, else a default size. */
+function canvasWindowFeatures(stored: string | null): string {
+  return Option.match(Option.flatMap(Option.fromNullishOr(stored), decodeStoredBounds), {
+    onNone: () => "popup,width=1180,height=780",
+    onSome: ({ x, y, width, height }) => `popup,width=${width},height=${height},left=${x},top=${y}`,
+  });
+}
+
+function rememberBounds(child: Window) {
+  const bounds = decodeBounds({
+    x: child.screenX,
+    y: child.screenY,
+    width: child.outerWidth,
+    height: child.outerHeight,
+  });
+
+  if (Option.isSome(bounds)) writeStored(BOUNDS_KEY, JSON.stringify(bounds.value));
+}
 
 function copyAppearance(target: Document) {
   const root = document.documentElement;
@@ -55,37 +97,46 @@ function copyAppearance(target: Document) {
   };
 }
 
-export function useDetachedCanvas(title: string) {
+/** The canvas's own window. `onClosed` runs only when the user closes it, not on dock or unmount. */
+export function useDetachedCanvas(title: string, onClosed: () => void) {
   const t = useMessages().creative;
   const [child, setChild] = useState<Window>();
-  const setSidebar = use(CanvasSidebar);
-
-  useLayoutEffect(() => {
-    if (child) return;
-    setSidebar(false);
-
-    return () => setSidebar(undefined);
-  }, [child, setSidebar]);
+  const closedByUser = useEffectEvent(onClosed);
 
   useLayoutEffect(() => {
     if (!child) return;
     const stop = copyAppearance(child.document);
-    const dock = () => setChild(undefined);
-    const close = () => child.close();
+    const unroute = routeEditCommands(child);
     const prevent = (event: DragEvent) => event.preventDefault();
-    child.addEventListener("pagehide", dock);
+
+    const closed = () => {
+      rememberBounds(child);
+      closedByUser();
+      setChild(undefined);
+    };
+
+    const leave = () => {
+      rememberBounds(child);
+      child.removeEventListener("pagehide", closed);
+      child.close();
+    };
+
+    child.addEventListener("pagehide", closed);
     child.addEventListener("dragover", prevent);
     child.addEventListener("drop", prevent);
-    window.addEventListener("pagehide", close);
+    window.addEventListener("pagehide", leave);
 
     return () => {
       stop();
-      window.removeEventListener("pagehide", close);
-      child.removeEventListener("pagehide", dock);
+      unroute();
+      window.removeEventListener("pagehide", leave);
+      child.removeEventListener("pagehide", closed);
       child.removeEventListener("dragover", prevent);
       child.removeEventListener("drop", prevent);
 
-      if (!child.closed) child.close();
+      if (child.closed) return;
+      rememberBounds(child);
+      child.close();
     };
   }, [child]);
 
@@ -100,7 +151,8 @@ export function useDetachedCanvas(title: string) {
 
   function open() {
     if (child) return;
-    const popup = window.open("about:blank", "cutfac-story-canvas", "popup,width=1180,height=780");
+    const features = canvasWindowFeatures(readStored(BOUNDS_KEY));
+    const popup = window.open("about:blank", "cutfac-story-canvas", features);
 
     if (!popup || popup.closed) {
       toast.error(t.popupBlocked);
@@ -115,8 +167,15 @@ export function useDetachedCanvas(title: string) {
   return { child, open, dock: () => setChild(undefined) };
 }
 
-export function CanvasExit({ close }: { close: () => void }) {
+export function CanvasExit({
+  close,
+  labelClassName,
+}: {
+  close: () => void;
+  labelClassName?: string;
+}) {
   const view = useCanvasWindow();
+  const detach = useCanvasDetach();
   const t = useMessages();
 
   return view === window ? (
@@ -130,9 +189,14 @@ export function CanvasExit({ close }: { close: () => void }) {
       <XIcon />
     </Button>
   ) : (
-    <Button size="sm" variant="ghost" onClick={() => view.close()}>
+    <Button
+      size="sm"
+      variant="ghost"
+      title={t.canvasBar.dock}
+      onClick={detach?.dock ?? (() => view.close())}
+    >
       <PanelsTopLeftIcon />
-      {t.canvasBar.dock}
+      <span className={labelClassName}>{t.canvasBar.dock}</span>
     </Button>
   );
 }

@@ -34,8 +34,11 @@ import {
 } from "./canvas-board.ts";
 import { rowPlan } from "./canvas-data.ts";
 import { rowNodeId } from "./canvas-nodes.ts";
+import { useCanvasDetach } from "./canvas-window.tsx";
 import { useComposition } from "./composition.tsx";
 import { filmRowButtonView } from "./film-row-block.ts";
+import { editorOn, landResult } from "./open-editor.ts";
+import { navigation, stillAt } from "./pick-identity.ts";
 import { usePlanning } from "./planning-context.ts";
 import { focusRowOnOpen } from "./story-viewport.ts";
 
@@ -108,6 +111,7 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
   const [conflict, setConflict] = useState<string | undefined>(undefined);
   const running = useRef(false);
   const retryRows = useRef(new Map<string, string>());
+  const detach = useCanvasDetach();
   const { live, editing, merging, previewing, setItem } = options;
 
   const source =
@@ -159,6 +163,9 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
     const content = production;
     const key = `${content.feedback.id}\u0000${revision}`;
     const rowId = retryRows.current.get(key) ?? crypto.randomUUID();
+    const asked = navigation(session);
+    const begun = editorOn(session);
+    const begunApart = detach?.isDetached() === true;
 
     retryRows.current.set(key, rowId);
     running.current = true;
@@ -207,21 +214,41 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
         rowsOf(canvasOf(saved)).find((row) => row.id === rowId)?.version ??
         saved.versions.at(-1)?.id;
 
-      if (version !== undefined) focusRowOnOpen(item.id, rowNodeId(rowId));
+      const row =
+        version === undefined ? undefined : { id: content.feedback.id, index: 0, version };
 
-      if (planning !== undefined) planning.writer.update(saved);
-      else if (setItem !== undefined) {
-        const current =
-          session.item !== undefined &&
-          session.item.id === item.id &&
-          session.item.doc.created === item.doc.created
-            ? session.item
-            : item;
+      const show = () => {
+        if (planning !== undefined) planning.writer.update(saved);
+        else if (setItem !== undefined) {
+          const current =
+            session.item !== undefined &&
+            session.item.id === item.id &&
+            session.item.doc.created === item.doc.created
+              ? session.item
+              : item;
 
-        setItem({ ...current, planning: newestPlanning(current.planning, saved) });
-      }
+          setItem({ ...current, planning: newestPlanning(current.planning, saved) });
+        }
+      };
 
-      if (version !== undefined) pick({ id: content.feedback.id, index: 0, version });
+      // With a canvas window, closing it or picking another page meanwhile keeps what the user
+      // chose. A docked canvas always opens the new row.
+      const kept = () => (begunApart || detach?.isDetached() === true) && !stillAt(session, asked);
+
+      landResult(session, begun, show, () =>
+        row === undefined || kept()
+          ? undefined
+          : {
+              needs: row,
+              go: () => {
+                if (kept()) return;
+                focusRowOnOpen(item.id, rowNodeId(rowId));
+                pick(row);
+
+                if (planning === undefined) detach?.reveal();
+              },
+            },
+      );
     } catch (error) {
       if (error instanceof FilmRowConflict) {
         retryRows.current.delete(key);

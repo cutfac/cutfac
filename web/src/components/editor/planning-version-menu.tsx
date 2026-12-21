@@ -9,6 +9,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { cn } from "@/lib/utils";
 
 import { planTitle, type PlanVersion } from "../../../../src/core/planning.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -39,7 +40,7 @@ export function CanvasMenuContent({
 }
 
 function ancestry(versions: readonly PlanVersion[], leaf: PlanVersion) {
-  const steps = [leaf];
+  const steps: [PlanVersion, ...PlanVersion[]] = [leaf];
   const seen = new Set<string>();
   let next = leaf.parent;
 
@@ -106,40 +107,44 @@ export function PlanningBreadcrumb({
   const canSelect = page.kind !== "board" && !active && !dirty && menu.error === undefined;
   const number = (v: PlanVersion) => t.version(versions.indexOf(v) + 1);
   const actions = canCompare || canSelect || !!children;
+  const [first, ...rest] = ancestry(versions, version);
+
+  // Only the steps after the first shrink, so the breadcrumb's start and the version stay in view.
+  const step = (v: PlanVersion, shrinks: boolean) =>
+    v.id === version.id ? (
+      <span
+        key={v.id}
+        className={cn("px-1 font-medium text-foreground", shrinks && "truncate")}
+        aria-current="step"
+      >
+        {t[v.value.kind]}
+      </span>
+    ) : (
+      <span className={cn("inline-flex items-center", shrinks && "min-w-0")} key={v.id}>
+        <Button
+          size="xs"
+          className={cn(shrinks && "min-w-0 shrink")}
+          variant="quiet"
+          title={t[v.value.kind]}
+          onClick={() => show(v)}
+        >
+          <span className="truncate">{t[v.value.kind]}</span>
+        </Button>
+        <ChevronRightIcon className="size-3 shrink-0" />
+      </span>
+    );
 
   return (
     <nav
-      className="mr-auto flex min-w-16 items-center gap-0.5 text-xs text-muted-foreground"
+      className="mr-auto grid grid-cols-[auto_minmax(0,1fr)_auto] items-center text-xs text-muted-foreground"
       aria-label={t.history}
     >
+      {step(first, false)}
       <div className="flex min-w-0 items-center overflow-hidden">
-        {ancestry(versions, version).map((v) =>
-          v.id === version.id ? (
-            <span
-              key={v.id}
-              className="truncate px-1 font-medium text-foreground"
-              aria-current="step"
-            >
-              {t[v.value.kind]}
-            </span>
-          ) : (
-            <span className="inline-flex min-w-0 items-center" key={v.id}>
-              <Button
-                size="xs"
-                className="min-w-0 shrink"
-                variant="quiet"
-                title={t[v.value.kind]}
-                onClick={() => show(v)}
-              >
-                <span className="truncate">{t[v.value.kind]}</span>
-              </Button>
-              <ChevronRightIcon className="size-3 shrink-0" />
-            </span>
-          ),
-        )}
+        {rest.map((v) => step(v, true))}
       </div>
       <DropdownMenu>
-        <DropdownMenuTrigger render={<Button size="xs" variant="quiet" />}>
+        <DropdownMenuTrigger render={<Button size="xs" variant="quiet" className="ml-0.5" />}>
           <span className="tabular-nums">{number(version)}</span>
           {active && <CheckIcon className="size-3 text-muted-foreground" aria-label={t.current} />}
           <ChevronDownIcon />
