@@ -166,7 +166,7 @@ export function ItemPointerPicker({
   input: PointerInput;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  inputRef: RefObject<HTMLTextAreaElement | null>;
+  inputRef: RefObject<HTMLElement | null>;
 }) {
   const t = useMessages();
 

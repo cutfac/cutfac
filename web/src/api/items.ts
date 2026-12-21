@@ -2,6 +2,7 @@ import { Schema } from "effect";
 
 import type { CanvasTarget } from "../../../src/core/canvasChange.ts";
 import { HistoryDoc } from "../../../src/core/historySchema.ts";
+import { KeptEntryView, type KeptChange } from "../../../src/core/keptPointers.ts";
 import { Planning, type PlanningChange } from "../../../src/core/planning.ts";
 import { SceneTrack } from "../../../src/core/sceneSchema.ts";
 import {
@@ -96,6 +97,8 @@ export const ItemSummary = Schema.Struct({
 export type ItemSummary = typeof ItemSummary.Type;
 
 export const ItemDetail = Schema.Struct({
+  kept: Schema.optionalKey(Schema.Array(KeptEntryView)),
+  keptError: Schema.optionalKey(Schema.String),
   planning: Schema.optionalKey(Planning),
   planningError: Schema.optionalKey(Schema.String),
   id: Schema.String,
@@ -209,6 +212,8 @@ export const itemApi = {
   createItem: (input: NewItem) => send(ItemDetail, "POST", "/api/items", input),
   updateItem: (id: string, patch: ItemPatch) =>
     send(ItemDetail, "PATCH", `/api/item${q(id)}`, patch),
+  changeKept: (id: string, change: KeptChange) =>
+    send(ItemDetail, "POST", `/api/item/kept${q(id)}`, change),
   uploadMedia: (id: string, file: File) => {
     const form = new FormData();
     form.set("file", file);

@@ -196,7 +196,8 @@ function UserMessage({
   children,
 }: {
   item: ItemDetail;
-  feedback: FollowUp & Pick<Feedback, "canvas" | "creative" | "shot" | "storyboard" | "variants">;
+  feedback: FollowUp &
+    Pick<Feedback, "canvas" | "creative" | "shot" | "storyboard" | "variants" | "keptObservations">;
   number?: number;
   actions: RequestActions;
   waiting?: { edit: () => void; cancel: () => void } | undefined;
@@ -205,6 +206,7 @@ function UserMessage({
   children?: ReactNode;
 }) {
   const target = targetOf(feedback, actions.film);
+  const kept = feedback.keptObservations?.map(({ title, id }) => title || id);
   const show = () => actions.show(feedback);
   const t = useMessages();
   const locale = useLocale();
@@ -273,6 +275,16 @@ function UserMessage({
           <div className="flex justify-end *:justify-end">
             <PointerChips pointers={feedback.pointers} seen={feedback.pointerObservations ?? []} />
           </div>
+        ) : null}
+        {kept?.length ? (
+          <span
+            className="self-end text-xs text-muted-foreground"
+            role="note"
+            aria-label={`${t.kept.sent(kept.length)}: ${kept.join(", ")}`}
+            title={kept.join("\n")}
+          >
+            {t.kept.sent(kept.length)}
+          </span>
         ) : null}
         <MessageFooter>
           {number === undefined ? null : <span className="tabular-nums">#{number}</span>}

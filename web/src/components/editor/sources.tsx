@@ -19,6 +19,7 @@ import { desktop } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { sourceKey, sourceOf, sourceView } from "../../lib/sources.ts";
+import { KeptChips } from "./kept-chips.tsx";
 
 interface SourcesProps {
   item: ItemDetail;
@@ -36,8 +37,6 @@ export function SourceChips({ item, onItem }: SourcesProps) {
   const t = useMessages();
   const { sources } = item.doc;
 
-  if (sources.length === 0) return null;
-
   const remove = (source: ItemSource) =>
     saveSources(
       item,
@@ -46,7 +45,7 @@ export function SourceChips({ item, onItem }: SourcesProps) {
     ).catch(sendFailed);
 
   return (
-    <ul className="flex flex-wrap gap-1.5" aria-label={t.composer.sources.list}>
+    <KeptChips item={item} onItem={onItem}>
       {sources.map((source) => {
         const view = sourceView(source);
         const label = Option.getOrElse(view.label, () => t.composer.sources.workspace);
@@ -83,7 +82,7 @@ export function SourceChips({ item, onItem }: SourcesProps) {
           </li>
         );
       })}
-    </ul>
+    </KeptChips>
   );
 }
 

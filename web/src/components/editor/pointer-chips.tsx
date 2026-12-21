@@ -1,6 +1,6 @@
 import { Option } from "effect";
-import { TriangleAlertIcon, VideoIcon, XIcon } from "lucide-react";
-import { useSyncExternalStore, type ReactNode } from "react";
+import { PinIcon, TriangleAlertIcon, VideoIcon, XIcon } from "lucide-react";
+import { useContext, useSyncExternalStore, type ReactNode } from "react";
 
 import { usePointerLabels } from "@/components/item-pointer-provider";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +11,7 @@ import type { ItemPointer, PointerObservation } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { partLabel, pointerKey, pointerName, wholeVersion } from "../../lib/item-pointer.ts";
 import { frameUrl, releaseFrame, watchFrames } from "../../lib/pointer-frames.ts";
+import { PinDraft } from "./kept-row.tsx";
 
 const chipLook = { variant: "secondary", pill: true, className: "h-6 max-w-64" } as const;
 
@@ -37,6 +38,7 @@ export function PointerChips({
 }): ReactNode {
   const t = useMessages();
   const label = usePointerLabels();
+  const pin = useContext(PinDraft);
 
   if (!pointers.length) return null;
 
@@ -66,6 +68,19 @@ export function PointerChips({
               </Badge>
             ) : null}
             <span className="truncate">{name}</span>
+            {pin && onRemove && !part && (
+              <Button
+                variant="ghost"
+                pill
+                size="icon-xs"
+                className="size-5"
+                title={t.kept.pin}
+                aria-label={`${t.kept.pin}: ${title}`}
+                onClick={() => pin(pointer)}
+              >
+                <PinIcon />
+              </Button>
+            )}
             {onRemove === undefined ? null : (
               <Button
                 variant="ghost"

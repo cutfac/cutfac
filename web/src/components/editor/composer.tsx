@@ -37,7 +37,12 @@ import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { partGate, type SelectionFilm } from "../../lib/part-gate.ts";
-import { addDraftPointer, removeDraftPointer, requestPointers } from "../../lib/pointer-draft.ts";
+import {
+  addDraftPointer,
+  remainingPointers,
+  removeDraftPointer,
+  requestPointers,
+} from "../../lib/pointer-draft.ts";
 import { takeHandedPointers } from "../../lib/pointer-handoff.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import type { OnRun } from "../../lib/run.ts";
@@ -46,6 +51,7 @@ import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
+import { KeptRow } from "./kept-row.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { editInput, sendRequest, sendWithDraftPointers } from "./request-send.ts";
 import type { SelectionGrip } from "./selection-pill.tsx";
@@ -345,7 +351,7 @@ export function Composer({
     }
   }
 
-  return (
+  const box = (
     <ComposerBox
       scope={scope}
       planning={!!planning}
@@ -436,5 +442,17 @@ export function Composer({
       onPick={onPick}
       inputRef={inputRef}
     />
+  );
+
+  function pinned(pointer: ItemPointer) {
+    const entry = pointers.find((attached) => attached.pointer === pointer);
+
+    if (entry) setPointers((current) => remainingPointers(current, [entry.token]));
+  }
+
+  return (
+    <KeptRow item={item} onItem={onItem} inputRef={inputRef} onPinned={pinned}>
+      {box}
+    </KeptRow>
   );
 }
