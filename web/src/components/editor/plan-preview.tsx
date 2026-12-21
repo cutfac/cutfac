@@ -10,6 +10,8 @@ import { useMessages } from "../../i18n/index.ts";
 import { planTimeLabels } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import { compareShots, timeline, type Beat, type Concept } from "../../lib/storyboard.ts";
+import { CutFiguresView } from "./figures/cut-figures-view.tsx";
+import { cutRatio } from "./figures/figure-targets.ts";
 import { Sketch, validDrawing } from "./sketch.tsx";
 import { StyleArtwork } from "./style-artwork.tsx";
 
@@ -24,11 +26,14 @@ function ShotCard({
   edited,
   action,
   region,
+  figures = false,
 }: {
   region?: StoryboardEdit["region"];
   beat: Beat | undefined;
   edited: boolean;
   action?: ReactNode;
+  /** Draws the cut's figures over its picture, which then keeps the cut's shape as on the board. */
+  figures?: boolean;
 }) {
   const { story, creative: t } = useMessages();
 
@@ -40,6 +45,15 @@ function ShotCard({
     );
   const { shot, start, end } = beat;
   const heading = shotHeadline(shot);
+  const framed = figures && region === undefined;
+
+  const picture = shot.frame ? (
+    <StyleArtwork frame={shot.frame} title={shot.visual} region={region} />
+  ) : validDrawing(shot.drawing) ? (
+    <Sketch className="size-full" path={shot.drawing} title={shot.visual} />
+  ) : (
+    shot.sketch
+  );
 
   return (
     <div className={style(edited)}>
@@ -52,15 +66,22 @@ function ShotCard({
       <div
         className={cn(
           "grid grid-rows-1 place-items-center overflow-hidden text-4xl",
-          shot.frame ? "@container-size my-2 h-56" : "h-24",
+          (shot.frame || framed) && "@container-size",
+          shot.frame ? "my-2 h-56" : "h-24",
         )}
       >
-        {shot.frame ? (
-          <StyleArtwork frame={shot.frame} title={shot.visual} region={region} />
-        ) : validDrawing(shot.drawing) ? (
-          <Sketch className="size-full" path={shot.drawing} title={shot.visual} />
+        {framed ? (
+          <div
+            style={{ "--ratio": cutRatio(shot) }}
+            className="relative grid aspect-(--ratio) w-[min(100cqw,100cqh*var(--ratio))] place-items-center overflow-hidden rounded-xl bg-muted"
+          >
+            {picture}
+            {!!shot.figures?.length && (
+              <CutFiguresView figures={shot.figures} ratio={cutRatio(shot)} />
+            )}
+          </div>
         ) : (
-          shot.sketch
+          picture
         )}
       </div>
       <p className="font-medium">{heading}</p>
@@ -144,11 +165,13 @@ export function CompareBoards({
             beat={row.left}
             edited={row.changed}
             region={focus && row.left?.number === number ? crop : undefined}
+            figures
           />
           <ShotCard
             beat={row.right}
             edited={row.changed}
             region={focus && row.right?.number === number ? crop : undefined}
+            figures
           />
         </Fragment>
       ))}
