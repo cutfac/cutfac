@@ -139,20 +139,41 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
     absence.current = check;
     const { signal } = check.controller;
 
-    void api.item(active, signal).catch((error) => {
-      if (signal.aborted || !sessions.tabs().ids.includes(active)) return;
-
-      // api.item preserves the server's message, not the HTTP status.
-      if (!(error instanceof Error) || error.message !== itemNotFoundMessage(active)) {
-        check.retry = previous === null;
-
-        return;
-      }
-
+    function stillActive() {
       const [view, id] = routeOf(location.hash);
 
-      if (view === "item" && id !== undefined && videoId(id) === active) closeActive();
-    });
+      return (
+        !signal.aborted &&
+        sessions.tabs().ids.includes(active) &&
+        view === "item" &&
+        id !== undefined &&
+        videoId(id) === active
+      );
+    }
+
+    function probe(stage: "initial" | "confirm") {
+      void api.item(active, signal).catch((error) => {
+        if (!stillActive()) return;
+
+        // api.item preserves the server's message, not the HTTP status.
+        if (!(error instanceof Error) || error.message !== itemNotFoundMessage(active)) {
+          check.retry = previous === null;
+
+          return;
+        }
+
+        if (stage === "confirm") return closeActive();
+
+        // A sync tool may temporarily remove item.yaml while rewriting it.
+        const timer = setTimeout(() => {
+          if (stillActive()) probe("confirm");
+        }, 1500);
+
+        signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+      });
+    }
+
+    probe("initial");
   }, [sessions, loaded, active, resetCheck]);
 
   useEffect(() => {
