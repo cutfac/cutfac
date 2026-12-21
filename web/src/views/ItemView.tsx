@@ -8,7 +8,7 @@ import type { DroppedFile } from "@/components/ui/dropzone";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
-import { api, onAgentRun, type RunMessage, type WorkspaceInfo } from "../api.ts";
+import { api, type WorkspaceInfo } from "../api.ts";
 import { clearAdopt } from "../components/editor/adopt-flow.tsx";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
@@ -23,7 +23,7 @@ import { storyPageBlocked, useStoryPage } from "../components/editor/creative-pa
 import { Details } from "../components/editor/details.tsx";
 import { SectionGrip } from "../components/editor/dock-grip.tsx";
 import { EditorStage } from "../components/editor/editor-stage.tsx";
-import { useItemHistory, VersionHistory } from "../components/editor/history.tsx";
+import { VersionHistory } from "../components/editor/history.tsx";
 import { MediaStrip } from "../components/editor/item-media.tsx";
 import { Toolbar } from "../components/editor/item-toolbar.tsx";
 import { ItemDock } from "../components/editor/planning-dock.tsx";
@@ -35,6 +35,8 @@ import { StoryStage } from "../components/editor/storyboard.tsx";
 import { ItemDir } from "../components/editor/style-artwork.tsx";
 import { useAdoptLanding } from "../components/editor/use-adopt-landing.ts";
 import { useEditorPlayback } from "../components/editor/use-editor-playback.ts";
+import { useItemHistory } from "../components/editor/use-item-history.ts";
+import { useRunStream } from "../components/editor/use-run-stream.ts";
 import { useSelection } from "../components/editor/use-selection.ts";
 import { useAgentStatuses, useLive, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
@@ -45,7 +47,7 @@ import { redoable, undoable } from "../lib/history.ts";
 import { LiveState } from "../lib/live.ts";
 import { chatSelection } from "../lib/models.ts";
 import { pinsOn } from "../lib/requests.ts";
-import { askingOf, reduceRunStream } from "../lib/run.ts";
+import { askingOf } from "../lib/run.ts";
 import { NO_TARGET, withRange } from "../lib/target.ts";
 
 export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
@@ -142,41 +144,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const guide = useSampleGuide(id, player, target.region);
   const t = useMessages();
 
-  useEffect(() => {
-    const pending: Array<RunMessage | "open"> = [];
-    let frame: number | undefined;
-
-    const apply = () => {
-      const batch = pending.splice(0);
-
-      if (batch.length > 0) session.setRun((current) => batch.reduce(reduceRunStream, current));
-    };
-
-    const receive = (update: RunMessage | "open") => {
-      pending.push(update);
-
-      if (document.hidden) {
-        apply();
-
-        return;
-      }
-
-      frame ??= requestAnimationFrame(() => {
-        frame = undefined;
-        apply();
-      });
-    };
-
-    const unsubscribe = onAgentRun(id, receive, () => receive("open"));
-
-    return () => {
-      unsubscribe();
-
-      if (frame !== undefined) cancelAnimationFrame(frame);
-
-      apply();
-    };
-  }, [id, session]);
+  useRunStream(id, session);
 
   const clearSubmitted = () => point((current) => (current === target ? NO_TARGET : current));
   const focusComposer = () => inputRef.current?.focus({ preventScroll: true });

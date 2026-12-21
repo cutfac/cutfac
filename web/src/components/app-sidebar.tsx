@@ -3,7 +3,6 @@ import {
   ArrowRightIcon,
   TargetIcon,
   ClapperboardIcon,
-  LanguagesIcon,
   LayoutTemplateIcon,
   MessageSquareIcon,
   PlugZapIcon,
@@ -28,18 +27,11 @@ import {
 } from "@/components/item-pointer-provider";
 import { PlanCard } from "@/components/plan-card";
 import { RenameField, useRenaming } from "@/components/rename-field";
+import { LanguageMenu, withKeys } from "@/components/sidebar-language-menu";
 import { SidebarResizer } from "@/components/sidebar-resizer";
 import { rowBackground, rowTitle } from "@/components/sidebar-row";
 import { StatusDot } from "@/components/status-dot";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Kbd } from "@/components/ui/kbd";
 import { Sidebar, SidebarContent, SidebarFooter, SidebarHeader } from "@/components/ui/sidebar";
 import {
   SidebarGroup,
@@ -59,14 +51,7 @@ import { videoId } from "../../../src/core/sceneSchema.ts";
 import type { ItemPointer, ItemSummary, Plan, WorkspaceInfo } from "../api.ts";
 import { desktop, insetTitleBar } from "../desktop.ts";
 import { href, type Live } from "../hooks.ts";
-import {
-  isLocale,
-  LOCALE_NAMES,
-  LOCALES,
-  setLocale,
-  useLocale,
-  useMessages,
-} from "../i18n/index.ts";
+import { useMessages } from "../i18n/index.ts";
 import { APP_KEYS } from "../lib/app-commands.ts";
 import type { EditorSessions } from "../lib/editor-sessions.ts";
 import { tabMark, type TabMark } from "../lib/editor-tabs.ts";
@@ -193,50 +178,6 @@ function VideoRow({ item, children }: { item: ItemSummary; children: ReactNode }
         <RenameField item={item} />
       </SidebarMenuButton>
     </SidebarMenuItem>
-  );
-}
-
-function LanguageMenu() {
-  const t = useMessages();
-  const locale = useLocale();
-
-  return (
-    <SidebarMenuItem>
-      <DropdownMenu>
-        <DropdownMenuTrigger render={<SidebarMenuButton tooltip={t.language.label} />}>
-          <LanguagesIcon />
-          <span>
-            <span className="sr-only">{t.language.label}: </span>
-            {LOCALE_NAMES[locale]}
-          </span>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent side="top" align="start" className="min-w-40">
-          <DropdownMenuRadioGroup
-            value={locale}
-            onValueChange={(value) => {
-              if (isLocale(value)) setLocale(value);
-            }}
-          >
-            {LOCALES.map((option) => (
-              <DropdownMenuRadioItem key={option} value={option} lang={option} closeOnClick>
-                {LOCALE_NAMES[option]}
-              </DropdownMenuRadioItem>
-            ))}
-          </DropdownMenuRadioGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </SidebarMenuItem>
-  );
-}
-
-/** A collapsed row's name, and its shortcut where it has one. */
-function withKeys(label: string, keys: string | undefined): ReactNode {
-  if (keys === undefined) return label;
-
-  return (
-    <>
-      {label} <Kbd>{keys}</Kbd>
-    </>
   );
 }
 

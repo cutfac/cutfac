@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { Option } from "effect";
 
-import { MAX_VARIANTS } from "../src/core/schema.ts";
+import { MAX_VARIANTS } from "../src/core/variantSchema.ts";
 import type { Feedback } from "../web/src/api.ts";
 import type { Approval, Question } from "../web/src/approvalsApi.ts";
 import { chatSelection } from "../web/src/lib/models.ts";

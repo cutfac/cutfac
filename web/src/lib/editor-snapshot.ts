@@ -3,8 +3,8 @@ import { Option, Schema } from "effect";
 import { Caption, FrameRange, LiveComposition } from "../../../src/core/composition.ts";
 import { DraftPlan, DraftOutline } from "../../../src/core/planning.ts";
 import { videoId } from "../../../src/core/sceneSchema.ts";
-import { MAX_VARIANTS } from "../../../src/core/schema.ts";
 import { ShotRef } from "../../../src/core/shotRef.ts";
+import { MAX_VARIANTS } from "../../../src/core/variantSchema.ts";
 import type { CaptionEdit } from "./caption-edit.ts";
 import {
   isOpen,

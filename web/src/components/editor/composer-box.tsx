@@ -1,16 +1,8 @@
 import { Option } from "effect";
-import {
-  ArrowUpIcon,
-  LayersIcon,
-  ListPlusIcon,
-  PanelsTopLeftIcon,
-  SquareIcon,
-  XIcon,
-} from "lucide-react";
+import { ArrowUpIcon, ListPlusIcon, PanelsTopLeftIcon, SquareIcon, XIcon } from "lucide-react";
 import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { toast } from "sonner";
 
-import { AgentLogo } from "@/components/agent-logo";
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
 import { FirstIdeaChips, type PickedIdea } from "@/components/first-ideas";
 import { AttachMenu, ItemPointerPicker } from "@/components/item-pointer-picker";
@@ -24,7 +16,6 @@ import {
   InputGroupTextarea,
 } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
-import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { TrustNote } from "@/components/workspace-trust";
 import { alternateDelivery, blurOnEscape, composing, sendEditOnEnter } from "@/lib/utils";
 
@@ -40,9 +31,10 @@ import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import type { PointerInput } from "../../lib/item-pointer.ts";
-import { sendDestination, statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
-import { MAX_VARIANTS, type PromptSuggestion } from "../../lib/requests.ts";
+import { statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
+import type { PromptSuggestion } from "../../lib/requests.ts";
 import { cutRef, describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
+import { SendTarget, VersionsPicker } from "./composer-pickers.tsx";
 import { useDictation } from "./dictation.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { PointerChips } from "./pointer-chips.tsx";
@@ -58,47 +50,6 @@ export function scopeOf(target: Target, hasContent: boolean): Scope {
   if (hasRange(target)) return "range";
 
   return "whole";
-}
-
-/** How many versions the agent should make of one request. */
-export function VersionsPicker({
-  value,
-  onChange,
-}: {
-  value: number;
-  onChange: (versions: number) => void;
-}) {
-  const t = useMessages();
-
-  const counts = Array.from({ length: MAX_VARIANTS }, (_, index) => ({
-    value: index + 1,
-    label: t.composer.versions.count(index + 1),
-  }));
-
-  return (
-    <Select
-      value={value}
-      onValueChange={(next) => {
-        if (next !== null) onChange(next);
-      }}
-    >
-      <SelectTrigger
-        variant="ghost"
-        size="sm"
-        aria-label={`${t.composer.versions.label}: ${value}`}
-      >
-        <LayersIcon />
-        <span className="tabular-nums">{t.composer.versions.count(value)}</span>
-      </SelectTrigger>
-      <SelectContent alignItemWithTrigger={false}>
-        {counts.map((option) => (
-          <SelectItem key={option.value} value={option.value}>
-            {option.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
 }
 
 export interface ComposerBoxProps {
@@ -134,28 +85,6 @@ export interface ComposerBoxProps {
   picks: ModelPicks;
   onPick: PickModel;
   inputRef: RefObject<HTMLTextAreaElement | null>;
-}
-
-export function SendTarget({
-  statuses,
-  agent,
-  picks,
-}: Pick<ComposerBoxProps, "statuses" | "agent" | "picks">) {
-  const t = useMessages();
-
-  if (agent === "queue") return null;
-
-  const destination = sendDestination(statuses, agent, picks, t);
-
-  return (
-    <span
-      className="flex min-w-0 shrink items-center gap-1 text-xs font-medium text-muted-foreground"
-      title={`${t.composer.agent}: ${destination}`}
-    >
-      <AgentLogo agent={agent} className="size-3.5 shrink-0" />
-      <span className="truncate">{destination}</span>
-    </span>
-  );
 }
 
 /**

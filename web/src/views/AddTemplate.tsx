@@ -2,7 +2,7 @@ import { Match, Option } from "effect";
 import { CopyIcon, LinkIcon, PaperclipIcon, PlusIcon } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 
-import { HeldChips, useHeldFiles } from "@/components/editor/attachments";
+import { HeldChips, useHeldFiles } from "@/components/editor/held-files";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,

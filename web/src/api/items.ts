@@ -32,10 +32,11 @@ export {
   MAX_ITEM_POINTERS,
   PointerObservation,
   Region,
-  Variant,
   ITEM_STATUSES as STATUSES,
   ItemStatus as Status,
 } from "../../../src/core/schema.ts";
+
+export { Variant } from "../../../src/core/variantSchema.ts";
 
 export {
   DetailsChange,

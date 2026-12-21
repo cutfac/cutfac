@@ -30,9 +30,9 @@ import {
 } from "@/components/ui/empty";
 
 import { api, type AgentChoice, type ItemPointer } from "../api.ts";
-import { HeldChips, useHeldFiles } from "../components/editor/attachments.tsx";
 import { ComposerBox } from "../components/editor/composer-box.tsx";
 import { preferredAgent } from "../components/editor/composer.tsx";
+import { HeldChips, useHeldFiles } from "../components/editor/held-files.tsx";
 import { PointerChips } from "../components/editor/pointer-chips.tsx";
 import { type CutfacOnboarding, desktop } from "../desktop.ts";
 import { href, publishAgentStatuses, useAgentStatuses, useModelPicks } from "../hooks.ts";

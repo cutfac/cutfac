@@ -18,8 +18,9 @@ import {
   withDecision,
 } from "./items.ts";
 import { extension } from "./media.ts";
-import { type Feedback, MAX_VARIANTS, type Variant, type Variants } from "./schema.ts";
+import { type Feedback } from "./schema.ts";
 import { nowIso } from "./time.ts";
+import { MAX_VARIANTS, type Variant, type Variants } from "./variantSchema.ts";
 import { Workspace } from "./workspace.ts";
 
 /** A request with versions saved, picked from or not. */

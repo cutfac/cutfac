@@ -6,6 +6,7 @@ import { canvasSelection } from "./canvasLayout.ts";
 import { canvasInstructions, creativeCanvasParagraph } from "./canvasPrompt.ts";
 import { sourceFile } from "./compositionStore.ts";
 import { creativeInstructions, planningOnly } from "./creative.ts";
+import { type FormatNotes, formatLines, itemBriefLines } from "./editPromptBrief.ts";
 import { codexHistory } from "./editPromptHistory.ts";
 import { suggestionLines } from "./editReply.ts";
 import {
@@ -15,7 +16,7 @@ import {
   mediaTargetLines,
   versionsWanted,
 } from "./editTarget.ts";
-import { checkFormatDoc, itemFormat } from "./formatSpec.ts";
+import { itemFormat } from "./formatSpec.ts";
 import type { Item } from "./items.ts";
 import { languageName } from "./language.ts";
 import type { Format } from "./library.ts";
@@ -37,62 +38,6 @@ import { isVideoLink } from "./videoLinks.ts";
 import { Workspace } from "./workspace.ts";
 
 export { describeTarget, formatTimecode } from "./editTarget.ts";
-
-/** The item's inputs as the format names them, with the files to read for each choice. */
-const inputLines = Effect.fnUntraced(function* (item: Item, format: Format | undefined) {
-  const ws = yield* Workspace;
-  const fields = format?.doc.inputs ?? [];
-  const lines: string[] = [];
-
-  for (const [id, value] of Object.entries(item.doc.inputs ?? {})) {
-    const field = fields.find((candidate) => candidate.id === id);
-    const choice = field?.choices.find((candidate) => candidate.id === value);
-
-    if (field === undefined || format === undefined) {
-      lines.push(`- ${id}: ${value}`);
-      continue;
-    }
-
-    if (choice === undefined) {
-      lines.push(`- ${field.title}: ${value}`);
-      continue;
-    }
-
-    const files = yield* Effect.forEach(choice.files, (file) => ws.abs(`${format.dir}/${file}`));
-    const read = files.length === 0 ? "" : `; read ${files.join(", ")}`;
-
-    lines.push(`- ${field.title}: ${choice.title} (${choice.id})${read}`);
-  }
-
-  return lines;
-});
-
-interface FormatNotes {
-  readonly lines: ReadonlyArray<string>;
-  readonly missing: ReadonlyArray<string>;
-}
-
-/** The format's own files and skills, and what it still lacks on this machine. */
-const formatLines = Effect.fnUntraced(function* (format: Format) {
-  const ws = yield* Workspace;
-  const check = yield* checkFormatDoc(format);
-  const files = [`${format.dir}/format.yaml`];
-
-  if (format.readme !== undefined) files.push(`${format.dir}/README.md`);
-
-  const read = yield* Effect.forEach(files, (file) => ws.abs(file));
-  const lines = [`- Format: ${format.id}. Read ${read.join(" and ")} first.`];
-
-  const skills = yield* Effect.forEach(Object.entries(check.skills), ([name, file]) =>
-    Effect.map(ws.abs(file), (path) => `${name} (${path})`),
-  );
-
-  if (skills.length > 0) lines.push(`- Skills to follow: ${skills.join(", ")}`);
-
-  const missing = check.problems.map((problem) => problem.message);
-
-  return { lines, missing };
-});
 
 /** What the user pointed the item at: folders and files on this computer, and pages. */
 const sourceLines = Effect.fnUntraced(function* (item: Item) {
@@ -161,23 +106,6 @@ const referenceLines = Effect.fnUntraced(function* (item: Item) {
     "For a download, comparison or question alone, leave the cut and its code untouched. The board shows references separately. Do not render, create another item or put downloads in the item root.",
     "",
   ];
-});
-
-const itemBriefLines = Effect.fnUntraced(function* (
-  item: Item,
-  format: Format | undefined,
-  notes: FormatNotes | undefined,
-) {
-  const named = item.doc.format === undefined ? [] : [`- Format: ${item.doc.format}`];
-
-  const brief = [
-    ...(notes?.lines ?? named),
-    ...(yield* inputLines(item, format)),
-    ...(item.doc.hook === undefined ? [] : [`- Hook: ${item.doc.hook}`]),
-    ...(item.doc.notes === undefined ? [] : [`- Notes: ${item.doc.notes}`]),
-  ];
-
-  return brief.length === 0 ? [] : ["Item brief:", ...brief, ""];
 });
 
 const workspaceBriefLines = Effect.fnUntraced(function* () {

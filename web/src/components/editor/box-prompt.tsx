@@ -21,7 +21,7 @@ import { useFollowUp } from "../../lib/follow-up.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
-import { SendTarget, VersionsPicker } from "./composer-box.tsx";
+import { SendTarget, VersionsPicker } from "./composer-pickers.tsx";
 import type { SentTo } from "./composer.tsx";
 import { useDictation } from "./dictation.tsx";
 

@@ -1,16 +1,9 @@
 import { Option, Predicate } from "effect";
-import {
-  useContext,
-  useCallback,
-  useState,
-  useSyncExternalStore,
-  type SetStateAction,
-} from "react";
+import type { SetStateAction } from "react";
 
 import type { LiveComposition } from "../../../src/core/composition.ts";
 import type { ItemDetail } from "../api.ts";
 import { captionTarget, retimeCaption, type CaptionEdit } from "./caption-edit.ts";
-import { EditorContext } from "./editor-context.ts";
 import { type SessionFields, initialFields } from "./editor-fields.ts";
 import { EditorPreviews } from "./editor-previews.ts";
 import {
@@ -431,23 +424,4 @@ export class EditorSession {
   }
 }
 
-export function useEditorSession() {
-  const session = useContext(EditorContext);
-
-  if (!session) throw new Error("Missing editor session.");
-
-  return session;
-}
-
-export function useSessionField<K extends keyof SessionFields>(key: K) {
-  const session = useContext(EditorContext);
-  const [local] = useState(() => session ?? new EditorSession());
-  const value = useSyncExternalStore(local.subscribe, () => local.get(key));
-
-  const update = useCallback(
-    (change: SetStateAction<SessionFields[K]>) => local.set(key, change),
-    [local, key],
-  );
-
-  return [value, update] as const;
-}
+export { useEditorSession, useSessionField } from "./editor-session-hooks.ts";
