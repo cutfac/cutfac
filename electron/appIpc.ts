@@ -31,6 +31,7 @@ import { appState, boardWindow, readNow } from "./runtime.ts";
 import { saveFollowUp, saveLocale, Settings } from "./settings.ts";
 import type { Updates } from "./updates.ts";
 import { dragOut, revealInWorkspace } from "./workspaceFiles.ts";
+import { openWorkspaceFor } from "./workspacePath.ts";
 
 const PATH = { schema: Schema.String.check(Schema.isMaxLength(4096)), what: "path" };
 
@@ -65,9 +66,11 @@ export function registerAppIpc(host: AppIpcHost): void {
 
   answer(LOAD_EDITORS_CHANNEL, fromBoard, PATH, (workspace) =>
     Effect.gen(function* () {
-      if (!Option.contains(openWorkspace(), workspace)) return null;
+      const open = yield* openWorkspaceFor(openWorkspace(), workspace);
 
-      return Option.getOrNull(yield* (yield* Settings).readEditors(workspace));
+      if (Option.isNone(open)) return null;
+
+      return Option.getOrNull(yield* (yield* Settings).readEditors(open.value));
     }),
   );
 
@@ -83,8 +86,11 @@ export function registerAppIpc(host: AppIpcHost): void {
     },
     ({ workspace, data }) =>
       Effect.gen(function* () {
-        if (!Option.contains(openWorkspace(), workspace)) return false;
-        yield* (yield* Settings).writeEditors(workspace, data);
+        const open = yield* openWorkspaceFor(openWorkspace(), workspace);
+
+        if (Option.isNone(open)) return false;
+
+        yield* (yield* Settings).writeEditors(open.value, data);
 
         return true;
       }),
