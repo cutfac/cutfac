@@ -13,4 +13,7 @@ export const canvasChangeKo: typeof canvasChangeEn = {
   skippedCount: (count) => `건너뜀 ${count}`,
   repeatedNotes: (count) => `이미 있던 항목 ${count}개`,
   undoneShort: "되돌림",
+  writeTimedOut: "서버가 제때 응답하지 않아 캔버스 변경이 저장되지 않았을 수 있어요",
+  notLoaded: "서버에서 최신 캔버스를 불러오지 못했어요",
+  reload: "다시 불러오기",
 };

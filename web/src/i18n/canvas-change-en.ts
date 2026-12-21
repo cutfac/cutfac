@@ -21,4 +21,7 @@ export const canvasChangeEn = {
   repeatedNotes: (count: number) =>
     count === 1 ? "1 item was already on the canvas" : `${count} items were already on the canvas`,
   undoneShort: "Undone",
+  writeTimedOut: "The server didn't answer in time, so the canvas change may not be saved",
+  notLoaded: "Couldn't load the latest canvas from the server",
+  reload: "Reload",
 };

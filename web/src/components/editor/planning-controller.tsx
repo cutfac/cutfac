@@ -103,8 +103,9 @@ export function usePlanningController({
     session,
     disabled,
     saved: updateBook,
-    reload: async () => {
-      await reloadFromServer();
+    reload: async (signal) => {
+      if ((await reloadFromServer(signal)) === undefined)
+        throw new Error("The canvas didn't reload.");
     },
     book: () => latestBookRef.current,
     plan: latestPlan,
@@ -154,9 +155,11 @@ export function usePlanningController({
     onRun,
   });
 
-  async function reloadFromServer() {
+  async function reloadFromServer(signal?: AbortSignal) {
     try {
-      const latest = await api.item(item.id);
+      const latest = await api.item(item.id, signal);
+
+      signal?.throwIfAborted();
 
       const book =
         latest.planning === undefined
@@ -444,7 +447,7 @@ export function usePlanningController({
     focusNote,
     requestNoteFocus,
     noteFocused,
-    reload: reloadFromServer,
+    reload: () => reloadFromServer(),
     activeRowId,
   };
 }

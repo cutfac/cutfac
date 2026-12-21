@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 
 import type { Planning } from "../../../../src/core/planning.ts";
 import {
@@ -47,11 +47,66 @@ interface Waiter {
 }
 
 export interface CanvasTransactionDeps {
-  readonly send: (ops: readonly [CanvasOp, ...CanvasOp[]]) => Promise<Planning>;
+  /** Sends one transaction; `signal` aborts once the client stops waiting for the answer. */
+  readonly send: (
+    ops: readonly [CanvasOp, ...CanvasOp[]],
+    signal: AbortSignal,
+  ) => Promise<Planning>;
   readonly acknowledged: () => PlanningCanvas;
   readonly saved: (book: Planning) => void;
-  /** Reports a refused transaction and reloads; its commit resolves false once this settles. */
+  /**
+   * Reports a refused transaction and reloads, rejecting if the reload fails, or with
+   * `CanvasReloadSuperseded` if a newer reload replaced it; its commit resolves false once this
+   * settles.
+   */
   readonly refused: (error: Error) => Promise<void>;
+  /**
+   * The reload after a refusal failed or hadn't finished when the timeout passed, so the board may
+   * be behind the server. The returned function runs if that reload succeeds after all.
+   */
+  readonly reloadFailed: () => () => void;
+}
+
+/** Calls `fire` once `ms` have passed, unless the returned function cancels it first. */
+export type CanvasTimer = (ms: number, fire: () => void) => () => void;
+
+/** How long a write or the reload after a refusal may take before the queue moves on. */
+export const CANVAS_WRITE_TIMEOUT_MS = 15_000;
+
+/** A newer reload of the item replaced this one, so how it ended says nothing about the board. */
+export class CanvasReloadSuperseded extends Schema.TaggedError<CanvasReloadSuperseded>()(
+  "CanvasReloadSuperseded",
+  {},
+) {}
+
+/** The server didn't answer a canvas write in time, so the client gave it up. */
+export class CanvasWriteTimedOut extends Schema.TaggedError<CanvasWriteTimedOut>()(
+  "CanvasWriteTimedOut",
+  { message: Schema.String },
+) {}
+
+const realTimer: CanvasTimer = (ms, fire) => {
+  const id = setTimeout(fire, ms);
+
+  return () => clearTimeout(id);
+};
+
+/** What `run` settles to, or none once the timeout passes first, when its signal aborts. */
+function bounded<A>(timer: CanvasTimer, run: (signal: AbortSignal) => Promise<A>) {
+  const controller = new AbortController();
+
+  return new Promise<Option.Option<A>>((resolve, reject) => {
+    const cancel = timer(CANVAS_WRITE_TIMEOUT_MS, () => {
+      controller.abort();
+      resolve(Option.none());
+    });
+
+    // A `run` that throws before returning a promise fails the same way as one that rejects.
+    const running = new Promise<A>((start) => start(run(controller.signal)));
+
+    running.finally(cancel).then((value) => resolve(Option.some(value)), reject);
+    running.catch(() => controller.abort());
+  });
 }
 
 const changedOnBoard = "That item changed on the board.";
@@ -123,9 +178,10 @@ function landedRevs() {
 /**
  * Each transaction is one request, sent in the order it was made, and applies whole or not at all.
  * While queued, the items it changes show rev `-seq`. `bind` gives it the current dependencies;
- * it reads them only while sending.
+ * it reads them only while sending. A request or a reload that outlasts the timeout is given up,
+ * so one the server never answers can't hold up the rest.
  */
-export function canvasTransactions(initial: CanvasTransactionDeps) {
+export function canvasTransactions(initial: CanvasTransactionDeps, timer = realTimer) {
   let deps = initial;
   let queue: readonly Queued[] = [];
   let shown: readonly PendingWrite[] = [];
@@ -156,7 +212,17 @@ export function canvasTransactions(initial: CanvasTransactionDeps) {
 
   async function refuse(ops: readonly CanvasOp[], error: Error) {
     landed.forget(ops);
-    await deps.refused(error);
+    const reload = deps.refused(error);
+
+    const report = await bounded(timer, () => reload).then(
+      Option.isNone,
+      (cause) => !(cause instanceof CanvasReloadSuperseded),
+    );
+
+    if (!report) return false;
+    const caughtUp = deps.reloadFailed();
+
+    reload.then(caughtUp, () => {});
 
     return false;
   }
@@ -174,14 +240,18 @@ export function canvasTransactions(initial: CanvasTransactionDeps) {
 
     if (first === undefined) return true;
     const sent: [CanvasOp, ...CanvasOp[]] = [first, ...rest];
-    let book: Planning;
+    let answer: Option.Option<Planning>;
 
     try {
-      book = await deps.send(sent);
+      answer = await bounded(timer, (signal) => deps.send(sent, signal));
     } catch (error) {
       return refuse(touched, error instanceof Error ? error : new Error(String(error)));
     }
 
+    if (Option.isNone(answer))
+      return refuse(touched, new CanvasWriteTimedOut({ message: "The canvas write timed out." }));
+
+    const book = answer.value;
     deps.saved(book);
     const ack = { sent, before, after: canvasOf(book) };
     landed.record(revs.landed(firstOps(ops)), ack);

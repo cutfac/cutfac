@@ -72,11 +72,13 @@ export function send<A, Body>(
   method: "POST" | "PATCH",
   path: string,
   body: Body,
+  signal?: AbortSignal,
 ): Promise<A> {
   return request(schema, path, {
     method,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+    ...(signal !== undefined && { signal }),
   });
 }
 

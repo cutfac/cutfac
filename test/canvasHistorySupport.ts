@@ -109,6 +109,7 @@ export function board(
       refusals.push(error.message);
       acknowledged = server;
     },
+    reloadFailed: () => () => {},
   });
 
   /** The board as the user sees it: acknowledged, with queued writes drawn on top. */

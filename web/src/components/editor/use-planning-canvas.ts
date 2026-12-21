@@ -25,7 +25,8 @@ export interface PlanningCanvasDeps {
   readonly session: EditorSession;
   readonly disabled: boolean;
   readonly saved: (book: Planning) => void;
-  readonly reload: () => Promise<void>;
+  /** Reloads the item from the server, rejecting if it didn't load or `signal` aborted it. */
+  readonly reload: (signal: AbortSignal) => Promise<void>;
   /** The latest planning book the server acknowledged. */
   readonly book: () => Planning;
   readonly plan: () => Option.Option<Concept>;

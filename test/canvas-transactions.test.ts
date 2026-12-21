@@ -175,6 +175,7 @@ test("settling waits for a write made from an earlier page of the same item", as
     refused: async (error: Error) => {
       refusals.push(error.message);
     },
+    reloadFailed: () => () => {},
   };
 
   const write = forItem("item", deps).commit({ ops: [{ op: "move", id: "a", x: 5, y: 0 }] });

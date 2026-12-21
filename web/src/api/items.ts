@@ -201,9 +201,10 @@ export const itemApi = {
   applyScenes: (id: string, batch: string, master: number, versions: readonly number[]) =>
     send(Ok, "POST", `/api/item/scenes/apply${q(id)}`, { batch, master, versions }),
   items: () => request(Schema.Array(ItemSummary), "/api/items"),
-  item: (id: string) => request(ItemDetail, `/api/item${q(id)}`),
-  changePlanning: (id: string, change: PlanningChange) =>
-    send(Planning, "POST", `/api/item/planning${q(id)}`, change),
+  item: (id: string, signal?: AbortSignal) =>
+    request(ItemDetail, `/api/item${q(id)}`, signal && { signal }),
+  changePlanning: (id: string, change: PlanningChange, signal?: AbortSignal) =>
+    send(Planning, "POST", `/api/item/planning${q(id)}`, change, signal),
   createItem: (input: NewItem) => send(ItemDetail, "POST", "/api/items", input),
   updateItem: (id: string, patch: ItemPatch) =>
     send(ItemDetail, "PATCH", `/api/item${q(id)}`, patch),
