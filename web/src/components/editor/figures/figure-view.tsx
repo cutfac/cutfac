@@ -1,15 +1,22 @@
-import { memo, type ReactNode, type SVGAttributes } from "react";
+import { createContext, memo, use, type ReactNode, type SVGAttributes } from "react";
 
 import {
   FIGURE_FONT,
   FIGURE_STROKE,
   type BoxKind,
+  type FigureColor,
   type FigureGeom,
   type FigureSize,
   type ResolvedConnector,
 } from "../../../../../src/core/figureModel.ts";
 import { hasLabel, labelLayout } from "./figure-label.ts";
-import { figureFill, figureStroke } from "./figure-palette.ts";
+import {
+  figureFill,
+  figureHalo,
+  figureStroke,
+  type FigureHalo,
+  type InkSpace,
+} from "./figure-palette.ts";
 import { LINE_HEIGHT, layoutText } from "./figure-text.ts";
 
 type BoxGeom = Extract<FigureGeom, { kind: "rect" | "ellipse" }>;
@@ -28,6 +35,7 @@ export type OutlineAttributes = Pick<
   | "strokeLinejoin"
   | "pointerEvents"
   | "className"
+  | "opacity"
 >;
 
 export interface FigurePaint<G extends FigureGeom = FigureGeom> {
@@ -37,7 +45,19 @@ export interface FigurePaint<G extends FigureGeom = FigureGeom> {
   readonly halo: string;
   /** Leaves the text out while the inline editor shows it. */
   readonly hideText: boolean;
+  readonly space: InkSpace;
 }
+
+/** The space the figures below draw in; a cut draws its ink for the picture under it. */
+export const FigureInkSpace = createContext<InkSpace>("canvas");
+
+/** Width of an arrow label's backing, per unit of font size. */
+const LABEL_BACKING = 0.4;
+
+type TextPaint = Pick<
+  SVGAttributes<SVGTextElement>,
+  "fill" | "stroke" | "strokeWidth" | "strokeLinejoin" | "paintOrder" | "opacity"
+>;
 
 interface Lines {
   readonly lines: readonly string[];
@@ -45,11 +65,9 @@ interface Lines {
   readonly top: number;
   readonly size: FigureSize;
   readonly anchor: "start" | "middle";
-  readonly fill: string;
-  readonly halo?: string;
 }
 
-function TextLines({ lines, x, top, size, anchor, fill, halo }: Lines) {
+function TextLines({ lines, x, top, size, anchor, paint }: Lines & { paint: TextPaint }) {
   const font = FIGURE_FONT[size];
 
   return (
@@ -57,16 +75,10 @@ function TextLines({ lines, x, top, size, anchor, fill, halo }: Lines) {
       x={x}
       y={top}
       fontSize={font}
-      fill={fill}
       textAnchor={anchor}
       dominantBaseline="central"
       className="font-sans whitespace-pre"
-      {...(halo !== undefined && {
-        stroke: halo,
-        strokeWidth: font * 0.4,
-        strokeLinejoin: "round" as const,
-        paintOrder: "stroke",
-      })}
+      {...paint}
     >
       {lines.map((line, index) => (
         // oxlint-disable-next-line react/no-array-index-key -- lines repeat and have no identity
@@ -78,24 +90,82 @@ function TextLines({ lines, x, top, size, anchor, fill, halo }: Lines) {
   );
 }
 
-function label(paint: FigurePaint, halo?: string): ReactNode {
-  const { geom, resolved, hideText } = paint;
+interface Ink {
+  readonly color: FigureColor;
+  readonly space: InkSpace;
+  /** Painted behind the letters, such as an arrow's shaft hidden behind its label. */
+  readonly backing?: string;
+}
+
+function InkText({ color, space, backing, ...lines }: Lines & Ink) {
+  const fill = figureStroke(color, space);
+  const halo = figureHalo(color, space);
+  const width = backing === undefined ? undefined : FIGURE_FONT[lines.size] * LABEL_BACKING;
+
+  if (halo === undefined)
+    return (
+      <TextLines
+        {...lines}
+        paint={
+          width === undefined
+            ? { fill }
+            : {
+                fill,
+                stroke: backing,
+                strokeWidth: width,
+                strokeLinejoin: "round",
+                paintOrder: "stroke",
+              }
+        }
+      />
+    );
+
+  return (
+    <>
+      <TextLines
+        {...lines}
+        paint={{
+          fill: halo.color,
+          stroke: halo.color,
+          strokeWidth: width ?? halo.spread * 2,
+          strokeLinejoin: "round",
+          opacity: halo.opacity,
+        }}
+      />
+      <TextLines {...lines} paint={{ fill }} />
+    </>
+  );
+}
+
+function label(paint: FigurePaint, backing?: string): ReactNode {
+  const { geom, resolved, hideText, space } = paint;
 
   if (hideText || !hasLabel(geom) || geom.text === undefined || geom.text === "") return null;
   const layout = labelLayout(geom, resolved);
 
   return (
-    <TextLines
+    <InkText
       lines={layout.lines}
       x={layout.center.x}
       top={layout.y}
       size={geom.style.size}
       anchor="middle"
-      fill={figureStroke(geom.style.color)}
-      {...(halo !== undefined && { halo })}
+      color={geom.style.color}
+      space={space}
+      {...(backing !== undefined && { backing })}
     />
   );
 }
+
+/** The halo under a stroke: the same outline, wider and behind it. */
+const underlay = (halo: FigureHalo, width: number): OutlineAttributes => ({
+  fill: "none",
+  stroke: halo.color,
+  strokeWidth: width + halo.spread * 2,
+  strokeLinecap: "round",
+  strokeLinejoin: "round",
+  opacity: halo.opacity,
+});
 
 export function boxOutline(geom: BoxGeom, attributes: OutlineAttributes): ReactNode {
   if (geom.kind === "ellipse")
@@ -115,13 +185,16 @@ export function boxOutline(geom: BoxGeom, attributes: OutlineAttributes): ReactN
 }
 
 function paintBox(paint: FigurePaint<BoxGeom>): ReactNode {
-  const { color, fill, size } = paint.geom.style;
+  const { geom, space } = paint;
+  const { color, fill, size } = geom.style;
+  const halo = figureHalo(color, space);
 
   return (
     <>
-      {boxOutline(paint.geom, {
-        fill: figureFill(color, fill),
-        stroke: figureStroke(color),
+      {halo !== undefined && boxOutline(geom, underlay(halo, FIGURE_STROKE[size]))}
+      {boxOutline(geom, {
+        fill: figureFill(color, fill, space),
+        stroke: figureStroke(color, space),
         strokeWidth: FIGURE_STROKE[size],
         strokeLinejoin: "round",
       })}
@@ -130,18 +203,19 @@ function paintBox(paint: FigurePaint<BoxGeom>): ReactNode {
   );
 }
 
-function paintText({ geom, hideText }: FigurePaint<TextGeom>): ReactNode {
+function paintText({ geom, hideText, space }: FigurePaint<TextGeom>): ReactNode {
   if (hideText) return null;
   const { lines } = layoutText(geom.text, geom.style.size, geom.w);
 
   return (
-    <TextLines
+    <InkText
       lines={lines}
       x={geom.x}
       top={geom.y}
       size={geom.style.size}
       anchor="start"
-      fill={figureStroke(geom.style.color)}
+      color={geom.style.color}
+      space={space}
     />
   );
 }
@@ -155,21 +229,30 @@ export function headPath(resolved: ResolvedConnector): string | undefined {
 }
 
 function paintConnector(paint: FigurePaint<ConnectorGeom>): ReactNode {
-  const { geom, resolved } = paint;
+  const { geom, resolved, space } = paint;
 
   if (resolved === undefined) return null;
   const head = headPath(resolved);
+  const { color, size } = geom.style;
+  const halo = figureHalo(color, space);
 
   const stroke: OutlineAttributes = {
     fill: "none",
-    stroke: figureStroke(geom.style.color),
-    strokeWidth: FIGURE_STROKE[geom.style.size],
+    stroke: figureStroke(color, space),
+    strokeWidth: FIGURE_STROKE[size],
     strokeLinecap: "round",
     strokeLinejoin: "round",
   };
 
   return (
     <>
+      {halo !== undefined && (
+        // One path for shaft and head: two would darken the halo where they overlap.
+        <path
+          d={head === undefined ? resolved.path : `${resolved.path} ${head}`}
+          {...underlay(halo, FIGURE_STROKE[size])}
+        />
+      )}
       <path d={resolved.path} {...stroke} />
       {head !== undefined && <path d={head} {...stroke} />}
       {label(paint, paint.halo)}
@@ -214,6 +297,8 @@ function paintFigure(paint: FigurePaint): ReactNode {
   }
 }
 
-export const FigureGraphic = memo(function FigureGraphic(paint: FigurePaint) {
-  return <g pointerEvents="none">{paintFigure(paint)}</g>;
+export const FigureGraphic = memo(function FigureGraphic(paint: Omit<FigurePaint, "space">) {
+  const space = use(FigureInkSpace);
+
+  return <g pointerEvents="none">{paintFigure({ ...paint, space })}</g>;
 });

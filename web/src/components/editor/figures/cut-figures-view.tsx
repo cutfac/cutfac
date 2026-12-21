@@ -3,7 +3,7 @@ import { useMemo } from "react";
 import type { CutFigure } from "../../../../../src/core/cutFigure.ts";
 import { cutFrame, cutGeom, figureBoxes, lookupOf, resolvedConnector } from "./figure-resolve.ts";
 import { figureMeasure } from "./figure-text.ts";
-import { FigureGraphic } from "./figure-view.tsx";
+import { FigureGraphic, FigureInkSpace } from "./figure-view.tsx";
 
 export interface CutFiguresViewProps {
   readonly figures: readonly CutFigure[];
@@ -26,19 +26,21 @@ export function CutFiguresView({ figures, ratio }: CutFiguresViewProps) {
       preserveAspectRatio="none"
       className="pointer-events-none absolute inset-0 size-full overflow-hidden"
     >
-      {geoms.map((geom) => (
-        <FigureGraphic
-          key={geom.id}
-          geom={geom}
-          resolved={
-            geom.kind === "arrow" || geom.kind === "line"
-              ? resolvedConnector(geom, lookup)
-              : undefined
-          }
-          halo="var(--muted)"
-          hideText={false}
-        />
-      ))}
+      <FigureInkSpace value="cut">
+        {geoms.map((geom) => (
+          <FigureGraphic
+            key={geom.id}
+            geom={geom}
+            resolved={
+              geom.kind === "arrow" || geom.kind === "line"
+                ? resolvedConnector(geom, lookup)
+                : undefined
+            }
+            halo="var(--muted)"
+            hideText={false}
+          />
+        ))}
+      </FigureInkSpace>
     </svg>
   );
 }

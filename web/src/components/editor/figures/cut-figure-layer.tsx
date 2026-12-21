@@ -8,6 +8,7 @@ import type { FigureSpaceKey } from "./figure-contract.ts";
 import { cutFrame, cutGeom } from "./figure-resolve.ts";
 import { useSpaceFigures } from "./figure-space-view.tsx";
 import { FigureTextEditor } from "./figure-text-editor.tsx";
+import { FigureInkSpace } from "./figure-view.tsx";
 
 export interface CutFigureLayerProps {
   readonly shotId: string;
@@ -97,7 +98,7 @@ export function CutFigureLayer({
           preserveAspectRatio="none"
           className="absolute inset-0 size-full"
         >
-          {items}
+          <FigureInkSpace value="cut">{items}</FigureInkSpace>
         </svg>
       </div>
       <svg

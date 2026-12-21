@@ -312,7 +312,12 @@ export function CanvasTools({
       data-figure-ui
       className="@container/tools pointer-events-none absolute inset-x-3 bottom-4 z-10 grid grid-cols-[1fr_auto_1fr] items-center gap-2 @max-xl/stage:grid-cols-[auto_minmax(0,1fr)_auto]"
     >
-      {edit.figures.length > 0 && <StylePanel edit={edit} />}
+      {edit.figures.length > 0 && (
+        <StylePanel
+          edit={edit}
+          space={state.context.selection?.figures === undefined ? "canvas" : "cut"}
+        />
+      )}
       <CanvasShortcutHelp open={help} onOpenChange={setHelp} tools={tools} />
       <div className="pointer-events-auto justify-self-start rounded-2xl bg-popover shadow-sm">
         <ZoomMenu actions={zoom} />

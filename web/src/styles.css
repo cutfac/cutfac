@@ -146,6 +146,11 @@
   --figure-green: oklch(0.52 0.12 155);
   --figure-blue: oklch(0.52 0.16 255);
   --figure-violet: oklch(0.52 0.16 300);
+  /* Ink drawn in a cut sits on the picture, not the page, so it keeps one look in both themes:
+     near-white with a thin dark halo, like subtitles. */
+  --figure-cut-ink: oklch(0.97 0 0);
+  --figure-cut-halo: oklch(0 0 0);
+  --figure-cut-halo-opacity: 0.55;
 }
 
 /* Dark tones as the Codex app has them: a soft charcoal rather than black, the sidebar a frame a

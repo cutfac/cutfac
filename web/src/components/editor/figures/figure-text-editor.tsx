@@ -6,7 +6,7 @@ import { FIGURE_FONT, type ResolvedConnector } from "../../../../../src/core/fig
 import { useMessages } from "../../../i18n/index.ts";
 import { figureEngine } from "./figure-engine.ts";
 import { hasLabel, labelLayout } from "./figure-label.ts";
-import { figureStroke } from "./figure-palette.ts";
+import { figureHalo, figureStroke } from "./figure-palette.ts";
 import { commitText, textOrigin, type TextTarget } from "./figure-text-commit.ts";
 import { LINE_HEIGHT, layoutText } from "./figure-text.ts";
 
@@ -106,22 +106,18 @@ export function FigureTextEditor({ target, resolved, unit }: FigureTextEditorPro
 
   if (place === undefined) return null;
   const font = FIGURE_FONT[geom.style.size];
+  const { color } = geom.style;
+  const halo = figureHalo(color, target.space.kind);
+
+  const box = cn(
+    "absolute top-(--y) left-(--x) z-2001 h-(--h) w-(--w) resize-none overflow-hidden border-0 bg-transparent p-0 font-sans text-(length:--font) leading-(--leading) wrap-anywhere whitespace-pre-wrap outline-none",
+    place.align === "center" ? "text-center" : "text-left",
+    geom.kind === "arrow" && "rounded-sm",
+  );
 
   return (
-    <textarea
-      ref={field}
-      data-figure-ui=""
-      data-figure-editor=""
-      aria-label={t.editText}
-      value={value}
-      maxLength={MAX_FIGURE_TEXT}
-      rows={1}
-      spellCheck={false}
-      className={cn(
-        "pointer-events-auto absolute top-(--y) left-(--x) z-2001 h-(--h) w-(--w) resize-none overflow-hidden border-0 bg-transparent p-0 font-sans text-(length:--font) leading-(--leading) wrap-anywhere whitespace-pre-wrap text-(color:--ink) outline-none select-text",
-        place.align === "center" ? "text-center" : "text-left",
-        geom.kind === "arrow" && "rounded-sm bg-background/85",
-      )}
+    <div
+      className="contents"
       style={{
         "--x": `${place.x * unit}px`,
         "--y": `${place.y * unit}px`,
@@ -129,23 +125,59 @@ export function FigureTextEditor({ target, resolved, unit }: FigureTextEditorPro
         "--h": `${Math.max(place.h, font * LINE_HEIGHT) * unit}px`,
         "--font": `${font * unit}px`,
         "--leading": LINE_HEIGHT,
-        "--ink": figureStroke(geom.style.color),
+        "--ink": figureStroke(color, target.space.kind),
+        "--halo": halo?.color,
+        "--halo-opacity": halo?.opacity,
+        "--halo-width": halo === undefined ? undefined : `${halo.spread * 2 * unit}px`,
       }}
-      onChange={(event) => {
-        latest.current = event.target.value;
-        setValue(event.target.value);
-      }}
-      onKeyDown={(event) => {
-        event.stopPropagation();
+    >
+      {halo !== undefined && (
+        <textarea
+          aria-hidden
+          tabIndex={-1}
+          readOnly
+          value={value}
+          rows={1}
+          className={cn(
+            box,
+            "pointer-events-none text-(color:--halo) opacity-(--halo-opacity) [-webkit-text-stroke:var(--halo-width)_var(--halo)]",
+            geom.kind === "arrow" && "bg-(--halo)",
+          )}
+        />
+      )}
+      <textarea
+        ref={field}
+        data-figure-ui=""
+        data-figure-editor=""
+        aria-label={t.editText}
+        value={value}
+        maxLength={MAX_FIGURE_TEXT}
+        rows={1}
+        spellCheck={false}
+        className={cn(
+          box,
+          "pointer-events-auto text-(color:--ink) select-text",
+          geom.kind === "arrow" && halo === undefined && "bg-background/85",
+        )}
+        onChange={(event) => {
+          latest.current = event.target.value;
+          setValue(event.target.value);
+        }}
+        onKeyDown={(event) => {
+          event.stopPropagation();
 
-        if (composing(event)) return;
+          if (composing(event)) return;
 
-        if (event.key === "Escape" || (event.key === "Enter" && (event.metaKey || event.ctrlKey))) {
-          event.preventDefault();
-          finish();
-        }
-      }}
-      onPointerDown={(event) => event.stopPropagation()}
-    />
+          if (
+            event.key === "Escape" ||
+            (event.key === "Enter" && (event.metaKey || event.ctrlKey))
+          ) {
+            event.preventDefault();
+            finish();
+          }
+        }}
+        onPointerDown={(event) => event.stopPropagation()}
+      />
+    </div>
   );
 }
