@@ -156,14 +156,12 @@ class Host {
     });
   }
 
-  async key(key: string, keyCode: number, isComposing = false, type = "keydown") {
+  async key(key: string, keyCode: number, ime = false, type = "keydown", stamp?: number) {
     const target = this.querySelector('[role="combobox"]')!;
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "timeStamp", { value: stamp ?? performance.now() });
 
-    return this.dispatch(new Event(type, { bubbles: true, cancelable: true }), target, {
-      key,
-      keyCode,
-      isComposing,
-    });
+    return this.dispatch(event, target, { key, keyCode, isComposing: ime });
   }
 
   async search(value: string) {
@@ -465,12 +463,14 @@ test("instead of dragging, search done and archived namesakes and pick by keyboa
   await find("여르");
   expect(options()).toEqual(["partial"]);
   const input = board.host.querySelector('[role="combobox"]')!;
-  await board.host.key("Enter", 229);
+  const { timeStamp } = await board.host.key("Enter", 229, true);
   expect(picked).toEqual([]);
   input.value = "여름";
   await board.host.dispatch(new Event("compositionend", { bubbles: true }), input);
-  await board.host.key("Process", 229, false, "keyup");
+  await board.host.key("Enter", 13, false, "keyup", timeStamp);
   expect(options()).toEqual(["diary"]);
+  await board.host.key("Enter", 13, false, "keydown", timeStamp);
+  expect(picked).toEqual([]);
   await board.host.key("Enter", 13);
   expect(picked.map((p) => p.item.id)).toEqual(["diary"]);
 

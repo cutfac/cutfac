@@ -1,9 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 
 import type { KeyboardEvent } from "react";
 
 import type { Delivery } from "../web/src/api.ts";
-import { sendEditOnEnter } from "../web/src/lib/utils.ts";
+import { composing, sendEditOnEnter, sendOnEnter } from "../web/src/lib/utils.ts";
 
 interface Press {
   readonly key: string;
@@ -12,24 +12,27 @@ interface Press {
   readonly ctrlKey?: boolean;
   readonly isComposing?: boolean;
   readonly keyCode?: number;
+  readonly timeStamp?: number;
 }
 
-/** What a text box did with one key press. */
-const outcome = (press: Press, primary: Delivery = "steer") => {
-  const done: Array<string> = [];
+const eventOf = (press: Press, preventDefault: () => void = () => {}) => {
+  const timeStamp = press.timeStamp ?? performance.now();
 
-  // SAFETY: the handler reads only these fields of a React keyboard event.
-  const event = {
+  // SAFETY: a text box's handler reads only these fields of a React keyboard event.
+  return {
     key: press.key,
     shiftKey: press.shiftKey ?? false,
     metaKey: press.metaKey ?? false,
     ctrlKey: press.ctrlKey ?? false,
     keyCode: press.keyCode ?? 0,
-    nativeEvent: { isComposing: press.isComposing ?? false },
-    preventDefault: () => {
-      done.push("prevented");
-    },
+    nativeEvent: { isComposing: press.isComposing ?? false, timeStamp },
+    preventDefault,
   } as KeyboardEvent<HTMLElement>;
+};
+
+/** What a text box did with one key press. */
+const outcome = (press: Press, primary: Delivery = "steer") => {
+  const done: Array<string> = [];
 
   const onKeyDown = sendEditOnEnter(
     primary,
@@ -37,7 +40,7 @@ const outcome = (press: Press, primary: Delivery = "steer") => {
     () => done.push("escaped"),
   );
 
-  onKeyDown(event);
+  onKeyDown(eventOf(press, () => done.push("prevented")));
 
   return done;
 };
@@ -66,4 +69,37 @@ test("queue by default swaps both shortcuts and still leaves Shift+Enter to the 
   expect(outcome({ key: "Enter", metaKey: true }, "queue")).toEqual(["prevented", "steer"]);
   expect(outcome({ key: "Enter", ctrlKey: true }, "queue")).toEqual(["prevented", "steer"]);
   expect(outcome({ key: "Enter", shiftKey: true }, "queue")).toEqual([]);
+});
+
+test("the Korean IME's re-sent Enter neither inserts a newline nor sends; a later Enter sends", () => {
+  let sends = 0;
+  const preventDefault = mock(() => {});
+  const send = sendOnEnter({ onEnter: () => sends++ });
+  const enter = { key: "Enter", keyCode: 13 };
+  const confirm = eventOf({ key: "Enter", keyCode: 229, isComposing: true }, preventDefault);
+  const { timeStamp } = confirm.nativeEvent;
+  send(confirm);
+  expect(sends).toBe(0);
+  expect(preventDefault).not.toHaveBeenCalled();
+
+  const replay = eventOf({ ...enter, timeStamp }, preventDefault);
+  composing(replay); // ComposerBox checks the same event before passing it to sendOnEnter.
+  send(replay);
+  expect(sends).toBe(0);
+  expect(preventDefault).toHaveBeenCalledTimes(1);
+  expect(outcome({ ...enter, timeStamp, shiftKey: true })).toEqual([]);
+  send(eventOf({ ...enter, timeStamp: timeStamp - 1 }));
+  expect(sends).toBe(0);
+  send(eventOf(enter));
+  expect(sends).toBe(1);
+
+  send(eventOf({ key: "Enter", keyCode: 229 }));
+  send(eventOf(enter));
+  expect(sends).toBe(2);
+});
+
+test("an Enter replay after Windows Chromium's Process key confirms without sending", () => {
+  const timeStamp = performance.now();
+  expect(outcome({ key: "Process", keyCode: 229, timeStamp })).toEqual([]);
+  expect(outcome({ key: "Enter", keyCode: 13, timeStamp })).toEqual(["prevented"]);
 });

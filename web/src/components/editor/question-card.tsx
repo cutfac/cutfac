@@ -5,6 +5,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { composing } from "@/lib/utils";
 
 import type { Answer, Approval, Question } from "../../approvalsApi.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -151,7 +152,7 @@ export function QuestionCard({
                     }
                     onChange={(event) => write(question, event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.nativeEvent.isComposing) submit();
+                      if (event.key === "Enter" && !composing(event)) submit();
                     }}
                   />
                 ) : null}

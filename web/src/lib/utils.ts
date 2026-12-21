@@ -16,9 +16,21 @@ export const safeHttpUrl = (url: string) =>
 
 export const megabytes = (bytes: number) => `${(bytes / 1_000_000).toFixed(1)} MB`;
 
-/** Enter while an IME is composing (Korean, Japanese, …) confirms the syllable, not the message. */
-export const composing = (event: KeyboardEvent<HTMLElement>) =>
+// An IME can replay Enter with the original keydown's stamp, even if that key was "Process".
+let lastCompositionStamp = -Infinity;
+
+const imeKey = (event: KeyboardEvent<HTMLElement>) =>
   event.nativeEvent.isComposing || event.keyCode === 229;
+
+export const composing = (event: KeyboardEvent<HTMLElement>): boolean => {
+  if (imeKey(event)) {
+    lastCompositionStamp = event.nativeEvent.timeStamp;
+
+    return true;
+  }
+
+  return event.key === "Enter" && event.nativeEvent.timeStamp <= lastCompositionStamp;
+};
 
 interface TextKeys {
   readonly onEnter: () => void;
@@ -30,7 +42,12 @@ interface TextKeys {
 export const sendOnEnter =
   ({ onEnter, onModifiedEnter, onEscape }: TextKeys) =>
   (event: KeyboardEvent<HTMLElement>) => {
-    if (composing(event)) return;
+    if (composing(event)) {
+      // Cancel the replay's newline, never the IME's own commit.
+      if (!imeKey(event) && !event.shiftKey) event.preventDefault();
+
+      return;
+    }
 
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
