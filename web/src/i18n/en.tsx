@@ -5,6 +5,7 @@ import { canvasBarEn } from "./canvas-bar-en.ts";
 import { canvasChangeEn } from "./canvas-change-en.ts";
 import { canvasCommandsEn } from "./canvas-commands-en.ts";
 import { canvasEn } from "./canvas-en.ts";
+import { canvasFiguresEn } from "./canvas-figures-en.ts";
 import { canvasSelectEn } from "./canvas-select-en.ts";
 import { canvasToolsEn } from "./canvas-tools-en.ts";
 import { chatEn } from "./chat-en.tsx";
@@ -38,6 +39,7 @@ export const en = {
   ...chatEn,
   creative: creativeEn,
   canvas: canvasEn,
+  canvasFigures: canvasFiguresEn,
   canvasBar: canvasBarEn,
   canvasTools: canvasToolsEn,
   canvasCommands: canvasCommandsEn,

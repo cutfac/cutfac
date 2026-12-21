@@ -9,17 +9,33 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
+import { isFigure } from "../../../../src/core/canvasFigure.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { SHIFT_KEY } from "../../lib/edit-commands.ts";
+import { canvasBounds } from "./canvas-board.ts";
 import type { CanvasFlowNode } from "./canvas-nodes.ts";
+import { canvasTargets, figureBoxes } from "./figures/figure-targets.ts";
+import { usePlanning } from "./planning-context.ts";
 import { CanvasMenuContent } from "./planning-version-menu.tsx";
-import { overview } from "./story-viewport.ts";
+import { overview, overviewViewport } from "./story-viewport.ts";
 
 export function useCanvasZoom(bounds: Rect, previewing: boolean) {
   const { story, canvasTools } = useMessages();
+  const { canvas } = usePlanning()!;
   const flow = useReactFlow<CanvasFlowNode>();
+  const width = useViewportStore((state) => state.width);
+  const height = useViewportStore((state) => state.height);
   const fit = { ...overview, padding: { x: 24, top: 24, bottom: 72 } };
   const common = { group: "view", disabled: previewing } as const;
+
+  function fitAll() {
+    const nodes = flow.getNodes();
+    const figures = figureBoxes(canvas.items.filter(isFigure), canvasTargets(nodes));
+    const all = canvasBounds(figures, flow.getNodesBounds(nodes));
+
+    if (all.width && all.height && width && height)
+      void flow.setViewport(overviewViewport(all, width, height, fit.padding));
+  }
 
   function fitSelection() {
     if (bounds.width > 0 && bounds.height > 0) {
@@ -30,7 +46,8 @@ export function useCanvasZoom(bounds: Rect, previewing: boolean) {
 
     const working = flow.getNodes().find((node) => node.type === "row" && node.data.working);
 
-    void flow.fitView(working ? { ...fit, nodes: [working] } : fit);
+    if (working) void flow.fitView({ ...fit, nodes: [working] });
+    else fitAll();
   }
 
   return {
@@ -64,7 +81,7 @@ export function useCanvasZoom(bounds: Rect, previewing: boolean) {
       label: story.fit,
       keys: `${SHIFT_KEY}1`,
       icon: MaximizeIcon,
-      run: () => void flow.fitView(fit),
+      run: fitAll,
     },
     fitSelection: {
       ...common,

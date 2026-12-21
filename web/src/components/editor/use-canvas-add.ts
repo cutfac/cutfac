@@ -2,8 +2,8 @@ import { useReactFlow, useViewportStore } from "@xyflow/react";
 
 import {
   defaultItemSize,
+  occupiedBoxes,
   placeFreeItem,
-  rowSize,
   type ActiveRowSelection,
   type CanvasBox,
 } from "./canvas-board.ts";
@@ -16,16 +16,11 @@ export function useCanvasAdd(boxes: readonly CanvasBox[], active: ActiveRowSelec
   const height = useViewportStore((s) => s.height);
 
   function placeNew(kind: "note" | "reference") {
-    const occupied =
-      active.id === undefined
-        ? [...boxes, { x: active.x, y: active.y, ...rowSize(active.count) }]
-        : boxes;
-
     const at = placeFreeItem(
       flow.getViewport(),
       { width, height },
       defaultItemSize(kind),
-      occupied,
+      occupiedBoxes(boxes, active),
     );
 
     return { x: Math.round(at.x), y: Math.round(at.y) };

@@ -1,16 +1,10 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useSyncExternalStore } from "react";
 
 import type { Planning } from "../../../../src/core/planning.ts";
-import type { CanvasOp } from "../../../../src/core/planningCanvas.ts";
+import type { PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import { api } from "../../api.ts";
 import { sendFailed } from "../../lib/notify.ts";
-
-interface QueuedOp {
-  readonly op: CanvasOp;
-  readonly finish: (ok: boolean) => void;
-}
-
-const MAX_OPS = 64;
+import { itemTransactions, type CanvasTransactionDeps } from "./canvas-transactions.ts";
 
 const userOps = new Map<string, number>();
 
@@ -34,75 +28,38 @@ function recordCanvasOp(itemId: string) {
   for (const listener of userOpsListeners) listener();
 }
 
-/** Canvas ops go to the server one batch at a time, in the order they were made. */
+const transactionsFor = itemTransactions();
+
+/**
+ * The item's canvas transactions, sent to the server one at a time in the order they were made.
+ * Every page shown for the item shares them; the newest mount gives them its dependencies.
+ */
 export function useCanvasOps(
   itemId: string,
+  itemKey: string,
   onSaved: (book: Planning) => void,
   onFailed: () => Promise<void>,
+  acknowledged: () => PlanningCanvas,
 ) {
-  const [pendingOps, setPendingOps] = useState<readonly CanvasOp[]>([]);
-  const queueRef = useRef<ReadonlyArray<QueuedOp>>([]);
-  const draining = useRef<Promise<void> | undefined>(undefined);
+  const depsFor = (): CanvasTransactionDeps => ({
+    send: (ops) => api.changePlanning(itemId, { kind: "canvas", ops }),
+    acknowledged,
+    saved: (book) => {
+      onSaved(book);
+      recordCanvasOp(itemId);
+    },
+    refused: async (error) => {
+      sendFailed(error);
+      await onFailed();
+    },
+  });
 
-  async function waitForOps() {
-    while (draining.current !== undefined) await draining.current;
-  }
+  const transactions = transactionsFor(itemKey, depsFor());
+  const pending = useSyncExternalStore(transactions.subscribe, transactions.pending);
 
-  async function drainOps() {
-    try {
-      while (queueRef.current.length > 0) {
-        const batch = queueRef.current.slice(0, MAX_OPS);
-        const [first, ...rest] = batch;
+  useLayoutEffect(() => {
+    transactions.bind(depsFor());
+  });
 
-        if (first === undefined) return;
-        const ops: [CanvasOp, ...CanvasOp[]] = [first.op, ...rest.map((entry) => entry.op)];
-        let ok = false;
-
-        try {
-          onSaved(await api.changePlanning(itemId, { kind: "canvas", ops }));
-          recordCanvasOp(itemId);
-          ok = true;
-        } catch (error) {
-          sendFailed(error);
-          await onFailed();
-        }
-
-        queueRef.current = queueRef.current.slice(batch.length);
-        setPendingOps(queueRef.current.map((entry) => entry.op));
-
-        for (const entry of batch) entry.finish(ok);
-      }
-    } finally {
-      draining.current = undefined;
-
-      if (queueRef.current.length > 0) draining.current = drainOps();
-    }
-  }
-
-  function sendOps(ops: readonly CanvasOp[]): Promise<boolean> {
-    if (ops.length === 0) return Promise.resolve(true);
-    let remaining = ops.length;
-    let failed = false;
-    let resolve!: (ok: boolean) => void;
-
-    const result = new Promise<boolean>((done) => {
-      resolve = done;
-    });
-
-    const finish = (ok: boolean) => {
-      if (!ok) failed = true;
-      remaining -= 1;
-
-      if (remaining === 0) resolve(!failed);
-    };
-
-    queueRef.current = [...queueRef.current, ...ops.map((op) => ({ op, finish }))];
-    setPendingOps(queueRef.current.map((entry) => entry.op));
-
-    if (draining.current === undefined) draining.current = drainOps();
-
-    return result;
-  }
-
-  return { pendingOps, sendOps, waitForOps };
+  return { pending, transactions };
 }

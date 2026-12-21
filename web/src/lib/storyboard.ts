@@ -12,10 +12,29 @@ export type { Concept, Shot, StoryboardEdit };
 
 export type StoryTarget = typeof StorySelection.Type;
 
+/** Selected in-cut figures stay only while their one cut still holds them. */
+function keepFigures(shots: readonly Shot[], target: StoryTarget): StoryTarget {
+  const { figures, ...rest } = target;
+
+  if (figures === undefined) return target;
+  const [number, ...others] = rest.selected;
+  const shot = others.length === 0 ? shots[number - 1] : undefined;
+  const present = new Set(shot?.figures?.map((figure) => figure.id));
+  const [first, ...more] = figures.filter((id) => present.has(id));
+
+  if (first === undefined) return rest;
+
+  return more.length + 1 === figures.length ? target : { ...rest, figures: [first, ...more] };
+}
+
 export function followShots(
   shots: readonly Shot[],
   target: StoryTarget,
 ): Option.Option<StoryTarget> {
+  return Option.map(matchShots(shots, target), (matched) => keepFigures(shots, matched));
+}
+
+function matchShots(shots: readonly Shot[], target: StoryTarget): Option.Option<StoryTarget> {
   const ids = target.shotIds;
 
   if (!ids) {

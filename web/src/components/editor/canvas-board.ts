@@ -1,3 +1,4 @@
+import type { FigureKind } from "../../../../src/core/canvasFigure.ts";
 import {
   CUT_GAP,
   CUT_HEIGHT,
@@ -13,6 +14,9 @@ import {
   type Size,
 } from "../../../../src/core/canvasLayout.ts";
 import type { Place, Rect, SizedItem } from "../../../../src/core/canvasPlace.ts";
+import { figureIntersectsRect } from "../../../../src/core/figureGeometry.ts";
+import type { BindLookup, FigureGeom } from "../../../../src/core/figureModel.ts";
+import { figureMeasure } from "./figures/figure-text.ts";
 
 export {
   CUT_GAP,
@@ -115,16 +119,41 @@ export function canvasMoves({
   };
 }
 
-export interface CanvasBox extends Rect {
-  readonly id: string;
-  readonly kind: FreeKind | "row";
-}
+export type CanvasBox = SizedItem &
+  (
+    | { readonly kind: FreeKind | "row" }
+    | { readonly kind: FigureKind; readonly figure: FigureGeom; readonly lookup: BindLookup }
+  );
 
 export interface ActiveRowSelection {
   readonly id: string | undefined;
   readonly x: number;
   readonly y: number;
   readonly count: number;
+}
+
+export function occupiedBoxes(
+  boxes: readonly CanvasBox[],
+  active: ActiveRowSelection,
+): readonly Rect[] {
+  return active.id === undefined
+    ? [...boxes, { x: active.x, y: active.y, ...rowSize(active.count) }]
+    : boxes;
+}
+
+export function canvasBounds(items: readonly Rect[], nodes?: Rect): Rect {
+  const boxes = nodes?.width && nodes.height ? [nodes, ...items] : items;
+
+  if (!boxes.length) return { x: 0, y: 0, width: 0, height: 0 };
+  const x = Math.min(...boxes.map((box) => box.x));
+  const y = Math.min(...boxes.map((box) => box.y));
+
+  return {
+    x,
+    y,
+    width: Math.max(...boxes.map((box) => box.x + box.width)) - x,
+    height: Math.max(...boxes.map((box) => box.y + box.height)) - y,
+  };
 }
 
 export interface MarqueeResult {
@@ -158,8 +187,13 @@ export function marqueeSelection(
     fullRow = contains(area, { x: active.x, y: active.y, ...size });
   }
 
+  const rect = { x: area.x, y: area.y, w: area.width, h: area.height };
+
   const items = boxes.flatMap((box) => {
     if (box.kind === "row") return contains(area, box) ? [box.id] : [];
+
+    if ("figure" in box)
+      return figureIntersectsRect(box.figure, rect, box.lookup, figureMeasure) ? [box.id] : [];
 
     return centerInside(area, box) ? [box.id] : [];
   });
@@ -206,6 +240,21 @@ export function moveShot<T>(shots: readonly T[], from: number, to: number): T[] 
 
 export function insertShot<T>(shots: readonly T[], index: number, shot: T): T[] {
   return shots.toSpliced(clamp(index, 0, shots.length), 0, shot);
+}
+
+export function reconcileLooseDrop<T extends { readonly id?: string }>(
+  shots: readonly T[],
+  insertedId: string,
+  looseId: string,
+  items: readonly { readonly id: string }[] | undefined,
+) {
+  // A lost acknowledgement can make the guarded retry conflict after a successful transfer.
+  if (items && !items.some((entry) => entry.id === looseId)) return { kind: "confirmed" } as const;
+  const index = shots.findIndex((entry) => entry.id === insertedId);
+
+  return index < 0
+    ? ({ kind: "refresh" } as const)
+    : ({ kind: "withdraw", shots: shots.toSpliced(index, 1) } as const);
 }
 
 export function viewportCenter(

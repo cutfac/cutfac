@@ -1,5 +1,5 @@
-import { Background, ReactFlow, useReactFlow, type OnNodeDrag } from "@xyflow/react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Background, ReactFlow, useReactFlow, type OnNodeDrag, type Rect } from "@xyflow/react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { rowsOf } from "../../../../src/core/planningCanvas.ts";
@@ -12,7 +12,7 @@ import { LiveState } from "../../lib/live.ts";
 import { planningEntry } from "../../lib/planning-entry.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
 import { CanvasAgentChange } from "./canvas-agent-change.tsx";
-import type { CanvasCut } from "./canvas-board.ts";
+import type { CanvasBox, CanvasCut } from "./canvas-board.ts";
 import {
   canvasMoves,
   CUT_HEIGHT,
@@ -21,19 +21,32 @@ import {
   insertShot,
   insideRow,
   moveShot,
+  reconcileLooseDrop,
   reorderIndex,
   temporaryRowPlace,
 } from "./canvas-board.ts";
 import { useFrameNewItems } from "./canvas-framing.ts";
 import { freeTypes } from "./canvas-free.tsx";
-import { rowBoxOf, rowNodeId, TEMP_ROW_NODE_ID, type CanvasFlowNode } from "./canvas-nodes.ts";
+import {
+  dragPreview,
+  gripMoves,
+  rowBoxOf,
+  rowNodeId,
+  TEMP_ROW_NODE_ID,
+  type buildCanvasNodes,
+  type CanvasDrag,
+  type CanvasFlowNode,
+} from "./canvas-nodes.ts";
 import { rowTypes } from "./canvas-row.tsx";
+import { CanvasFigureLayer } from "./figures/canvas-figure-layer.tsx";
+import { freezeTargets, retargetCut } from "./figures/figure-targets.ts";
+import { figureTools } from "./figures/figure-tools.ts";
 import { usePlanning } from "./planning-context.ts";
 import { shotTypes } from "./story-shot.tsx";
 import {
   clearFocusedRow,
   focusedRow,
-  overview as fit,
+  overviewViewport,
   rememberViewport,
   savedViewport,
 } from "./story-viewport.ts";
@@ -44,7 +57,9 @@ const proOptions = { hideAttribution: true };
 
 interface Props {
   itemId: string;
-  nodes: CanvasFlowNode[];
+  scene: ReturnType<typeof useCanvasDrag>;
+  boxes: readonly CanvasBox[];
+  all: Rect;
   plan: Concept;
   pan: boolean;
   panButtons: boolean | number[];
@@ -54,6 +69,50 @@ interface Props {
   previewing: boolean;
   change: (next: Concept) => void;
   refresh: () => void;
+}
+
+function currentOffset() {
+  const { gesture, drag } = figureTools.get();
+
+  return gesture ? drag : undefined;
+}
+
+export function useCanvasDrag(
+  board: ReturnType<typeof buildCanvasNodes>,
+  selected: readonly string[],
+) {
+  const [drag, setDrag] = useState<CanvasDrag>();
+  const start = useRef<typeof board | undefined>(undefined);
+  const offset = useSyncExternalStore(figureTools.subscribe, currentOffset);
+  const { nodes, figures, targets } = board;
+
+  const onNodeDragStart: OnNodeDrag<CanvasFlowNode> = () => {
+    start.current = board;
+  };
+
+  const onNodeDrag: OnNodeDrag<CanvasFlowNode> = (_, node) => {
+    setDrag((current) =>
+      current?.id === node.id &&
+      current.position.x === node.position.x &&
+      current.position.y === node.position.y
+        ? current
+        : { id: node.id, position: node.position },
+    );
+  };
+
+  const live =
+    drag || offset ? dragPreview(board, selected, drag, offset) : { nodes, figures, targets };
+
+  /** The board as it was when the drag began, whose revs the drop is guarded by. */
+  function finish() {
+    const started = start.current ?? board;
+    start.current = undefined;
+    setDrag(undefined);
+
+    return started;
+  }
+
+  return { ...live, selected, resting: board, onNodeDragStart, onNodeDrag, finish };
 }
 
 function pointerOf(event: MouseEvent | TouchEvent) {
@@ -77,7 +136,9 @@ export function CanvasFlow(props: Props) {
 function CanvasFlowScope({
   itemId,
   root,
-  nodes,
+  scene,
+  boxes,
+  all,
   plan,
   pan,
   panButtons,
@@ -90,7 +151,19 @@ function CanvasFlowScope({
 }: Props & { root: string }) {
   const t = useMessages().canvas;
   const session = useEditorSession();
-  const { canvas, item: planningItem, page, sendOps, writer } = usePlanning()!;
+
+  const {
+    canvas,
+    item: planningItem,
+    page,
+    commitCanvas,
+    holdShot,
+    writer,
+    activeRowId,
+    reload,
+  } = usePlanning()!;
+
+  const { nodes, figures, targets, selected } = scene;
   const created = planningItem.doc.created;
   const flow = useReactFlow<CanvasFlowNode>();
   const [focus] = useState(() => focusedRow(itemId));
@@ -113,10 +186,9 @@ function CanvasFlowScope({
   const holder = useRef<HTMLDivElement>(null);
   const [pane, setPane] = useState<{ width: number; height: number }>();
 
-  const [drag, setDrag] = useState<{ id: string; position: { x: number; y: number } }>();
   const planRef = useRef(plan);
 
-  useFrameNewItems(nodes);
+  useFrameNewItems(scene.resting.nodes);
 
   useLayoutEffect(() => {
     if (
@@ -155,7 +227,11 @@ function CanvasFlowScope({
 
     if (measure()) return;
 
-    const observer = new ResizeObserver(() => {
+    const view = element.ownerDocument.defaultView;
+
+    if (!view) return;
+
+    const observer = new view.ResizeObserver(() => {
       if (measure()) observer.disconnect();
     });
 
@@ -168,43 +244,38 @@ function CanvasFlowScope({
     return session.get("storyDrafts").get(page.key) ?? planRef.current;
   }
 
-  function withdraw(insertedId: string) {
-    const latest = currentPlan();
-    const index = latest.shots.findIndex((entry) => entry.id === insertedId);
-
-    if (index >= 0) change({ ...latest, shots: latest.shots.toSpliced(index, 1) });
-    else refresh();
-  }
-
   async function finishLooseDrop(cut: CanvasCut, insertedId: string) {
+    function reconcile(items: typeof canvas.items | undefined) {
+      const latest = currentPlan();
+      const result = reconcileLooseDrop(latest.shots, insertedId, cut.id, items);
+
+      if (result.kind === "withdraw") change({ ...latest, shots: result.shots });
+      else if (result.kind === "refresh") refresh();
+    }
+
     try {
       await writer.flush();
     } catch {
-      withdraw(insertedId);
+      reconcile(undefined);
 
       return;
     }
 
-    if (await sendOps([{ op: "remove", id: cut.id }])) return;
+    const bindings = activeRowId
+      ? retargetCut(figures, cut.id, { row: activeRowId, cut: insertedId })
+      : freezeTargets(figures, targets, (target) => "item" in target && target.item === cut.id);
 
-    if (await sendOps([{ op: "remove", id: cut.id }])) return;
-    withdraw(insertedId);
+    const remove = () =>
+      commitCanvas([...bindings, { op: "remove", id: cut.id, expected: { rev: cut.rev ?? 0 } }], {
+        record: false,
+      });
+
+    if ((await remove()) || (await remove())) return;
+
+    const latest = await reload();
+
+    reconcile(latest && (latest.planning?.canvas?.items ?? []));
   }
-
-  const flowNodes =
-    drag === undefined
-      ? nodes
-      : nodes.map((node) => (node.id === drag.id ? { ...node, position: drag.position } : node));
-
-  const onNodeDrag: OnNodeDrag<CanvasFlowNode> = (_, node) => {
-    setDrag((current) =>
-      current?.id === node.id &&
-      current.position.x === node.position.x &&
-      current.position.y === node.position.y
-        ? current
-        : { id: node.id, position: node.position },
-    );
-  };
 
   function rowOrigin() {
     const active = rowsOf(canvas).find((row) => row.version === page.key);
@@ -215,33 +286,27 @@ function CanvasFlowScope({
   const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
 
   const onNodeDragStop: OnNodeDrag<CanvasFlowNode> = (event, node) => {
-    setDrag(undefined);
+    const started = scene.finish();
+    const grabbed = started.nodes.find((entry) => entry.id === node.id);
+    const position = { x: Math.round(node.position.x), y: Math.round(node.position.y) };
 
     if (node.type === "row") {
-      if (moves.layoutLocked) return;
-      const row = node.data.row;
+      const row = grabbed?.type === "row" ? grabbed.data.row : undefined;
 
-      if (row === undefined) return;
-      void sendOps([
-        { op: "move", id: row.id, x: Math.round(node.position.x), y: Math.round(node.position.y) },
-      ]);
+      if (moves.layoutLocked || row === undefined) return;
+      void commitCanvas([{ op: "move", id: row.id, ...position, expected: { rev: row.rev ?? 0 } }]);
 
       return;
     }
 
     if (node.type === "free") {
-      if (moves.layoutLocked) return;
-      const item = node.data.item;
+      const item = grabbed?.type === "free" ? grabbed.data.item : undefined;
 
-      if (item.kind !== "cut" || !moves.cut) {
-        void sendOps([
-          {
-            op: "move",
-            id: item.id,
-            x: Math.round(node.position.x),
-            y: Math.round(node.position.y),
-          },
-        ]);
+      if (moves.layoutLocked || item === undefined) return;
+      const ops = gripMoves(started, item, position, selected);
+
+      if (item.kind !== "cut" || !moves.cut || ops.length > 1) {
+        void commitCanvas(ops);
 
         return;
       }
@@ -252,14 +317,7 @@ function CanvasFlowScope({
       const count = base.shots.length;
 
       if (!insideRow(origin, count, pointer)) {
-        void sendOps([
-          {
-            op: "move",
-            id: item.id,
-            x: Math.round(node.position.x),
-            y: Math.round(node.position.y),
-          },
-        ]);
+        void commitCanvas(ops);
 
         return;
       }
@@ -335,23 +393,34 @@ function CanvasFlowScope({
       shot,
     };
 
-    void sendOps([{ op: "add", item: cut }]).then((ok) => {
-      if (!ok) {
-        refresh();
+    const bindings =
+      activeRowId && shot.id
+        ? retargetCut(figures, { row: activeRowId, cut: shot.id }, cut.id)
+        : [];
 
-        return;
-      }
+    const release = shot.id === undefined ? () => {} : holdShot(shot.id);
 
-      const latest = currentPlan();
+    void commitCanvas([{ op: "put", item: cut, expected: { absent: true } }, ...bindings], {
+      record: false,
+    })
+      .then((ok) => {
+        if (!ok) {
+          refresh();
 
-      const index =
-        shot.id !== undefined
-          ? latest.shots.findIndex((entry) => entry.id === shot.id)
-          : latest.shots.findIndex((entry) => entry === shot);
+          return;
+        }
 
-      if (index < 0) refresh();
-      else change({ ...latest, shots: latest.shots.toSpliced(index, 1) });
-    });
+        const latest = currentPlan();
+
+        const index =
+          shot.id !== undefined
+            ? latest.shots.findIndex((entry) => entry.id === shot.id)
+            : latest.shots.findIndex((entry) => entry === shot);
+
+        if (index < 0) refresh();
+        else change({ ...latest, shots: latest.shots.toSpliced(index, 1) });
+      })
+      .finally(release);
   };
 
   const rowBox = opening.kind === "row" ? rowBoxOf(nodes, opening.node) : undefined;
@@ -359,20 +428,18 @@ function CanvasFlowScope({
   const openViewport =
     opening.kind === "remembered"
       ? opening.viewport
-      : opening.kind === "row" && rowBox !== undefined && pane !== undefined
-        ? frameRow(rowBox, pane)
-        : undefined;
-
-  const fitAll = opening.kind === "fit" || (opening.kind === "row" && rowBox === undefined);
-
-  const ready = opening.kind !== "row" || rowBox === undefined || pane !== undefined;
+      : !pane
+        ? undefined
+        : rowBox
+          ? frameRow(rowBox, pane)
+          : overviewViewport(all, pane.width, pane.height);
 
   return (
     <div ref={holder} className="size-full">
-      {ready && (
+      {openViewport && (
         <ReactFlow<CanvasFlowNode>
           className="[&_.react-flow__node.draggable]:cursor-default [&_.react-flow__node.draggable.dragging]:cursor-grabbing"
-          nodes={flowNodes}
+          nodes={nodes}
           nodeTypes={nodeTypes}
           noWheelClassName="overflow-y-auto"
           nodesConnectable={false}
@@ -383,18 +450,23 @@ function CanvasFlowScope({
           panActivationKeyCode={null}
           panOnDrag={pan || panButtons}
           zoomOnDoubleClick={false}
-          fitView={fitAll}
-          fitViewOptions={fit}
-          {...(openViewport !== undefined && { defaultViewport: openViewport })}
+          defaultViewport={openViewport}
           minZoom={0.12}
           maxZoom={2.5}
           proOptions={proOptions}
           onMoveEnd={(_, viewport) => rememberViewport({ root, itemId, created }, viewport)}
-          onNodeDrag={onNodeDrag}
+          onNodeDragStart={scene.onNodeDragStart}
+          onNodeDrag={scene.onNodeDrag}
           onNodeDragStop={onNodeDragStop}
         >
           <Background gap={22} size={1.2} color="var(--muted-foreground)" className="opacity-35" />
-          <CanvasAgentChange />
+          <CanvasFigureLayer
+            figures={figures}
+            targets={targets}
+            selected={selected}
+            disabled={moves.layoutLocked}
+          />
+          <CanvasAgentChange items={boxes} />
         </ReactFlow>
       )}
     </div>

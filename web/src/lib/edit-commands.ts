@@ -2,6 +2,7 @@ import { Option } from "effect";
 import { useEffect, useEffectEvent } from "react";
 
 import { desktop, type EditCommand } from "../desktop.ts";
+import { canvasPaletteHost } from "./canvas-commands.ts";
 
 export type { EditCommand } from "../desktop.ts";
 
@@ -31,32 +32,40 @@ export const EDIT_KEYS: Record<EditCommand, string> = {
 };
 
 /** Where Undo takes back typing rather than a change to the item. */
-const TYPING = "input, textarea, [contenteditable=''], [contenteditable='true']";
+export const TYPING =
+  "input, textarea, [contenteditable]:not([contenteditable='false']), [role='textbox']";
 
 /** Open dialogs and menus, where Undo would change the item out of sight. */
-const OVERLAY = "[role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']";
+export const OVERLAY =
+  "dialog[open], [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']";
 
-const within = (target: EventTarget | null, selector: string) =>
-  target instanceof Element && target.closest(selector) !== null;
-
-const listeners = new Set<(command: EditCommand) => void>();
+const listeners = new Set<(command: EditCommand, source: Window) => void>();
 
 /** Undo and Redo from the keyboard or the app menu, for whatever the screen can undo. */
-export function onEditCommand(listener: (command: EditCommand) => void): () => void {
-  listeners.add(listener);
+export function onEditCommand(
+  listener: (command: EditCommand) => void,
+  view: Window = window,
+): () => void {
+  const receive = (command: EditCommand, source: Window) => {
+    if (source === view) listener(command);
+  };
+
+  listeners.add(receive);
 
   return () => {
-    listeners.delete(listener);
+    listeners.delete(receive);
   };
 }
 
-function dispatch(command: EditCommand, target: EventTarget | null) {
-  if (within(target, OVERLAY)) return;
+function dispatch(command: EditCommand, view: Window) {
+  if (view.document.activeElement?.closest(OVERLAY)) return;
 
-  for (const listener of listeners) listener(command);
+  for (const listener of listeners) listener(command, view);
 }
 
 function commandOf(event: KeyboardEvent): Option.Option<EditCommand> {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return Option.none();
+
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return Option.none();
 
   if (event.code === "KeyZ") return Option.some(event.shiftKey ? "redo" : "undo");
@@ -64,42 +73,62 @@ function commandOf(event: KeyboardEvent): Option.Option<EditCommand> {
   return event.code === "KeyY" && !event.shiftKey ? Option.some("redo") : Option.none();
 }
 
-/** In a browser the keys arrive here; a text field keeps its own undo. */
-function fromKeyboard(event: KeyboardEvent) {
+function fromKeyboard(this: Window, event: KeyboardEvent) {
+  // The non-Apple desktop menu has Ctrl+Y, not Ctrl+Shift+Z.
+  if (desktop && (APPLE || event.code !== "KeyZ" || !event.ctrlKey || !event.shiftKey)) return;
   const command = commandOf(event);
 
-  if (Option.isNone(command) || within(event.target, TYPING) || listeners.size === 0) return;
+  if (
+    Option.isNone(command) ||
+    this.document.activeElement?.closest(TYPING) ||
+    listeners.size === 0
+  )
+    return;
 
   event.preventDefault();
-  dispatch(command.value, event.target);
+  dispatch(command.value, this);
 }
 
 /** The desktop menu owns the keys, so text fields get their undo from here too. */
 function fromMenu(command: EditCommand) {
-  const focused = document.activeElement;
+  // Electron always sends the command to the opener, even if the portal's window is focused.
+  const canvas = canvasPaletteHost()?.view;
+  const view = canvas && !canvas.closed && canvas.document.hasFocus() ? canvas : window;
+  const doc = view.document;
 
-  if (within(focused, TYPING)) {
+  if (doc.activeElement?.closest(TYPING)) {
     // Deprecated, but still the one way to reach a field's own undo stack from script.
-    document.execCommand(command);
+    doc.execCommand(command);
 
     return;
   }
 
-  dispatch(command, focused);
+  dispatch(command, view);
+}
+
+function listen(view: Window) {
+  if (!desktop || !APPLE) view.addEventListener("keydown", fromKeyboard);
+
+  return () => view.removeEventListener("keydown", fromKeyboard);
 }
 
 /** Start listening for Undo and Redo; call once at startup. */
 export function installEditCommands(): () => void {
-  if (desktop !== undefined) return desktop.onEditCommand(fromMenu);
+  const stopMenu = desktop?.onEditCommand(fromMenu);
+  const stopKeyboard = listen(window);
 
-  addEventListener("keydown", fromKeyboard);
-
-  return () => removeEventListener("keydown", fromKeyboard);
+  return () => {
+    stopMenu?.();
+    stopKeyboard();
+  };
 }
 
 /** Hand Undo and Redo, from the keyboard or the app menu, to `listener` while mounted. */
-export function useEditCommands(listener: (command: EditCommand) => void) {
+export function useEditCommands(listener: (command: EditCommand) => void, view: Window = window) {
   const onCommand = useEffectEvent(listener);
 
-  useEffect(() => onEditCommand((command) => onCommand(command)), []);
+  useEffect(() => onEditCommand((command) => onCommand(command), view), [view]);
+  useEffect(() => {
+    if (view !== window) return listen(view);
+  }, [view]);
 }

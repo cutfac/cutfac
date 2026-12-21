@@ -1,5 +1,7 @@
 import { afterAll, expect, spyOn, test } from "bun:test";
 
+import { Option } from "effect";
+
 import type { EditReceipt, ItemPointer } from "../web/src/api.ts";
 import type { BoardPage, CreativePage } from "../web/src/components/editor/creative-page.ts";
 import { en } from "../web/src/i18n/en.tsx";
@@ -71,7 +73,8 @@ function planning(session: EditorSession, board: CreativePage = page) {
   return planningRequests({
     page: board,
     item,
-    canvas: { items: [{ kind: "note", id: "note", text: "Red", x: 0, y: 0 }] },
+    acknowledgedCanvas: () => ({ items: [{ kind: "note", id: "note", text: "Red", x: 0, y: 0 }] }),
+    latestPlan: () => Option.none(),
     session,
     story: en.story,
     agent: "claude",
@@ -79,7 +82,7 @@ function planning(session: EditorSession, board: CreativePage = page) {
     attachments: [],
     disabled: false,
     writer: { flush: async () => {} },
-    waitForOps: async () => {},
+    settledOps: async () => true,
     lost: "lost",
     onItem: () => {},
     onRun: session.setRun,

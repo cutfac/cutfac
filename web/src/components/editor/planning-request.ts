@@ -13,7 +13,12 @@ import {
 import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { selectionDraftKey, type StorySelection } from "../../lib/story-machine.ts";
-import { followShots, type StoryTarget, type StoryboardEdit } from "../../lib/storyboard.ts";
+import {
+  followShots,
+  type Concept,
+  type StoryTarget,
+  type StoryboardEdit,
+} from "../../lib/storyboard.ts";
 import { filterCanvasIds, type Payload } from "./canvas-data.ts";
 import type { BoardPage, CreativePage } from "./creative-page.ts";
 import { sendRequest } from "./request-send.ts";
@@ -29,28 +34,63 @@ export interface PlanningRequestDeps {
   readonly writer: { flush: () => Promise<void> };
   readonly story: Messages["story"];
   readonly lost: string;
-  readonly waitForOps: () => Promise<void>;
-  readonly canvas: PlanningCanvas;
+  /** Waits for queued canvas writes; true when none of them was refused. */
+  readonly settledOps: () => Promise<boolean>;
+  readonly acknowledgedCanvas: () => PlanningCanvas;
+  readonly latestPlan: () => Option.Option<Concept>;
   readonly onItem: (item: ItemDetail) => void;
   readonly onRun: OnRun;
 }
 
-function storyboardFor(board: BoardPage, target: StoryTarget): StoryboardEdit | undefined {
-  const matched = followShots(board.plan.shots, target);
+type SelectionPayload =
+  | { readonly kind: "empty" }
+  | { readonly kind: "lost" }
+  | { readonly kind: "ready"; readonly payload: Payload };
+
+function storyboardFor(
+  board: BoardPage,
+  plan: Concept,
+  target: StoryTarget,
+): StoryboardEdit | undefined {
+  const matched = followShots(plan.shots, target);
 
   if (Option.isNone(matched)) return undefined;
 
-  const { selected, shotIds, styleFrames, region, subjects } = matched.value;
+  const { selected, shotIds, styleFrames, figures, region, subjects } = matched.value;
 
   return {
     parent: board.creative.parent ?? board.feedback.id,
     ...(board.creative.base && { base: board.creative.base }),
-    plan: board.plan,
+    plan,
     selected,
     ...(shotIds !== undefined && { shotIds }),
     ...(styleFrames !== undefined && { styleFrames }),
+    ...(figures !== undefined && { figures }),
     ...(region !== undefined && { region }),
     ...(subjects !== undefined && { subjects }),
+  };
+}
+
+/** What a selection asks about, read from the settled canvas and the latest plan. */
+function selectionPayload(
+  board: BoardPage,
+  plan: Concept,
+  canvas: PlanningCanvas,
+  { target, items }: StorySelection,
+): SelectionPayload {
+  const ids = filterCanvasIds(canvas.items, items);
+  const storyboard = target === undefined ? undefined : storyboardFor(board, plan, target);
+
+  if (target !== undefined && storyboard === undefined) return { kind: "lost" };
+
+  if (ids.length === 0)
+    return storyboard === undefined
+      ? { kind: "empty" }
+      : { kind: "ready", payload: { storyboard } };
+
+  return {
+    kind: "ready",
+    payload: { canvas: { selected: ids }, ...(storyboard !== undefined && { storyboard }) },
   };
 }
 
@@ -65,15 +105,29 @@ export function planningRequests({
   writer,
   story,
   lost,
-  waitForOps,
-  canvas,
+  settledOps,
+  acknowledgedCanvas,
+  latestPlan,
   onItem,
   onRun,
 }: PlanningRequestDeps) {
-  async function submit(
+  function submit(
     body: string,
     payload: Payload,
     before?: () => Promise<void>,
+    selection?: StorySelection,
+  ) {
+    return send(body, () => Option.some(payload), before, selection);
+  }
+
+  /**
+   * `request` builds the payload once queued writes and the draft are saved; none sends nothing.
+   * `before` returning false stops the send and keeps the draft.
+   */
+  async function send(
+    body: string,
+    request: () => Option.Option<Payload>,
+    before?: () => Promise<boolean | void>,
     selection?: StorySelection,
   ) {
     if (disabled || session.get("sending")) return false;
@@ -82,25 +136,13 @@ export function planningRequests({
     const draft = key && session.get("storyPromptDrafts").get(page.key)?.get(key);
     const owner = { id: item.id, created: item.doc.created };
     const retained = new Set(attachments);
-
-    // A retry sends a waiting page's own request again, as it was; it keeps the videos it went with.
-    const retry =
-      page.kind === "waiting" &&
-      body === page.feedback.body &&
-      "creative" in payload &&
-      payload.creative === page.creative;
-
-    const taken = retry ? [] : session.get("pointers");
-    const pointers = retry ? (page.feedback.pointers ?? []) : requestPointers(taken);
+    const attached = session.get("pointers");
 
     const stop =
       attachments.length &&
       session.watchAttachments((paths) => {
         for (const path of retained) if (!paths.includes(path)) retained.delete(path);
       });
-
-    const chatWithCanvas =
-      "creative" in payload && payload.creative.kind !== "produce" && payload.canvas !== undefined;
 
     const back = page.version
       ? { id: page.version.feedbackId, index: page.version.index, version: page.version.id }
@@ -110,9 +152,28 @@ export function planningRequests({
     const started = startPlanningSend();
 
     try {
-      await before?.();
+      if ((await before?.()) === false) return false;
       await writer.flush();
       notePlanningFlushed(started);
+      const built = request();
+
+      if (Option.isNone(built)) return false;
+      const payload = built.value;
+
+      // A retry sends a waiting page's own request again, as it was; it keeps the videos it went with.
+      const retry =
+        page.kind === "waiting" &&
+        body === page.feedback.body &&
+        "creative" in payload &&
+        payload.creative === page.creative;
+
+      const taken = retry ? [] : attached;
+      const pointers = retry ? (page.feedback.pointers ?? []) : requestPointers(taken);
+
+      const chatWithCanvas =
+        "creative" in payload &&
+        payload.creative.kind !== "produce" &&
+        payload.canvas !== undefined;
 
       let feedbackId: string | undefined;
       let requestKey: string | undefined;
@@ -175,37 +236,23 @@ export function planningRequests({
 
   function ask(body: string, selection: StorySelection): Promise<boolean> {
     const board = page.kind === "board" ? page : undefined;
+    const { target, items } = selection;
 
-    if (!board) return Promise.resolve(false);
-    const { target } = selection;
-    const ids = filterCanvasIds(canvas.items, selection.items);
+    if (!board || (target === undefined && items.length === 0)) return Promise.resolve(false);
 
-    if (ids.length === 0) {
-      if (target === undefined) return Promise.resolve(false);
-      const storyboard = storyboardFor(board, target);
+    const request = () => {
+      const plan = Option.getOrElse(latestPlan(), () => board.plan);
+      const built = selectionPayload(board, plan, acknowledgedCanvas(), selection);
 
-      if (storyboard === undefined) return Promise.reject(new Error(lost));
+      if (built.kind === "lost") throw new Error(lost);
 
-      return submit(body.trim() || story.colorBody, { storyboard }, undefined, selection);
-    }
-
-    let storyboard: StoryboardEdit | undefined;
-
-    if (target !== undefined) {
-      storyboard = storyboardFor(board, target);
-
-      if (storyboard === undefined) return Promise.reject(new Error(lost));
-    }
-
-    const payload: Payload = {
-      canvas: { selected: [...ids] },
-      ...(storyboard !== undefined && { storyboard }),
+      return built.kind === "ready" ? Option.some(built.payload) : Option.none();
     };
 
-    return submit(
+    return send(
       target !== undefined ? body.trim() || story.colorBody : body.trim(),
-      payload,
-      waitForOps,
+      request,
+      settledOps,
       selection,
     );
   }
@@ -214,13 +261,21 @@ export function planningRequests({
     return ask(body, { target, items });
   }
 
+  /** On the board, the request carries the plan as it is once every queued write has landed. */
   function chat(body: string) {
-    const creative = chatAction(page.creative, body);
+    if (page.kind !== "board") return submit(body, { creative: chatAction(page.creative, body) });
+    const board = page;
 
-    if (page.kind === "board" && creative.kind !== "produce")
-      return submit(body, { creative, canvas: { selected: [] } }, waitForOps);
+    const request = () => {
+      const plan = Option.getOrElse(latestPlan(), () => board.plan);
+      const creative = chatAction({ ...board.creative, plan }, body);
 
-    return submit(body, { creative });
+      return Option.some<Payload>(
+        creative.kind === "produce" ? { creative } : { creative, canvas: { selected: [] } },
+      );
+    };
+
+    return send(body, request, settledOps);
   }
 
   return { submit, ask, revise, chat };

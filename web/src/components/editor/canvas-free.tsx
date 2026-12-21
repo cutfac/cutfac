@@ -29,6 +29,7 @@ export type FreeFlowNode = Node<
     canDrag: boolean;
     selected: boolean;
     select: (shift: boolean) => void;
+    removeOps: () => CanvasOp[];
   },
   "free"
 >;
@@ -234,8 +235,7 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
     if (event.button !== 0 || !event.isPrimary) return;
     const view = event.currentTarget.ownerDocument.defaultView;
 
-    if (!(event.target instanceof Element) && !(view && event.target instanceof view.Element))
-      return;
+    if (!view || !(event.target instanceof view.Element)) return;
 
     if (event.target.closest("textarea, input, button, a, [data-canvas-grip], [data-direct]"))
       return;
@@ -286,7 +286,7 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
           disabled={locked}
           aria-label={t.removeItem}
           title={t.removeItem}
-          onClick={() => void sendOps([{ op: "remove", id: item.id }])}
+          onClick={() => void sendOps(data.removeOps())}
         >
           <Trash2Icon />
         </Button>

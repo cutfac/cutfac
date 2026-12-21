@@ -1,12 +1,18 @@
+import { useNodeId } from "@xyflow/react";
+
 import { cn } from "@/lib/utils";
 
+import { rowsOf } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
+import { rowNodeId } from "./canvas-nodes.ts";
+import { cutRatio } from "./figures/figure-targets.ts";
+import { lockedSourceRow } from "./figures/source-row.ts";
 import { LineOverrun } from "./line-overrun.tsx";
 import { usePlanning } from "./planning-context.ts";
-import { StoryDrawing } from "./story-shot.tsx";
+import { ShowCutFigures, StoryDrawing } from "./story-shot.tsx";
 
 export function ReadOnlyCut({
   shot,
@@ -26,6 +32,14 @@ export function ReadOnlyCut({
   const s = useMessages().story;
   const planning = usePlanning();
   const film = usePlanFilm(planning?.item, plan);
+  const nodeId = useNodeId();
+
+  const row =
+    planning === undefined || nodeId === null
+      ? undefined
+      : rowsOf(planning.canvas).find((entry) => rowNodeId(entry.id) === nodeId);
+
+  const locked = lockedSourceRow(planning?.page, row?.version);
 
   const time =
     start === undefined || end === undefined
@@ -36,7 +50,7 @@ export function ReadOnlyCut({
   const hasLine = shot.line.trim() !== "";
   const picture = shot.still ?? shot.frame;
   const portrait = picture !== undefined && picture.width < picture.height;
-  const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
+  const ratio = cutRatio(shot);
 
   return (
     <article
@@ -66,10 +80,13 @@ export function ReadOnlyCut({
           )}
         >
           <div
+            data-cut-picture={locked ? "" : undefined}
             style={{ "--ratio": ratio }}
             className="relative flex aspect-(--ratio) w-[min(100cqw,100cqh*var(--ratio))] shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted text-5xl leading-none"
           >
-            <StoryDrawing shot={shot} />
+            <ShowCutFigures value>
+              <StoryDrawing shot={shot} />
+            </ShowCutFigures>
           </div>
         </div>
         <div

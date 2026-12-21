@@ -3,6 +3,7 @@ import { temporaryRowPlace } from "../../../../src/core/canvasPlace.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
 import {
   rowsOf,
+  type CanvasOp,
   type CanvasRow,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
@@ -20,12 +21,21 @@ import {
   rowSize,
   type ActiveRowSelection,
   type CanvasBox,
+  type CanvasFreeItem,
+  type Place,
   type Rect,
 } from "./canvas-board.ts";
 import { rowPlan } from "./canvas-data.ts";
 import type { FreeFlowNode } from "./canvas-free.tsx";
 import type { RowFlowNode } from "./canvas-row.tsx";
 import type { CompareState } from "./creative-page.ts";
+import {
+  canvasTargets,
+  figureBoxes,
+  freezeTargets,
+  gripFigures,
+} from "./figures/figure-targets.ts";
+import type { FigureToolsState } from "./figures/figure-tools.ts";
 import type { ShotNode } from "./story-shot.tsx";
 
 export type CanvasFlowNode = ShotNode | RowFlowNode | FreeFlowNode;
@@ -93,6 +103,74 @@ export const shotNodeId = (id: string | undefined, number: number) => `shot:${id
 
 export const freeNodeId = (id: string) => `free:${id}`;
 
+export interface CanvasDrag {
+  readonly id: string;
+  readonly position: Place;
+}
+
+function gripOffset(item: CanvasFreeItem, position: Place, selected: readonly string[]) {
+  return {
+    ids: new Set(selected.includes(item.id) ? selected : [item.id]),
+    dx: position.x - item.x,
+    dy: position.y - item.y,
+  };
+}
+
+/** The ops of a grip drag, each guarded by the rev its item had on `board`, the drag's start. */
+export function gripMoves(
+  board: ReturnType<typeof buildCanvasNodes>,
+  item: CanvasFreeItem,
+  position: Place,
+  selected: readonly string[],
+): CanvasOp[] {
+  const drag = { id: freeNodeId(item.id), position };
+  const preview = dragPreview(board, selected, drag, undefined);
+
+  const moves = preview.nodes.flatMap((node, i): CanvasOp[] => {
+    if (node.type !== "free" || node === board.nodes[i]) return [];
+    const { id, rev } = node.data.item;
+
+    return [{ op: "move", id, ...node.position, expected: { rev: rev ?? 0 } }];
+  });
+
+  const puts = preview.figures.flatMap((entry, i): CanvasOp[] =>
+    entry === board.figures[i]
+      ? []
+      : [{ op: "put", item: entry, expected: { rev: entry.rev ?? 0 } }],
+  );
+
+  return [...moves, ...puts];
+}
+
+export function dragPreview(
+  { nodes, figures, targets }: ReturnType<typeof buildCanvasNodes>,
+  selected: readonly string[],
+  drag: CanvasDrag | undefined,
+  offset: FigureToolsState["drag"],
+) {
+  const grip = drag && nodes.find((node) => node.id === drag.id);
+
+  const group =
+    drag && grip?.type === "free" ? gripOffset(grip.data.item, drag.position, selected) : undefined;
+
+  const mixed = group ?? (offset && { ...offset, ids: new Set(offset.ids) });
+
+  const live = nodes.map((node) => {
+    if (node.id === drag?.id) return { ...node, position: drag.position };
+
+    if (node.type !== "free" || !mixed?.ids.has(node.data.item.id)) return node;
+    const { x, y } = node.position;
+
+    return { ...node, position: { x: x + mixed.dx, y: y + mixed.dy } };
+  });
+
+  return {
+    nodes: live,
+    figures: group && group.ids.size > 1 ? gripFigures(figures, targets, group) : figures,
+    targets: canvasTargets(live),
+  };
+}
+
 export interface CanvasNodesInput {
   canvas: PlanningCanvas;
   book: Planning;
@@ -157,6 +235,14 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
   const tempPlace = activeRow === undefined ? temporaryRowPlace(canvas.items) : undefined;
   const boxes: CanvasBox[] = [];
 
+  function removeItem(item: CanvasRow | CanvasFreeItem): CanvasOp[] {
+    const detached = freezeTargets(figures, targets, (target) =>
+      "row" in target ? target.row === item.id : target.item === item.id,
+    );
+
+    return [...detached, { op: "remove", id: item.id, expected: { rev: item.rev ?? 0 } }];
+  }
+
   const rowNodes: RowFlowNode[] = rows.map((row) => {
     const active = row.id === activeRow?.id;
     const rowShown = active ? shown : rowPlan(book, row.version);
@@ -183,6 +269,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         canDrag: moves.row,
         rowActions: moves.rowActions,
         selected: selectedItems.includes(row.id),
+        removeOps: () => removeItem(row),
       },
     };
   });
@@ -208,6 +295,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         canDrag: false,
         rowActions: moves.rowActions,
         selected: false,
+        removeOps: undefined,
       },
     });
   }
@@ -261,6 +349,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         canDrag: moves.cut,
         only: beats.length === 1,
         next: number < beats.length,
+        selectedFigures: active && !previewing ? selection?.figures : undefined,
         region: active && !previewing ? (selection ? selection.region : edit?.region) : undefined,
         choose: () => {
           if (!blocked) choose({ selected: [number] });
@@ -288,8 +377,19 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
           change({ ...plan, shots: plan.shots.toSpliced(i + 1, 0, blank) });
           dispatch({ type: "edit", index: i + 1 });
         },
-        remove: () => {
-          change({ ...plan, shots: plan.shots.toSpliced(i, 1) });
+        remove: async (commit, current) => {
+          const detached = freezeTargets(
+            figures,
+            targets,
+            (target) => "row" in target && target.row === activeRow?.id && target.cut === shot.id,
+          );
+
+          if (detached.length && !(await commit(detached, { record: false }))) return;
+          const latest = current() ?? plan;
+          const at = shot.id ? latest.shots.findIndex((s) => s.id === shot.id) : i;
+
+          if (at < 0 || latest.shots.length <= 1) return;
+          change({ ...latest, shots: latest.shots.toSpliced(at, 1) });
           cancel();
           refit();
         },
@@ -319,6 +419,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
           locked: moves.layoutLocked,
           canDrag: moves.free,
           selected: selectedItems.includes(item.id),
+          removeOps: () => removeItem(item),
           select: (shift: boolean) => {
             if (!blocked && !pan) selectItem(item.id, shift);
           },
@@ -327,5 +428,10 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
     ];
   });
 
-  return { nodes: [...rowNodes, ...shots, ...freeNodes], shots, boxes, active: activeRowBox };
+  const nodes = [...rowNodes, ...shots, ...freeNodes];
+  const figures = canvas.items.filter(isFigure);
+  const targets = canvasTargets(nodes);
+  boxes.push(...figureBoxes(figures, targets));
+
+  return { nodes, shots, boxes, active: activeRowBox, figures, targets };
 }

@@ -19,8 +19,9 @@ import {
   type StorySend,
   type StoryState,
 } from "../../lib/story-machine.ts";
-import { followShots } from "../../lib/storyboard.ts";
+import type { StoryTarget } from "../../lib/storyboard.ts";
 import { filterCanvasIds } from "./canvas-data.ts";
+import { followSelection } from "./figures/figure-targets.ts";
 import { usePlanning } from "./planning-context.ts";
 
 interface Interaction {
@@ -44,18 +45,27 @@ export function StoryProvider({ children }: { children: ReactNode }) {
 
   const [jump, setJump] = useSessionField("storyJump");
   const { selection, items, text } = state.context;
-  const shots = page.kind === "board" ? page.plan.shots : undefined;
+  const plan = page.kind === "board" ? page.plan : undefined;
   const asking = state.matches({ ready: "asking" });
+
+  // updateShot writes the session draft before the provider renders the new plan.
+  const resolve = useCallback(
+    (target: StoryTarget) =>
+      plan
+        ? followSelection(plan, target, session.get("storyDrafts").get(key))
+        : Option.some(target),
+    [key, plan, session],
+  );
 
   const dispatch = useCallback<StorySend>(
     (event) => {
-      if (event.type !== "select" || !event.target || !shots) return send(event);
-      const resolved = followShots(shots, event.target);
+      if (event.type !== "select" || !event.target) return send(event);
+      const resolved = resolve(event.target);
 
       if (Option.isNone(resolved)) return send({ type: "lost", fromKey: event.fromKey });
       send({ ...event, target: resolved.value });
     },
-    [send, shots],
+    [send, resolve],
   );
 
   const restore = useEffectEvent(() => {
@@ -122,8 +132,8 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   }, [jump, page.kind, key, setJump, dispatch]);
 
   useLayoutEffect(() => {
-    if (!asking || !shots || !selection) return;
-    const adjusted = followShots(shots, selection);
+    if (!asking || !selection) return;
+    const adjusted = resolve(selection);
 
     if (Option.isNone(adjusted)) {
       send({ type: "lost" });
@@ -131,9 +141,10 @@ export function StoryProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    if (adjusted.value !== selection)
+    if (selection.figures && !adjusted.value.figures) send({ type: "cancel" });
+    else if (adjusted.value !== selection)
       send({ type: "select", target: adjusted.value, ...(text && { text }) });
-  }, [asking, shots, selection, text, send]);
+  }, [asking, resolve, selection, text, send]);
 
   useLayoutEffect(() => {
     if (items.length === 0) return;

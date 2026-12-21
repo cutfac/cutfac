@@ -26,6 +26,7 @@ import {
   newItemsToFrame,
   placeFreeItem,
   readableFontSize,
+  reconcileLooseDrop,
   ROW_PAD,
   ROW_TITLE_FONT,
   ROW_TITLE_MIN_SCREEN_FONT,
@@ -127,6 +128,15 @@ test("dropping a loose cut before or after a cut inserts it at that boundary", (
   expect(insertShot(["a", "b"], 1, "x")).toEqual(["a", "x", "b"]);
   expect(insertShot(["a"], 99, "x")).toEqual(["a", "x"]);
   expect(insertShot(["a"], -1, "x")).toEqual(["x", "a"]);
+});
+
+test("an unacknowledged loose cut is withdrawn unless a reload confirms its removal", () => {
+  const row = [{ id: "original" }, { id: "inserted" }, { id: "later" }];
+  const withdraw = { kind: "withdraw" as const, shots: [{ id: "original" }, { id: "later" }] };
+
+  expect(reconcileLooseDrop(row, "inserted", "loose", undefined)).toEqual(withdraw);
+  expect(reconcileLooseDrop(row, "inserted", "loose", [{ id: "loose" }])).toEqual(withdraw);
+  expect(reconcileLooseDrop(row, "inserted", "loose", [])).toEqual({ kind: "confirmed" });
 });
 
 test("a temporary row sits above every item so an unplaced version covers nothing", () => {

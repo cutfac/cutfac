@@ -40,8 +40,8 @@ const video = (scenes: readonly Scene[]): Composition =>
   defineVideo({
     version: 1,
     output: "Output.mp4",
-    width: 160,
-    height: 90,
+    width: 180,
+    height: 96,
     fps: { num: 30, den: 1 },
     scenes: [...scenes],
   });
@@ -71,6 +71,30 @@ const checkView = (frames: Readonly<Record<string, number>>): StyleCheckView => 
 });
 
 describe("film row plan", () => {
+  test("a 9:16 film skips 15:8 sketch figures but keeps figures from a rounded portrait still", () => {
+    const film = { ...video([scene("a", 30), scene("b", 30)]), width: 180, height: 320 };
+    const digest = "a".repeat(64);
+
+    const portrait: Shot = {
+      ...shot("b", "Beat b"),
+      still: {
+        src: `history/compositions/assets/${digest}.jpg`,
+        width: 304,
+        height: 540,
+        scene: "b",
+        revision: "rev",
+        digest,
+        time: 1.5,
+      },
+    };
+
+    const content = production(plan(shot("a", "Beat a"), portrait));
+    const shots = filmRowShots(film, content);
+
+    expect(shots[0]?.visual).toBe("Visual a");
+    expect(shots.map((entry) => entry.figures)).toEqual([undefined, portrait.figures]);
+  });
+
   test("the film row carries figures for a matched cut, not changed pieces or extra scenes", () => {
     const film = video([
       scene("a", 30),

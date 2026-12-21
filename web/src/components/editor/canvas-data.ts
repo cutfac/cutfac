@@ -1,20 +1,39 @@
+import { Option } from "effect";
+
 import type { CanvasTarget } from "../../../../src/core/canvasChange.ts";
+import { isFigure } from "../../../../src/core/canvasFigure.ts";
+import type { DuplicateMove } from "../../../../src/core/canvasPlace.ts";
 import type { CreativeRequest } from "../../../../src/core/creative.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
 import {
   canvasOf,
   rowsOf,
   type CanvasItem,
+  type CanvasOp,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
 import type { EditInput, Feedback } from "../../api/items.ts";
-import type { Concept, StoryPick, StoryboardEdit } from "../../lib/storyboard.ts";
+import type { Concept, StoryPick, StoryTarget, StoryboardEdit } from "../../lib/storyboard.ts";
 import type { RowPlace } from "./canvas-board.ts";
 
 export type Payload =
   | { creative: CreativeRequest; canvas?: CanvasTarget }
   | { storyboard: StoryboardEdit; canvas?: CanvasTarget }
   | { canvas: CanvasTarget };
+
+/**
+ * Moves that make room, each guarded by the rev its item had on `canvas`, the board the moves were
+ * read from, so an item changed since is left alone and the whole push is refused.
+ */
+export function roomMoves(canvas: PlanningCanvas, moves: ReadonlyArray<DuplicateMove>): CanvasOp[] {
+  const revs = new Map(canvas.items.map((item) => [item.id, item.rev ?? 0]));
+
+  return moves.flatMap(({ id, x, y }): CanvasOp[] => {
+    const rev = revs.get(id);
+
+    return rev === undefined ? [] : [{ op: "move", id, x, y, expected: { rev } }];
+  });
+}
 
 export function rowPlaceIn(book: Planning, id: string): RowPlace | undefined {
   const row = rowsOf(canvasOf(book)).find((entry) => entry.id === id);
@@ -111,6 +130,36 @@ export function selectionChip(counts: SelectionCounts, labels: SelectionChipLabe
   if (counts.figures > 0) parts.push(labels.figures(counts.figures));
 
   return parts.join(" · ");
+}
+
+/** A selection of figures only, in a cut or on the canvas; its prompt waits to be clicked. */
+export function figureSelection(
+  canvas: PlanningCanvas,
+  target: StoryTarget | undefined,
+  items: readonly string[],
+): boolean {
+  if (target !== undefined) return target.figures !== undefined && items.length === 0;
+  const byId = new Map(canvas.items.map((item) => [item.id, item]));
+
+  return (
+    items.length > 0 &&
+    items.every((id) => {
+      const item = byId.get(id);
+
+      return item !== undefined && isFigure(item);
+    })
+  );
+}
+
+/** The chip for figures selected inside one cut, or none for any other selection. */
+export function cutFiguresChip(
+  target: StoryTarget | undefined,
+  items: readonly string[],
+  label: (cut: number, count: number) => string,
+): Option.Option<string> {
+  if (target?.figures === undefined || items.length > 0) return Option.none();
+
+  return Option.some(label(target.selected[0], target.figures.length));
 }
 
 export function selectionItems(

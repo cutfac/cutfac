@@ -17,7 +17,7 @@ import { adoptableCuts, runningAdopt } from "../../lib/adopt.ts";
 import type { StorySend, StoryState } from "../../lib/story-machine.ts";
 import { shotNumbers, timeline, type StoryTarget } from "../../lib/storyboard.ts";
 import { requestAdopt, trimPromptAdopt, useAdoptFlow, useBoardFilm } from "./adopt-flow.tsx";
-import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
+import { cutFiguresChip, selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { usePlanning } from "./planning-context.ts";
 import { CanvasMenuContent } from "./planning-version-menu.tsx";
 
@@ -86,6 +86,8 @@ export function SelectionBar({
     });
   }
 
+  const inCut = cutFiguresChip(selection, items, t.canvasFigures.cutFigures);
+
   const chip =
     items.length > 0
       ? selectionChip(
@@ -108,7 +110,11 @@ export function SelectionBar({
       : [];
 
   const subjects = layers.length > 1 ? t.story.layerCount(layers.length) : selection?.subjects;
-  const label = selection?.region ? `${chip} · ${t.story.region} ${subjects ?? ""}` : chip;
+
+  const label = Option.getOrElse(inCut, () =>
+    selection?.region ? `${chip} · ${t.story.region} ${subjects ?? ""}` : chip,
+  );
+
   const color = selection?.styleFrames === true;
   const cut = number !== undefined && !ends.length;
   const locked = sending || disabled || !page.version || page.queued;

@@ -48,6 +48,7 @@ function EditableTitle({
     return (
       <button
         type="button"
+        data-figure-drawable
         title={c.rename}
         className={cn(
           "max-w-full truncate rounded-lg text-left hover:bg-muted/50 focus-visible:bg-muted/50",

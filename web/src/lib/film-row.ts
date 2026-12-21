@@ -9,6 +9,7 @@ import type {
   StyleCheckView,
 } from "../../../src/core/styleCheckSchema.ts";
 import { frameInFilm } from "../../../src/core/styleFrameCheck.ts";
+import { cutRatio } from "../components/editor/figures/figure-targets.ts";
 import type { Production } from "./cut-lineage.ts";
 import { cutMap, pieceOf, type CutMapSegment } from "./cut-map.ts";
 
@@ -17,6 +18,9 @@ export type FilmRowCheck = StyleCheckView | StyleCheckDoc;
 export type SceneName = (number: number) => string;
 
 const englishSceneName: SceneName = (number) => `Scene ${number}`;
+
+// Pinned stills round their dimensions to even pixels.
+const ASPECT_TOLERANCE = 0.005;
 
 function checksOf(check: FilmRowCheck | null | undefined): ReadonlyArray<ShotCheck> {
   if (check === null || check === undefined) return [];
@@ -59,6 +63,7 @@ export function filmRowShots(
 ): FilmRowShot[] {
   const segments = cutMap(film, production.plan).segments;
   const checks = checksOf(styleCheck);
+  const ratio = film.width / film.height;
 
   return timeline(film).map(({ scene, from, until }, index) => {
     const start = secondsAt(film.fps, from);
@@ -100,11 +105,12 @@ export function filmRowShots(
       const { id, figures } = segment.shot;
       // The cut map joins adjacent split scenes into one segment.
       const whole = segment.from === start && segment.until === end;
+      const sameAspect = Math.abs(cutRatio(segment.shot) / ratio - 1) <= ASPECT_TOLERANCE;
 
       return {
         ...base,
         ...copiedText(segment.shot, segment.shot.purpose),
-        ...(whole && figures !== undefined && { figures }),
+        ...(whole && sameAspect && figures !== undefined && { figures }),
         ...(id !== undefined && id === scene.id && { artworkFrom: id }),
       };
     }

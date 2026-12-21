@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 
 import { rowSize } from "../src/core/canvasLayout.ts";
+import { canvasBounds } from "../web/src/components/editor/canvas-board.ts";
+import { figureBoxes } from "../web/src/components/editor/figures/figure-targets.ts";
 import {
   canvasOpening,
   decodeViewports,
@@ -16,6 +18,26 @@ const pane = { width: 1450, height: 780 };
 
 // story-shot.tsx hides cut descriptions below 0.65 zoom.
 const DESCRIPTION_ZOOM = 0.65;
+
+test("fit includes figures beyond the cards without adding a phantom origin on a figures-only board", () => {
+  const figures = figureBoxes(
+    [{ kind: "rect", id: "remote", x: -1900, y: 600, w: 100, h: 80 }],
+    [],
+  );
+
+  expect(canvasBounds(figures, { x: 0, y: 0, width: 0, height: 0 })).toEqual({
+    x: -1900,
+    y: 600,
+    width: 100,
+    height: 80,
+  });
+  expect(canvasBounds(figures, { x: 100, y: -100, width: 300, height: 200 })).toEqual({
+    x: -1900,
+    y: -100,
+    width: 2300,
+    height: 780,
+  });
+});
 
 test("a 7-cut row opens with cut descriptions showing and its left edge in view", () => {
   const row = { x: 0, y: 80, ...rowSize(7) };

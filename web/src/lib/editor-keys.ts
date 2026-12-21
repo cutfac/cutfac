@@ -6,7 +6,7 @@ import { isEmptyTarget, withEnd, withStart, type Target } from "./target.ts";
 
 /** Where typing goes to the element, so the editor's single-key shortcuts stay out of the way. */
 const TEXT_ENTRY =
-  "input, textarea, select, [contenteditable=''], [contenteditable='true'], [role='dialog'], [role='listbox'], [role='menu']";
+  "input, textarea, select, [contenteditable]:not([contenteditable='false']), [role='textbox'], [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']";
 
 /** Controls that Space and the arrow keys already operate. */
 const CONTROL =
@@ -41,6 +41,8 @@ export const goTime = (
 
 /** The shortcut a key press is, if any: none while typing, or with a modifier held. */
 export function editorKey(event: KeyboardEvent): Option.Option<EditorKey> {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return Option.none();
+
   if (event.metaKey || event.ctrlKey || event.altKey || within(event.target, TEXT_ENTRY)) {
     return Option.none();
   }

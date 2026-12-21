@@ -8,7 +8,6 @@ import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 
 import type { CanvasChangeRecord } from "../../../../src/core/canvasChange.ts";
-import { canvasLayout } from "../../../../src/core/canvasLayout.ts";
 import { canvasOf } from "../../../../src/core/planningCanvas.ts";
 import { api } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -24,6 +23,7 @@ import {
   type PillSnapshot,
 } from "../../lib/canvas-change.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import type { CanvasBox } from "./canvas-board.ts";
 import { canvasUserOps, subscribeCanvasUserOps } from "./canvas-ops.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
@@ -102,7 +102,7 @@ function timersFor(key: string) {
   return created;
 }
 
-export function CanvasAgentChange() {
+export function CanvasAgentChange({ items }: { items: readonly CanvasBox[] }) {
   const t = useMessages().canvasChange;
   const { page, item, writer } = usePlanning()!;
   const view = useCanvasWindow();
@@ -265,14 +265,12 @@ export function CanvasAgentChange() {
     );
   }, [itemKey, outdated, pill]);
 
-  const layout = useMemo(() => canvasLayout(page.book), [page.book]);
-
   const boxes = useMemo(() => {
     if (highlight === undefined) return [];
     const ids = new Set(highlight.ids);
 
-    return layout.items.filter((entry) => ids.has(entry.id));
-  }, [highlight, layout]);
+    return items.filter((entry) => ids.has(entry.id));
+  }, [highlight, items]);
 
   async function undo(feedback: string) {
     if (undoing) return;
@@ -309,8 +307,8 @@ export function CanvasAgentChange() {
               style={{
                 "--x": `${box.x}px`,
                 "--y": `${box.y}px`,
-                "--w": `${box.w}px`,
-                "--h": `${box.h}px`,
+                "--w": `${box.width}px`,
+                "--h": `${box.height}px`,
               }}
             />
           ))}

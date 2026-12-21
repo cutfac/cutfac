@@ -1,8 +1,7 @@
-import { Result } from "effect";
+import { Option } from "effect";
 import {
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -10,13 +9,8 @@ import {
 } from "react";
 
 import type { Adoption } from "../../../../src/core/adoptionSchema.ts";
-import type { DraftValue, Planning, PlanVersion } from "../../../../src/core/planning.ts";
-import {
-  applyCanvasOps,
-  canvasOf,
-  rowsOf,
-  type CanvasRow,
-} from "../../../../src/core/planningCanvas.ts";
+import type { DraftValue, Planning } from "../../../../src/core/planning.ts";
+import { canvasOf, rowsOf, type CanvasRow } from "../../../../src/core/planningCanvas.ts";
 import { api, type AgentChoice, type ItemDetail, type ModelSettings } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { adoptBody } from "../../lib/adopt.ts";
@@ -31,10 +25,11 @@ import { BoardRowAdopt, noAdoptRow, noRowChanges } from "./adopt-flow.tsx";
 import { attachedReferences } from "./attachments.tsx";
 import { temporaryRowPlace, type RowPlace } from "./canvas-board.ts";
 import { rowPlaceIn, rowPlan } from "./canvas-data.ts";
-import { useCanvasOps } from "./canvas-ops.ts";
 import type { CreativePage } from "./creative-page.ts";
 import { PlanningContext } from "./planning-context.ts";
 import { planningRequests } from "./planning-request.ts";
+import { planningVersions } from "./planning-versions.ts";
+import { usePlanningCanvas } from "./use-planning-canvas.ts";
 
 export interface PlanningProps {
   page: CreativePage;
@@ -58,12 +53,13 @@ export function usePlanningController({
   const { creative: c, story, adopt: adoptText } = useMessages();
   const session = useEditorSession();
   const [, pick] = useSessionField("storyPick");
-  const [sending, setSending] = useSessionField("sending");
+  const [sending] = useSessionField("sending");
   const [paths] = useSessionField("attachments");
   const [uploading] = useSessionField("uploading");
   const attachments = attachedReferences(item, paths).map((ref) => ref.path);
   const [writer] = useState(() => draftWriter(session, item, page.key, onItem));
   const save = useSyncExternalStore(writer.subscribe, writer.read);
+  const { show, select } = planningVersions({ page, item, session, writer });
   const disabled = busy || sending || page.pending || uploading > 0;
   const [initial] = useState(page.saved);
   const latestBookRef = useRef(page.book);
@@ -82,16 +78,40 @@ export function usePlanningController({
     return merged;
   }
 
-  const { pendingOps, sendOps, waitForOps } = useCanvasOps(item.id, updateBook, async () => {
-    await reloadFromServer();
-  });
-
   const pageRef = useRef(page);
 
   const latestPlanRef = useRef<{ key: string; plan: Concept | undefined }>({
     key: page.key,
     plan: page.kind === "board" ? page.plan : undefined,
   });
+
+  function latestPlan(): Option.Option<Concept> {
+    const current = pageRef.current;
+
+    if (current.kind !== "board") return Option.none();
+    const local = session.get("storyDrafts").get(current.key);
+
+    const changed =
+      latestPlanRef.current.key === current.key ? latestPlanRef.current.plan : undefined;
+
+    return Option.some(local ?? changed ?? current.plan);
+  }
+
+  const board = usePlanningCanvas({
+    item,
+    page,
+    session,
+    disabled,
+    saved: updateBook,
+    reload: async () => {
+      await reloadFromServer();
+    },
+    book: () => latestBookRef.current,
+    plan: latestPlan,
+    change,
+  });
+
+  const { canvas, commitCanvas, sendOps, waitForOps } = board;
 
   const [forking, setForking] = useState(false);
   const forkingRef = useRef(false);
@@ -113,13 +133,6 @@ export function usePlanningController({
     return true;
   }
 
-  const canvas = useMemo(() => {
-    const base = canvasOf(page.book);
-    const applied = applyCanvasOps(base, pendingOps, page.book.versions);
-
-    return Result.isSuccess(applied) ? applied.success : base;
-  }, [page.book, pendingOps]);
-
   const activeRow = rowsOf(canvas).find((row) => row.version === page.key);
   const activeRowId = activeRow?.id;
 
@@ -134,8 +147,9 @@ export function usePlanningController({
     writer,
     story,
     lost: c.lost,
-    waitForOps,
-    canvas,
+    settledOps: board.settledOps,
+    acknowledgedCanvas: () => canvasOf(latestBookRef.current),
+    latestPlan,
     onItem,
     onRun,
   });
@@ -317,55 +331,6 @@ export function usePlanningController({
     return submit(body, { creative });
   }
 
-  function show(version: PlanVersion) {
-    pick({ id: version.feedbackId, index: version.index, version: version.id });
-  }
-
-  async function select(kind: "select" | "checkpoint" | "discard" | "fork", target = page.key) {
-    if (!page.version || session.get("sending")) return;
-    const current = session.get("storyPick");
-    setSending(true);
-
-    try {
-      if (kind === "fork") {
-        if (page.kind !== "board" && page.kind !== "outline") return;
-
-        const value =
-          page.kind === "board"
-            ? { kind: page.kind, plan: page.plan }
-            : { kind: page.kind, outline: page.outline };
-
-        const copy = await api.changePlanning(item.id, { kind, base: page.key, value });
-        writer.update(copy);
-        writer.clear();
-
-        if (session.get("storyPick") === current) show(copy.versions.at(-1)!);
-
-        return;
-      }
-
-      await writer.flush();
-
-      const latest = await api.changePlanning(item.id, {
-        kind,
-        base: target,
-        expected: kind === "select" ? (page.book.current ?? null) : (page.saved?.token ?? null),
-      });
-
-      writer.update(latest);
-      writer.clear();
-
-      if (session.get("storyPick") !== current) return;
-      const next = latest.versions.find((v) => v.id === latest.current);
-
-      if (next && kind !== "discard") show(next);
-    } catch (error) {
-      sendFailed(error);
-    } finally {
-      setSending(false);
-    }
-  }
-
   const retry = () => submit(page.feedback.body, { creative: page.creative });
 
   async function placeActiveRow() {
@@ -383,7 +348,7 @@ export function usePlanningController({
         version: page.version.id,
       };
 
-      if (!(await sendOps([{ op: "add", item: placed }]))) return false;
+      if (!(await commitCanvas([{ op: "add", item: placed }], { record: false }))) return false;
     } else if (row !== undefined && rowPlaceIn(latestBookRef.current, row) === undefined) {
       await waitForOps();
 
@@ -465,6 +430,12 @@ export function usePlanningController({
     references: item.references,
     canvas,
     sendOps,
+    commitCanvas,
+    updateShot: board.updateShot,
+    holdShot: board.holdShot,
+    history: board.history,
+    cutEditing: board.cutEditing,
+    setCutLock: board.setCutLock,
     waitForOps,
     settledBook,
     forkRow,

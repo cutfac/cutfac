@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 
 import {
   rowsOf,
+  type CanvasOp,
   type CanvasRow,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
@@ -37,7 +38,7 @@ import {
   type SizedItem,
 } from "./canvas-board.ts";
 import { ReadOnlyCut } from "./canvas-cut.tsx";
-import { rowPlan } from "./canvas-data.ts";
+import { roomMoves, rowPlan } from "./canvas-data.ts";
 import { CanvasRowControls } from "./canvas-row-controls.tsx";
 import { CanvasRowExtras } from "./canvas-row-extras.tsx";
 import { CanvasRowHeader, RowPrimary } from "./canvas-row-header.tsx";
@@ -54,6 +55,7 @@ export type RowData = {
   readonly canDrag: boolean;
   readonly rowActions: boolean;
   readonly selected: boolean;
+  readonly removeOps: (() => CanvasOp[]) | undefined;
 };
 
 export type RowFlowNode = Node<RowData, "row">;
@@ -298,10 +300,7 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             : [{ id: move.id, before: old, after: { ...old, x: move.x, y: move.y } }];
         });
 
-        if (moves.length > 0)
-          void sendOps(
-            moves.map((move) => ({ op: "move" as const, id: move.id, x: move.x, y: move.y })),
-          );
+        if (moves.length > 0) void sendOps(roomMoves(snapshot.canvas, moves));
       }
 
       const view = viewportStore.getState();
@@ -332,11 +331,13 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     });
   }
 
+  const { removeOps } = data;
+
   const controls = (
     <CanvasRowControls
       place={place}
       duplicate={row === undefined ? undefined : duplicate}
-      remove={row === undefined ? undefined : () => void sendOps([{ op: "remove", id: row.id }])}
+      remove={removeOps && (() => void sendOps(removeOps()))}
       canRemove={canRemove}
       locked={locked}
       forking={forking}

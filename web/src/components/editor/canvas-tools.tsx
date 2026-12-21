@@ -1,6 +1,8 @@
 import type { Rect } from "@xyflow/react";
 import {
+  ArrowUpRightIcon,
   ChevronDownIcon,
+  CircleIcon,
   FileIcon,
   FilmIcon,
   FolderIcon,
@@ -12,11 +14,14 @@ import {
   PauseIcon,
   PencilIcon,
   PlayIcon,
+  SlashIcon,
   SquareIcon,
   StickyNoteIcon,
+  TypeIcon,
   Volume2Icon,
   VolumeXIcon,
 } from "lucide-react";
+import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -31,7 +36,11 @@ import {
 } from "../../lib/canvas-commands.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import type { Beat } from "../../lib/storyboard.ts";
+import { useFigureActions } from "./canvas-palette.tsx";
+import { CanvasShortcutHelp } from "./canvas-shortcut-help.tsx";
 import { requestTitleEdit } from "./canvas-title-edit.ts";
+import { figureTools, useFigureTools, type DrawTool } from "./figures/figure-tools.ts";
+import { StylePanel } from "./figures/style-panel.tsx";
 import { useDeriveFilmRow } from "./film-row-button.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { CanvasMenuContent } from "./planning-version-menu.tsx";
@@ -39,7 +48,7 @@ import { useStoryInteraction } from "./story-interaction.tsx";
 import { useCanvasZoom, ZoomMenu } from "./story-navigation.tsx";
 import { StoryVoice, useStoryVoice } from "./story-voice.tsx";
 import type { useCanvasAdd } from "./use-canvas-add.ts";
-import { useCanvasShortcuts } from "./use-canvas-shortcuts.ts";
+import { focusCanvasPane, useCanvasShortcuts, useFigureCommands } from "./use-canvas-shortcuts.ts";
 
 interface Props {
   add: ReturnType<typeof useCanvasAdd>;
@@ -58,29 +67,32 @@ interface Props {
 function Tool({
   command,
   pressed,
-  title,
+  label = true,
 }: {
   command: CanvasCommand;
   pressed?: boolean;
-  title: string;
+  label?: boolean;
 }) {
   const Icon = command.icon;
 
   return (
     <Button
-      size="sm"
+      size="icon-sm"
+      className={label ? "@7xl/tools:w-auto" : undefined}
       variant={pressed ? "secondary" : "ghost"}
       aria-pressed={pressed}
       aria-label={command.label}
-      title={title}
+      title={`${command.label} (${command.keys})`}
       disabled={command.disabled}
-      onClick={command.run}
+      onClick={(event) => {
+        if (event.detail) focusCanvasPane(event.currentTarget.ownerDocument);
+        command.run();
+      }}
     >
-      {Icon && <Icon data-icon="inline-start" />}
-      <span className="@max-2xl/tools:sr-only">{command.label}</span>
-      <kbd aria-hidden className="text-xs text-muted-foreground @max-3xl/tools:hidden">
-        {command.keys}
-      </kbd>
+      <span className="inline-flex items-center gap-1 @7xl/tools:mx-2">
+        {Icon && <Icon />}
+        {label && <span className="@max-7xl/tools:sr-only">{command.label}</span>}
+      </span>
     </Button>
   );
 }
@@ -98,9 +110,11 @@ export function CanvasTools({
   styleFrames,
   openLocal,
 }: Props) {
-  const { story, canvas, canvasTools: t, canvasCommands } = useMessages();
-  const { item } = usePlanning()!;
+  const { story, canvas, canvasTools: t, canvasCommands, canvasFigures: f } = useMessages();
+  const { item, canvas: board } = usePlanning()!;
   const { state, dispatch } = useStoryInteraction();
+  const { tool, locked: toolLocked, gesture } = useFigureTools();
+  const [help, setHelp] = useState(false);
   const { index, ends } = state.context;
   const previewing = ends.length > 0;
   const submitting = state.matches("submitting");
@@ -108,25 +122,68 @@ export function CanvasTools({
   const voice = useStoryVoice(playing ? beats[index]?.shot : undefined, index);
   const film = useDeriveFilmRow(item);
   const zoom = useCanvasZoom(bounds, previewing);
+  const edit = useFigureCommands(locked, layoutLocked);
+  const disabled = submitting || previewing || gesture;
+
+  const actions = useFigureActions(
+    edit,
+    () => setHelp(true),
+    disabled,
+    !disabled && !layoutLocked && !!board.items.length,
+  );
+
+  function choose(next: DrawTool | undefined) {
+    onSpacePan(false);
+    figureTools.set({ tool: next });
+
+    if (pan || next === undefined) dispatch({ type: "cancel" });
+  }
+
+  function draw(
+    id: DrawTool,
+    keys: string,
+    icon: NonNullable<CanvasCommand["icon"]>,
+  ): CanvasCommand {
+    return {
+      id,
+      group: "add",
+      label: f.tools[id],
+      keys,
+      icon,
+      disabled: disabled || (layoutLocked && !pan),
+      run: () => choose(id),
+    };
+  }
+
+  const drawTools = {
+    rect: draw("rect", "R · 2", SquareIcon),
+    ellipse: draw("ellipse", "O · 4", CircleIcon),
+    arrow: draw("arrow", "A · 5", ArrowUpRightIcon),
+    line: draw("line", "L · 6", SlashIcon),
+    text: draw("text", "T · 8", TypeIcon),
+  };
 
   const select: CanvasCommand = {
     id: "selectTool",
     group: "view",
-    label: t.select,
-    keys: "V",
+    label: f.tools.select,
+    keys: "V · 1",
     icon: MousePointer2Icon,
-    disabled: submitting || previewing,
-    run: () => dispatch({ type: "cancel" }),
+    disabled,
+    run: () => choose(undefined),
   };
 
   const hand: CanvasCommand = {
     id: "panTool",
     group: "view",
-    label: t.pan,
-    keys: "H",
+    label: f.tools.hand,
+    keys: "H · Space",
     icon: HandIcon,
-    disabled: submitting || previewing,
-    run: () => dispatch({ type: "pan" }),
+    disabled,
+    run: () => {
+      figureTools.set({ tool: undefined });
+      dispatch({ type: state.matches({ ready: "panning" }) ? "cancel" : "pan" });
+    },
   };
 
   const note: CanvasCommand = {
@@ -136,7 +193,11 @@ export function CanvasTools({
     keys: "N",
     icon: StickyNoteIcon,
     disabled: layoutLocked,
-    run: add.addNote,
+    run: () => {
+      if (!edit.canAdd()) return;
+      figureTools.set({ tool: undefined });
+      add.addNote();
+    },
   };
 
   const references = add.references.map((reference) => ({
@@ -146,8 +207,14 @@ export function CanvasTools({
     name: reference.name,
     icon: reference.dir ? FolderIcon : reference.kind === "image" ? ImageIcon : FileIcon,
     disabled: layoutLocked,
-    run: () => add.addReference(reference.path),
+    run: () => {
+      if (edit.canAdd()) add.addReference(reference.path);
+    },
   }));
+
+  function deriveRow() {
+    if (edit.canAdd()) void film.deriveRow();
+  }
 
   const play: CanvasCommand = {
     id: "play",
@@ -158,9 +225,16 @@ export function CanvasTools({
     run: () => dispatch({ type: "play", ends: beats.map((beat) => beat.end) }),
   };
 
-  useCanvasShortcuts({ select, pan: hand, note, ...zoom }, openLocal, onSpacePan);
+  const tools = [select, hand, ...Object.values(drawTools), note];
+  useCanvasShortcuts(
+    { select, pan: hand, note, ...drawTools, ...actions.shortcuts, ...zoom },
+    edit,
+    openLocal,
+    onSpacePan,
+  );
   useCanvasCommands("canvas", [
     note,
+    ...Object.values(drawTools),
     ...references,
     {
       id: "filmRow",
@@ -168,7 +242,7 @@ export function CanvasTools({
       label: canvas.filmRow,
       icon: FilmIcon,
       disabled: film.disabled || previewing,
-      run: () => void film.deriveRow(),
+      run: deriveRow,
     },
     {
       id: "colorFrames",
@@ -198,6 +272,7 @@ export function CanvasTools({
     ...Object.values(zoom),
     select,
     hand,
+    ...actions.commands,
     {
       id: "renameTitle",
       group: "make",
@@ -209,21 +284,22 @@ export function CanvasTools({
   ]);
 
   if (previewing) {
-    const disabled = submitting || state.matches({ ready: "asking" });
+    const pauseDisabled = submitting || state.matches({ ready: "asking" });
 
     return (
       <div className="absolute right-4 bottom-4 flex items-center gap-1">
+        <CanvasShortcutHelp open={help} onOpenChange={setHelp} tools={tools} />
         <Button
           size="sm"
           variant="secondary"
-          disabled={disabled}
+          disabled={pauseDisabled}
           onClick={() => dispatch({ type: playing ? "pause" : "resume" })}
         >
           {playing ? <PauseIcon /> : <PlayIcon />}
           {playing ? story.pause : story.resume}
         </Button>
         <StoryVoice {...voice} />
-        <Button size="sm" variant="outline" disabled={disabled} onClick={select.run}>
+        <Button size="sm" variant="outline" disabled={pauseDisabled} onClick={select.run}>
           <SquareIcon />
           {story.stop}
         </Button>
@@ -232,28 +308,39 @@ export function CanvasTools({
   }
 
   return (
-    <div className="@container/tools pointer-events-none absolute inset-x-3 bottom-4 z-10 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+    <div
+      data-figure-ui
+      className="@container/tools pointer-events-none absolute inset-x-3 bottom-4 z-10 grid grid-cols-[1fr_auto_1fr] items-center gap-2 @max-xl/stage:grid-cols-[auto_minmax(0,1fr)_auto]"
+    >
+      {edit.figures.length > 0 && <StylePanel edit={edit} />}
+      <CanvasShortcutHelp open={help} onOpenChange={setHelp} tools={tools} />
       <div className="pointer-events-auto justify-self-start rounded-2xl bg-popover shadow-sm">
         <ZoomMenu actions={zoom} />
       </div>
       <fieldset
         aria-label={canvasCommands.title}
-        className="pointer-events-auto flex items-center gap-0.5 rounded-2xl bg-popover p-1 text-muted-foreground shadow-md ring-1 ring-foreground/10"
+        className="pointer-events-auto flex max-w-full min-w-0 items-center gap-px overflow-x-auto rounded-2xl bg-popover p-1 text-muted-foreground shadow-md ring-1 ring-foreground/10 @max-xl/stage:justify-self-center"
       >
-        <Tool command={select} pressed={!pan} title={`${story.select} (${select.keys})`} />
-        <Tool command={hand} pressed={pan} title={`${story.pan} (${hand.keys} · Space)`} />
-        <span className="mx-1 h-4 w-px bg-border" />
-        <Tool command={note} title={`${canvas.note} (${note.keys})`} />
+        <Tool command={select} pressed={!pan && !tool} />
+        <Tool command={hand} pressed={pan} />
+        <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+        {Object.values(drawTools).map((command) => (
+          <Tool key={command.id} command={command} pressed={!pan && tool === command.id} />
+        ))}
+        <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+        <Tool command={note} />
         <DropdownMenu>
           <DropdownMenuTrigger
             disabled={layoutLocked}
             title={canvas.references}
             aria-label={canvas.references}
-            render={<Button size="sm" variant="ghost" />}
+            render={<Button size="icon-sm" variant="ghost" className="@7xl/tools:w-auto" />}
           >
-            <ImageIcon data-icon="inline-start" />
-            <span className="@max-2xl/tools:sr-only">{canvas.references}</span>
-            <ChevronDownIcon data-icon="inline-end" className="size-3 @max-sm/tools:hidden" />
+            <span className="inline-flex items-center gap-1 @7xl/tools:mx-2">
+              <ImageIcon />
+              <span className="@max-7xl/tools:sr-only">{canvas.references}</span>
+              <ChevronDownIcon className="size-3 @max-7xl/tools:hidden" />
+            </span>
           </DropdownMenuTrigger>
           <CanvasMenuContent>
             {references.length === 0 ? (
@@ -270,21 +357,22 @@ export function CanvasTools({
         </DropdownMenu>
         <span className="inline-flex" title={film.title}>
           <Button
-            size="sm"
+            size="icon-sm"
+            className="@7xl/tools:w-auto"
             variant="ghost"
             disabled={film.disabled}
             aria-label={canvas.filmRow}
-            onClick={() => void film.deriveRow()}
+            onClick={deriveRow}
           >
-            {film.spinner ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <FilmIcon data-icon="inline-start" />
-            )}
-            <span className="@max-2xl/tools:sr-only">{t.newRow}</span>
+            <span className="inline-flex items-center gap-1 @7xl/tools:mx-2">
+              {film.spinner ? <Spinner /> : <FilmIcon />}
+              <span className="@max-7xl/tools:sr-only">{t.newRow}</span>
+            </span>
           </Button>
         </span>
-        <span className="mx-1 h-4 w-px bg-border" />
+        <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+        <Tool command={actions.shortcuts.lock} pressed={toolLocked} label={false} />
+        <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
         <Button
           size="sm"
           variant="ghost"

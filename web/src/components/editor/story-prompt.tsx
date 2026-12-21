@@ -27,8 +27,10 @@ import {
   type SubmitStory,
 } from "../../lib/story-machine.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
+import { figureSelection } from "./canvas-data.ts";
 import type { CanvasFlowNode } from "./canvas-nodes.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import { figurePromptPlacement } from "./figure-prompt-place.ts";
 import { PendingPointers } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { SelectionBar } from "./selection-bar.tsx";
@@ -40,11 +42,13 @@ const TOOL_SPACE = 64;
 function FloatingPrompt({
   bounds,
   selectionKey,
+  still,
   bar,
   children,
 }: {
   bounds: Rect;
   selectionKey: string | undefined;
+  still: boolean;
   bar: ReactNode;
   children: ReactNode;
 }) {
@@ -97,7 +101,7 @@ function FloatingPrompt({
     return flow.isNodeIntersecting(node, above);
   });
 
-  const { barTop, promptTop, panBy } = promptPlacement({
+  const space = {
     selectionTop: y + bounds.y * zoom,
     selectionBottom: y + (bounds.y + bounds.height) * zoom,
     paneHeight: height - TOOL_SPACE,
@@ -105,7 +109,10 @@ function FloatingPrompt({
     barHeight: size.barHeight,
     promptHeight: size.promptHeight,
     aboveBlocked,
-  });
+  };
+
+  const { panBy } = promptPlacement(space);
+  const { barTop, promptTop } = still ? figurePromptPlacement(space) : promptPlacement(space);
 
   const reveal = useEffectEvent(() => {
     if (!panBy) return;
@@ -116,7 +123,7 @@ function FloatingPrompt({
   const measured = flow.viewportInitialized && height > 0 && bounds.height > 0 && size.barWidth > 0;
 
   useEffect(() => {
-    if (!measured || selectionKey === undefined) return;
+    if (!measured || selectionKey === undefined || still) return;
 
     // useStoryViewport may fit the selected cuts on the first frame.
     let frame = view.requestAnimationFrame(() => {
@@ -124,7 +131,7 @@ function FloatingPrompt({
     });
 
     return () => view.cancelAnimationFrame(frame);
-  }, [selectionKey, measured, view]);
+  }, [selectionKey, measured, still, view]);
 
   return (
     <div
@@ -169,12 +176,22 @@ export function StoryPrompt({
   const t = useMessages();
   const view = useCanvasWindow();
   const input = useRef<HTMLTextAreaElement>(null);
-  const { page } = usePlanning()!;
+  const { page, canvas } = usePlanning()!;
   const { selection, items, text, error, ends, draftKey } = state.context;
   const sending = state.matches("submitting");
+  const figures = figureSelection(canvas, selection, items);
 
   useEffect(() => {
     if ((selection === undefined && items.length === 0) || sending) return;
+
+    if (figures) {
+      const element = input.current;
+
+      // Keys go to the selected figures until the prompt is clicked.
+      if (element !== null && element.ownerDocument.activeElement === element) element.blur();
+
+      return;
+    }
 
     const frame = view.requestAnimationFrame(() => {
       const element = input.current;
@@ -185,7 +202,7 @@ export function StoryPrompt({
     });
 
     return () => view.cancelAnimationFrame(frame);
-  }, [selection, items, sending, view]);
+  }, [selection, items, sending, figures, view]);
 
   if (!selection && !items.length) return null;
 
@@ -291,7 +308,7 @@ export function StoryPrompt({
   }
 
   return (
-    <FloatingPrompt bounds={bounds} selectionKey={draftKey} bar={bar}>
+    <FloatingPrompt bounds={bounds} selectionKey={draftKey} still={figures} bar={bar}>
       {form}
     </FloatingPrompt>
   );

@@ -3,7 +3,7 @@ import type { MouseEvent, PointerEvent } from "react";
 import type { CanvasFigure } from "../../../../../src/core/canvasFigure.ts";
 import type { CutFigure } from "../../../../../src/core/cutFigure.ts";
 import type { BindBox, FrameSpace, Point } from "../../../../../src/core/figureModel.ts";
-import type { CanvasOp } from "../../../../../src/core/planningCanvas.ts";
+import type { CanvasItem, CanvasOp } from "../../../../../src/core/planningCanvas.ts";
 
 export type FigureSpaceKey =
   | { readonly kind: "canvas" }
@@ -46,6 +46,7 @@ export type CutSpaceHit =
 
 export interface FigureGestureContext {
   readonly canvasFigures: readonly CanvasFigure[];
+  readonly canvasItems: readonly CanvasItem[];
   readonly targets: readonly BindBox[];
   readonly selected: readonly string[];
   readonly cutSelected: { readonly shotId: string; readonly ids: readonly string[] } | undefined;

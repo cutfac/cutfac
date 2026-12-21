@@ -7,7 +7,7 @@ export const canvasChangeEn = {
       ? "1 changed in the meantime, so it was skipped"
       : `${count} changed in the meantime, so they were skipped`,
   repeated: (count: number) =>
-    count === 1 ? "1 note was already there" : `${count} notes were already there`,
+    count === 1 ? "1 item was already there" : `${count} items were already there`,
   undone: "Undone",
   undoSkipped: (count: number) =>
     count === 1
@@ -19,6 +19,6 @@ export const canvasChangeEn = {
     count === 1 ? "Changed 1 on canvas" : `Changed ${count} on canvas`,
   skippedCount: (count: number) => `${count} skipped`,
   repeatedNotes: (count: number) =>
-    count === 1 ? "1 note was already on the canvas" : `${count} notes were already on the canvas`,
+    count === 1 ? "1 item was already on the canvas" : `${count} items were already on the canvas`,
   undoneShort: "Undone",
 };

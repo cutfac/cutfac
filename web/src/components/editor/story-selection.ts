@@ -1,13 +1,34 @@
 import { useReactFlow, useViewportStore, type Node } from "@xyflow/react";
-import { useEffect, useEffectEvent, useState, type PointerEvent } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent,
+} from "react";
 
+import type { PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import { MIN_BOX, boxBetween, type Box, type Point } from "../../lib/box.ts";
+import { useEditorSession } from "../../lib/editor-session.ts";
 import { layersInRegion } from "../../lib/frame-layers.ts";
-import type { StorySelection } from "../../lib/story-machine.ts";
-import type { StoryTarget } from "../../lib/storyboard.ts";
+import type { StorySelection, StorySend } from "../../lib/story-machine.ts";
+import type { Concept, StoryTarget } from "../../lib/storyboard.ts";
 import { clampUnit } from "../../lib/target.ts";
 import { marqueeSelection, type ActiveRowSelection, type CanvasBox } from "./canvas-board.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
+import type {
+  CutSpaceHit,
+  FigureGestureContext,
+  FigureGestures,
+} from "./figures/figure-contract.ts";
+import {
+  cutFrame,
+  figureSelection,
+  selectedCutFigures,
+  selectionTarget,
+} from "./figures/figure-targets.ts";
+import { figureTools } from "./figures/figure-tools.ts";
 import { useStoryInteraction } from "./story-interaction.tsx";
 
 export function useStoryControls(fit?: { padding: number; maxZoom: number }) {
@@ -38,8 +59,16 @@ export function useStoryControls(fit?: { padding: number; maxZoom: number }) {
 
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented)
-        dispatch({ type: "cancel" });
+      if (
+        event.key !== "Escape" ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.defaultPrevented
+      )
+        return;
+      const { tool, gesture, editing } = figureTools.get();
+
+      if (!tool && !gesture && !editing) dispatch({ type: "cancel" });
     };
 
     view.addEventListener("keydown", escape);
@@ -48,6 +77,129 @@ export function useStoryControls(fit?: { padding: number; maxZoom: number }) {
   }, [view, dispatch]);
 
   return { state, dispatch, width, height, panButtons: view === window ? [1, 2] : false };
+}
+
+export function cutAt(
+  view: Window,
+  plan: Concept,
+  locked: boolean,
+  reason: string,
+  point: Point,
+): CutSpaceHit {
+  for (const hit of view.document.elementsFromPoint(point.x, point.y)) {
+    if (hit.closest("[data-figure-ui]")) continue;
+
+    // Empty parts of the overlay pass through to its sibling frame for region marking.
+    const element =
+      hit.closest<HTMLElement>("[data-cut-figures]") ??
+      hit
+        .closest("[data-story-frame]")
+        ?.parentElement?.querySelector<HTMLElement>("[data-cut-figures]");
+
+    if (element) {
+      const number = Number(element.closest<HTMLElement>("[data-story-shot]")?.dataset.storyShot);
+      const shot = plan.shots[number - 1];
+
+      if (locked || !shot?.id) return { kind: "locked", reason };
+
+      return {
+        kind: "editable",
+        ref: {
+          shotId: shot.id,
+          number,
+          element,
+          frame: cutFrame(shot),
+          figures: shot.figures ?? [],
+        },
+      };
+    }
+
+    if (hit.closest("[data-cut-picture]")) return { kind: "locked", reason };
+
+    if (hit.closest("[data-free], [data-story-shot]")) break;
+  }
+
+  return { kind: "outside" };
+}
+
+export function useBoardSelection(
+  pageKey: string,
+  plan: Concept,
+  canvas: PlanningCanvas,
+  current: StorySelection,
+  dispatch: StorySend,
+) {
+  const session = useEditorSession();
+
+  function choosePick(pick: StorySelection | undefined) {
+    if (!pick || (!pick.target && !pick.items.length)) {
+      dispatch({ type: "cancel" });
+
+      return;
+    }
+
+    dispatch({ type: "select", target: selectionTarget(plan, pick, canvas), items: pick.items });
+  }
+
+  const select: FigureGestureContext["select"] = (ids, mode, space) => {
+    const latest = session.get("storyDrafts").get(pageKey) ?? plan;
+    choosePick(figureSelection(latest, current, ids, mode, space));
+  };
+
+  return {
+    cutSelected: selectedCutFigures(plan, current.target),
+    select,
+    choosePick,
+    choose: (next: StoryTarget | undefined) => choosePick({ target: next, items: [] }),
+    selectItem: (id: string, shift: boolean) =>
+      select([id], shift ? "toggle" : "replace", { kind: "canvas" }),
+  };
+}
+
+export function usePaneEvents(
+  events: ReturnType<typeof useStorySelection>["events"],
+  gestures: FigureGestures,
+  pan: boolean,
+) {
+  const owner = useRef<number | undefined>(undefined);
+
+  function cancel(event: PointerEvent<HTMLDivElement>) {
+    if (owner.current !== event.pointerId) return false;
+    owner.current = undefined;
+    gestures.cancel();
+
+    return true;
+  }
+
+  return {
+    onPointerDownCapture(event: PointerEvent<HTMLDivElement>) {
+      if (pan || owner.current !== undefined) return;
+
+      if (gestures.claim(event)) owner.current = event.pointerId;
+      else events.onPointerDownCapture(event);
+    },
+    onPointerMove(event: PointerEvent<HTMLDivElement>) {
+      if (owner.current === event.pointerId) gestures.move(event);
+      else events.onPointerMove(event);
+    },
+    onPointerUp(event: PointerEvent<HTMLDivElement>) {
+      if (owner.current !== event.pointerId) return events.onPointerUp(event);
+      owner.current = undefined;
+      gestures.up(event);
+    },
+    onPointerCancel(event: PointerEvent<HTMLDivElement>) {
+      if (!cancel(event)) events.onPointerCancel();
+    },
+    onLostPointerCapture(event: PointerEvent<HTMLDivElement>) {
+      if (!cancel(event)) events.onLostPointerCapture();
+    },
+    onDoubleClickCapture(event: MouseEvent<HTMLDivElement>) {
+      if (!pan && gestures.doubleClick(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+  };
 }
 
 interface Drag {
@@ -132,10 +284,9 @@ export function useStorySelection(
 
     const view = event.currentTarget.ownerDocument.defaultView;
 
-    if (!(event.target instanceof Element) && !(view && event.target instanceof view.Element))
-      return;
+    if (!view || !(event.target instanceof view.Element)) return;
 
-    if (event.target.closest("[data-canvas-grip], [data-free]")) return;
+    if (event.target.closest("[data-canvas-grip], [data-free], [data-figure-ui]")) return;
     const frame = event.target.closest<HTMLElement>("[data-story-frame]");
 
     if (!frame && event.target.closest("input, textarea, button, a, [data-direct]")) return;
@@ -244,7 +395,11 @@ export function useStorySelection(
             ...(!click && drag.frame && !rest.length && marked(drag.frame, drag.from, to)),
           };
 
-    if (event.shiftKey && (selection !== undefined || canvas.selected.length > 0)) {
+    if (
+      event.shiftKey &&
+      !selection?.figures &&
+      (selection !== undefined || canvas.selected.length > 0)
+    ) {
       const items = [...new Set([...canvas.selected, ...nextItems])];
 
       if (nextTarget !== undefined && selection !== undefined) {

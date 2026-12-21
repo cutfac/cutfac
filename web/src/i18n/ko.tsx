@@ -4,6 +4,7 @@ import { boardKo } from "./board-ko.tsx";
 import { canvasBarKo } from "./canvas-bar-ko.ts";
 import { canvasChangeKo } from "./canvas-change-ko.ts";
 import { canvasCommandsKo } from "./canvas-commands-ko.ts";
+import { canvasFiguresKo } from "./canvas-figures-ko.ts";
 import { canvasKo } from "./canvas-ko.ts";
 import { canvasSelectKo } from "./canvas-select-ko.ts";
 import { canvasToolsKo } from "./canvas-tools-ko.ts";
@@ -36,6 +37,7 @@ export const ko: Messages = {
   ...chatKo,
   creative: creativeKo,
   canvas: canvasKo,
+  canvasFigures: canvasFiguresKo,
   canvasBar: canvasBarKo,
   canvasTools: canvasToolsKo,
   canvasCommands: canvasCommandsKo,

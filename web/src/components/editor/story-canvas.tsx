@@ -1,7 +1,8 @@
 import "@xyflow/react/dist/base.css";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { Option } from "effect";
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useState, type ComponentProps } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -17,24 +18,34 @@ import {
   noteCanvasCommitted,
   notePlanningShown,
 } from "../../lib/planning-timing.ts";
-import type { StorySelection, SubmitStory } from "../../lib/story-machine.ts";
-import { timeline, validPlan, type Concept, type StoryTarget } from "../../lib/storyboard.ts";
+import type { SubmitStory } from "../../lib/story-machine.ts";
+import { timeline, validPlan, type Concept } from "../../lib/storyboard.ts";
 import { CanvasBar } from "./canvas-bar.tsx";
-import { canvasMoves } from "./canvas-board.ts";
-import { CanvasFlow } from "./canvas-flow.tsx";
+import { canvasBounds, canvasMoves, occupiedBoxes } from "./canvas-board.ts";
+import { CanvasFlow, useCanvasDrag } from "./canvas-flow.tsx";
 import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { CanvasPalette } from "./canvas-palette.tsx";
 import { CanvasTools } from "./canvas-tools.tsx";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { compareView, shownPlan, type BoardPage } from "./creative-page.ts";
+import type { FigureGestureContext } from "./figures/figure-contract.ts";
+import { figureTools } from "./figures/figure-tools.ts";
+import { useFigureGestures } from "./figures/use-figure-gestures.ts";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
 import { StoryPlayer } from "./story-player.tsx";
 import { StoryPrompt } from "./story-prompt.tsx";
 import { StoryScript } from "./story-script.tsx";
-import { useStoryControls, useStorySelection } from "./story-selection.ts";
-import { overview as fit, useStoryViewport } from "./story-viewport.ts";
+import {
+  cutAt,
+  useBoardSelection,
+  usePaneEvents,
+  useStoryControls,
+  useStorySelection,
+} from "./story-selection.ts";
+import { ShowCutFigures } from "./story-shot.tsx";
+import { overviewViewport, useStoryViewport } from "./story-viewport.ts";
 import { useCanvasAdd } from "./use-canvas-add.ts";
 
 interface Props {
@@ -51,10 +62,51 @@ interface Props {
 }
 
 export default function StoryCanvas(props: Props) {
+  const { item } = usePlanning()!;
+
   return (
-    <ReactFlowProvider>
+    <ReactFlowProvider key={JSON.stringify([item.id, props.page.key])}>
       <Canvas {...props} />
     </ReactFlowProvider>
+  );
+}
+
+interface PaneProps extends Omit<ComponentProps<typeof CanvasFlow>, "scene" | "boxes"> {
+  board: ReturnType<typeof buildCanvasNodes>;
+  context: Omit<FigureGestureContext, "canvasFigures" | "targets">;
+  marking: ReturnType<typeof useStorySelection>;
+  hint: boolean;
+}
+
+function CanvasPane({ board, context, marking, hint, ...flow }: PaneProps) {
+  const scene = useCanvasDrag(board, context.selected);
+
+  const gestures = useFigureGestures({
+    ...context,
+    canvasFigures: scene.figures,
+    targets: scene.targets,
+  });
+
+  const events = usePaneEvents(marking.events, gestures, flow.pan);
+
+  return (
+    <div
+      data-story-pane
+      className={cn(
+        "absolute inset-0 touch-none",
+        hint ? "[&_.bottom.center]:mb-24!" : "[&_.bottom.center]:mb-16!",
+        flow.previewing && "invisible",
+        !flow.pan &&
+          "[&_.react-flow__pane]:cursor-crosshair [&_[data-story-frame]]:cursor-crosshair",
+        flow.pan && "[&_[data-story-frame]]:cursor-grab",
+      )}
+      inert={flow.previewing}
+      aria-hidden={flow.previewing}
+      {...events}
+    >
+      <CanvasFlow {...flow} scene={scene} boxes={board.boxes} />
+      {marking.outline && <AreaMark box={marking.outline} look="draft" />}
+    </div>
   );
 }
 
@@ -70,8 +122,11 @@ function Canvas({
   busy,
   attachments,
 }: Props) {
-  const { story: t, creative: c } = useMessages();
-  const { show, item, canvas, reload } = usePlanning()!;
+  const { story: t, creative: c, canvasFigures } = useMessages();
+
+  const { show, item, canvas, reload, commitCanvas, updateShot, setCutLock, cutEditing } =
+    usePlanning()!;
+
   const flow = useReactFlow<CanvasFlowNode>();
   const { state, dispatch, width, height, panButtons } = useStoryControls();
   const [pointers] = useSessionField("pointers");
@@ -115,88 +170,36 @@ function Canvas({
   const valid = validPlan(plan);
   const blocked = busy || page.pending || page.queued || submitting || comparing;
   const locked = blocked || previewing || !page.version;
+  const cutLocked = locked || !cutEditing;
   const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
   const cancel = () => dispatch({ type: "cancel" });
+
+  useLayoutEffect(() => {
+    figureTools.reset();
+
+    return figureTools.reset;
+  }, []);
+
+  const lockCuts = useEffectEvent(setCutLock);
+
+  useLayoutEffect(() => lockCuts(locked), [locked]);
+
+  useLayoutEffect(() => () => lockCuts(false), []);
 
   const refresh = () => {
     setRevision((n) => n + 1);
     void reload();
   };
 
-  function choose(target: StoryTarget | undefined) {
-    if (!target) {
-      cancel();
+  const { choose, choosePick, selectItem, select, cutSelected } = useBoardSelection(
+    page.key,
+    plan,
+    canvas,
+    { target: selection, items: selectedItems },
+    dispatch,
+  );
 
-      return;
-    }
-
-    const paint = target.selected.every((n) => !!plan.shots[n - 1]?.frame);
-    dispatch({
-      type: "select",
-      target: paint ? { ...target, styleFrames: true } : target,
-      items: [],
-    });
-  }
-
-  function choosePick(pick: StorySelection | undefined) {
-    if (!pick) {
-      cancel();
-
-      return;
-    }
-
-    const { target, items } = pick;
-
-    if (!target && items.length === 0) {
-      cancel();
-
-      return;
-    }
-
-    const paint =
-      target && items.length === 0
-        ? target.selected.every((n) => !!plan.shots[n - 1]?.frame)
-        : false;
-
-    if (target)
-      dispatch({
-        type: "select",
-        target: paint ? { ...target, styleFrames: true } : target,
-        items,
-      });
-    else dispatch({ type: "select", items });
-  }
-
-  function selectItem(id: string, shift: boolean) {
-    const currentTarget = state.context.selection;
-    const currentItems = state.context.items;
-
-    if (shift) {
-      const items = currentItems.includes(id)
-        ? currentItems.filter((entry) => entry !== id)
-        : [...currentItems, id];
-
-      if (items.length === 0 && currentTarget === undefined) {
-        cancel();
-
-        return;
-      }
-
-      if (currentTarget !== undefined) dispatch({ type: "select", target: currentTarget, items });
-      else dispatch({ type: "select", items });
-
-      return;
-    }
-
-    dispatch({ type: "select", target: undefined, items: [id] });
-  }
-
-  const {
-    nodes,
-    shots,
-    boxes,
-    active: activeBox,
-  } = buildCanvasNodes({
+  const board = buildCanvasNodes({
     canvas,
     book: page.book,
     pageKey: page.key,
@@ -220,10 +223,13 @@ function Canvas({
     cancel,
     dispatch,
     change,
-    refit: () => void flow.fitView(fit),
+    refit: () => void flow.setViewport(overviewViewport(all, width, height)),
   });
 
-  const { events, outline } = useStorySelection(
+  const { nodes, shots, boxes, active: activeBox } = board;
+  const all = canvasBounds(occupiedBoxes(boxes, activeBox));
+
+  const mark = useStorySelection(
     blocked || pan,
     selection,
     choose,
@@ -258,7 +264,11 @@ function Canvas({
 
   function styleFrames() {
     const next = plan.shots.findIndex((s) => !s.frame);
-    const target = selection ?? { selected: [Math.max(0, next) + 1] as const };
+
+    const target = selection?.figures
+      ? { selected: selection.selected }
+      : (selection ?? { selected: [Math.max(0, next) + 1] as const });
+
     dispatch({
       type: "select",
       target: { ...target, styleFrames: true },
@@ -270,6 +280,8 @@ function Canvas({
   const bounds = useStoryViewport(
     shots,
     nodes.map((node) => node.id),
+    boxes,
+    all,
     width,
     height,
     attachments.length > 0 || pointers.length > 0,
@@ -316,41 +328,40 @@ function Canvas({
           previewing ? "bg-card" : "bg-muted/20",
         )}
       >
-        <div
-          data-story-pane
-          className={cn(
-            "absolute inset-0 touch-none",
-            Option.isSome(hint) ? "[&_.bottom.center]:mb-24!" : "[&_.bottom.center]:mb-16!",
-            previewing && "invisible",
-            !pan &&
-              "[&_.react-flow__pane]:cursor-crosshair [&_[data-story-frame]]:cursor-crosshair",
-            pan && "[&_[data-story-frame]]:cursor-grab",
-          )}
-          inert={previewing}
-          aria-hidden={previewing}
-          {...events}
-        >
-          <CanvasFlow
-            key={item.id}
-            itemId={item.id}
-            nodes={nodes}
-            plan={plan}
-            pan={pan}
-            panButtons={panButtons}
-            locked={locked}
-            editing={editing}
-            comparing={comparing}
-            previewing={previewing}
-            change={change}
-            refresh={refresh}
-          />
-          {outline && <AreaMark box={outline} look="draft" />}
-        </div>
+        <CanvasPane
+          itemId={item.id}
+          board={board}
+          marking={mark}
+          hint={Option.isSome(hint)}
+          context={{
+            canvasItems: canvas.items,
+            selected: selectedItems,
+            cutSelected,
+            layoutLocked: moves.layoutLocked,
+            cutAt: (client) => cutAt(view, shown, cutLocked, canvasFigures.cutLocked, client),
+            commitCanvas,
+            updateShot,
+            select,
+            notify: (message) => toast(message, { id: message }),
+          }}
+          all={all}
+          plan={plan}
+          pan={pan}
+          panButtons={panButtons}
+          locked={locked}
+          editing={editing}
+          comparing={comparing}
+          previewing={previewing}
+          change={change}
+          refresh={refresh}
+        />
         {previewing ? (
           <div className="absolute inset-x-0 top-0 bottom-14 @max-2xl/stage:bottom-24">
-            <StoryPlayer beats={beats} blocked={blocked} choose={choose}>
-              {prompt}
-            </StoryPlayer>
+            <ShowCutFigures value>
+              <StoryPlayer beats={beats} blocked={blocked} choose={choose}>
+                {prompt}
+              </StoryPlayer>
+            </ShowCutFigures>
           </div>
         ) : (
           prompt
@@ -395,7 +406,9 @@ function Canvas({
                       type: "select",
                       target: {
                         selected: edit.selected,
-                        ...(edit.styleFrames && { styleFrames: true }),
+                        ...(edit.shotIds && { shotIds: edit.shotIds }),
+                        ...(edit.figures && { figures: edit.figures }),
+                        ...(edit.styleFrames && !edit.figures && { styleFrames: true }),
                         ...(edit.region && { region: edit.region }),
                         ...(edit.subjects && { subjects: edit.subjects }),
                       },

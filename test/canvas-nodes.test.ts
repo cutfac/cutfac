@@ -1,9 +1,16 @@
 import { expect, test } from "bun:test";
 
+import { Result } from "effect";
+
 import type { PlanVersion, Planning } from "../src/core/planning.ts";
+import { applyCanvasOps } from "../src/core/planningCanvas.ts";
 import type { Concept, Shot, StoryboardEdit } from "../src/core/storyboard.ts";
+import { marqueeSelection } from "../web/src/components/editor/canvas-board.ts";
 import {
   buildCanvasNodes,
+  dragPreview,
+  freeNodeId,
+  gripMoves,
   openHistoryVersion,
   panToRows,
   rowBoxOf,
@@ -251,4 +258,127 @@ test("the edit selection ring shows only while its result is pending", () => {
 
   expect(shotNode(done.nodes, "cut-1")?.data).toMatchObject({ active: false, changed: false });
   expect(shotNode(pending.nodes, "cut-1")?.data).toMatchObject({ active: true, changed: false });
+});
+
+test("binding follows the displayed cuts and live row drag in paint order, never the temporary row", () => {
+  const saved = plan("Saved", [shot("old")]);
+  const { id: _, ...legacy } = shot("legacy");
+  const shown = plan("Before", [legacy, shot("shown")]);
+  const input = nodesInput({ plan: saved, shown, compare: undefined });
+  input.book = { ...input.book, versions: [board("v1", { plan: saved })] };
+  input.canvas = {
+    items: [
+      { kind: "row", id: "active", version: "v2", x: 0, y: 0 },
+      { kind: "note", id: "note", text: "", x: 20, y: 30, w: 310 },
+      { kind: "row", id: "back", version: "v1", x: 0, y: 0 },
+    ],
+  };
+
+  const layout = buildCanvasNodes(input);
+  const drag = { id: rowNodeId("active"), position: { x: 100, y: 20 } };
+  const { targets } = dragPreview(layout, [], drag, undefined);
+
+  expect(targets.map((box) => box.target)).toEqual([
+    { row: "back", cut: "old" },
+    { row: "active", cut: "shown" },
+    { item: "note" },
+  ]);
+  expect(targets[1]).toMatchObject({ x: 418, y: 84, w: 266, h: 312 });
+
+  const offset = { ids: ["note"], dx: 6, dy: -9 };
+  const preview = dragPreview(layout, [], undefined, offset);
+  expect(preview.targets.at(-1)).toMatchObject({ x: 26, y: 21, w: 310 });
+  expect(preview.nodes.find((node) => node.id === freeNodeId("note"))?.position).toEqual({
+    x: 26,
+    y: 21,
+  });
+  const temp = buildCanvasNodes({ ...input, pageKey: "unplaced" });
+  expect(temp.targets.some((box) => "cut" in box.target && box.target.cut === "shown")).toBe(false);
+});
+
+test("a grip moves selected cards and figures together without moving a selected row", () => {
+  const shown = plan("Board", [shot("a")]);
+  const input = nodesInput({ plan: shown, shown, compare: undefined });
+  const note = { kind: "note", id: "a", text: "", x: 10, y: 10 } as const;
+  const selected = ["row", "a", "b", "c", "connector"];
+  input.canvas = {
+    items: [
+      { kind: "row", id: "row", version: "v2", x: 0, y: 0 },
+      note,
+      { kind: "cut", id: "b", x: 40, y: 50, shot: shot("loose") },
+      { kind: "rect", id: "c", x: 100, y: 100, w: 80, h: 80, rev: 3 },
+      {
+        kind: "arrow",
+        id: "connector",
+        x: 140,
+        y: 140,
+        start: { x: 0, y: 0, bind: { to: "c" } },
+        end: { x: 270, y: 0, bind: { to: "stationary" } },
+      },
+      { kind: "rect", id: "stationary", x: 400, y: 130, w: 20, h: 20 },
+    ],
+  };
+  const layout = buildCanvasNodes(input);
+  const drag = { id: freeNodeId(note.id), position: { x: 14, y: -20 } };
+  const preview = dragPreview(layout, selected, drag, undefined);
+  expect(preview.figures[0]).toMatchObject({ x: 104, y: 70 });
+  expect(preview.targets.at(-1)).toMatchObject({ target: { item: "b" }, x: 44, y: 20 });
+  const link = preview.figures.find((item) => item.kind === "arrow")!;
+  expect(link.end.bind).toBeUndefined();
+  const ops = gripMoves(layout, note, drag.position, selected);
+  const moved = Result.getOrThrow(applyCanvasOps(input.canvas, ops, []));
+  const arrow = moved.items.find((item) => item.kind === "arrow")!;
+
+  expect(arrow.start.bind?.to).toBe("c");
+  expect(arrow.end.bind).toBeUndefined();
+  expect(moved.items.filter((item) => item.kind !== "arrow").map(({ x, y }) => [x, y])).toEqual([
+    [0, 0],
+    [14, -20],
+    [44, 20],
+    [104, 70],
+    [400, 130],
+  ]);
+});
+
+test("a grip drag from the board it began on is refused once another writer changed a dragged card", () => {
+  const shown = plan("Board", [shot("a")]);
+  const input = nodesInput({ plan: shown, shown, compare: undefined });
+  const card = { kind: "note", id: "a", text: "", x: 10, y: 10, rev: 2 } as const;
+  const other = { kind: "note", id: "b", text: "", x: 40, y: 10, rev: 3 } as const;
+  input.canvas = { items: [card, other] };
+  const ops = gripMoves(buildCanvasNodes(input), card, { x: 30, y: 30 }, ["a", "b"]);
+  const edited = { items: [card, { ...other, text: "agent", rev: 4 }] };
+
+  expect(Result.isSuccess(applyCanvasOps(input.canvas, ops, []))).toBeTrue();
+  expect(Result.isFailure(applyCanvasOps(edited, ops, []))).toBeTrue();
+});
+
+test("the marquee and removal use the visible shaft to a note, not a stale arrow endpoint or hollow interior", () => {
+  const shown = plan("Board", [shot("a")]);
+  const input = nodesInput({ plan: shown, shown, compare: undefined });
+  input.canvas = {
+    items: [
+      { kind: "note", id: "note", x: 200, y: 0, text: "" },
+      { kind: "rect", id: "frame", x: 0, y: -50, w: 300, h: 300 },
+      {
+        kind: "arrow",
+        id: "arrow",
+        x: 0,
+        y: 88,
+        start: { x: 0, y: 0 },
+        end: { x: 10, y: 0, bind: { to: "note" } },
+      },
+    ],
+  };
+  const { nodes, boxes, active } = buildCanvasNodes(input);
+  const area = { x: 150, y: 84, width: 10, height: 10 };
+
+  expect(marqueeSelection(area, boxes, active).items).toEqual(["arrow"]);
+  expect(boxes.find((box) => box.id === "arrow")?.width).toBeGreaterThan(190);
+  const note = nodes.find((node) => node.type === "free")!;
+  const after = Result.getOrThrow(applyCanvasOps(input.canvas, note.data.removeOps(), []));
+  const arrow = after.items.find((item) => item.kind === "arrow")!;
+
+  expect(arrow.end.bind).toBeUndefined();
+  expect(arrow.x + arrow.end.x).toBeCloseTo(200 - 5 - 0.5);
 });

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 
+import { Option } from "effect";
 import { act, createElement, createRef, useImperativeHandle, type ContextType } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -179,7 +180,9 @@ async function requests(session: EditorSession, onItem: () => void, shots = plan
   const { revise } = planningRequests({
     page: { ...page, plan: { ...plan, shots } },
     item,
-    canvas,
+    acknowledgedCanvas: () => canvas,
+    latestPlan: () => Option.none(),
+    settledOps: async () => true,
     session,
     story: en.story,
     agent: "claude",
@@ -187,7 +190,6 @@ async function requests(session: EditorSession, onItem: () => void, shots = plan
     attachments: session.get("attachments"),
     disabled: false,
     writer: { flush: async () => {} },
-    waitForOps: async () => {},
     lost: "lost",
     onItem,
     onRun: session.setRun,

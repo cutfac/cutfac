@@ -99,21 +99,28 @@ export function sameDrafts(left: Context["drafts"], right: Context["drafts"]) {
 export function selectionDraftKey(target: StoryTarget | undefined, items: readonly string[] = []) {
   if (!target) return JSON.stringify(["items", items.toSorted()]);
 
-  const key = JSON.stringify([
+  const fields = [
     target.shotIds?.toSorted() ?? target.selected,
     target.region,
     target.subjects,
     target.styleFrames,
-  ]);
+  ];
+
+  const key = JSON.stringify(target.figures ? [...fields, target.figures.toSorted()] : fields);
 
   return items.length === 0 ? key : JSON.stringify([key, items.toSorted()]);
 }
 
-const shotKey = Schema.Tuple([
+const shotFields = [
   Schema.Array(Schema.String),
   Schema.Unknown,
   Schema.Unknown,
   Schema.Unknown,
+] as const;
+
+const shotKey = Schema.Union([
+  Schema.Tuple(shotFields),
+  Schema.Tuple([...shotFields, Schema.Array(Schema.String)]),
 ]);
 
 const decodeKey = Schema.decodeUnknownOption(
@@ -130,10 +137,11 @@ export function restoredDraftKey(key: string) {
 
   if (Option.isNone(decoded)) return key;
   const value = decoded.value;
-  const [ids, ...fields] = value.length === 4 ? value : value[0];
+  const nested = value.length === 2;
+  const [ids, ...fields] = nested ? value[0] : value;
   const stable = JSON.stringify([ids.toSorted(), ...fields]);
 
-  return value.length === 4 ? stable : JSON.stringify([stable, value[1]]);
+  return nested ? JSON.stringify([stable, value[1]]) : stable;
 }
 
 function filePrompt(drafts: Context["drafts"], key: string, text: string) {

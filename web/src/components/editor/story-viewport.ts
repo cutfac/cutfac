@@ -1,5 +1,11 @@
-import { getViewportForBounds, useReactFlow, type Viewport } from "@xyflow/react";
-import { useEffect, useRef } from "react";
+import {
+  getViewportForBounds,
+  useReactFlow,
+  type FitViewOptions,
+  type Rect,
+  type Viewport,
+} from "@xyflow/react";
+import { useEffect, useEffectEvent, useRef } from "react";
 
 import {
   viewportIn,
@@ -10,12 +16,22 @@ import {
   type ViewportScope,
 } from "../../lib/canvas-viewport.ts";
 import { readSession, writeSession } from "../../lib/storage.ts";
+import { canvasBounds, type CanvasBox } from "./canvas-board.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
 import type { ShotNode } from "./story-shot.tsx";
 import { viewportSelection } from "./viewport-selection.ts";
 
 export const overview = { padding: 24, maxZoom: 1.2 };
+
+export function overviewViewport(
+  bounds: Rect,
+  width: number,
+  height: number,
+  padding: FitViewOptions["padding"] = overview.padding,
+) {
+  return getViewportForBounds(bounds, width, height, 0.12, overview.maxZoom, padding);
+}
 
 const viewports = new Map<string, Viewport>();
 
@@ -60,6 +76,8 @@ export const forgetFocusedRow = (itemId: string) => {
 export function useStoryViewport(
   shots: ShotNode[],
   canvasNodeIds: readonly string[],
+  boxes: readonly CanvasBox[],
+  all: Rect,
   width: number,
   height: number,
   attached: boolean,
@@ -94,14 +112,30 @@ export function useStoryViewport(
     : { cuts: [], anchor: [] };
 
   const focused = editing ? shots[index] : undefined;
-  const fit = flow.getNodesBounds(focused ? [focused.id] : [...picked.cuts]);
-  const bounds = flow.getNodesBounds(focused ? [focused.id] : [...picked.anchor]);
+  const selectedIds = new Set(items);
+  const figures = asking ? boxes.filter((box) => "figure" in box && selectedIds.has(box.id)) : [];
+  const drawing = asking && (!!selection?.figures || figures.length > 0);
+  const fit = flow.getNodesBounds(focused ? [focused.id] : drawing ? [] : [...picked.cuts]);
+  const anchor = flow.getNodesBounds(focused ? [focused.id] : [...picked.anchor]);
+
+  const bounds = figures.length ? canvasBounds(figures, anchor) : anchor;
+
   const { x, y, width: w, height: h } = fit;
   const count = shots.length;
   const nodeIds = shots.map((node) => node.id).join("\u0000");
 
+  const fitAll = useEffectEvent(() => {
+    void flow.setViewport(overviewViewport(all, width, height));
+  });
+
   useEffect(() => {
     if (!width || !height) return;
+
+    if (drawing) {
+      previous.current = null;
+
+      return;
+    }
 
     const tick = view.requestAnimationFrame(() => {
       if (w && h) {
@@ -144,14 +178,11 @@ export function useStoryViewport(
 
       if (width === before.width && height === before.height && count === before.count)
         void flow.setViewport(before.viewport);
-      else {
-        const ids = nodeIds
-          .split("\u0000")
-          .filter((id) => id !== "")
-          .map((id) => ({ id }));
+      else if (nodeIds) {
+        const nodes = nodeIds.split("\u0000").map((id) => ({ id }));
 
-        void flow.fitView({ ...overview, ...(ids.length > 0 && { nodes: ids }) });
-      }
+        void flow.fitView({ ...overview, nodes });
+      } else fitAll();
     });
 
     return () => view.cancelAnimationFrame(tick);
@@ -170,6 +201,7 @@ export function useStoryViewport(
     count,
     attached,
     selection?.styleFrames,
+    drawing,
     nodeIds,
   ]);
 

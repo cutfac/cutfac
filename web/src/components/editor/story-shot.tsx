@@ -7,7 +7,7 @@ import {
   PlusIcon,
   Trash2Icon,
 } from "lucide-react";
-import { use, useRef } from "react";
+import { createContext, use, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -19,9 +19,13 @@ import type { Box } from "../../lib/box.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
-import type { Shot } from "../../lib/storyboard.ts";
+import type { Concept, Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
 import { shownPlan } from "./creative-page.ts";
+import { CutFigureLayer } from "./figures/cut-figure-layer.tsx";
+import { CutFiguresView } from "./figures/cut-figures-view.tsx";
+import type { CanvasCommit } from "./figures/figure-contract.ts";
+import { cutRatio } from "./figures/figure-targets.ts";
 import { LineOverrun } from "./line-overrun.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { ShotFields } from "./shot-fields.tsx";
@@ -50,13 +54,14 @@ export type ShotNode = Node<
     canDrag: boolean;
     only: boolean;
     region: Box | undefined;
+    selectedFigures: readonly string[] | undefined;
     choose: () => void;
     edit: () => void;
     inspect: () => void;
     forget: () => void;
     update: (patch: Partial<Shot>) => void;
     insert: () => void;
-    remove: () => void;
+    remove: (commit: CanvasCommit, current: () => Concept | undefined) => Promise<void>;
   },
   "shot"
 >;
@@ -68,7 +73,22 @@ function useItemDir() {
   return fromView ?? fromSession;
 }
 
+export const ShowCutFigures = createContext(false);
+
 export function StoryDrawing({ shot }: { shot: Shot }) {
+  const showFigures = use(ShowCutFigures);
+
+  return (
+    <>
+      <ShotPicture shot={shot} />
+      {showFigures && !!shot.figures?.length && (
+        <CutFiguresView figures={shot.figures} ratio={cutRatio(shot)} />
+      )}
+    </>
+  );
+}
+
+function ShotPicture({ shot }: { shot: Shot }) {
   const dir = useItemDir();
 
   if (shot.still && dir !== undefined)
@@ -104,7 +124,8 @@ export function StoryDrawing({ shot }: { shot: Shot }) {
 function ShotCard({ data }: NodeProps<ShotNode>) {
   const { story: t } = useMessages();
   const canvas = useMessages().canvas;
-  const { page, item } = usePlanning()!;
+  const { page, item, commitCanvas, cutEditing } = usePlanning()!;
+  const session = useEditorSession();
   const { state } = useStoryInteraction();
   const compact = useViewportStore((s) => s.transform[2] < 0.65);
   const small = useViewportStore((s) => s.transform[2] < 0.43);
@@ -124,7 +145,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   const hasLine = shot.line.trim() !== "";
   const picture = shot.still ?? shot.frame;
   const portrait = picture !== undefined && picture.width < picture.height;
-  const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
+  const ratio = cutRatio(shot);
 
   return (
     <article
@@ -263,7 +284,9 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
               title={t.remove}
               aria-label={t.remove}
               disabled={data.only}
-              onClick={data.remove}
+              onClick={() =>
+                void data.remove(commitCanvas, () => session.get("storyDrafts").get(page.key))
+              }
             >
               <Trash2Icon />
             </Button>
@@ -284,35 +307,47 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
               tiny && "size-full",
             )}
           >
-            <button
-              ref={frame}
+            <div
               style={{ "--ratio": ratio }}
-              type="button"
-              data-story-frame
-              aria-label={t.pick(number)}
-              aria-pressed={active}
-              onDoubleClick={() => {
-                if (!locked) data.inspect();
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
-                event.preventDefault();
-
-                if (!locked && !event.repeat) data.edit();
-              }}
-              onClick={(event) => {
-                if (event.detail === 0) data.choose();
-              }}
-              title={small ? [shot.line, shot.visual].filter(Boolean).join("\n") : shot.purpose}
-              className={cn(
-                "relative flex aspect-(--ratio) w-[min(100cqw,100cqh*var(--ratio))] shrink-0 items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
-                compact ? "text-6xl" : "text-5xl",
-                tiny && "text-8xl",
-              )}
+              className="relative aspect-(--ratio) w-[min(100cqw,100cqh*var(--ratio))] shrink-0"
             >
-              <StoryDrawing shot={shot} />
-              {data.region && <AreaMark box={data.region} look="set" />}
-            </button>
+              <button
+                ref={frame}
+                type="button"
+                data-story-frame
+                aria-label={t.pick(number)}
+                aria-pressed={active}
+                onDoubleClick={() => {
+                  if (!locked) data.inspect();
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+
+                  if (!locked && !event.repeat) data.edit();
+                }}
+                onClick={(event) => {
+                  if (event.detail === 0) data.choose();
+                }}
+                title={small ? [shot.line, shot.visual].filter(Boolean).join("\n") : shot.purpose}
+                className={cn(
+                  "relative flex size-full items-center justify-evenly overflow-hidden rounded-2xl bg-muted leading-none outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-selection",
+                  compact ? "text-6xl" : "text-5xl",
+                  tiny && "text-8xl",
+                )}
+              >
+                <ShotPicture shot={shot} />
+                {data.region && <AreaMark box={data.region} look="set" />}
+              </button>
+              <CutFigureLayer
+                shotId={shot.id ?? ""}
+                number={number}
+                figures={shot.figures ?? []}
+                ratio={ratio}
+                editable={cutEditing && canDrag && !!shot.id}
+                selected={data.selectedFigures ?? []}
+              />
+            </div>
           </div>
           <div
             className={cn(
