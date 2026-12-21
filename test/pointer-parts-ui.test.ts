@@ -113,6 +113,7 @@ test("the same request with the same parts keeps its key; another part or a box 
 });
 
 const summary: ItemSummary = {
+  revision: "b",
   id: "b",
   created: "2026-12-01",
   title: "Rooftop",

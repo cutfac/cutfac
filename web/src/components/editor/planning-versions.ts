@@ -1,6 +1,7 @@
 import type { Planning, PlanVersion } from "../../../../src/core/planning.ts";
-import { api, type ItemDetail } from "../../api.ts";
+import type { ItemDetail } from "../../api.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
+import { changePlanning } from "../../lib/legacy-planning.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { CreativePage } from "./creative-page.ts";
 import { navigation, stillAt } from "./pick-identity.ts";
@@ -43,7 +44,7 @@ export function planningVersions({
             ? { kind: page.kind, plan: page.plan }
             : { kind: page.kind, outline: page.outline };
 
-        const copy = await api.changePlanning(item.id, { kind, base: page.key, value });
+        const copy = await changePlanning(item, { kind, base: page.key, value });
         writer.update(copy);
         writer.clear();
 
@@ -54,7 +55,7 @@ export function planningVersions({
 
       await writer.flush();
 
-      const latest = await api.changePlanning(item.id, {
+      const latest = await changePlanning(item, {
         kind,
         base: target,
         expected: kind === "select" ? (page.book.current ?? null) : (page.saved?.token ?? null),

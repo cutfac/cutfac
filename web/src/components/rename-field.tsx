@@ -2,8 +2,9 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { cn } from "@/lib/utils";
 
-import { api, type ItemSummary } from "../api.ts";
+import type { ItemSummary } from "../api.ts";
 import { useMessages } from "../i18n/index.ts";
+import { saveDetails } from "../lib/item-details.ts";
 import { sendFailed } from "../lib/notify.ts";
 
 /** Where a video's title can turn into a field: its sidebar row, or its card on the board. */
@@ -46,6 +47,8 @@ export const useRenaming = (id: string, place: RenamePlace) =>
  */
 export function RenameField({ item, className }: { item: ItemSummary; className?: string }) {
   const t = useMessages();
+  const [original] = useState(item);
+  const [started] = useState(renaming);
   const [title, setTitle] = useState(item.title);
   const field = useRef<HTMLInputElement>(null);
   const ended = useRef(false);
@@ -55,16 +58,23 @@ export function RenameField({ item, className }: { item: ItemSummary; className?
     field.current?.select();
   }, []);
 
+  function finish() {
+    if (renaming === started) set(undefined);
+  }
+
   function end(keep: boolean) {
     if (ended.current) return;
 
     ended.current = true;
-    set(undefined);
-
     const name = title.trim();
 
-    if (keep && name !== "" && name !== item.title) {
-      void api.updateItem(item.id, { title: name }).catch(sendFailed);
+    if (keep && name !== "" && name !== original.title) {
+      void saveDetails(original, { title: name }).then(finish, (cause) => {
+        ended.current = false;
+        sendFailed(cause);
+      });
+    } else {
+      finish();
     }
   }
 

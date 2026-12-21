@@ -103,7 +103,7 @@ export async function filmRow(detach: CanvasDetach) {
 /** The planning book once New row from the video saved its row, as version "film". */
 export const rowBook = book(version("v1", "plan"), version("film", "made"));
 
-const filmRowSaved = () => new Response(JSON.stringify(rowBook));
+const filmRowSaved = () => Response.json({ planning: rowBook, revision: "row" });
 
 export const beside = (reveal: () => void): CanvasDetach => ({
   detached: true,

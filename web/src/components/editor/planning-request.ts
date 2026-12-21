@@ -3,8 +3,9 @@ import { Option } from "effect";
 import type { PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import type { AgentChoice, ItemDetail, ModelSettings } from "../../api.ts";
 import type { Messages } from "../../i18n/index.ts";
-import { chatAction, newestPlanning } from "../../lib/creative.ts";
+import { chatAction } from "../../lib/creative.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import {
   notePlanningAccepted,
   notePlanningFlushed,
@@ -145,6 +146,12 @@ export function planningRequests({
   onRun,
   isDetached = () => false,
 }: PlanningRequestDeps) {
+  function show() {
+    const latest = itemStore(item.id).data;
+
+    if (latest) onItem(latest);
+  }
+
   function submit(body: string, payload: Payload, options: SubmitOptions = {}) {
     return send(body, () => Option.some(payload), options);
   }
@@ -242,13 +249,6 @@ export function planningRequests({
             attachments: [...retained],
             pointerTokens: pointerTokens(taken),
           });
-
-          const show = () =>
-            onItem(
-              next.planning
-                ? { ...next, planning: newestPlanning(session.item?.planning, next.planning) }
-                : next,
-            );
 
           landResult(session, begun, show, () => {
             if (!stillAt(session, asked)) return undefined;

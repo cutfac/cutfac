@@ -7,9 +7,10 @@ import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 
-import { api, type ItemDetail, type ItemPatch } from "../../api.ts";
+import { api, type ItemDetail } from "../../api.ts";
 import { href, useLive } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { saveDetails } from "../../lib/item-details.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { Sources } from "./sources.tsx";
 
@@ -22,7 +23,7 @@ interface TextFieldProps {
   multiline?: boolean;
   /** Shown instead of saving an empty value. */
   required?: string;
-  onSave: (value: string) => Promise<void>;
+  onSave: (value: string) => Promise<ItemDetail | undefined>;
 }
 
 /**
@@ -38,15 +39,20 @@ function TextField({
   required,
   onSave,
 }: TextFieldProps) {
-  const [draft, setDraft] = useState<string | undefined>(undefined);
+  const [draft, setDraft] = useState<{ text: string; save: TextFieldProps["onSave"] }>();
   const [emptied, setEmptied] = useState(false);
   const discard = useRef(false);
 
+  function edit(text: string) {
+    setDraft({ text, save: draft?.save ?? onSave });
+    setEmptied(false);
+  }
+
   function commit() {
     const sent = draft;
-    const next = sent?.trim();
+    const next = sent?.text.trim();
 
-    if (discard.current || next === undefined || next === value) {
+    if (discard.current || !sent || next === undefined || next === value) {
       discard.current = false;
       setDraft(undefined);
 
@@ -61,7 +67,9 @@ function TextField({
     }
 
     // The draft stays up until the saved item replaces it, unless typing went on meanwhile.
-    onSave(next).finally(() => setDraft((current) => (current === sent ? undefined : current)));
+    sent.save(next).then((saved) => {
+      if (saved) setDraft((current) => (current === sent ? undefined : current));
+    }, sendFailed);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) {
@@ -83,24 +91,18 @@ function TextField({
       {multiline ? (
         <Textarea
           id={id}
-          value={draft ?? value}
+          value={draft?.text ?? value}
           placeholder={placeholder}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            setEmptied(false);
-          }}
+          onChange={(event) => edit(event.target.value)}
           onBlur={commit}
           onKeyDown={onKeyDown}
         />
       ) : (
         <Input
           id={id}
-          value={draft ?? value}
+          value={draft?.text ?? value}
           placeholder={placeholder}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            setEmptied(false);
-          }}
+          onChange={(event) => edit(event.target.value)}
           onBlur={commit}
           onKeyDown={onKeyDown}
         />
@@ -123,13 +125,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 /**
  * The item's plan. Title, hook, and notes save when you leave the field, as changes you can undo.
  */
-export function Details({
-  item,
-  onItem,
-}: {
-  item: ItemDetail;
-  onItem: (item: ItemDetail) => void;
-}) {
+export function Details({ item }: { item: ItemDetail }) {
   const { doc } = item;
   const docs = Object.entries(item.docs);
   const t = useMessages();
@@ -146,8 +142,6 @@ export function Details({
     return [{ id, label: field?.title ?? id, value: choice?.title ?? value }];
   });
 
-  const save = (patch: ItemPatch) => api.updateItem(item.id, patch).then(onItem, sendFailed);
-
   return (
     <div className="flex flex-col gap-6">
       <FieldGroup>
@@ -156,7 +150,7 @@ export function Details({
           label={t.item.title}
           value={doc.title}
           required={t.item.titleRequired}
-          onSave={(title) => save({ title })}
+          onSave={(title) => saveDetails(item, { title })}
         />
         <TextField
           id="item-hook"
@@ -164,7 +158,7 @@ export function Details({
           value={doc.hook ?? ""}
           placeholder={t.item.hookPlaceholder}
           multiline
-          onSave={(hook) => save({ hook })}
+          onSave={(hook) => saveDetails(item, { hook })}
         />
         <TextField
           id="item-notes"
@@ -172,9 +166,9 @@ export function Details({
           value={doc.notes ?? ""}
           placeholder={t.item.notesPlaceholder}
           multiline
-          onSave={(notes) => save({ notes })}
+          onSave={(notes) => saveDetails(item, { notes })}
         />
-        <Sources item={item} onItem={onItem} />
+        <Sources item={item} />
       </FieldGroup>
       {doc.format === undefined ? null : (
         <dl className="flex flex-col divide-y">

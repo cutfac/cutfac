@@ -62,7 +62,7 @@ export function Request({
   onResolve,
   actions,
 }: RequestProps) {
-  const [rewording, setRewording] = useState(false);
+  const [rewording, setRewording] = useState<Feedback>();
   const state = runView(feedback.run, live, item.running);
   const result = hasResult(item, feedback, state.running);
   const open = feedback.status === "open" && feedback.decision === undefined;
@@ -84,7 +84,7 @@ export function Request({
       Option.contains(state.status, "done"));
 
   const positions = Option.getOrUndefined(live)?.followUpAt;
-  const edit = () => setRewording(true);
+  const edit = () => setRewording((seen) => seen ?? feedback);
   const cancel = () => actions.cancel(feedback);
 
   return (
@@ -100,11 +100,11 @@ export function Request({
       >
         {rewording && ahead !== undefined ? (
           <Reword
-            body={feedback.body}
+            body={rewording.body}
             onSave={(body) =>
-              actions.reword(feedback, body).then(() => setRewording(false), sendFailed)
+              actions.reword(rewording, body).then(() => setRewording(undefined), sendFailed)
             }
-            onCancel={() => setRewording(false)}
+            onCancel={() => setRewording(undefined)}
           />
         ) : null}
       </UserMessage>

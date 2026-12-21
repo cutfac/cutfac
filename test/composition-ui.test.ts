@@ -280,6 +280,7 @@ test("switching to the original during a caption edit leaves the original and th
 });
 
 const episode = (id: string, created = "2026-10-01") => ({
+  revisions: { item: "item", planning: "plan", history: "none", kept: "none" },
   id,
   dir: `items/${id}`,
   running: false,

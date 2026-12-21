@@ -20,6 +20,7 @@ import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
+import { itemStore, writeItem } from "../../lib/item-store.ts";
 import { errorText } from "../../lib/notify.ts";
 import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
 import { FRAME_WAIT_MS, frameToken, pinFrames, releaseFrame } from "../../lib/pointer-frames.ts";
@@ -97,7 +98,7 @@ export function requestAttempt(itemId: string, input: EditInput) {
 export async function sendRequest(
   item: ItemDetail,
   input: EditInput,
-  onItem: (item: ItemDetail, feedbackId: string) => void,
+  onAccepted: ((item: ItemDetail, feedbackId: string) => void) | undefined,
   onRun: OnRun,
   prepare?: PrepareFootage,
 ): Promise<SentTo> {
@@ -109,19 +110,35 @@ export async function sendRequest(
   }
 
   const unpin = pinFrames(input.pointers ?? []);
+  const store = itemStore(item.id, item);
+  const ticket = store.ticket();
 
   try {
+    if (store.dirty) await store.settled();
+
+    if (!store.current(ticket) || store.data?.doc.created !== item.doc.created) return "kept";
     onRun((run) => sendingRun(run, item, input));
     const selected = input.timecode !== undefined || input.region !== undefined;
     const prepared = prepare && selected ? await prepare() : undefined;
     const ready: EditInput = prepared ? { ...input, ...prepared } : input;
 
+    if (!store.current(ticket)) return "kept";
     const receipt = await postRequest(item, ready);
-    onItem(receipt.item, receipt.feedbackId);
+
+    if (!store.current(ticket)) return "kept";
+
+    if (!receipt) {
+      onRun(settledRun);
+
+      return "kept";
+    }
+
+    onAccepted?.(receipt.item, receipt.feedbackId);
     onRun((run) => sentRun(run, receipt, ready));
 
     return "item";
   } catch (cause) {
+    if (!store.current(ticket)) return "kept";
     onRun(settledRun);
     throw cause;
   } finally {
@@ -156,7 +173,7 @@ export async function sendWithDraftPointers(
   session: EditorSession,
   item: ItemDetail,
   request: (pointers: ReadonlyArray<ItemPointer>) => EditInput,
-  onItem: (item: ItemDetail, feedbackId: string) => void,
+  onAccepted: ((item: ItemDetail, feedbackId: string) => void) | undefined,
   onRun: OnRun,
   prepare?: PrepareFootage,
 ): Promise<SentTo> {
@@ -165,7 +182,7 @@ export async function sendWithDraftPointers(
   const input = request(requestPointers(taken));
 
   const ready = withFirstCreative(input, session.firstDraft);
-  const sentTo = await sendRequest(item, ready, onItem, onRun, prepare);
+  const sentTo = await sendRequest(item, ready, onAccepted, onRun, prepare);
 
   if (sentTo !== "kept") session.clearFirstDraft();
 
@@ -198,15 +215,60 @@ export async function postRequest(
   item: ItemDetail,
   input: EditInput,
   { fingerprint, requestKey } = requestAttempt(item.id, input),
-): Promise<EditReceipt> {
+): Promise<EditReceipt | undefined> {
   const { pointers } = input;
+  const store = itemStore(item.id, item);
+  const ticket = store.ticket();
+  const planned = input.creative || input.storyboard || input.canvas;
+  const base = input.storyboard?.base ?? input.creative?.base;
+  const target = store.data ?? item;
 
-  const receipt = await api.requestEdit(item.id, {
+  if (target.doc.created !== item.doc.created) return undefined;
+  const checkpoint = base && target.planning?.drafts.some((draft) => draft.base === base);
+
+  const body = {
     ...input,
     requestKey,
     ...(pointers !== undefined && { pointers: await withFrames(pointers) }),
     locale: currentLocale(),
+  };
+
+  if (!store.current(ticket)) return undefined;
+
+  const receipt = await writeItem(item.id, {
+    owns: checkpoint ? ["item", "run", "planning"] : ["item", "run"],
+    send: () =>
+      api.requestEdit(item.id, {
+        ...body,
+        ifMatch: {
+          owner: item.doc.created ?? "",
+          ...(planned && { planning: target.revisions.planning }),
+        },
+      }),
+    accept: (result) => result.item,
+    onStale: (fresh, error) => {
+      if (
+        error.part === "film" ||
+        (planned && fresh.revisions.planning !== target.revisions.planning)
+      )
+        return "notify";
+      const media = item.media.find((file) => file.name === input.media);
+      const current = fresh.media.find((file) => file.name === input.media);
+
+      if (media?.size !== current?.size || media?.mtime !== current?.mtime) return "notify";
+
+      for (const path of input.attachments ?? []) {
+        const seen = item.references.find((reference) => reference.path === path);
+        const file = fresh.references.find((reference) => reference.path === path);
+
+        if (!seen || file?.size !== seen.size || file.mtime !== seen.mtime) return "notify";
+      }
+
+      return "retry";
+    },
   });
+
+  if (!receipt || !store.current(ticket)) return undefined;
 
   releaseRequestKey(requestKeys, fingerprint);
 

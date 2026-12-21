@@ -45,9 +45,10 @@ async function setup(id: string) {
   const reloads: Array<() => Promise<ItemDetail>> = [];
   const reloadSignals: Array<AbortSignal | undefined> = [];
 
-  spyOn(api, "changePlanning").mockImplementation((_id, _change, signal) =>
-    (writes.shift() ?? (() => Promise.reject(new Error(conflict))))(signal),
-  );
+  spyOn(api, "changePlanning").mockImplementation(async (_id, _change, signal) => ({
+    planning: await (writes.shift() ?? (() => Promise.reject(new Error(conflict))))(signal),
+    revision: "saved",
+  }));
 
   spyOn(api, "item").mockImplementation((_id, signal) => {
     reloadSignals.push(signal);

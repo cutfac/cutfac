@@ -31,6 +31,7 @@ import {
   useSidebarWidth,
 } from "./hooks.ts";
 import { useMessages } from "./i18n/index.ts";
+import { inactiveItems } from "./lib/item-store.ts";
 import { LiveState } from "./lib/live.ts";
 import {
   agentsToConnect,
@@ -80,7 +81,10 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   const [skipped] = useState(view === "new" && id === "skip");
   useConnectAgents(ws?.root, skipped);
   const sessions = useEditorSessions(ws?.root);
-  useEffect(() => onWorkspaceChange(sessions.invalidate), [sessions]);
+  useEffect(
+    () => onWorkspaceChange((affects) => sessions.invalidate(inactiveItems(affects))),
+    [sessions],
+  );
   const editing = view === "item" && id ? id : undefined;
   const [canvasSidebar, setCanvasSidebar] = useState<boolean>();
   const [sidebarOpen, setSidebarOpen] = useSidebarOpen();

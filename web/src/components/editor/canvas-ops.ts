@@ -3,8 +3,9 @@ import { toast, type ExternalToast } from "sonner";
 
 import type { Planning } from "../../../../src/core/planning.ts";
 import type { PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
-import { api } from "../../api.ts";
+import type { ItemDetail } from "../../api.ts";
 import { messages } from "../../i18n/index.ts";
+import { changePlanning } from "../../lib/legacy-planning.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
   CanvasReloadSuperseded,
@@ -127,16 +128,17 @@ const transactionsFor = itemTransactions();
  * Every page shown for the item shares them; the newest mount gives them its dependencies.
  */
 export function useCanvasOps(
-  itemId: string,
+  item: ItemDetail,
   itemKey: string,
   onSaved: (book: Planning) => void,
   onFailed: (signal: AbortSignal) => Promise<void>,
   acknowledged: () => PlanningCanvas,
 ) {
+  const itemId = item.id;
   const reload = () => reloadLatest(itemKey, onFailed);
 
   const depsFor = (): CanvasTransactionDeps => ({
-    send: (ops, signal) => api.changePlanning(itemId, { kind: "canvas", ops }, signal),
+    send: (ops, signal) => changePlanning(item, { kind: "canvas", ops }, signal),
     acknowledged,
     saved: (book) => {
       onSaved(book);

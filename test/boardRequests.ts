@@ -22,6 +22,7 @@ export const saved = (status: AgentRun["status"]): AgentRun => ({
 export function itemWith(feedback: Feedback[], extra: Partial<ItemDetail> = {}): ItemDetail {
   return {
     id: "item",
+    revisions: { item: "item", planning: "plan", history: "none", kept: "none" },
     dir: "items/item",
     running: false,
     media: [{ name: "clip.mp4", kind: "video", size: 1, mtime: Date.parse(at(0)) }],

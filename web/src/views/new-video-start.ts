@@ -12,6 +12,7 @@ import { editInput, postRequest, requestAttempt } from "../components/editor/req
 import { href } from "../hooks.ts";
 import type { Messages } from "../i18n/index.ts";
 import { initialStage } from "../lib/creative.ts";
+import { itemStore, writeItem } from "../lib/item-store.ts";
 import { sendFailed } from "../lib/notify.ts";
 import { pinFrames } from "../lib/pointer-frames.ts";
 import { handFirstDraft, type FirstDraft } from "../lib/pointer-handoff.ts";
@@ -112,9 +113,28 @@ async function makeVideo({
   let attempt: FirstDraft["attempt"];
 
   try {
-    const item = footage === undefined ? made : await api.uploadMedia(made.id, footage);
+    itemStore(made.id, made);
 
-    if (uploads.length > 0) attachments = (await api.uploadReferences(item.id, uploads)).added;
+    const item =
+      footage === undefined
+        ? made
+        : await writeItem(made.id, {
+            owns: ["files"],
+            send: () => api.uploadMedia(made.id, footage),
+          });
+
+    if (!item) return;
+
+    if (uploads.length > 0) {
+      const saved = await writeItem(item.id, {
+        owns: ["files"],
+        send: () => api.uploadReferences(item.id, uploads),
+        accept: (answer) => answer.item,
+      });
+
+      if (!saved) return;
+      attachments = saved.added;
+    }
 
     const input = {
       ...(stage && { creative: stage }),

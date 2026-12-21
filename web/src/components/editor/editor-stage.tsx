@@ -216,13 +216,7 @@ export function EditorStage({
         }}
       />
       {media === undefined ? (
-        <NoMedia
-          item={item}
-          run={run}
-          view={renderView}
-          onItem={setItem}
-          onUploaded={setMediaName}
-        />
+        <NoMedia item={item} run={run} view={renderView} onUploaded={setMediaName} />
       ) : (
         <>
           {banner === undefined ? <SampleGuideCard guide={guide} /> : banner}

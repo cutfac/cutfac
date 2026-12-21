@@ -17,6 +17,7 @@ import { Spinner } from "@/components/ui/spinner";
 
 import { api, fileUrl, type ItemDetail, type Media } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { writeItem } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { LiveRun } from "../../lib/run.ts";
 import { FileStrip } from "./attachments.tsx";
@@ -37,11 +38,7 @@ export const mediaUrl = (item: ItemDetail, media: Media) =>
   `${fileUrl(`${item.dir}/${media.name}`, media.mtime)}&size=${media.size}`;
 
 /** Upload a file as new media of the item; the server names it with its aspect. */
-function useUpload(
-  item: ItemDetail,
-  onItem: (item: ItemDetail) => void,
-  onUploaded: (name: string) => void,
-) {
+function useUpload(item: ItemDetail, onUploaded: (name: string) => void) {
   const [uploading, setUploading] = useState(false);
 
   function upload(file: File | undefined) {
@@ -49,10 +46,9 @@ function useUpload(
 
     setUploading(true);
 
-    api
-      .uploadMedia(item.id, file)
+    writeItem(item.id, { owns: ["files"], send: () => api.uploadMedia(item.id, file) })
       .then((next) => {
-        onItem(next);
+        if (!next) return;
 
         const added = next.media.find(
           (media) => !item.media.some((old) => old.name === media.name),
@@ -80,16 +76,14 @@ export function NoMedia({
   item,
   run,
   view,
-  onItem,
   onUploaded,
 }: {
   item: ItemDetail;
   run: LiveRun;
   view: RenderView;
-  onItem: (item: ItemDetail) => void;
   onUploaded: (name: string) => void;
 }) {
-  const { uploading, fromFiles } = useUpload(item, onItem, onUploaded);
+  const { uploading, fromFiles } = useUpload(item, onUploaded);
 
   const making =
     item.running ||
@@ -170,7 +164,6 @@ export function MediaStrip({
   waiting,
   poster,
   onPick,
-  onItem,
   onUploaded,
 }: {
   item: ItemDetail;
@@ -180,10 +173,9 @@ export function MediaStrip({
   waiting: boolean;
   poster: string | undefined;
   onPick: (name: string) => void;
-  onItem: (item: ItemDetail) => void;
   onUploaded: (name: string) => void;
 }) {
-  const { uploading, fromFiles } = useUpload(item, onItem, onUploaded);
+  const { uploading, fromFiles } = useUpload(item, onUploaded);
   const t = useMessages();
 
   return (

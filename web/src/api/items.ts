@@ -2,6 +2,7 @@ import { Schema } from "effect";
 
 import type { CanvasTarget } from "../../../src/core/canvasChange.ts";
 import { HistoryDoc } from "../../../src/core/historySchema.ts";
+import type { IfMatch } from "../../../src/core/itemRevision.ts";
 import { KeptEntryView, type KeptChange } from "../../../src/core/keptPointers.ts";
 import { Planning, type PlanningChange } from "../../../src/core/planning.ts";
 import { SceneTrack } from "../../../src/core/sceneSchema.ts";
@@ -19,6 +20,7 @@ import {
 } from "../../../src/core/schema.ts";
 import type { ShotRef } from "../../../src/core/shotRef.ts";
 import { PartPreview } from "../../../src/core/variantMergeSchema.ts";
+import type { Variant } from "../../../src/core/variantSchema.ts";
 import { VideoPreview } from "../../../src/core/videoPreviewSchema.ts";
 import { RenderState } from "../lib/render.ts";
 import { Ok, q, request, send, uploadForm, type Upload } from "./client.ts";
@@ -76,6 +78,7 @@ export const Reference = Schema.Struct({
 export type Reference = typeof Reference.Type;
 
 export const ItemSummary = Schema.Struct({
+  revision: Schema.String,
   hasComposition: Schema.optionalKey(Schema.Boolean),
   id: Schema.String,
   created: Schema.optionalKey(Schema.String),
@@ -96,7 +99,15 @@ export const ItemSummary = Schema.Struct({
 
 export type ItemSummary = typeof ItemSummary.Type;
 
+const Revisions = Schema.Struct({
+  item: Schema.String,
+  planning: Schema.String,
+  history: Schema.String,
+  kept: Schema.String,
+});
+
 export const ItemDetail = Schema.Struct({
+  revisions: Revisions,
   kept: Schema.optionalKey(Schema.Array(KeptEntryView)),
   keptError: Schema.optionalKey(Schema.String),
   planning: Schema.optionalKey(Planning),
@@ -116,6 +127,10 @@ export const ItemDetail = Schema.Struct({
 });
 
 export type ItemDetail = typeof ItemDetail.Type;
+
+export const PlanningResult = Schema.Struct({ planning: Planning, revision: Schema.String });
+
+export type PlanningResult = typeof PlanningResult.Type;
 
 export const EditReceipt = Schema.Struct({
   item: ItemDetail,
@@ -147,6 +162,7 @@ const MediaReport = Schema.Struct({
 export type MediaReport = typeof MediaReport.Type;
 
 export interface EditInput extends ModelSettings {
+  ifMatch?: IfMatch;
   storyboard?: NonNullable<Feedback["storyboard"]>;
   creative?: NonNullable<Feedback["creative"]>;
   canvas?: CanvasTarget;
@@ -168,6 +184,7 @@ export interface EditInput extends ModelSettings {
 }
 
 export interface NewFeedback {
+  ifMatch?: IfMatch;
   body: string;
   media?: string;
   timecode?: number;
@@ -207,13 +224,13 @@ export const itemApi = {
   items: () => request(Schema.Array(ItemSummary), "/api/items"),
   item: (id: string, signal?: AbortSignal) =>
     request(ItemDetail, `/api/item${q(id)}`, signal && { signal }),
-  changePlanning: (id: string, change: PlanningChange, signal?: AbortSignal) =>
-    send(Planning, "POST", `/api/item/planning${q(id)}`, change, signal),
+  changePlanning: (id: string, change: PlanningChange, signal?: AbortSignal, ifMatch?: IfMatch) =>
+    send(PlanningResult, "POST", `/api/item/planning${q(id)}`, { change, ifMatch }, signal),
   createItem: (input: NewItem) => send(ItemDetail, "POST", "/api/items", input),
-  updateItem: (id: string, patch: ItemPatch) =>
-    send(ItemDetail, "PATCH", `/api/item${q(id)}`, patch),
-  changeKept: (id: string, change: KeptChange) =>
-    send(ItemDetail, "POST", `/api/item/kept${q(id)}`, change),
+  updateItem: (id: string, patch: ItemPatch, ifMatch?: IfMatch) =>
+    send(ItemDetail, "PATCH", `/api/item${q(id)}`, { ...patch, ifMatch }),
+  changeKept: (id: string, change: KeptChange, ifMatch?: IfMatch) =>
+    send(ItemDetail, "POST", `/api/item/kept${q(id)}`, { ...change, ifMatch }),
   uploadMedia: (id: string, file: File) => {
     const form = new FormData();
     form.set("file", file);
@@ -224,13 +241,14 @@ export const itemApi = {
     request(Added, `/api/item/references${q(id)}`, { method: "POST", body: uploadForm(uploads) }),
   addLinkedVideo: (id: string, url: string) =>
     send(Added, "POST", `/api/item/references/link${q(id)}`, { url }),
-  removeReference: (id: string, path: string) =>
-    send(ItemDetail, "POST", `/api/item/references/remove${q(id)}`, { path }),
+  removeReference: (id: string, path: string, expect: Pick<Reference, "size" | "mtime">) =>
+    send(ItemDetail, "POST", `/api/item/references/remove${q(id)}`, { path, expect }),
   addFeedback: (id: string, input: NewFeedback) =>
     send(ItemDetail, "POST", `/api/item/feedback${q(id)}`, input),
-  resolveFeedback: (id: string, feedbackId: string, resolution?: string) =>
+  resolveFeedback: (id: string, feedbackId: string, resolution?: string, ifMatch?: IfMatch) =>
     send(ItemDetail, "POST", `/api/item/feedback/resolve${q(id)}`, {
       feedbackId,
+      ifMatch,
       ...(resolution !== undefined && { resolution }),
     }),
   requestEdit: (id: string, input: EditInput) =>
@@ -238,32 +256,51 @@ export const itemApi = {
   runEdit: (id: string, feedbackId: string, agent: AgentName, settings: ModelSettings) =>
     send(Ok, "POST", `/api/item/edit/run${q(id)}`, { feedbackId, agent, ...settings }),
   continueEdits: (id: string) => send(Ok, "POST", `/api/item/edit/continue${q(id)}`, {}),
-  cancelWaiting: (id: string, feedbackId?: string) =>
-    send(
-      ItemDetail,
-      "POST",
-      `/api/item/edit/cancel${q(id)}`,
-      feedbackId === undefined ? {} : { feedbackId },
-    ),
-  rewordWaiting: (id: string, feedbackId: string, body: string) =>
-    send(ItemDetail, "POST", `/api/item/edit/reword${q(id)}`, { feedbackId, body }),
+  cancelWaiting: (
+    id: string,
+    target?: { feedbackId: string } | { feedbackIds: readonly string[] },
+    ifMatch?: IfMatch,
+  ) => send(ItemDetail, "POST", `/api/item/edit/cancel${q(id)}`, { ...target, ifMatch }),
+  rewordWaiting: (
+    id: string,
+    feedbackId: string,
+    body: string,
+    seenBody?: string,
+    ifMatch?: IfMatch,
+  ) =>
+    send(ItemDetail, "POST", `/api/item/edit/reword${q(id)}`, {
+      feedbackId,
+      body,
+      seenBody,
+      ifMatch,
+    }),
   stopEdit: (id: string) => send(Ok, "POST", `/api/item/edit/stop${q(id)}`, {}),
   editPrompt: (id: string, feedbackId: string) =>
     request(Prompt, `/api/item/edit/prompt${q(id)}&feedbackId=${encodeURIComponent(feedbackId)}`),
-  approveEdit: (id: string, feedbackId: string) =>
-    send(ItemDetail, "POST", `/api/item/edit/approve${q(id)}`, { feedbackId }),
-  pickVariant: (id: string, feedbackId: string, variantId: string) =>
-    send(ItemDetail, "POST", `/api/item/edit/pick${q(id)}`, { feedbackId, variantId }),
+  approveEdit: (id: string, feedbackId: string, ifMatch?: IfMatch) =>
+    send(ItemDetail, "POST", `/api/item/edit/approve${q(id)}`, { feedbackId, ifMatch }),
+  pickVariant: (id: string, feedbackId: string, variant: Variant, ifMatch?: IfMatch) =>
+    send(ItemDetail, "POST", `/api/item/edit/pick${q(id)}`, {
+      feedbackId,
+      variantId: variant.id,
+      file: variant.file,
+      revision: variant.revision,
+      ifMatch,
+    }),
   previewMerge: (id: string, body: MergeBody) =>
     send(PartPreview, "POST", `/api/item/edit/merge/preview${q(id)}`, body),
-  applyMerge: (id: string, body: MergeBody & { readonly revision: string }) =>
-    send(ItemDetail, "POST", `/api/item/edit/merge${q(id)}`, body),
-  restoreEdit: (id: string, feedbackId: string) =>
-    send(ItemDetail, "POST", `/api/item/edit/restore${q(id)}`, { feedbackId }),
-  undo: (id: string) => send(ItemDetail, "POST", `/api/item/history/undo${q(id)}`, {}),
-  redo: (id: string) => send(ItemDetail, "POST", `/api/item/history/redo${q(id)}`, {}),
-  restoreVersion: (id: string, versionId: string) =>
-    send(ItemDetail, "POST", `/api/item/history/version${q(id)}`, { versionId }),
+  applyMerge: (id: string, body: MergeBody & { readonly revision: string }, ifMatch?: IfMatch) =>
+    send(ItemDetail, "POST", `/api/item/edit/merge${q(id)}`, { ...body, ifMatch }),
+  restoreEdit: (id: string, feedbackId: string, ifMatch?: IfMatch) =>
+    send(ItemDetail, "POST", `/api/item/edit/restore${q(id)}`, { feedbackId, ifMatch }),
+  pruneVersions: (id: string, ifMatch?: IfMatch) =>
+    send(ItemDetail, "POST", `/api/item/edit/prune${q(id)}`, { ifMatch }),
+  undo: (id: string, ifMatch?: IfMatch, entry?: string) =>
+    send(ItemDetail, "POST", `/api/item/history/undo${q(id)}`, { ifMatch, entry }),
+  redo: (id: string, ifMatch?: IfMatch, entry?: string) =>
+    send(ItemDetail, "POST", `/api/item/history/redo${q(id)}`, { ifMatch, entry }),
+  restoreVersion: (id: string, versionId: string, ifMatch?: IfMatch, entry?: string) =>
+    send(ItemDetail, "POST", `/api/item/history/version${q(id)}`, { versionId, ifMatch, entry }),
   verify: (id: string) => request(Schema.Array(MediaReport), `/api/item/verify${q(id)}`),
   preview: ({ id, file, size, mtime }: PreviewKey, signal: AbortSignal) =>
     request(

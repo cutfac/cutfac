@@ -23,6 +23,7 @@ import { newestPlanning } from "../../lib/creative.ts";
 import { productionFor, type Production } from "../../lib/cut-lineage.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { filmRowShots } from "../../lib/film-row.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
   duplicatePlace,
@@ -206,7 +207,14 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
         shots,
       };
 
-      const saved = await deriveFilmRow(item.id, request);
+      const store = itemStore(item.id, item);
+      const { ticket, ifMatch } = store.snapshot(["planning"]);
+
+      if (ifMatch.owner !== (item.doc.created ?? "")) return;
+      const result = await deriveFilmRow(item.id, { ...request, ifMatch });
+      const saved = (await store.acceptPlanning(ticket, result))?.planning;
+
+      if (!saved) return;
 
       retryRows.current.delete(key);
 

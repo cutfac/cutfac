@@ -38,17 +38,37 @@ export const q = (id: string) => `?id=${encodeURIComponent(id)}`;
 
 const FREE_LIMIT = 402;
 
+const Stale = Schema.Struct({
+  part: Schema.Literals(["owner", "item", "planning", "history", "kept", "film", "style"]),
+  current: Schema.String,
+});
+
+export class StaleRevisionError extends Schema.TaggedError<StaleRevisionError>()(
+  "StaleRevisionError",
+  { ...Stale.fields, message: Schema.String },
+) {}
+
+const decodeStale = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ stale: Stale })),
+);
+
 const ApiFailure = Schema.fromJsonString(Schema.Struct({ error: Schema.String }));
 
 const decodeFailure = Schema.decodeUnknownOption(ApiFailure);
 
-async function failure(res: Response): Promise<Error> {
+export async function failure(res: Response): Promise<Error> {
   const body = await res.text().catch(() => "");
 
   const message = Option.match(decodeFailure(body), {
     onSome: ({ error }) => error,
     onNone: () => `${res.status} ${res.statusText}`,
   });
+
+  if (res.status === 409) {
+    const decoded = decodeStale(body);
+
+    if (Option.isSome(decoded)) return new StaleRevisionError({ ...decoded.value.stale, message });
+  }
 
   return res.status === FREE_LIMIT ? new FreeLimitReached({ message }) : new Error(message);
 }

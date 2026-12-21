@@ -240,6 +240,7 @@ test("sent root and follow-up chips keep their seen titles when a video is gone 
     {
       id: "reused",
       created: "after",
+      revision: "reused",
       title: "Do not substitute",
       dir: "items/reused",
       media: [],

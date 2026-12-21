@@ -234,7 +234,6 @@ export function composerFor(session: EditorSession) {
         steering: false,
         prompt: { answering, suggestion: Option.none() },
         files: { paths: [], uploading: 0, add: noop, attach: noop, detach: noop, clear: noop },
-        onItem: noop,
         onRun: noop,
         onClearTarget: noop,
         onStop: noop,

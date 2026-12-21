@@ -102,6 +102,7 @@ function cutOf(film: Composition, filmProduction: Production, shotId: string): S
 
 const item = (feedback: Feedback[], planning?: Planning): ItemDetail => {
   const detail: ItemDetail = {
+    revisions: { item: "item", planning: "plan", history: "none", kept: "none" },
     id: "video",
     dir: "items/video",
     running: false,

@@ -1,8 +1,9 @@
 import { Option } from "effect";
-import { act, createElement, createRef } from "react";
+import { act, createElement, createRef, useLayoutEffect, useRef } from "react";
 
 import type { ItemPointer } from "../web/src/api.ts";
 import type { ComposerProps } from "../web/src/components/editor/composer.tsx";
+import type { CommandDialog } from "../web/src/components/ui/command.tsx";
 import { takeHandedPointers } from "../web/src/lib/pointer-handoff.ts";
 import {
   Host,
@@ -91,6 +92,21 @@ export function restoreEditorDragHost() {
   restorePointerDragHost();
 }
 
+export function InlineDialog({
+  open,
+  children,
+  onOpenChangeComplete,
+}: Parameters<typeof CommandDialog>[0]) {
+  const previous = useRef(open);
+
+  useLayoutEffect(() => {
+    if (previous.current && !open) onOpenChangeComplete?.(false);
+    previous.current = open;
+  }, [open, onOpenChangeComplete]);
+
+  return createElement("div", null, open && children);
+}
+
 export async function composerNode(
   props: Pick<ComposerProps, "item" | "target"> & Partial<ComposerProps>,
 ) {
@@ -107,7 +123,6 @@ export async function composerNode(
     steering: false,
     prompt: { answering: false, suggestion: Option.none() },
     files: { paths: [], uploading: 0, add: noop, attach: noop, detach: noop, clear: noop },
-    onItem: noop,
     onRun: noop,
     onClearTarget: noop,
     onStop: noop,

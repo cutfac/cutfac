@@ -15,7 +15,6 @@ import { useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 
 import { videoId } from "../../../../src/core/sceneSchema.ts";
 import {
-  api,
   type AgentChoice,
   type AgentStatus,
   type Delivery,
@@ -32,6 +31,7 @@ import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
 import { captureFrame } from "../../lib/frame-capture.ts";
+import { saveDetails } from "../../lib/item-details.ts";
 import { pointerOf, type PointerInput } from "../../lib/item-pointer.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
@@ -81,10 +81,10 @@ export function preferredAgent(
  * A video still untitled, such as one whose first request was only a link, takes its title from
  * the next request it gets.
  */
-function nameUntitled(item: ItemDetail, request: string, onItem: (item: ItemDetail) => void) {
+function nameUntitled(item: ItemDetail, request: string) {
   Option.match(draftTitle(request), {
     onNone: () => undefined,
-    onSome: (title) => void api.updateItem(item.id, { title }).then(onItem, sendFailed),
+    onSome: (title) => void saveDetails(item, { title }, true).catch(sendFailed),
   });
 }
 
@@ -111,7 +111,6 @@ export interface ComposerProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   /** Files going with the next request. */
   files: Attachments;
-  onItem: (item: ItemDetail) => void;
   onRun: OnRun;
   onClearTarget: () => void;
   onStop: () => void;
@@ -143,7 +142,6 @@ export function Composer({
   inputRef,
   reuse,
   files,
-  onItem,
   onRun,
   onClearTarget,
   onStop,
@@ -340,13 +338,13 @@ export function Composer({
 
       // An answer goes to the question; the videos attached wait for the next request.
       const sentTo = answering
-        ? await sendRequest(item, request([]), onItem, onRun, prepare)
-        : await sendWithDraftPointers(session, item, request, onItem, onRun, prepare);
+        ? await sendRequest(item, request([]), undefined, onRun, prepare)
+        : await sendWithDraftPointers(session, item, request, undefined, onRun, prepare);
 
       if (sentTo === "kept") return;
 
       if (!planning && sentTo === "item" && item.doc.title === t.newItem.untitled) {
-        nameUntitled(item, picked?.prompt === text ? picked.title : text, onItem);
+        nameUntitled(item, picked?.prompt === text ? picked.title : text);
       }
 
       if (!shots) setBody((current) => (current === body ? "" : current));
@@ -469,7 +467,7 @@ export function Composer({
   }
 
   return (
-    <KeptRow item={item} onItem={onItem} inputRef={inputRef} onPinned={pinned}>
+    <KeptRow item={item} inputRef={inputRef} onPinned={pinned}>
       {box}
     </KeptRow>
   );

@@ -6,7 +6,6 @@ import {
   cloneElement,
   createElement,
   useLayoutEffect,
-  useRef,
   useState,
   type MouseEvent,
 } from "react";
@@ -15,7 +14,6 @@ import { toast } from "sonner";
 import { sceneId } from "../src/core/sceneSchema.ts";
 import type { ItemDetail, ItemPointer } from "../web/src/api.ts";
 import type { RequestActions } from "../web/src/components/editor/request-actions.ts";
-import type { CommandDialog } from "../web/src/components/ui/command.tsx";
 import { en } from "../web/src/i18n/en.tsx";
 import { EditorContext } from "../web/src/lib/editor-context.ts";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
@@ -24,6 +22,7 @@ import { holdDraft } from "../web/src/lib/newVideo.ts";
 import { itemWith, request } from "./boardRequests.ts";
 import {
   composerNode,
+  InlineDialog,
   nativeDrag,
   restoreEditorDragHost,
   setupEditorDragHost,
@@ -37,6 +36,8 @@ beforeAll(setupEditorDragHost);
 afterAll(restoreEditorDragHost);
 
 const empty = { ...episode("opening"), kept: [] };
+
+const ifMatch = { owner: empty.doc.created, kept: empty.revisions.kept };
 
 const entry = { pointer, title: "Before rename", added: "2026-11-01", state: "available" } as const;
 
@@ -57,22 +58,12 @@ const full = Array.from({ length: 5 }, (_, i) => ({
   pointer: { ...pointer, item: { id: `other-${i}` } },
 }));
 
-function InlineDialog({
-  open,
-  children,
-  onOpenChangeComplete,
-}: Parameters<typeof CommandDialog>[0]) {
-  const previous = useRef(open);
-
-  useLayoutEffect(() => {
-    if (previous.current && !open) onOpenChangeComplete?.(false);
-    previous.current = open;
-  }, [open, onOpenChangeComplete]);
-
-  return createElement("div", null, open && children);
-}
-
 async function editor(initial: ItemDetail, details = false) {
+  const client = await import("../web/src/api.ts");
+  const { itemStore, useItemStore } = await import("../web/src/lib/item-store.ts");
+  const read = spyOn(client.api, "item").mockResolvedValue(initial);
+  const changes = spyOn(client, "onWorkspaceChange").mockReturnValue(noop);
+  await itemStore(initial.id).refresh();
   const { ItemPointerProvider } = await import("../web/src/components/item-pointer-provider.tsx");
   const { Thumbnail } = await import("../web/src/views/Thumbnail.tsx");
   const { SourceChips } = await import("../web/src/components/editor/sources.tsx");
@@ -88,18 +79,19 @@ async function editor(initial: ItemDetail, details = false) {
   const { host } = board;
   const fire = nativeDrag(host);
   const composer = await composerNode({ item: initial, target: {} });
-  let refresh: (next: ItemDetail) => void;
+  let refresh: (id: string) => void;
 
   function Panel() {
-    const [item, onItem] = useState(initial);
+    const [id, show] = useState(initial.id);
+    const { data: item } = useItemStore(id, session);
 
     useLayoutEffect(() => {
-      refresh = onItem;
+      refresh = show;
     }, []);
 
-    return details
-      ? createElement(SourceChips, { item, onItem })
-      : cloneElement(composer, { item, onItem });
+    if (!item) return null;
+
+    return details ? createElement(SourceChips, { item }) : cloneElement(composer, { item });
   }
 
   const find = (name: string) => host.querySelector(`[aria-label="${name}"]`);
@@ -109,7 +101,12 @@ async function editor(initial: ItemDetail, details = false) {
     session,
     find,
     network,
-    refresh: (next: ItemDetail) => act(() => refresh(next)),
+    refresh: (next: ItemDetail) =>
+      act(async () => {
+        read.mockResolvedValue(next);
+        await itemStore(next.id).refresh();
+        refresh(next.id);
+      }),
     options: () =>
       host.querySelectorAll('[role="option"]').map((node) => node.getAttribute("data-value")),
     reply: (item: ItemDetail) => network.mockResolvedValueOnce(Response.json(item)),
@@ -123,7 +120,9 @@ async function editor(initial: ItemDetail, details = false) {
       );
 
       const scope = { children: [thumbnail, panel] };
-      await board.show(createElement(ItemPointerProvider, scope));
+      await act(async () => {
+        await board.show(createElement(ItemPointerProvider, scope));
+      });
     },
     async drag() {
       const drag = transfer();
@@ -147,6 +146,8 @@ async function editor(initial: ItemDetail, details = false) {
     async [Symbol.asyncDispose]() {
       network.mockRestore();
       live.mockRestore();
+      changes.mockRestore();
+      read.mockRestore();
       await board[Symbol.asyncDispose]();
     },
   };
@@ -170,7 +171,7 @@ test("an empty chat offers a persistent drop only during a video drag, never for
     await drop(row!);
     expect(view.network).toHaveBeenCalledWith(
       expect.stringContaining("/api/item/kept?id=opening"),
-      expect.objectContaining({ method: "POST", body: JSON.stringify({ add: pointer }) }),
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ add: pointer, ifMatch }) }),
     );
     expect(view.find(remove)).not.toBeNull();
     expect(view.session.get("pointers")).toEqual([]);
@@ -233,8 +234,8 @@ test("Details removes a kept video immediately and offers five seconds to undo j
   await undo();
   await undo();
   expect(view.network.mock.calls.map(([, init]) => init?.body)).toEqual([
-    JSON.stringify({ remove: video.id }),
-    JSON.stringify({ add: pointer }),
+    JSON.stringify({ remove: video.id, ifMatch }),
+    JSON.stringify({ add: pointer, ifMatch }),
   ]);
   expect(view.find(remove)).not.toBeNull();
 });
@@ -360,7 +361,7 @@ test("relinking a missing video chooses its replacement in the workspace picker"
   view.reply(kept);
   await view.host.key("Enter", 13);
   expect(view.network.mock.calls[0]?.[1]?.body).toBe(
-    JSON.stringify({ relink: { from: "gone", to: pointer } }),
+    JSON.stringify({ relink: { from: "gone", to: pointer }, ifMatch }),
   );
   expect(view.find(remove)).not.toBeNull();
   expect(document.activeElement?.tagName).toBe("UL");
@@ -392,7 +393,7 @@ test("an unreadable reference list can be reset from Details", async () => {
   await view.show();
   view.reply(empty);
   await view.click("Recreate");
-  expect(view.network.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ reset: true }));
+  expect(view.network.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ reset: true, ifMatch }));
   expect(view.find("Recreate")).toBeNull();
 });
 
@@ -406,7 +407,7 @@ test("pinning a draft video moves it to the kept row only after a successful wri
   expect(view.session.get("pointers")).toHaveLength(1);
   view.reply(kept);
   await view.click(`${en.kept.pin}: ${video.title}`);
-  expect(view.network.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ add: pointer }));
+  expect(view.network.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ add: pointer, ifMatch }));
   expect(view.session.get("pointers")).toEqual([]);
   expect(view.find(remove)).not.toBeNull();
 });

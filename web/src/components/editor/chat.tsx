@@ -23,6 +23,7 @@ import {
 import { TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import type { Composition } from "../../../../src/core/composition.ts";
+import { NO_REVISION, type IfMatch } from "../../../../src/core/itemRevision.ts";
 import {
   api,
   ItemDetail,
@@ -36,12 +37,14 @@ import { approvalsApi } from "../../approvalsApi.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
+import { ifMatchOf, writeItem } from "../../lib/item-store.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { trackLocalSave } from "../../lib/paint-timing.ts";
 import {
   chatPrompt,
   inOrder,
+  isWaiting,
   linePaused,
   requestNumber,
   savedVersions,
@@ -56,6 +59,7 @@ import { Request } from "./request.tsx";
 
 interface ChatProps {
   film: Composition | undefined;
+  filmRevision: string | undefined;
   item: ItemDetail;
   media: Media | undefined;
   run: LiveRun;
@@ -81,6 +85,7 @@ interface ChatProps {
 /** The conversation with the agent about this item: each request, its run, and its result. */
 export function Chat({
   film,
+  filmRevision,
   item,
   media,
   run,
@@ -117,9 +122,59 @@ export function Chat({
     inputRef.current?.focus();
   };
 
+  function changeFeedback(
+    send: (match: IfMatch) => Promise<ItemDetail>,
+    onStale: (entries: readonly Feedback[]) => "retry" | "drop" | "notify",
+  ) {
+    let match = ifMatchOf(item, ["item"]);
+
+    return writeItem(item.id, {
+      owns: ["item"],
+      send: () => send(match),
+      onStale: (fresh) => {
+        match = ifMatchOf(fresh, ["item"]);
+
+        return onStale(fresh.doc.feedback);
+      },
+    });
+  }
+
   const resolve = (feedback: Feedback) => {
-    api.resolveFeedback(item.id, feedback.id, t.chat.doneAsIsResolution).then(onItem, sendFailed);
+    void changeFeedback(
+      (match) => api.resolveFeedback(item.id, feedback.id, t.chat.doneAsIsResolution, match),
+      (entries) =>
+        entries.some(
+          (entry) => entry.id === feedback.id && entry.status === "open" && !entry.decision,
+        )
+          ? "retry"
+          : "drop",
+    ).catch(sendFailed);
   };
+
+  function cancel(feedback?: Feedback) {
+    let ids = (feedback ? [feedback] : line).map((entry) => entry.id);
+
+    void changeFeedback(
+      (match) =>
+        api.cancelWaiting(
+          item.id,
+          feedback ? { feedbackId: feedback.id } : { feedbackIds: ids },
+          match,
+        ),
+      (entries) => {
+        const waiting = new Set(waitingLine(entries).map((entry) => entry.id));
+        ids = ids.filter((id) => waiting.has(id));
+
+        return ids.length ? "retry" : "drop";
+      },
+    ).catch(sendFailed);
+  }
+
+  const decide = (send: (match: IfMatch) => Promise<ItemDetail>, revision = filmRevision) =>
+    writeItem(item.id, {
+      owns: ["item", "history", "files"],
+      send: () => send({ ...ifMatchOf(item, ["item"]), film: revision ?? NO_REVISION }),
+    });
 
   const actions: RequestActions = {
     film,
@@ -162,21 +217,20 @@ export function Chat({
       return sendRequest(
         item,
         editInput(body, agent, picks[agent], file, target, 1, [], "steer", revision),
-        onItem,
+        undefined,
         onRun,
       )
         .then(() => undefined)
         .catch(sendFailed);
     },
     approve: (feedback) => {
-      api.approveEdit(item.id, feedback.id).then(onItem, sendFailed);
+      void decide((match) => api.approveEdit(item.id, feedback.id, match)).catch(sendFailed);
     },
     restore: (feedback) =>
       trackLocalSave(
-        api
-          .restoreEdit(item.id, feedback.id)
+        decide((match) => api.restoreEdit(item.id, feedback.id, match))
           .then((next) => {
-            onItem(next);
+            if (!next) return;
             onApplied(feedback);
 
             // A request's versions stay, and the row they sit in shows the original is in.
@@ -187,11 +241,9 @@ export function Chat({
       ),
     pick: (feedback, variant) =>
       trackLocalSave(
-        api
-          .pickVariant(item.id, feedback.id, variant.id)
+        decide((match) => api.pickVariant(item.id, feedback.id, variant, match))
           .then((next) => {
-            onItem(next);
-            onApplied(feedback);
+            if (next) onApplied(feedback);
           })
           .catch(sendFailed),
       ),
@@ -203,31 +255,48 @@ export function Chat({
       }),
     applyPart: (feedback, variant, options) =>
       trackLocalSave(
-        api
-          .applyMerge(item.id, {
-            feedbackId: feedback.id,
-            variantId: variant.id,
-            ...options,
-          })
-          .then((next) => {
-            onItem(next);
-            onApplied(feedback);
-          }),
+        decide(
+          (match) =>
+            api.applyMerge(
+              item.id,
+              {
+                feedbackId: feedback.id,
+                variantId: variant.id,
+                ...options,
+              },
+              match,
+            ),
+          options.revision,
+        ).then((next) => {
+          if (next) onApplied(feedback);
+        }),
       ),
     backTo: (feedback, version) =>
       trackLocalSave(
-        api
-          .restoreVersion(item.id, version.id)
+        writeItem(item.id, {
+          owns: ["item", "history", "files"],
+          send: () =>
+            api.restoreVersion(item.id, version.id, {
+              ...ifMatchOf(item, ["history"]),
+              film: filmRevision ?? NO_REVISION,
+            }),
+        })
           .then((next) => {
-            onItem(next);
-            onApplied(feedback);
+            if (next) onApplied(feedback);
           })
           .catch(sendFailed),
       ),
-    reword: (feedback, body) => api.rewordWaiting(item.id, feedback.id, body).then(onItem),
-    cancel: (feedback) => {
-      api.cancelWaiting(item.id, feedback.id).then(onItem, sendFailed);
-    },
+    reword: (feedback, body) =>
+      changeFeedback(
+        (match) => api.rewordWaiting(item.id, feedback.id, body, feedback.body, match),
+        (entries) =>
+          entries.some(
+            (entry) => entry.id === feedback.id && isWaiting(entry) && entry.body === feedback.body,
+          )
+            ? "retry"
+            : "notify",
+      ).then(() => undefined),
+    cancel,
   };
 
   return (
@@ -245,7 +314,7 @@ export function Chat({
               ) : (
                 requests.map((feedback, index) => (
                   <MessageScrollerItem
-                    key={feedback.id}
+                    key={`${item.doc.created ?? ""}:${feedback.id}`}
                     messageId={feedback.id}
                     className="first:mt-4 last:mb-4"
                   >
@@ -280,9 +349,7 @@ export function Chat({
           onResume={() => {
             api.continueEdits(item.id).catch(sendFailed);
           }}
-          onCancelAll={() => {
-            api.cancelWaiting(item.id).then(onItem, sendFailed);
-          }}
+          onCancelAll={() => cancel()}
         />
       ) : null}
     </div>

@@ -3,10 +3,11 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 
-import { api, type Feedback, type ItemDetail } from "../../api.ts";
+import type { Feedback, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { canvasChangeCounts, skippedCounts } from "../../lib/canvas-change.ts";
 import { newestPlanning } from "../../lib/creative.ts";
+import { changePlanning } from "../../lib/legacy-planning.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { usePlanning } from "./planning-context.ts";
 
@@ -39,7 +40,7 @@ export function CanvasChangeLine({
     setUndoing(true);
 
     try {
-      const result = await api.changePlanning(item.id, {
+      const result = await changePlanning(item, {
         kind: "canvas-undo",
         feedback: feedback.id,
       });

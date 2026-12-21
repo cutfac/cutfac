@@ -150,7 +150,7 @@ test("a version saved while the canvas moves to its own window opens on the save
   const change = spyOn(api, "changePlanning").mockImplementation(async () => {
     pinPage(session, page);
 
-    return book("saved", [version("v1"), version("saved", "v1")]);
+    return { planning: book("saved", [version("v1"), version("saved", "v1")]), revision: "saved" };
   });
 
   try {
@@ -170,7 +170,7 @@ test("a page picked while a version saves stays, even the same version or its cu
   const change = spyOn(api, "changePlanning").mockImplementation(async () => {
     session.set("storyPick", picked);
 
-    return book("saved", [version("v1"), version("saved", "v1")]);
+    return { planning: book("saved", [version("v1"), version("saved", "v1")]), revision: "saved" };
   });
 
   try {
@@ -197,7 +197,7 @@ test("Make and Apply beside the editor keep a page picked while their row is pla
   const change = spyOn(api, "changePlanning").mockImplementation(async () => {
     session.set("storyPick", other);
 
-    return rowless;
+    return { planning: rowless, revision: "rowless" };
   });
 
   const post = spyOn(api, "requestEdit").mockResolvedValue(accepted("draft"));
@@ -235,7 +235,7 @@ test("Make and Apply on a docked canvas go to the editor even when renaming the 
 
     placing = false;
 
-    return rowless;
+    return { planning: rowless, revision: "rowless" };
   });
 
   const post = spyOn(api, "requestEdit").mockResolvedValue(accepted("draft"));

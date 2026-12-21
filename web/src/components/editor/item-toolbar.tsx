@@ -21,6 +21,7 @@ import { useDownload } from "../../lib/download.ts";
 import { EDIT_KEYS, type EditCommand } from "../../lib/edit-commands.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { redoable, undoable } from "../../lib/history.ts";
+import { saveDetails } from "../../lib/item-details.ts";
 import { agentTitle } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { LiveRun } from "../../lib/run.ts";
@@ -43,7 +44,6 @@ export function Toolbar({
   agent,
   asking,
   versions,
-  onItem,
   onEdit,
   onVersions,
   onShortcuts,
@@ -61,7 +61,6 @@ export function Toolbar({
   asking: "approval" | "question" | undefined;
   /** The version history is open. */
   versions: boolean;
-  onItem: (item: ItemDetail) => void;
   onEdit: (command: EditCommand) => void;
   onVersions: () => void;
   onShortcuts: () => void;
@@ -200,7 +199,7 @@ export function Toolbar({
             items={statuses}
             value={item.doc.status}
             onValueChange={(status: Status | null) => {
-              if (status !== null) api.updateItem(item.id, { status }).then(onItem, sendFailed);
+              if (status !== null) void saveDetails(item, { status }).catch(sendFailed);
             }}
           >
             <Hint label={t.item.statusHint}>

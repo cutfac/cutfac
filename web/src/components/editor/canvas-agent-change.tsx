@@ -9,7 +9,6 @@ import { cn } from "@/lib/utils";
 
 import type { CanvasChangeRecord } from "../../../../src/core/canvasChange.ts";
 import { canvasOf } from "../../../../src/core/planningCanvas.ts";
-import { api } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import {
   advanceSnapshot,
@@ -22,6 +21,7 @@ import {
   type CanvasChangeSeenStore,
   type PillSnapshot,
 } from "../../lib/canvas-change.ts";
+import { changePlanning } from "../../lib/legacy-planning.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { CanvasBox } from "./canvas-board.ts";
 import { canvasUserOps, subscribeCanvasUserOps } from "./canvas-ops.ts";
@@ -277,7 +277,7 @@ export function CanvasAgentChange({ items }: { items: readonly CanvasBox[] }) {
     setUndoing(true);
 
     try {
-      const result = await api.changePlanning(item.id, { kind: "canvas-undo", feedback });
+      const result = await changePlanning(item, { kind: "canvas-undo", feedback });
 
       writer.update(result);
     } catch (error) {

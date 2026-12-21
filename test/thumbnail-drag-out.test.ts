@@ -8,6 +8,7 @@ import { LiveState } from "../web/src/lib/live.ts";
 import "./renderEnglish.ts";
 
 const item: ItemSummary = {
+  revision: "intro",
   id: "intro",
   created: "2026-01-02",
   title: "Intro",

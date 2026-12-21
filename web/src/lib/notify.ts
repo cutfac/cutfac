@@ -2,11 +2,16 @@ import { toast } from "sonner";
 
 import { FreeLimitReached } from "../api/errors.ts";
 import { currentLocale, messages } from "../i18n/index.ts";
+import { StaleWrite, StoreUncertain } from "./item-store.ts";
 import { pricingUrl } from "./license.ts";
 
 /** What went wrong, as the message to show. */
 export const errorText = (cause: unknown) => {
   if (cause instanceof FreeLimitReached) return messages().plan.limitReached;
+
+  if (cause instanceof StaleWrite) return messages().item.staleWrite;
+
+  if (cause instanceof StoreUncertain) return messages().item.uncertain;
 
   return cause instanceof Error ? cause.message : String(cause);
 };

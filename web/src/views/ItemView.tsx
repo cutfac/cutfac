@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { ErrorAlert, ListSkeleton } from "@/components/page";
 import { SelectionArea } from "@/components/selection-area";
@@ -10,7 +10,7 @@ import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
 import { itemNotFoundMessage } from "../../../src/core/errors.ts";
-import { api, type WorkspaceInfo } from "../api.ts";
+import type { WorkspaceInfo } from "../api.ts";
 import { clearAdopt } from "../components/editor/adopt-flow.tsx";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
 import {
@@ -40,12 +40,13 @@ import { useEditorPlayback } from "../components/editor/use-editor-playback.ts";
 import { useItemHistory } from "../components/editor/use-item-history.ts";
 import { useRunStream } from "../components/editor/use-run-stream.ts";
 import { useSelection } from "../components/editor/use-selection.ts";
-import { useAgentStatuses, useLive, useModelPicks } from "../hooks.ts";
+import { useAgentStatuses, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { useEditCommands, type EditCommand } from "../lib/edit-commands.ts";
 import { usePlaybackKeys } from "../lib/editor-keys.ts";
 import { useEditorSession, useSessionField } from "../lib/editor-session.ts";
 import { redoable, undoable } from "../lib/history.ts";
+import { useItemStore } from "../lib/item-store.ts";
 import { LiveState } from "../lib/live.ts";
 import { chatSelection } from "../lib/models.ts";
 import { pinsOn } from "../lib/requests.ts";
@@ -55,17 +56,9 @@ import { NO_TARGET, withRange } from "../lib/target.ts";
 export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
   const session = useEditorSession();
 
-  const {
-    state: load,
-    data: item,
-    setData,
-    reload,
-  } = useLive(`item:${id}`, () => api.item(id), session.item, id);
+  const { state: load, data: item, legacyAccept, reload, dirty } = useItemStore(id, session);
 
   const restoring = useSyncExternalStore(session.subscribe, session.waiting);
-  useLayoutEffect(() => {
-    if (LiveState.$is("Loaded")(load)) session.rememberItem(load.data);
-  }, [session, load]);
   const { player } = session;
   const captionEditing = useSyncExternalStore(session.subscribe, session.editing);
   const [selectedTarget] = useSessionField("target");
@@ -108,6 +101,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
     run,
     { editing, history: versionView.open, preview: !!preview, merging },
     reload,
+    dirty,
   );
 
   const { target, ghost, loop, setLoop, point, clear, retarget, show, pick, applied } =
@@ -130,15 +124,15 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const running = item !== undefined && (item.running || run.status === "running");
 
   const history = useItemHistory(
-    setData,
+    reload,
     item,
     live === undefined ? undefined : { output: live.film.output, revision: live.revision },
     showComposition,
     reloadComposition,
   );
 
-  const chatFiles = useAttachments(id, setData);
-  const boxFiles = useAttachments(id, setData, "boxAttachments");
+  const chatFiles = useAttachments(id);
+  const boxFiles = useAttachments(id, "boxAttachments");
   const guide = useSampleGuide(id, player, target.region);
   const t = useMessages();
 
@@ -251,10 +245,11 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
           delivery,
           merging ? undefined : live?.revision,
         ),
-        setData,
+        undefined,
         session.setRun,
         clips.prepare,
       ).then((sentTo) => {
+        if (sentTo === "kept") return sentTo;
         setTab("chat");
         versionView.close();
 
@@ -283,7 +278,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
             agent={run.agent}
             asking={askingOf(run)}
             versions={versionView.open}
-            onItem={setData}
             onEdit={edit}
             onVersions={versionView.toggle}
             onShortcuts={() => setShortcuts(true)}
@@ -296,7 +290,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 ? {
                     page: canvasPage,
                     item,
-                    onItem: setData,
+                    onItem: legacyAccept,
                     onRun: session.setRun,
                     agent,
                     settings: picks[agent],
@@ -335,7 +329,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 point={point}
                 clear={clear}
                 retarget={retarget}
-                setItem={setData}
+                setItem={legacyAccept}
                 setMediaName={setMediaName}
                 reload={reload}
                 editing={editing}
@@ -361,7 +355,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                     waiting={playback.waiting || playback.pending}
                     poster={playback.cached?.poster}
                     onPick={pick}
-                    onItem={setData}
                     onUploaded={setMediaName}
                   />
                 ),
@@ -369,7 +362,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 item.references.length === 0 ? undefined : (
                   <ReferenceStrip
                     item={item}
-                    onItem={setData}
                     onPreview={() => player.pause()}
                     onAttach={(path) => {
                       chatFiles.attach(path);
@@ -399,7 +391,8 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                             picks={picks}
                             onAgent={(runner) => pickModel(runner, picks[runner])}
                             inputRef={inputRef}
-                            onItem={setData}
+                            onItem={legacyAccept}
+                            filmRevision={live?.revision}
                             onRun={session.setRun}
                             film={film}
                             onShow={show}
@@ -412,7 +405,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                     </TabsContent>
                     <TabsContent value="details" className="min-h-0 overflow-y-auto">
                       <SelectionArea className="p-4">
-                        <Details item={item} onItem={setData} />
+                        <Details key={item.doc.created} item={item} />
                       </SelectionArea>
                     </TabsContent>
                   </Tabs>
@@ -445,7 +438,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                     run={run}
                     inputRef={inputRef}
                     files={chatFiles}
-                    onItem={setData}
                     onRun={session.setRun}
                     onClearTarget={clearSubmitted}
                     onSent={() => {

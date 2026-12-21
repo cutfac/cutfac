@@ -4,6 +4,8 @@ import { DraftValue, type Planning, type PlanDraft } from "../../../src/core/pla
 import { api, type ItemDetail } from "../api.ts";
 import { newestPlanning } from "./creative.ts";
 import type { EditorSession } from "./editor-session.ts";
+import { itemStore, type Ticket } from "./item-store.ts";
+import { changePlanning } from "./legacy-planning.ts";
 
 type Status = "idle" | "saving" | "saved" | { error: unknown };
 
@@ -21,7 +23,7 @@ export function draftWriter(
   session: EditorSession,
   item: ItemDetail,
   base: string,
-  notify: (item: ItemDetail) => void,
+  notify: (item: ItemDetail, ticket?: Ticket) => void,
 ) {
   let pending: DraftValue | undefined;
   let inFlight: Promise<void> | undefined;
@@ -78,7 +80,7 @@ export function draftWriter(
       const book =
         old && same(old.value, sent)
           ? current().planning!
-          : await api.changePlanning(item.id, {
+          : await changePlanning(item, {
               kind: "draft",
               base,
               expected: expected(),
@@ -148,9 +150,10 @@ export function draftWriter(
   }
 
   async function refresh() {
+    const ticket = itemStore(item.id, item).ticket();
     const latest = await api.item(item.id);
     clear();
-    notify(latest);
+    notify(latest, ticket);
     status("idle");
   }
 

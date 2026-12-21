@@ -14,38 +14,29 @@ import {
 import { Popover, PopoverContent } from "@/components/ui/popover";
 import { composing } from "@/lib/utils";
 
-import { api, type ItemDetail, type ItemSource } from "../../api.ts";
+import type { ItemDetail, ItemSource } from "../../api.ts";
 import { desktop } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { changeSource } from "../../lib/item-details.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { sourceKey, sourceOf, sourceView } from "../../lib/sources.ts";
 import { KeptChips } from "./kept-chips.tsx";
 
 interface SourcesProps {
   item: ItemDetail;
-  onItem: (item: ItemDetail) => void;
 }
-
-/** Save the item's list of sources; it comes back as the server tidied it. */
-const saveSources = (item: ItemDetail, sources: ItemSource[], onItem: (item: ItemDetail) => void) =>
-  api.updateItem(item.id, { sources }).then(onItem);
 
 const SOURCE_ICONS = { folder: FolderIcon, file: FileIcon, link: LinkIcon };
 
 /** What agents read whenever they work on this item, each with a way to drop it. */
-export function SourceChips({ item, onItem }: SourcesProps) {
+export function SourceChips({ item }: SourcesProps) {
   const t = useMessages();
   const { sources } = item.doc;
 
-  const remove = (source: ItemSource) =>
-    saveSources(
-      item,
-      sources.filter((other) => sourceKey(other) !== sourceKey(source)),
-      onItem,
-    ).catch(sendFailed);
+  const remove = (source: ItemSource) => changeSource(item, source, "remove").catch(sendFailed);
 
   return (
-    <KeptChips item={item} onItem={onItem}>
+    <KeptChips item={item}>
       {sources.map((source) => {
         const view = sourceView(source);
         const label = Option.getOrElse(view.label, () => t.composer.sources.workspace);
@@ -97,7 +88,7 @@ interface AddSourceProps extends SourcesProps {
  * Point the item at a folder, file, or web page for agents to read: paste a path or a link, or
  * in the desktop app choose one from disk.
  */
-function AddSource({ item, onItem, open, onOpenChange: setOpen, anchor }: AddSourceProps) {
+function AddSource({ item, open, onOpenChange: setOpen, anchor }: AddSourceProps) {
   const [text, setText] = useState("");
   const [saving, setSaving] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -111,7 +102,7 @@ function AddSource({ item, onItem, open, onOpenChange: setOpen, anchor }: AddSou
     const source = given.value;
 
     setSaving(true);
-    saveSources(item, [...item.doc.sources, source], onItem)
+    changeSource(item, source, "add")
       .then(() => {
         setText("");
         setOpen(false);
@@ -173,7 +164,7 @@ function AddSource({ item, onItem, open, onOpenChange: setOpen, anchor }: AddSou
 }
 
 /** What agents read whenever they work on this item, with a way to add more. */
-export function Sources({ item, onItem }: SourcesProps) {
+export function Sources({ item }: SourcesProps) {
   const [adding, setAdding] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
   const t = useMessages();
@@ -183,20 +174,14 @@ export function Sources({ item, onItem }: SourcesProps) {
     <Field>
       <FieldTitle>{copy.title}</FieldTitle>
       <FieldDescription>{copy.description}</FieldDescription>
-      <SourceChips item={item} onItem={onItem} />
+      <SourceChips item={item} />
       <div>
         <Button ref={anchor} variant="outline" size="sm" onClick={() => setAdding(true)}>
           <PlusIcon data-icon="inline-start" />
           {copy.add}
         </Button>
       </div>
-      <AddSource
-        item={item}
-        onItem={onItem}
-        open={adding}
-        onOpenChange={setAdding}
-        anchor={anchor}
-      />
+      <AddSource item={item} open={adding} onOpenChange={setAdding} anchor={anchor} />
     </Field>
   );
 }

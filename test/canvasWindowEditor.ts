@@ -47,9 +47,10 @@ export async function planningCanvas() {
 export async function savedCanvas(shown: ItemDetail, answer: Planning) {
   const { api } = await import("../web/src/api.ts");
 
-  const saves = spyOn(api, "changePlanning").mockImplementation(async (_, change) =>
-    change.kind === "canvas" ? answer : (shown.planning ?? page.book),
-  );
+  const saves = spyOn(api, "changePlanning").mockImplementation(async (_, change) => ({
+    planning: change.kind === "canvas" ? answer : (shown.planning ?? page.book),
+    revision: "saved",
+  }));
 
   const { Canvas, canvas } = await planningCanvas();
 
@@ -99,7 +100,7 @@ function planningServer(shown: ItemDetail, saved: Planning) {
     reached.push("canvas");
     book = saved;
 
-    return Response.json(book);
+    return Response.json({ planning: book, revision: "saved" });
   }
 
   const fetched = spyOn(globalThis, "fetch").mockImplementation(

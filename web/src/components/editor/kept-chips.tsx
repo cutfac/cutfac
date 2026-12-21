@@ -1,5 +1,5 @@
 import { PlusIcon, TriangleAlertIcon, VideoIcon, XIcon } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useRef, useState, type ReactNode, type RefObject } from "react";
 import { toast } from "sonner";
 
 import { ItemPointerPicker } from "@/components/item-pointer-picker";
@@ -13,12 +13,12 @@ import { MAX_KEPT_POINTERS, type KeptChange } from "../../../../src/core/keptPoi
 import { videoId } from "../../../../src/core/sceneSchema.ts";
 import { api, type ItemDetail, type ItemPointer } from "../../api.ts";
 import { messages, useMessages } from "../../i18n/index.ts";
+import { itemStore, writeItem } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { releaseFrame } from "../../lib/pointer-frames.ts";
 
 export interface KeptProps {
   item: ItemDetail;
-  onItem: (item: ItemDetail) => void;
 }
 
 function canAdd(item: ItemDetail, pointer: ItemPointer) {
@@ -41,26 +41,41 @@ function canAdd(item: ItemDetail, pointer: ItemPointer) {
   return false;
 }
 
-export function useKeptChange(props: KeptProps) {
-  const latest = useRef(props);
-  const { id } = props.item;
-
-  useLayoutEffect(() => {
-    latest.current = props;
-  });
+export function useKeptChange({ item }: KeptProps) {
+  const { id } = item;
 
   return async (change: KeptChange) => {
-    const { item } = latest.current;
+    const store = itemStore(id, item);
+    const latest = store.data;
 
-    if (item.id !== id || ("add" in change && !canAdd(item, change.add))) return false;
+    if (
+      !latest ||
+      latest.doc.created !== item.doc.created ||
+      ("add" in change && !canAdd(latest, change.add))
+    )
+      return false;
 
     try {
-      const updated = await api.changeKept(id, change);
+      let match = { owner: item.doc.created ?? "", kept: item.revisions.kept };
 
-      if (latest.current.item.id !== id || updated.id !== id) return false;
-      latest.current.onItem(updated);
+      const updated = await writeItem(id, {
+        owns: ["kept"],
+        send: () => api.changeKept(id, change, match),
+        onStale: (fresh) => {
+          if ("reset" in change || "relink" in change || fresh.keptError) return "notify";
+          const target = "add" in change ? change.add.item.id : change.remove;
+          const entry = fresh.kept?.find(({ pointer }) => pointer.item.id === target);
+          const seen = item.kept?.find(({ pointer }) => pointer.item.id === target);
+          const expected = "add" in change ? change.add : seen?.pointer;
 
-      return true;
+          if (entry && entry.pointer.item.created !== expected?.item.created) return "notify";
+          match = { ...match, kept: fresh.revisions.kept };
+
+          return "retry";
+        },
+      });
+
+      return !!updated;
     } catch (cause) {
       sendFailed(cause);
 

@@ -77,7 +77,6 @@ test("the editor keeps its controls enabled and sends video Undo with the canvas
         agent: undefined,
         asking: undefined,
         versions: false,
-        onItem: noop,
         onEdit: (command) => history.step(command, shown.id),
         onVersions: noop,
         onShortcuts: noop,
@@ -93,7 +92,6 @@ test("the editor keeps its controls enabled and sends video Undo with the canvas
       }),
       createElement(MediaStrip, {
         item: shown,
-        onItem: noop,
         onUploaded: noop,
         shown: video,
         files: shown.media,
@@ -102,7 +100,7 @@ test("the editor keeps its controls enabled and sends video Undo with the canvas
         poster: undefined,
         onPick: noop,
       }),
-      createElement(Details, { item: shown, onItem: noop }),
+      createElement(Details, { item: shown }),
     );
   }
 

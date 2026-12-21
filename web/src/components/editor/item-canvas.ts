@@ -28,6 +28,7 @@ export function useItemCanvas(
   run: LiveRun,
   locks: StoryPageLocks,
   reload: () => void,
+  dirty = false,
 ): ItemCanvas {
   const session = useEditorSession();
   const t = useMessages().creative;
@@ -40,7 +41,7 @@ export function useItemCanvas(
   const detached = child !== undefined;
   const blocked = storyPageBlocked(locks);
   const canvasPage = detached || !blocked ? page : undefined;
-  const gone = detached && page === undefined;
+  const gone = detached && !dirty && page === undefined;
   const live = useRef<OpenEditor>({ item, window: undefined, reload });
 
   // The latest request leads an implicit pick, so the editor's next one would take the canvas away.

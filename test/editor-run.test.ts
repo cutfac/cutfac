@@ -5,6 +5,7 @@ import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import { NO_RUN } from "../web/src/lib/run.ts";
 
 const episode = (id: string, created = "2026-10-01"): ItemDetail => ({
+  revisions: { item: "item", planning: "plan", history: "none", kept: "none" },
   id,
   dir: `items/${id}`,
   running: false,

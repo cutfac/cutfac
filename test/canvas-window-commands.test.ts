@@ -139,7 +139,11 @@ type Meanwhile = (session: EditorSession, planners: readonly Planner[]) => void;
 test("New row on a docked canvas opens its row even after the page changed while it saved, as renaming the active row does", async () => {
   const { api } = await import("../web/src/api.ts");
   const { focusedRow } = await import("../web/src/components/editor/story-viewport.ts");
-  const drafts = spyOn(api, "changePlanning").mockResolvedValue(replanned.planning!);
+
+  const drafts = spyOn(api, "changePlanning").mockResolvedValue({
+    planning: replanned.planning!,
+    revision: "saved",
+  });
 
   const changes = {
     renamed: (_, planners) => renameRow(planners),

@@ -11,6 +11,7 @@ export const mime = "application/x-cutfac-pointer";
 export const noop = () => {};
 
 export const video: ItemSummary = {
+  revision: "intro",
   id: "intro",
   created: "2026-01-02",
   title: "겨울 휴가",

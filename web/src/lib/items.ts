@@ -4,12 +4,13 @@ import { api, type ItemSummary, type Status } from "../api.ts";
 import { desktop } from "../desktop.ts";
 import type { Live } from "../hooks.ts";
 import type { Messages } from "../i18n/index.ts";
+import { saveDetails } from "./item-details.ts";
 import { sendFailed } from "./notify.ts";
 
 /** Move a video to another column of the board. Resolves whether it moved. */
-export const moveItem = (id: string, status: Status) =>
-  api.updateItem(id, { status }).then(
-    () => true,
+export const moveItem = (item: ItemSummary, status: Status) =>
+  saveDetails(item, { status }).then(
+    (saved) => !!saved,
     (cause: unknown) => {
       sendFailed(cause);
 
@@ -31,23 +32,33 @@ export function moveItems(
   if (live.data === undefined || ids.size === 0) return;
 
   live.setData(live.data.map((i) => (ids.has(i.id) ? { ...i, status, updatedAt: Date.now() } : i)));
-  void Promise.all([...ids].map((id) => moveItem(id, status))).then((moved) => {
+  void Promise.all(
+    moving.flatMap((item) => (ids.has(item.id) ? [moveItem(item, status)] : [])),
+  ).then((moved) => {
     if (moved.includes(false)) live.reload();
   });
 }
 
 /** Archive videos, with a toast that puts them back where they were. */
 export const archiveItems = (items: readonly ItemSummary[], t: Messages) =>
-  Promise.all(items.map((item) => api.updateItem(item.id, { status: "archived" }))).then(
-    () =>
-      void toast.success(t.itemActions.archived(items.map((item) => item.title)), {
-        action: {
-          label: t.itemActions.undo,
-          onClick: () => void Promise.all(items.map((item) => moveItem(item.id, item.status))),
-        },
-      }),
-    sendFailed,
-  );
+  Promise.all(
+    items.map(async (item) => ({ item, saved: await saveDetails(item, { status: "archived" }) })),
+  ).then((results) => {
+    const archived = results.flatMap(({ item, saved }) =>
+      saved?.doc.status === "archived" ? [{ item, saved }] : [],
+    );
+
+    if (!archived.length) return;
+    toast.success(t.itemActions.archived(archived.map(({ item }) => item.title)), {
+      action: {
+        label: t.itemActions.undo,
+        onClick: () =>
+          void Promise.all(
+            archived.map(({ item, saved }) => saveDetails(saved, { status: item.status })),
+          ).catch(sendFailed),
+      },
+    });
+  }, sendFailed);
 
 /** Show a video's folder in Finder or Explorer; the desktop app only. */
 export const revealItem = (item: ItemSummary) =>

@@ -9,6 +9,8 @@ import { useMessages } from "../../i18n/index.ts";
 import { adoptBody } from "../../lib/adopt.ts";
 import { actionFor, newestPlanning, type CreativeRequest } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { itemStore, type Ticket } from "../../lib/item-store.ts";
+import { changePlanning } from "../../lib/legacy-planning.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
 import { noteCanvasEdit, notePlanningBook } from "../../lib/planning-timing.ts";
@@ -39,7 +41,7 @@ interface Making {
 export interface PlanningProps {
   page: CreativePage;
   item: ItemDetail;
-  onItem: (item: ItemDetail) => void;
+  onItem: (item: ItemDetail, ticket?: Ticket) => void;
   onRun: OnRun;
   agent: AgentChoice;
   settings: ModelSettings;
@@ -70,9 +72,9 @@ export function usePlanningController({
   const [initial] = useState(page.saved);
   const latestBookRef = useRef(page.book);
 
-  function onItem(next: ItemDetail) {
+  function onItem(next: ItemDetail, ticket?: Ticket) {
     if (next.planning) notePlanningBook(next.id, next.planning);
-    publish(next);
+    publish(next, ticket);
   }
 
   function updateBook(next: Planning) {
@@ -163,6 +165,7 @@ export function usePlanningController({
 
   async function reloadFromServer(signal?: AbortSignal) {
     try {
+      const ticket = itemStore(item.id, item).ticket();
       const latest = await api.item(item.id, signal);
 
       signal?.throwIfAborted();
@@ -178,7 +181,7 @@ export function usePlanningController({
       const merged = book === undefined ? latest : { ...latest, planning: book };
 
       if (book !== undefined) latestBookRef.current = book;
-      onItem(merged);
+      onItem(merged, ticket);
 
       return merged;
     } catch {
@@ -226,7 +229,7 @@ export function usePlanningController({
         return undefined;
       }
 
-      const copy = await api.changePlanning(item.id, {
+      const copy = await changePlanning(item, {
         kind: "fork",
         base: row.version,
         value: { kind: "board", plan: sourcePlan },

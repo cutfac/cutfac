@@ -33,6 +33,7 @@ async function editor(item?: ItemDetail) {
   const view = React.createElement(ItemView, { id, workspace });
   const session = new EditorSession();
   const hooks = await import("../web/src/hooks.ts");
+  const stores = await import("../web/src/lib/item-store.ts");
 
   if (item) session.rememberItem(item);
 
@@ -40,6 +41,14 @@ async function editor(item?: ItemDetail) {
     using store = spyOn(React, "useSyncExternalStore");
     store.mockImplementation((_, snapshot) => snapshot());
     using live = spyOn(hooks, "useLive");
+    using loadItem = spyOn(stores, "useItemStore");
+    loadItem.mockReturnValue({
+      data: item,
+      state: LiveState.Failed({ error, last: Option.fromUndefinedOr(item) }),
+      reload: noop,
+      legacyAccept: noop,
+      dirty: false,
+    });
     live.mockImplementation((_, _load, data) => {
       const state = LiveState.Failed({ error, last: Option.fromUndefinedOr(data) });
 

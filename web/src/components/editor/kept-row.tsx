@@ -8,7 +8,6 @@ export const PinDraft = createContext<((pointer: ItemPointer) => void) | null>(n
 
 export function KeptRow({
   item,
-  onItem,
   inputRef,
   onPinned,
   children,
@@ -17,7 +16,7 @@ export function KeptRow({
   onPinned: (pointer: ItemPointer) => void;
   children: ReactNode;
 }) {
-  const change = useKeptChange({ item, onItem });
+  const change = useKeptChange({ item });
 
   if (videoId(item.id) !== item.id) return children;
 
@@ -27,7 +26,7 @@ export function KeptRow({
 
   return (
     <div className="min-w-0 shrink-0">
-      <KeptChips inputRef={inputRef} item={item} onItem={onItem} />
+      <KeptChips inputRef={inputRef} item={item} />
       <PinDraft value={pin}>{children}</PinDraft>
     </div>
   );

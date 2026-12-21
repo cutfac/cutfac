@@ -1,5 +1,7 @@
 export const editorEn = {
   item: {
+    staleWrite: "This changed in another window or by the agent. Check it and try again.",
+    uncertain: "Couldn’t check the latest changes. Try again.",
     sessionError:
       "Couldn’t save or load your editing session on this device. Copy any drafts before closing the app.",
     openError: "Cannot open this video",

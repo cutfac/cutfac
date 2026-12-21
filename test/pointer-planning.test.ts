@@ -182,7 +182,10 @@ for (const action of ["make", "adopt"] as const) {
       placing.resolve();
       await release.promise;
 
-      return { ...book, revision: 1, canvas: { items: [input.ops[0].item] } };
+      return {
+        planning: { ...book, revision: 1, canvas: { items: [input.ops[0].item] } },
+        revision: "placed",
+      };
     });
 
     using post = spyOn(api, "requestEdit").mockResolvedValue(receipt);

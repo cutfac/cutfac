@@ -20,6 +20,7 @@ export const snapshot = (id: string, extra: Partial<EditorSnapshot> = {}): Edito
 });
 
 export const episode = (id: string, created = "2026-10-01"): ItemDetail => ({
+  revisions: { item: "item", planning: "plan", history: "none", kept: "none" },
   id,
   dir: `items/${id}`,
   running: false,

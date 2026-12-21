@@ -257,6 +257,7 @@ test("reopening a work in progress keeps incomplete text and a shot draft separa
 
   const item = {
     id: "video",
+    revisions: { item: "item", planning: "plan", history: "none", kept: "none" },
     dir: "items/video",
     running: false,
     media: [],

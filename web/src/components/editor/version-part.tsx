@@ -9,6 +9,7 @@ import type {
 import type { Feedback, Variant } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { type EditorSession, useEditorSession } from "../../lib/editor-session.ts";
+import { StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
   allSeen,
@@ -252,6 +253,13 @@ export function useVersionPart(
       settleIdle();
     } catch (error) {
       if (!isCurrent(turn)) return;
+
+      if (error instanceof StaleWrite) {
+        setState({ ...trial, busy: false });
+        sendFailed(error);
+
+        return;
+      }
 
       try {
         const next = await actions.previewPart(feedback, trial.variant, options);

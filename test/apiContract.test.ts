@@ -133,7 +133,7 @@ describe("the board's API client against the server's routes: items and the work
       saved: [{ label: "Big captions" }, { label: "Quiet captions" }],
     });
 
-    const picked = await api.pickVariant(id, asked.feedbackId, variants?.saved[0]?.id ?? "");
+    const picked = await api.pickVariant(id, asked.feedbackId, variants!.saved[0]!);
 
     expect(picked.doc.feedback.find((f) => f.id === asked.feedbackId)).toMatchObject({
       decision: "approved",
@@ -205,7 +205,8 @@ describe("the board's API client against the server's routes: items and the work
       },
     ]);
 
-    const removed = await api.removeReference(id, "references/photos");
+    const { size, mtime } = dropped.item.references[1]!;
+    const removed = await api.removeReference(id, "references/photos", { size, mtime });
 
     expect(removed.references).toMatchObject([{ path: "references/logo.png" }]);
   });

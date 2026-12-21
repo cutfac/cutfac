@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { api, fileUrl, type ItemDetail, type Reference } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { itemStore, writeItem } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { ReferencePreview } from "./reference-preview.tsx";
 
@@ -23,25 +24,29 @@ export type FileOwner = Pick<ItemDetail, "dir" | "references">;
  */
 function useReferenceUpload(
   id: string,
-  onItem: (item: ItemDetail) => void,
   field: "uploading" | "uploadingBox" | "uploadingReference" = "uploadingReference",
 ) {
   const [uploading, setUploading] = useSessionField(field);
 
   async function upload(files: ReadonlyArray<DroppedFile>): Promise<ReadonlyArray<string>> {
+    const store = itemStore(id);
+    const ticket = store.ticket();
     setUploading((count) => count + 1);
 
     try {
-      const { item, added } = await api.uploadReferences(id, files);
-      onItem(item);
+      const saved = await writeItem(id, {
+        owns: ["files"],
+        send: () => api.uploadReferences(id, files),
+        accept: ({ item }) => item,
+      });
 
-      return added;
+      return saved?.added ?? [];
     } catch (cause) {
       sendFailed(cause);
 
       return [];
     } finally {
-      setUploading((count) => count - 1);
+      if (store.current(ticket)) setUploading((count) => count - 1);
     }
   }
 
@@ -65,14 +70,12 @@ export interface Attachments {
 
 export function useAttachments(
   id: string,
-  onItem: (item: ItemDetail) => void,
   field: "boxAttachments" | "attachments" = "attachments",
 ): Attachments {
   const [paths, setPaths] = useSessionField(field);
 
   const { uploading, upload } = useReferenceUpload(
     id,
-    onItem,
     field === "attachments" ? "uploading" : "uploadingBox",
   );
 
@@ -312,7 +315,6 @@ export function FileStrip({
 
 interface ReferenceStripProps {
   item: ItemDetail;
-  onItem: (item: ItemDetail) => void;
   onPreview: () => void;
   /** Attach a reference file to the chat's next request. */
   onAttach: (path: string) => void;
@@ -327,20 +329,16 @@ interface ReferenceStripProps {
  * The item's reference files, for agents to use. Drop files to keep them, pick one to attach it
  * to the chat, or delete one with a moment to take that back.
  */
-export function ReferenceStrip({
-  item,
-  onItem,
-  onPreview,
-  onAttach,
-  onDetach,
-}: ReferenceStripProps) {
-  const { uploading, upload } = useReferenceUpload(item.id, onItem);
+export function ReferenceStrip({ item, onPreview, onAttach, onDetach }: ReferenceStripProps) {
+  const { uploading, upload } = useReferenceUpload(item.id);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
   const t = useMessages();
   const shown = item.references.filter((reference) => !hidden.has(reference.path));
 
   function remove(reference: Reference) {
-    const { path } = reference;
+    const { path, size, mtime } = reference;
+    const store = itemStore(item.id, item);
+    const ticket = store.ticket();
     const label = referenceLabel(reference, t);
 
     const restore = () =>
@@ -350,10 +348,15 @@ export function ReferenceStrip({
 
     // The file goes once the toast times out or is closed; Undo closes it without either.
     const commit = () => {
-      if (settled) return;
+      if (settled || !store.current(ticket)) return;
 
       settled = true;
-      api.removeReference(item.id, path).then(onItem, sendFailed).finally(restore);
+      writeItem(item.id, {
+        owns: ["files"],
+        send: () => api.removeReference(item.id, path, { size, mtime }),
+      })
+        .catch(sendFailed)
+        .finally(restore);
     };
 
     setHidden((current) => new Set(current).add(path));
@@ -363,6 +366,8 @@ export function ReferenceStrip({
       action: {
         label: t.attachments.undo,
         onClick: () => {
+          if (settled || !store.current(ticket)) return;
+          settled = true;
           restore();
           reattach();
         },

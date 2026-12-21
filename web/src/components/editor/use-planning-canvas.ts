@@ -50,7 +50,7 @@ export function usePlanningCanvas(deps: PlanningCanvasDeps) {
   const acknowledged = () => canvasOf(deps.book());
 
   const { pending, transactions } = useCanvasOps(
-    item.id,
+    item,
     itemKey,
     deps.saved,
     deps.reload,

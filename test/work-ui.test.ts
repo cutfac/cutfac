@@ -43,6 +43,7 @@ const render: RenderState = {
 
 function summary(extra: Partial<ItemSummary> = {}): ItemSummary {
   return {
+    revision: "item",
     id: "item",
     dir: "items/item",
     title: "Item",
