@@ -19,6 +19,7 @@ import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
 import { noteCanvasEdit, notePlanningBook } from "../../lib/planning-timing.ts";
+import type { PointerDraft } from "../../lib/pointer-draft.ts";
 import type { OnRun } from "../../lib/run.ts";
 import type { Concept } from "../../lib/storyboard.ts";
 import { BoardRowAdopt, noAdoptRow, noRowChanges } from "./adopt-flow.tsx";
@@ -306,8 +307,13 @@ export function usePlanningController({
     else if (page.version && !session.get("storyPick")?.version) show(page.version);
   }
 
-  function act(kind: CreativeRequest["kind"], body: string, row?: string, adoption?: Adoption) {
+  function act(
+    kind: CreativeRequest["kind"],
+    body: string,
+    produce?: { row?: string; adoption?: Adoption; pointers?: PointerDraft },
+  ) {
     const current = pageRef.current;
+    const { row, adoption, pointers } = produce ?? {};
 
     const avoid =
       kind === "ideas"
@@ -331,7 +337,7 @@ export function usePlanningController({
     const creative =
       kind === "produce" && adoption !== undefined ? { ...withRow, adopt: adoption } : withRow;
 
-    return submit(body, { creative });
+    return submit(body, { creative }, pointers);
   }
 
   const retry = () => submit(page.feedback.body, { creative: page.creative });
@@ -358,11 +364,12 @@ export function usePlanningController({
       if (rowPlaceIn(latestBookRef.current, row) === undefined) return false;
     }
 
-    return { row };
+    return row === undefined ? {} : { row };
   }
 
   const make = async (instruction?: string) => {
     if (makingRef.current || session.get("sending")) return false;
+    const pointers = session.get("pointers");
     makingRef.current = true;
     setMaking(true);
 
@@ -374,7 +381,7 @@ export function usePlanningController({
       return await act(
         "produce",
         instruction?.trim() ? c.makeBody + "\n" + instruction.trim() : c.makeBody,
-        placed.row,
+        { ...placed, pointers },
       );
     } finally {
       makingRef.current = false;
@@ -384,6 +391,7 @@ export function usePlanningController({
 
   const adopt = async (shots: readonly string[], revision: string) => {
     if (makingRef.current || session.get("sending")) return false;
+    const pointers = session.get("pointers");
     makingRef.current = true;
     setMaking(true);
 
@@ -399,7 +407,11 @@ export function usePlanningController({
       const planShots = current.kind === "board" ? current.plan.shots : [];
       const adoption: Adoption = { shots: [first, ...rest], revision };
 
-      return await act("produce", adoptBody(planShots, shots, adoptText), placed.row, adoption);
+      return await act("produce", adoptBody(planShots, shots, adoptText), {
+        ...placed,
+        adoption,
+        pointers,
+      });
     } finally {
       makingRef.current = false;
       setMaking(false);

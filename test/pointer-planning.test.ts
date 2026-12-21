@@ -1,12 +1,15 @@
 import { afterAll, expect, spyOn, test } from "bun:test";
 
 import { Option } from "effect";
+import { act } from "react";
 
+import type { PlanVersion } from "../src/core/planning.ts";
 import type { EditReceipt, ItemPointer } from "../web/src/api.ts";
 import type { BoardPage, CreativePage } from "../web/src/components/editor/creative-page.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { shotOf } from "./adoptionFixtures.ts";
+import { mountBoard, stubBrowser } from "./canvasReloadSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
 
 const globals = ["window", "location", "document"].map(
@@ -121,6 +124,60 @@ for (const [kind, send] of sends) {
     expect(await send(planning(session))).toBeTrue();
     expect(post.mock.calls[0]?.[1]).toMatchObject({ delivery: "queue", pointers: [teaser] });
     expect(session.get("pointers")).toEqual([]);
+  });
+}
+
+for (const action of ["make", "adopt"] as const) {
+  test(`${action} sends only the videos attached at the click and keeps additions during row placement`, async () => {
+    const session = attached(teaser, "attached");
+    const later = { token: "later", pointer: recap };
+
+    const version: PlanVersion = {
+      id: page.key,
+      feedbackId: page.feedback.id,
+      index: 0,
+      at: "1",
+      value: { kind: "board", plan },
+    };
+
+    const book = { ...page.book, versions: [version], canvas: { items: [] } };
+
+    const placing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+
+    using change = spyOn(api, "changePlanning");
+
+    change.mockImplementation(async (_, input) => {
+      if (input.kind !== "canvas" || input.ops[0].op !== "add") throw new Error("Expected a row");
+      placing.resolve();
+      await release.promise;
+
+      return { ...book, revision: 1, canvas: { items: [input.ops[0].item] } };
+    });
+
+    using post = spyOn(api, "requestEdit").mockResolvedValue(receipt);
+    const restore = await stubBrowser();
+
+    try {
+      const { planning: controller } = await mountBoard(item.id, {
+        page: { ...page, version, book },
+        session,
+      });
+
+      await act(async () => {
+        const making =
+          action === "make" ? controller.make() : controller.adopt(["door"], "revision");
+
+        await placing.promise;
+        session.set("pointers", (current) => [...current, later]);
+        release.resolve();
+        expect(await making).toBeTrue();
+      });
+      expect(post.mock.calls[0]?.[1].pointers).toEqual([teaser]);
+      expect(session.get("pointers")).toEqual([later]);
+    } finally {
+      restore();
+    }
   });
 }
 

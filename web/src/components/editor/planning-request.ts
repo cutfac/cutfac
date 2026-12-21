@@ -10,7 +10,7 @@ import {
   notePlanningFlushed,
   startPlanningSend,
 } from "../../lib/planning-timing.ts";
-import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
+import { pointerTokens, requestPointers, type PointerDraft } from "../../lib/pointer-draft.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { selectionDraftKey, type StorySelection } from "../../lib/story-machine.ts";
 import {
@@ -111,13 +111,8 @@ export function planningRequests({
   onItem,
   onRun,
 }: PlanningRequestDeps) {
-  function submit(
-    body: string,
-    payload: Payload,
-    before?: () => Promise<void>,
-    selection?: StorySelection,
-  ) {
-    return send(body, () => Option.some(payload), before, selection);
+  function submit(body: string, payload: Payload, pointers?: PointerDraft) {
+    return send(body, () => Option.some(payload), { pointers });
   }
 
   /**
@@ -127,8 +122,15 @@ export function planningRequests({
   async function send(
     body: string,
     request: () => Option.Option<Payload>,
-    before?: () => Promise<boolean | void>,
-    selection?: StorySelection,
+    {
+      before,
+      selection,
+      pointers: snapshot,
+    }: {
+      before?: () => Promise<boolean | void>;
+      selection?: StorySelection;
+      pointers?: PointerDraft | undefined;
+    },
   ) {
     if (disabled || session.get("sending")) return false;
     const current = session.get("storyPick");
@@ -136,7 +138,7 @@ export function planningRequests({
     const draft = key && session.get("storyPromptDrafts").get(page.key)?.get(key);
     const owner = { id: item.id, created: item.doc.created };
     const retained = new Set(attachments);
-    const attached = session.get("pointers");
+    const attached = snapshot ?? session.get("pointers");
 
     const stop =
       attachments.length &&
@@ -249,12 +251,10 @@ export function planningRequests({
       return built.kind === "ready" ? Option.some(built.payload) : Option.none();
     };
 
-    return send(
-      target !== undefined ? body.trim() || story.colorBody : body.trim(),
-      request,
-      settledOps,
+    return send(target !== undefined ? body.trim() || story.colorBody : body.trim(), request, {
+      before: settledOps,
       selection,
-    );
+    });
   }
 
   function revise(body: string, target: StoryTarget | undefined, items: readonly string[] = []) {
@@ -275,7 +275,7 @@ export function planningRequests({
       );
     };
 
-    return send(body, request, settledOps);
+    return send(body, request, { before: settledOps });
   }
 
   return { submit, ask, revise, chat };

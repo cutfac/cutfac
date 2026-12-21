@@ -66,13 +66,16 @@ export async function flush() {
 type Planning = ReturnType<typeof usePlanningController>;
 
 /** Mounts the planning board of a new item without a DOM; returns its controller and what it published. */
-export async function mountBoard(id: string) {
+export async function mountBoard(
+  id: string,
+  options: { page?: BoardPage; session?: EditorSession } = {},
+) {
   const { usePlanningController } =
     await import("../web/src/components/editor/planning-controller.tsx");
 
   const { EditorContext } = await import("../web/src/lib/editor-context.ts");
   const item = episode(id);
-  const session = new EditorSession();
+  const session = options.session ?? new EditorSession();
   const mounted: Planning[] = [];
   const published: ItemDetail[] = [];
 
@@ -80,7 +83,7 @@ export async function mountBoard(id: string) {
 
   function Board() {
     const planning = usePlanningController({
-      page,
+      page: options.page ?? page,
       item,
       onItem: (next) => {
         published.push(next);
