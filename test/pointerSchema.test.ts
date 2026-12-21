@@ -70,9 +70,37 @@ test("a part range must end after it starts", () => {
   );
 });
 
-test("a part needs a timecode or a region", () => {
-  expect(() => decodePart({ key: "k", revision: "rev-1" })).toThrow();
-  expect(() => decodePart({ key: "k", revision: "rev-1", end: 5 })).toThrow();
+test("a revision by itself names the whole saved version, but an end still needs a start", () => {
+  const version = { key: "k", revision: "rev-1" };
+  expect(decodePart(version)).toEqual(version);
+  expect(() => decodePart({ ...version, end: 5 })).toThrow(/after its start/);
+});
+
+test("a cut part round-trips the selected piece with its production and range", () => {
+  const part = {
+    key: "k",
+    revision: "rev-1",
+    timecode: 3,
+    end: 5,
+    shot: { production: "p", shot: "hero", number: 3, piece: { index: 1, count: 2 } },
+  };
+
+  expect(Schema.encodeSync(PointerPart)(decodePart(part))).toStrictEqual(part);
+});
+
+test.each([
+  { problem: "no range", target: {} },
+  { problem: "no end", target: { timecode: 3 } },
+  { problem: "no start", target: { end: 5 } },
+  {
+    problem: "a box",
+    target: { timecode: 3, end: 5, region: { at: 4, x: 0, y: 0, w: 1, h: 1 } },
+  },
+])("a cut part rejects $problem", ({ target }) => {
+  const shot = { production: "p", shot: "hero", number: 3 };
+  expect(() => decodePart({ key: "k", revision: "rev-1", shot, ...target })).toThrow(
+    "A cut part needs its range and no box",
+  );
 });
 
 test("a pointer key is the part key, or the video id for a whole-video pointer", () => {

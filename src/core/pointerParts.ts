@@ -1,17 +1,23 @@
 import { Effect, Option, Schema } from "effect";
 
 import { anchorSelection, selectionFrames } from "./clipSelection.ts";
-import { type Composition, timeline } from "./composition.ts";
+import { afterFrames, type Composition, frameUntil, timeline, totalFrames } from "./composition.ts";
 import { type Revision, currentRevision, openRevision } from "./compositionRevision.ts";
 import { Scene } from "./compositionScene.ts";
 import { FrameRange, FrameRate } from "./compositionTime.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { byteLength } from "./fileName.ts";
 import type { Item } from "./itemRead.ts";
+import { cutInRange } from "./pointerCuts.ts";
 import type { PointerPart } from "./schema.ts";
+import { storedShot } from "./shotContext.ts";
+import type { ShotRef } from "./shotRef.ts";
 import { liveTakes } from "./variantTakes.ts";
 
 export const MAX_EXCERPT_BYTES = 512 * 1024;
+
+export const isWholeVersion = (part: Pick<PointerPart, "timecode" | "region" | "shot">) =>
+  part.timecode === undefined && part.region === undefined && part.shot === undefined;
 
 /** The scenes of the opened version a part overlaps, as they are in its composition. */
 export const PointerExcerpt = Schema.Struct({
@@ -123,14 +129,36 @@ export const admitPart = Effect.fn("pointerParts.admit")(function* (
   const { film, revision } = yield* openedVersion(source, title, part);
   const target = { start: part.timecode, end: part.end, region: part.region };
 
-  const placed = Option.all({
-    frames: selectionFrames(film, target),
-    anchor: anchorSelection(film, target),
-  });
+  const placed = isWholeVersion(part)
+    ? Option.some({ frames: { from: 0, until: afterFrames(0, totalFrames(film)) } })
+    : Option.all({
+        frames: selectionFrames(film, target),
+        anchor: anchorSelection(film, target),
+      });
+
+  const changed = () =>
+    new Conflict({ message: `That cut of ${title} has changed. Drag it again.` });
 
   if (Option.isNone(placed))
-    return yield* new InvalidRequest({ message: `That part is outside ${title}` });
-  const { frames, anchor } = placed.value;
+    return yield* part.shot === undefined
+      ? new InvalidRequest({ message: `That part is outside ${title}` })
+      : changed();
+  const { frames } = placed.value;
+
+  const admitCut = (shot: ShotRef) => {
+    // selectionFrames clamps ordinary ranges to the film; a cut must cover the requested end.
+    const until =
+      part.end === undefined
+        ? frames.until
+        : Math.max(frames.until, frameUntil(film.fps, part.end));
+
+    return Effect.fromOption(cutInRange(film, shot, { from: frames.from, until })).pipe(
+      Effect.flatMap((ref) => storedShot(source, ref)),
+      Effect.mapError(changed),
+    );
+  };
+
+  const normalized = part.shot === undefined ? {} : { shot: yield* admitCut(part.shot) };
 
   const excerpt = yield* excerptText(
     {
@@ -147,5 +175,5 @@ export const admitPart = Effect.fn("pointerParts.admit")(function* (
     film,
   );
 
-  return { key: part.key, opened: revision, frames, anchor, excerpt };
+  return { key: part.key, opened: revision, ...placed.value, ...normalized, excerpt };
 });

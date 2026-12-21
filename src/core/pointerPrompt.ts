@@ -10,8 +10,9 @@ import {
   type resolveItemPointers,
 } from "./pointerEvidence.ts";
 import { observationFor, type PartEvidence } from "./pointerPartEvidence.ts";
-import { MAX_EXCERPT_BYTES, PointerExcerpt } from "./pointerParts.ts";
+import { isWholeVersion, MAX_EXCERPT_BYTES, PointerExcerpt } from "./pointerParts.ts";
 import type { FollowUp } from "./schema.ts";
+import { type ShotRef, shotsOf } from "./shotRef.ts";
 import { Workspace } from "./workspace.ts";
 
 const displayId = (id: string) => quotePointerData(id).slice(1, -1);
@@ -38,10 +39,33 @@ function frameLabel({ frames }: PartEvidence, fps: FrameRate | undefined) {
       ? `frame ${frames.from}`
       : `frames ${frames.from}–${frames.until}`;
 
-  if (fps === undefined) return ` (${span})`;
+  if (fps === undefined) return span;
   const rate = fps.den === 1 ? fps.num : `${fps.num}/${fps.den}`;
 
-  return ` (${span} at ${rate} fps)`;
+  return `${span} at ${rate} fps`;
+}
+
+const list = new Intl.ListFormat("en-GB");
+
+function cutLabel(ref: ShotRef, range: string, frames: string) {
+  const cuts = shotsOf(ref);
+  const piece = ref.piece === undefined ? "" : `piece ${ref.piece.index} of ${ref.piece.count} of `;
+  const numbers = list.format(cuts.map((cut) => String(cut.number)));
+  const ids = list.format(cuts.map((cut) => displayId(cut.shot)));
+  const span = frames === "" ? range : `${range}, ${frames}`;
+  const plural = cuts.length > 1 ? "s" : "";
+
+  return `${piece}cut${plural} ${numbers} (${span}) of the storyboard behind production request ${displayId(ref.production)} (shot${plural} ${ids})`;
+}
+
+function versionLabel(saved: PointerExcerpt | undefined) {
+  const label = "the whole video as of the version the user picked";
+
+  if (saved === undefined) return label;
+  const duration = formatTimecode(secondsAt(saved.fps, saved.frames.until));
+  const scenes = saved.truncated ? "" : `${count(saved.scenes.length, "scene")}, `;
+
+  return `${label} (${scenes}${duration})`;
 }
 
 const sameSpan = Schema.toEquivalence(ClipSpan);
@@ -60,8 +84,9 @@ function boxFrame(saved: PointerExcerpt, at: number, mark: SelectionAnchor["mark
 const describePart = Effect.fnUntraced(function* (
   part: PartEvidence,
   anchor: SelectionAnchor | undefined,
+  availableId: string | undefined,
 ) {
-  const { timecode, end, region, excerpt, frame, now } = part;
+  const { timecode, end, region, shot, excerpt, frame, now } = part;
 
   const saved =
     excerpt === undefined
@@ -70,12 +95,25 @@ const describePart = Effect.fnUntraced(function* (
 
   const start = timecode ?? region?.at;
   const label = start === undefined ? "" : times(start, end);
+  const frames = frameLabel(part, anchor?.fps ?? saved?.fps);
+  const whole = isWholeVersion(part);
+  const lines: string[] = [];
 
-  const lines = [
-    `  Part: ${label}${frameLabel(part, anchor?.fps ?? saved?.fps)} as the user saw it when sending.`,
-  ];
+  if (shot !== undefined) {
+    lines.push(`  Part: ${cutLabel(shot, label, frames)}, as the user saw it when sending.`);
 
-  if (saved !== undefined && saved.scenes.length > 0) {
+    if (availableId !== undefined)
+      lines.push(
+        `  Read ${shot.rest === undefined ? "that" : "each"} cut's intent, line and style frame with get_item({id: ${quotePointerData(availableId)}}).`,
+      );
+  } else if (whole) {
+    lines.push(`  Part: ${versionLabel(saved)}, as the user saw it when sending.`);
+  } else {
+    const span = frames === "" ? "" : ` (${frames})`;
+    lines.push(`  Part: ${label}${span} as the user saw it when sending.`);
+  }
+
+  if (!whole && saved !== undefined && saved.scenes.length > 0) {
     const scenes = saved.scenes.map(
       ({ scene, from }) =>
         `${quotePointerData(scene.id)} (from ${formatTimecode(secondsAt(saved.fps, from))})`,
@@ -96,11 +134,11 @@ const describePart = Effect.fnUntraced(function* (
 
     const mark = saved === undefined ? undefined : boxFrame(saved, at, anchor?.mark);
 
-    const shot = saved?.scenes.find(
+    const scene = saved?.scenes.find(
       ({ from, until }) => mark !== undefined && from <= mark && mark < until,
     );
 
-    const where = shot === undefined ? "" : ` in ${quotePointerData(shot.scene.id)}`;
+    const where = scene === undefined ? "" : ` in ${quotePointerData(scene.scene.id)}`;
     lines.push(
       `  Box at ${formatTimecode(at)}${focus}${where}: x ${x}, y ${y}, width ${w}, height ${h} (fractions of the frame).`,
     );
@@ -109,9 +147,15 @@ const describePart = Effect.fnUntraced(function* (
   const files = [];
 
   if (excerpt !== undefined) {
-    const note = saved?.truncated === true ? "partial scene list" : "those scenes";
+    const note =
+      saved?.truncated === true
+        ? "partial scene list as composition JSON"
+        : whole
+          ? "the whole composition as JSON"
+          : "those scenes as composition JSON";
+
     files.push(
-      `excerpt ${quotePointerData(excerpt)} (${note} as composition JSON, assets relative to the source folder)`,
+      `excerpt ${quotePointerData(excerpt)} (${note}, assets relative to the source folder)`,
     );
   }
 
@@ -119,12 +163,19 @@ const describePart = Effect.fnUntraced(function* (
 
   if (files.length > 0) lines.push(`  Saved with this request: ${files.join(", ")}.`);
 
-  if (now.state === "at")
+  if (whole) {
+    if (now.state === "at") lines.push("  It is the video as it is now.");
+  } else if (shot !== undefined) {
+    const subject = shot.rest === undefined ? "That cut is" : "Those cuts are";
+
+    if (now.state === "at") lines.push(`  ${subject} now at ${times(now.start, now.end)}.`);
+
+    if (now.state === "gone") lines.push(`  ${subject} no longer in the video.`);
+  } else if (now.state === "at") {
     lines.push(
       `  The video may have changed since. The same part is now at ${times(now.start, end === undefined ? undefined : now.end)}.`,
     );
-
-  if (now.state === "gone") lines.push("  That part is no longer in the video.");
+  } else if (now.state === "gone") lines.push("  That part is no longer in the video.");
 
   return lines;
 });
@@ -153,8 +204,15 @@ function describe(source: PointerEvidence, part: string[]) {
   const { composition, plan, media } = source;
   const lines = [`${label}: ${source.status}, folder ${quotePointerData(source.absDir)}`, ...part];
 
-  if (source.part?.now.state === "unknown")
-    lines.push("  The current position of this part is unknown.");
+  if (source.part?.now.state === "unknown") {
+    if (!isWholeVersion(source.part)) lines.push("  The current position of this part is unknown.");
+    else if (composition === undefined)
+      lines.push("  The video may have changed since that version.");
+    else
+      lines.push(
+        `  The video may have changed since that version; read compose({id: ${quotePointerData(source.id)}}) for how it is now.`,
+      );
+  }
 
   if (source.busy === "variants")
     lines.push(
@@ -207,7 +265,9 @@ export const pointerLines = Effect.fn("edits.pointerLines")(function* (
         observationFor(pointers[index], pointerObservations?.[index]),
       );
 
-      return describe(source, yield* describePart(source.part, seen?.anchor));
+      const availableId = source.state === "available" ? source.id : undefined;
+
+      return describe(source, yield* describePart(source.part, seen?.anchor, availableId));
     }),
   );
 

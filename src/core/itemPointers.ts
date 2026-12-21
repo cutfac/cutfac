@@ -260,10 +260,11 @@ export const checkItemPointers = Effect.fn("itemPointers.check")(function* (
       const opened = yield* partSource(id);
 
       if (opened.doc.created !== created) return yield* replaced(id);
-      const { excerpt, ...seen } = yield* admitPart(opened, title, part);
+      const { excerpt, shot, ...seen } = yield* admitPart(opened, title, part);
+      const stored = shot === undefined ? part : { ...part, shot };
 
       return {
-        pointer: { ...pointer, part: Struct.omit(part, ["frame"]) },
+        pointer: { ...pointer, part: Struct.omit(stored, ["frame"]) },
         observation: { id, title, ...seen },
         staged: Option.some({ key: part.key, excerpt, frame: Option.fromUndefinedOr(part.frame) }),
       };

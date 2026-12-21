@@ -204,22 +204,23 @@ const rangeIsOrdered = Schema.makeFilter(
 
 export const MAX_ITEM_POINTERS = 5;
 
-/** A range, a frame, or a box on one video's saved film that a request points at. */
+/** A saved version of another video, in full or by cut, range, frame or box. */
 export const PointerPart = Schema.Struct({
   key: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/)),
   revision: Schema.NonEmptyString,
   timecode: Schema.optional(Seconds),
   end: Schema.optional(Seconds),
   region: Schema.optional(Region),
+  shot: Schema.optional(ShotRef),
   frame: Schema.optional(Schema.String),
 }).check(
-  rangeIsOrdered,
   Schema.makeFilter(
-    (part) =>
-      part.timecode !== undefined ||
-      part.region !== undefined ||
-      "A part needs a timecode or a region",
+    ({ shot, timecode, end, region }) =>
+      shot === undefined ||
+      (timecode !== undefined && end !== undefined && region === undefined) ||
+      "A cut part needs its range and no box",
   ),
+  rangeIsOrdered,
 );
 
 export type PointerPart = typeof PointerPart.Type;

@@ -1,7 +1,8 @@
 import { expect } from "bun:test";
 
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Option } from "effect";
 
+import { currentRevision } from "../src/core/compositionRevision.ts";
 import { buildEditPrompt, editImages } from "../src/core/editPrompt.ts";
 import { findFeedback, getItem } from "../src/core/items.ts";
 import { resolveItemPointers } from "../src/core/pointerEvidence.ts";
@@ -11,6 +12,7 @@ import { ItemsToolkit } from "../src/mcp/items.ts";
 import { scene, video } from "./cutFixtures.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer } from "./mcpClient.ts";
+import { partOf } from "./pointerPartSupport.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace(), fakeAgents));
@@ -199,7 +201,7 @@ it.effect("only the message with the parts sends their surviving frames to the a
 );
 
 it.effect(
-  "resolving a part, writing its prompt and collecting images never lock, write or hash",
+  "resolving ranges, cuts and whole versions, prompts and images never lock, write or hash media",
   () =>
     Effect.gen(function* () {
       const { owner, message, files, ws, prompt, resolved } = yield* fixture;
@@ -210,36 +212,66 @@ it.effect(
         JSON.stringify(video([lead, footage, title])),
       );
 
+      const guarded = {
+        ...ws,
+        identity: forbidden,
+        fastIdentity: forbidden,
+        digest: forbidden,
+        exclusive: forbidden,
+        claimFile: forbidden,
+        claimFolder: forbidden,
+        mkdir: forbidden,
+        safeDirectory: forbidden,
+        writeYaml: forbidden,
+        writeText: forbidden,
+        writeBytes: forbidden,
+        copy: forbidden,
+        copyTree: forbidden,
+        importFile: forbidden,
+        publish: forbidden,
+        touch: forbidden,
+        remove: forbidden,
+      };
+
       const [entries, text, images] = yield* Effect.all([
         resolved,
         prompt,
         editImages(owner, message),
-      ]).pipe(
-        Effect.provideService(Workspace, {
-          ...ws,
-          identity: forbidden,
-          fastIdentity: forbidden,
-          digest: forbidden,
-          exclusive: forbidden,
-          claimFile: forbidden,
-          claimFolder: forbidden,
-          mkdir: forbidden,
-          safeDirectory: forbidden,
-          writeYaml: forbidden,
-          writeText: forbidden,
-          writeBytes: forbidden,
-          copy: forbidden,
-          copyTree: forbidden,
-          importFile: forbidden,
-          publish: forbidden,
-          touch: forbidden,
-          remove: forbidden,
-        }),
-      );
+      ]).pipe(Effect.provideService(Workspace, guarded));
 
       expect(entries[1]?.part?.now).toEqual({ state: "at", start: 3, end: 5 });
       expect(text).toContain(`${files}/range/excerpt.json`);
       expect(images).toContain(`${files}/range/frame.jpg`);
+
+      const intro = yield* getItem("intro");
+      const { assets, revision } = Option.getOrThrow(yield* currentRevision(intro));
+      const shot = { production: "p", shot: "original", number: 2 };
+
+      const pointers = [
+        partOf(intro, { key: "cut", revision, shot, timecode: 2, end: 4 }),
+        partOf(intro, { key: "version", revision }),
+      ];
+
+      const read = Effect.all([
+        resolveItemPointers(owner.id, pointers),
+        buildEditPrompt(owner, { ...message, pointers }),
+      ]);
+
+      const check = (stamp: Option.Option<string>) =>
+        read.pipe(
+          Effect.provideService(Workspace, {
+            ...guarded,
+            fastIdentity: () => Effect.succeed(stamp),
+          }),
+        );
+
+      const [current, matching] = yield* check(Option.some(assets["original.mov"]!));
+      expect(current[1]?.part?.now).toEqual({ state: "at", start: 0, end: 6 });
+      expect(matching).toContain("It is the video as it is now.");
+      const [uncertain, fallback] = yield* check(Option.none());
+      expect(uncertain[0]?.part?.now).toEqual({ state: "at", start: 2, end: 4 });
+      expect(uncertain[1]?.part?.now).toEqual({ state: "unknown" });
+      expect(fallback).toContain("The video may have changed since that version");
     }),
 );
 

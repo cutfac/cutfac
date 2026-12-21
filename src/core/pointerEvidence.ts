@@ -1,11 +1,17 @@
-import { Cache, Effect, Option, Result, Schema } from "effect";
+import { Cache, type Crypto, Effect, Option, Result, Schema } from "effect";
 
-import { type Composition, secondsAt, totalFrames } from "./composition.ts";
-import { loadFilm, sourceFile } from "./compositionRevision.ts";
+import { secondsAt, totalFrames } from "./composition.ts";
+import { describeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
+import { WorkspaceError } from "./errors.ts";
 import { getItem, type Item, ITEM_FILE, itemDir, requireItemDir } from "./itemRead.ts";
 import { planTitle } from "./planning.ts";
 import { planFile, readPlanning } from "./planningFile.ts";
-import { observationFor, PartEvidence, partEvidence } from "./pointerPartEvidence.ts";
+import {
+  type CurrentFilm,
+  observationFor,
+  PartEvidence,
+  partEvidence,
+} from "./pointerPartEvidence.ts";
 import { readRender } from "./renderState.ts";
 import { videoId } from "./sceneSchema.ts";
 import { type ItemPointer, ItemStatus, type PointerObservation } from "./schema.ts";
@@ -73,8 +79,26 @@ const editableFilm = Effect.fnUntraced(function* (item: Item) {
   const file = sourceFile(item);
 
   if (!(yield* ws.exists(file)))
-    return Option.none<{ film: Composition; detail: typeof CompositionDetail.Type }>();
+    return Option.none<CurrentFilm & { detail: typeof CompositionDetail.Type }>();
   const film = yield* loadFilm(item);
+
+  // The history head can lag external edits. Compare live stamps without ever hashing media.
+  const identity = Effect.fnUntraced(function* (path: string) {
+    const stamp = yield* ws.fastIdentity(path);
+
+    if (Option.isNone(stamp))
+      return yield* new WorkspaceError({ message: `No reliable file stamp for ${path}` });
+
+    return stamp.value;
+  });
+
+  const revision = yield* Effect.cached(
+    describeFilm(item, film).pipe(
+      Effect.provideService(Workspace, { ...ws, identity }),
+      Effect.map((current) => current.revision),
+      Effect.option,
+    ),
+  );
 
   const detail = {
     path: yield* ws.abs(file),
@@ -85,7 +109,7 @@ const editableFilm = Effect.fnUntraced(function* (item: Item) {
     output: film.output,
   };
 
-  return Option.some({ film, detail });
+  return Option.some({ film, detail, revision });
 });
 
 const savedPlan = Effect.fnUntraced(function* (item: Item) {
@@ -203,7 +227,7 @@ const readSource = Effect.fn("pointerEvidence.read")(function* (item: Item, absD
     read: [...(Option.isSome(composition) ? [`compose(${args})`] : []), `get_item(${args})`],
   } satisfies PointerEvidence;
 
-  return { evidence, film: Option.map(composition, (entry) => entry.film) };
+  return { evidence, current: composition };
 });
 
 const readIdentity = Effect.fn("pointerEvidence.identity")(
@@ -232,7 +256,7 @@ export const pointerBatch = Effect.gen(function* () {
     ownerId: string,
     pointers: ReadonlyArray<ItemPointer>,
     observations: ReadonlyArray<PointerObservation> = [],
-  ): Effect.fn.Return<ReadonlyArray<PointerEvidence>> {
+  ): Effect.fn.Return<ReadonlyArray<PointerEvidence>, never, Crypto.Crypto> {
     const parent = videoId(ownerId);
 
     return yield* Effect.forEach(pointers, (pointer, index) =>
@@ -249,7 +273,7 @@ export const pointerBatch = Effect.gen(function* () {
             ? { state: "unavailable" as const }
             : yield* Cache.get(sources, id);
 
-        const { evidence, film } =
+        const { evidence, current } =
           source.state === "available" && (created === undefined || source.created === created)
             ? yield* source.details
             : {
@@ -258,14 +282,14 @@ export const pointerBatch = Effect.gen(function* () {
                   id,
                   title: seen?.title ?? id,
                 },
-                film: Option.none<Composition>(),
+                current: Option.none<CurrentFilm>(),
               };
 
         if (part === undefined) return evidence;
 
         return {
           ...evidence,
-          part: yield* partEvidence(ws, itemDir(ws, ownerId), part, seen, film),
+          part: yield* partEvidence(ws, itemDir(ws, ownerId), part, seen, current),
         };
       }),
     );

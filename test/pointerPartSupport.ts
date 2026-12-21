@@ -7,6 +7,7 @@ import { type Item, addFeedback, createItem, getItem } from "../src/core/items.t
 import { PointerExcerpt } from "../src/core/pointerParts.ts";
 import type { FeedbackInput, ItemPointer, PointerPart } from "../src/core/schema.ts";
 import { Workspace, type WorkspaceService } from "../src/core/workspace.ts";
+import { scene as beat, plan, video } from "./cutFixtures.ts";
 
 export const scene = (id: string, background: string, layers: Scene["layers"] = []) =>
   defineScene({ id, frames: 30, background, layers });
@@ -33,6 +34,43 @@ export const editable = Effect.fnUntraced(function* (title: string, made: Compos
   const revision = yield* saveFilm(created, made, undefined);
 
   return { item: yield* getItem(created.id), revision };
+});
+
+export const storyFilm = video([
+  beat("first"),
+  beat("intro", 60),
+  beat("hero", 60),
+  beat("end"),
+  beat("extra"),
+]);
+
+export const storySource = Effect.fnUntraced(function* (made = storyFilm) {
+  const owner = yield* createItem({ title: "Owner" });
+  const { item, revision } = yield* editable("B", made);
+
+  const { feedback, item: b } = yield* addFeedback(item.id, {
+    body: "Make this video",
+    creative: { kind: "produce", plan: plan("first", "intro", "hero", "end", "absent") },
+  });
+
+  const production = feedback.id;
+  const shot = { production, shot: "hero", number: 3 };
+  const cut = { key: "cut", revision, timecode: 3, end: 5, shot };
+
+  const rest = [
+    { shot: "hero", number: 3 },
+    { shot: "end", number: 4 },
+  ];
+
+  const several = {
+    key: "many",
+    revision,
+    timecode: 1,
+    end: 6,
+    shot: { production, shot: "intro", number: 2, rest },
+  };
+
+  return { owner, b, revision, cut, several };
 });
 
 export const whole = (source: Item): ItemPointer => ({
