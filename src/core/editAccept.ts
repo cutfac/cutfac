@@ -3,8 +3,8 @@ import { Effect, Option, Predicate, Result } from "effect";
 import { checkAdoption } from "./adoption.ts";
 import { prepareCanvasRequest } from "./canvasEdit.ts";
 import { anchorSelection } from "./clipSelection.ts";
-import type { LiveComposition } from "./composition.ts";
-import { rememberRevision } from "./compositionRevision.ts";
+import { type LiveComposition, sources } from "./composition.ts";
+import { checkSource, rememberRevision } from "./compositionRevision.ts";
 import { liveComposition } from "./compositionStore.ts";
 import { newUuid } from "./crypto.ts";
 import { buildContext } from "./editContext.ts";
@@ -12,7 +12,7 @@ import { editDir } from "./editFiles.ts";
 import { editImages, followUpPrompt } from "./editPrompt.ts";
 import { saveBefore } from "./editSnapshots.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
-import { checkItemPointers, hasItemPointers } from "./itemPointers.ts";
+import { type CheckedPointers, checkItemPointers, hasItemPointers } from "./itemPointers.ts";
 import {
   type Item,
   addFeedback,
@@ -28,6 +28,7 @@ import { freezeProduction, preparePlanning } from "./planningStore.ts";
 import { feedbackForKey } from "./requestKey.ts";
 import type { Steer } from "./runRegistry.ts";
 import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
+import { storedShot } from "./shotContext.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -97,17 +98,20 @@ const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput)
   return undefined;
 });
 
-export const steerEdit = Effect.fn("edits.steerEdit")(function* (
+export const steerEdit = Effect.fn("edits.steerEdit")(function* <E = never, R = never>(
   id: string,
   feedbackId: string,
   input: FeedbackInput,
   steer: Steer,
+  authorize: Effect.Effect<void, E, R> = Effect.void,
 ) {
   if (hasItemPointers(input)) return Option.none<EditRequested>();
   const current = yield* getItem(id);
   const original = yield* findFeedback(current, feedbackId);
   const media = yield* editMedia(current, input);
   const message = yield* feedbackMessage(id, input, yield* newUuid);
+
+  yield* authorize;
   const selected = input.timecode !== undefined || input.region !== undefined;
 
   const made =
@@ -153,17 +157,44 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* (
   });
 });
 
-const selectEdit = Effect.fnUntraced(function* (current: Item, input: FeedbackInput) {
+/**
+ * The checks saving the request makes, made before anything is saved: `addFeedback`'s, and
+ * `rememberRevision`'s refusal of a film with a missing source, which no remembered revision has.
+ */
+const checkSaving = Effect.fnUntraced(function* (
+  item: Item,
+  input: FeedbackInput,
+  pointed: CheckedPointers,
+  film: LiveComposition | undefined,
+) {
+  if (input.shot !== undefined) yield* storedShot(item, input.shot);
+  yield* feedbackMessage(item.id, input, "", pointed);
+
+  if (film === undefined) return;
+
+  for (const src of sources(film.film))
+    if (film.assets[src] === "missing") yield* checkSource(item, src, "missing");
+});
+
+const selectEdit = Effect.fnUntraced(function* <E, R>(
+  current: Item,
+  input: FeedbackInput,
+  authorize: Effect.Effect<void, E, R>,
+) {
   const { id } = current;
   const pointed = yield* checkItemPointers(id, input.pointers);
   const media = yield* editMedia(current, input);
 
-  const prepared =
+  yield* checkSaving(current, input, pointed, media?.live);
+
+  const planned =
     input.storyboard?.base !== undefined ||
     input.creative?.base !== undefined ||
-    (input.creative?.kind === "produce" && input.creative.row !== undefined)
-      ? yield* preparePlanning(id, input)
-      : input;
+    (input.creative?.kind === "produce" && input.creative.row !== undefined);
+
+  // Preparing a plan saves its draft as a version as it checks the request.
+  if (planned) yield* authorize;
+  const prepared = planned ? yield* preparePlanning(id, input) : input;
 
   if ("duplicate" in prepared) return prepared;
   const adopted = prepared.creative;
@@ -172,6 +203,8 @@ const selectEdit = Effect.fnUntraced(function* (current: Item, input: FeedbackIn
 
   const canvas =
     input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas);
+
+  if (!planned) yield* authorize;
 
   return { media, prepared, canvas, pointed };
 });
@@ -191,12 +224,14 @@ const priorRequest = (item: Item, key: string | undefined) =>
  * Record an edit request: fix its film revision and selection, and mark `preparing` when the
  * range or frame must be made later. A request without media is about the item as a whole, such
  * as making its first video. A request `waiting` for the board's agent gets its "before" side
- * when its turn comes, so it starts from what the requests before it left.
+ * when its turn comes, so it starts from what the requests before it left. `authorize` runs once
+ * a new request is found valid, before any of it is saved; a request sent before skips it.
  */
-export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
+export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R = never>(
   target: string | Item,
   input: FeedbackInput,
   waiting?: AgentPick,
+  authorize: Effect.Effect<void, E, R> = Effect.void,
 ) {
   const current = Predicate.isString(target) ? yield* getItem(target) : target;
   const { id } = current;
@@ -204,7 +239,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
 
   if (Option.isSome(existing)) return existing.value;
 
-  const selection = yield* Effect.result(selectEdit(current, input));
+  const selection = yield* Effect.result(selectEdit(current, input, authorize));
 
   if (Result.isFailure(selection)) {
     if (input.requestKey !== undefined) {
@@ -213,7 +248,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* (
       if (Option.isSome(concurrent)) return concurrent.value;
     }
 
-    return yield* selection.failure;
+    return yield* Effect.fail(selection.failure);
   }
 
   if ("duplicate" in selection.success)

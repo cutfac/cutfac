@@ -105,9 +105,6 @@ const editRoute = Effect.gen(function* () {
   const ws = yield* Workspace;
   const runs = yield* RunRegistry;
   const id = yield* queryId;
-
-  yield* workOn(id);
-
   const request = yield* HttpServerRequest.HttpServerRequest;
   const body = yield* request.json;
   const { agent, delivery, ...settings } = yield* decodeEditVia(body);
@@ -118,7 +115,14 @@ const editRoute = Effect.gen(function* () {
   return yield* runs.exclusive(
     id,
     Effect.gen(function* () {
-      const { requested, dispatched } = yield* sendEdit(id, input, via, settings, delivery);
+      const { requested, dispatched } = yield* sendEdit(
+        id,
+        input,
+        via,
+        settings,
+        delivery,
+        workOn(id),
+      );
 
       if (dispatched.steered !== true && dispatched.duplicate !== true)
         yield* trackUsage("edit_requested", { versions: input.variants ?? 1 });
@@ -139,9 +143,6 @@ const runRoute = Effect.gen(function* () {
   const ws = yield* Workspace;
   const runs = yield* RunRegistry;
   const id = yield* queryId;
-
-  yield* workOn(id);
-
   const body = yield* HttpServerRequest.schemaBodyJson(RunBody);
   const { feedbackId, agent = defaultAgent(ws), ...settings } = body;
   const request = yield* findFeedback(yield* getItem(id), feedbackId);
@@ -154,6 +155,11 @@ const runRoute = Effect.gen(function* () {
 
   yield* agentBin(agent);
   yield* requireTrust(agent);
+
+  if (yield* runs.isRunning(id))
+    return yield* new Conflict({ message: "An agent is already working on this item" });
+
+  yield* workOn(id);
   yield* runs.exclusive(id, runs.start({ itemId: id, feedbackId, agent, ...settings }));
 
   return { ok: true };

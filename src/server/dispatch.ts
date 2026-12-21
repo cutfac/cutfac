@@ -89,14 +89,16 @@ const resent = Effect.fnUntraced(function* (id: string, seen: Feedback, steered:
 
 /**
  * Only the active agent can take a message mid-run, and not one that attaches videos. Separate
- * requests keep their place in line.
+ * requests keep their place in line. `authorize` runs at most once, when a new request is found
+ * valid, before any of it is saved or steered.
  */
-export const sendEdit = Effect.fnUntraced(function* (
+export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
   id: string,
   input: FeedbackInput,
   via: AgentChoice,
   settings: ModelSettings,
   delivery: Delivery = "queue",
+  authorize: Effect.Effect<void, E, R> = Effect.void,
 ) {
   const runs = yield* RunRegistry;
   const material = yield* EditMaterial;
@@ -117,9 +119,11 @@ export const sendEdit = Effect.fnUntraced(function* (
     if (seen !== undefined) return yield* resent(id, seen, followUp !== undefined);
   }
 
+  const authorizeOnce = yield* Effect.cached(authorize);
+
   const accept = Effect.fnUntraced(function* (pick?: AgentPick) {
     const target = via === "queue" && skipsMedia(input) ? item : id;
-    const accepted = yield* acceptEdit(target, input, pick);
+    const accepted = yield* acceptEdit(target, input, pick, authorizeOnce);
 
     if (accepted.duplicate !== true)
       yield* material.prepare(id, accepted.feedback.id, accepted.live);
@@ -152,7 +156,13 @@ export const sendEdit = Effect.fnUntraced(function* (
   const missed: ReadonlyArray<string> = steerTarget === undefined ? [] : [MISSED_STEER];
 
   if (steerTarget !== undefined) {
-    const steered = yield* steerEdit(id, steerTarget.input.feedbackId, input, steerTarget.steer);
+    const steered = yield* steerEdit(
+      id,
+      steerTarget.input.feedbackId,
+      input,
+      steerTarget.steer,
+      authorizeOnce,
+    );
 
     if (Option.isSome(steered)) {
       return receipt(steered.value, { sent: via, steered: true, warnings: [] });
