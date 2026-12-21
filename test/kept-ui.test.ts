@@ -112,15 +112,6 @@ async function editor(initial: ItemDetail, details = false) {
     refresh: (next: ItemDetail) => act(() => refresh(next)),
     options: () =>
       host.querySelectorAll('[role="option"]').map((node) => node.getAttribute("data-value")),
-    relink: () => {
-      const button = host
-        .querySelectorAll("[aria-label]")
-        .find((node) => node.getAttribute("aria-label")?.includes(en.kept.relink));
-
-      expect(button).toBeDefined();
-
-      return host.dispatch(new Event("click", { bubbles: true }), button!);
-    },
     reply: (item: ItemDetail) => network.mockResolvedValueOnce(Response.json(item)),
     async show(source: ItemPointer = pointer) {
       const thumbnail = createElement(Thumbnail, { key: "source", item: video, pointer: source });
@@ -142,10 +133,8 @@ async function editor(initial: ItemDetail, details = false) {
 
       return async (target: Host) => {
         await fire("dragover", target, drag);
-        // Document capture and React's drop handler run before the drag state flushes.
-        await act(async () => {
-          await fire("drop", target, drag);
-        });
+        // Chromium can flush React updates between document capture and the root handler.
+        await fire("drop", target, drag);
         await fire("dragend", source, drag);
       };
     },
@@ -185,6 +174,18 @@ test("an empty chat offers a persistent drop only during a video drag, never for
     );
     expect(view.find(remove)).not.toBeNull();
     expect(view.session.get("pointers")).toEqual([]);
+  }
+});
+
+test("an empty drag-only target still explains a self drop after document capture", async () => {
+  for (const details of [false, true]) {
+    await using view = await editor(empty, details);
+    await view.show({ ...pointer, item: { id: empty.id } });
+    const drop = await view.drag();
+    const before = toast.getHistory().length;
+    await drop(view.find(details ? en.composer.sources.list : en.kept.label)!);
+    expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.pointers.self }]);
+    expect(view.network).not.toHaveBeenCalled();
   }
 });
 
@@ -311,7 +312,7 @@ test("a refetch that removes the relink target closes the picker for good", asyn
   await view.show();
 
   for (const next of [kept, empty, { ...empty, keptError: "Unreadable" }]) {
-    await view.relink();
+    await view.click(`Relink: ${gone.title}`);
     expect(view.options()).toEqual([extra.id]);
     await view.refresh(next);
     await view.refresh(original);
@@ -376,7 +377,7 @@ test("Details restores list focus after the dialog closes without its original R
   });
   await using view = await editor({ ...empty, kept: [gone] }, true);
   await view.show();
-  await view.relink();
+  await view.click(`Relink: ${gone.title}`);
   await view.host.search(video.id);
   view.reply(kept);
   await view.host.key("Enter", 13);

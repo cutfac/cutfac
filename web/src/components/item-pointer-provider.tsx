@@ -40,7 +40,11 @@ interface DragOrigin {
   tab: boolean;
 }
 
-const Session = createContext<{ id: string; start: (origin: DragOrigin) => void } | null>(null);
+const Session = createContext<{
+  id: string;
+  start: (origin: DragOrigin) => void;
+  finish: () => void;
+} | null>(null);
 
 const Origin = createContext<DragOrigin | null>(null);
 
@@ -49,7 +53,41 @@ const Hover = createContext<string | null>(null);
 function DragTracker({ children }: { children: ReactNode }) {
   const [hover, setHover] = useState<string | null>(null);
   const [origin, setOrigin] = useState<DragOrigin | null>(null);
-  const [session] = useState(() => ({ id: crypto.randomUUID(), start: setOrigin }));
+
+  const [session] = useState(() => {
+    let pending: ReturnType<typeof setTimeout> | undefined;
+
+    function cancel() {
+      clearTimeout(pending);
+      pending = undefined;
+    }
+
+    function finish() {
+      cancel();
+      setHover(null);
+      setOrigin(null);
+    }
+
+    return {
+      id: crypto.randomUUID(),
+      start(next: DragOrigin) {
+        cancel();
+        setHover(null);
+        setOrigin(next);
+      },
+      dropping(event: DragEvent) {
+        if (!event.dataTransfer || !carriesPointer(event.dataTransfer)) return;
+
+        cancel();
+        pending = setTimeout(finish, 0);
+      },
+      hover(target: string | null) {
+        if (pending === undefined) setHover(target);
+      },
+      finish,
+      cancel,
+    };
+  });
 
   const rejectForeign = useEffectEvent((event: DragEvent) => {
     if (!origin && event.dataTransfer && carriesPointer(event.dataTransfer))
@@ -57,29 +95,32 @@ function DragTracker({ children }: { children: ReactNode }) {
   });
 
   useEffect(() => {
-    const stop = trackPointerDrag(setHover);
+    // Capture runs before the guard resets hover. Keep drag-only targets mounted through
+    // React's drop handler; the timer covers drops that never reach a target.
+    document.addEventListener("drop", session.dropping, true);
+    const stop = trackPointerDrag(session.hover);
     document.addEventListener("dragenter", rejectForeign, true);
     document.addEventListener("dragover", rejectForeign, true);
 
     return () => {
       stop();
+      session.cancel();
+      document.removeEventListener("drop", session.dropping, true);
       document.removeEventListener("dragenter", rejectForeign, true);
       document.removeEventListener("dragover", rejectForeign, true);
     };
-  }, []);
+  }, [session]);
 
   // Leaving the window clears only the hover: the same drag can return.
   useEffect(() => {
     if (!origin) return;
     const controller = new AbortController();
     const options = { capture: true, signal: controller.signal };
-    const finish = () => setOrigin(null);
-    document.addEventListener("dragend", finish, options);
-    document.addEventListener("drop", finish, options);
-    document.addEventListener("pointermove", finish, options);
+    document.addEventListener("dragend", session.finish, options);
+    document.addEventListener("pointermove", session.finish, options);
 
     return () => controller.abort();
-  }, [origin]);
+  }, [origin, session]);
 
   useEffect(
     () => () => {
@@ -176,7 +217,11 @@ export function usePointerDrop(onDrop: ((pointer: ItemPointer) => void) | undefi
     if (enabled && target === id) {
       const pointer = readPointerDrag(event.dataTransfer, session.id);
 
-      if (Option.isSome(pointer)) onDrop(pointer.value);
+      try {
+        if (Option.isSome(pointer)) onDrop(pointer.value);
+      } finally {
+        session.finish();
+      }
     }
   }
 
