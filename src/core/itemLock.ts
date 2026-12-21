@@ -3,6 +3,7 @@ import { Effect, Predicate } from "effect";
 import { Conflict, type WorkspaceError } from "./errors.ts";
 import { type Lease, type LockOptions, acquireLock } from "./fileLock.ts";
 import { fileKey } from "./fileName.ts";
+import { lockName } from "./itemOnDisk.ts";
 import type { Item } from "./items.ts";
 import { Workspace } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
@@ -15,8 +16,7 @@ const FOLDERS: Record<Kind, string> = {
   item: "items",
 };
 
-const lockPath = (kind: Kind, item: Pick<Item, "id">) =>
-  `${STATE_DIR}/${FOLDERS[kind]}/${fileKey(item.id)}.lock`;
+const lockPath = (kind: Kind, id: string) => `${STATE_DIR}/${FOLDERS[kind]}/${fileKey(id)}.lock`;
 
 const CONFLICT: Record<Kind, string> = {
   composition: "This edit is being saved. Read the latest composition and try again.",
@@ -37,6 +37,7 @@ const mapLockErrors = <A, E, R>(effect: Effect.Effect<A, E, R>, kind: Kind) =>
     ),
   );
 
+/** The lease is named by `lockName`, in this process and in the lock file. */
 export function withItemLease<A, E, R>(
   kind: Kind,
   item: Pick<Item, "id">,
@@ -44,12 +45,13 @@ export function withItemLease<A, E, R>(
 ): Effect.Effect<A, E | Conflict | WorkspaceError, R | Workspace> {
   return Effect.gen(function* () {
     const ws = yield* Workspace;
+    const name = yield* lockName(item.id);
 
     return yield* ws.exclusive(
-      kind + ":" + item.id,
+      kind + ":" + name,
       Effect.scoped(
         Effect.gen(function* () {
-          const lease = yield* acquireLock(lockPath(kind, item), optionsFor(kind)).pipe(
+          const lease = yield* acquireLock(lockPath(kind, name), optionsFor(kind)).pipe(
             Effect.catchTag("LockBusy", () => Effect.fail(conflictFor(kind))),
           );
 

@@ -1,6 +1,7 @@
 import { Effect, Option, Predicate, Schema, Struct } from "effect";
 
 import { Conflict, InvalidRequest, NotFound } from "./errors.ts";
+import { itemOnDisk } from "./itemOnDisk.ts";
 import { ITEM_FILE, checkItemId, getItem, itemDir } from "./itemRead.ts";
 import { admitPart } from "./pointerParts.ts";
 import { videoId } from "./sceneSchema.ts";
@@ -12,6 +13,8 @@ import {
   type PointerPart,
 } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
+
+export { itemOnDisk } from "./itemOnDisk.ts";
 
 /** An admitted part's excerpt and staged frame token, kept for the request's folder. */
 export interface StagedPointer {
@@ -96,22 +99,6 @@ const refuseOwn = (owner: string, id: string, sent: string) => {
 
   return Effect.void;
 };
-
-/** The id as the item's folders are named on disk, when its item.yaml is reached through no link. */
-export const itemOnDisk = Effect.fnUntraced(function* (id: string) {
-  const ws = yield* Workspace;
-
-  const file = yield* ws
-    .onDisk(`${itemDir(ws, id)}/${ITEM_FILE}`)
-    .pipe(Effect.orElseSucceed(() => Option.none<string>()));
-
-  return Option.map(file, (named) =>
-    named
-      .split("/")
-      .slice(-1 - id.split("/").length, -1)
-      .join("/"),
-  );
-});
 
 /** Its title and creation time; one that can't be read is refused without repeating its text. */
 const sourceOf = Effect.fnUntraced(function* (id: string) {

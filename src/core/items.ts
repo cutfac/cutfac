@@ -8,12 +8,8 @@ import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./error
 import { type Admission, admitAttachments } from "./feedbackAdmission.ts";
 import { inputFieldsOf, resolveInputs } from "./formatSpec.ts";
 import { withItemLease } from "./itemLock.ts";
-import {
-  type CheckedPointers,
-  checkItemPointers,
-  hasItemPointers,
-  itemOnDisk,
-} from "./itemPointers.ts";
+import { itemOnDisk } from "./itemOnDisk.ts";
+import { type CheckedPointers, checkItemPointers, hasItemPointers } from "./itemPointers.ts";
 import {
   ITEM_FILE,
   type Item,
@@ -274,9 +270,9 @@ export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
 /**
  * Append a comment or edit request; `waiting` lines it up for the board's agent. An approved item
  * goes back to review. Its attachments are admitted here, before the item is locked, unless
- * `admitted` already holds them. The item is named as its folder is on disk, so every spelling of
- * it takes the same lock. The parts' files are staged before the item is locked; its id is picked
- * under the lock, and the files move into the request's folder as it is saved.
+ * `admitted` already holds them. The item is named as its folder is on disk. The parts' files are
+ * staged before the item is locked; its id is picked under the lock, and the files move into the
+ * request's folder as it is saved.
  */
 export const addFeedback = Effect.fn("items.addFeedback")(function* (
   id: string,

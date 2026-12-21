@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import { fromYamlString } from "./configText.ts";
 import { WorkspaceError } from "./errors.ts";
 import { HistoryDoc, type HistoryEntry } from "./historySchema.ts";
+import { lockName } from "./itemOnDisk.ts";
 import type { Item } from "./items.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -43,16 +44,18 @@ export type SaveHistory = (doc: HistoryDoc) => Effect.Effect<void, WorkspaceErro
  * Read-modify-write an item's history, one at a time per item, so changes recorded together do
  * not drop each other's entries. `change` writes with the `save` it is given, as often as it
  * needs. Not reentrant, and the history is locked before item.yaml: `change` may use `mutateItem`,
- * but nothing inside `mutateItem` may come here.
+ * but nothing inside `mutateItem` may come here. The turn is named by `lockName`, as item.yaml's
+ * lock is.
  */
 export const mutateHistory = Effect.fn("history.mutateHistory")(function* <A, E, R>(
   item: Item,
   change: (doc: HistoryDoc, save: SaveHistory) => Effect.Effect<A, E, R>,
 ) {
   const ws = yield* Workspace;
+  const name = yield* lockName(item.id);
 
   return yield* ws.exclusive(
-    `history:${item.id}`,
+    `history:${name}`,
     Effect.gen(function* () {
       const doc = yield* readHistory(item);
 
