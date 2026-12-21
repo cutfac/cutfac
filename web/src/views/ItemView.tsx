@@ -5,9 +5,11 @@ import { ErrorAlert, ListSkeleton } from "@/components/page";
 import { SelectionArea } from "@/components/selection-area";
 import { InTitleBar } from "@/components/title-bar";
 import type { DroppedFile } from "@/components/ui/dropzone";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
+import { itemNotFoundMessage } from "../../../src/core/errors.ts";
 import { api, type WorkspaceInfo } from "../api.ts";
 import { clearAdopt } from "../components/editor/adopt-flow.tsx";
 import { ReplyTimesProvider, type ReplyTimes } from "../components/editor/agent-question.tsx";
@@ -190,6 +192,19 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   });
 
   if (LiveState.$is("Failed")(load) && item === undefined) {
+    if (load.error === itemNotFoundMessage(id)) {
+      return (
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>
+              <span className="text-muted-foreground">{t.item.missingTitle}</span>
+            </EmptyTitle>
+            <EmptyDescription>{t.item.missingDescription}</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      );
+    }
+
     return (
       <div className="flex-1 p-6">
         <ErrorAlert title={t.item.openError} message={load.error} />

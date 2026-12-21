@@ -6,6 +6,8 @@ export const editorKo: EditorMessages = {
     sessionError:
       "이 기기에서 편집 상태를 저장하거나 불러올 수 없어요. 앱을 닫기 전에 초안을 따로 복사해 주세요.",
     openError: "이 영상을 열 수 없어요",
+    missingTitle: "이 영상을 찾을 수 없어요",
+    missingDescription: "폴더가 지워졌거나 옮겨졌거나 이름이 바뀌었을 수 있어요.",
     download: "내보내기",
     uploadWarning: "내보냈지만, 이 영상은 지금 상태로는 업로드되지 않을 수 있어요",
     imageHint: "이미지 위를 드래그해서 수정할 영역을 표시하세요.",

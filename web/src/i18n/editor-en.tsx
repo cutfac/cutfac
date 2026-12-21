@@ -3,6 +3,8 @@ export const editorEn = {
     sessionError:
       "Couldn’t save or load your editing session on this device. Copy any drafts before closing the app.",
     openError: "Cannot open this video",
+    missingTitle: "Can’t find this video",
+    missingDescription: "Its folder may have been deleted, moved or renamed.",
     /** Saves a copy of the finished file shown; the agent renders it with every edit. */
     download: "Export",
     /** After an export, when the file breaks a platform's upload rule. */
