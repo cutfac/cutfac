@@ -1,7 +1,7 @@
 import type { Item } from "./items.ts";
 
 // While making variants the agent overwrites the live files, even before saving the first take.
-export const liveTakes = (item: Item, output: string | undefined) =>
+export const liveTakes = (item: Pick<Item, "doc">, output: string | undefined) =>
   new Set(
     item.doc.feedback
       .filter(

@@ -1,14 +1,18 @@
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Schema, Struct } from "effect";
 import { Toolkit } from "effect/ai";
 
 import { CanvasLayout, canvasLayout } from "../core/canvasLayout.ts";
+import { currentRevision } from "../core/compositionRevision.ts";
 import { awaitsDecision } from "../core/editVariants.ts";
+import { InvalidRequest } from "../core/errors.ts";
 import { updateDetails } from "../core/history.ts";
+import { loadHistory } from "../core/historyStore.ts";
+import { ownerOf } from "../core/itemRevision.ts";
 import { getItem, listItems } from "../core/items.ts";
-import { asAttached, keptOrEmpty } from "../core/keptStore.ts";
+import { asAttached, loadKept } from "../core/keptStore.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
 import { Planning } from "../core/planning.ts";
-import { planningDetail } from "../core/planningStore.ts";
+import { planningRevisionDetail } from "../core/planningFile.ts";
 import { PointerEvidence, pointerBatch } from "../core/pointerEvidence.ts";
 import { itemReferences, listReferences } from "../core/references.ts";
 import { Aspect, ItemDoc, ItemPatch, ItemStatus } from "../core/schema.ts";
@@ -26,6 +30,9 @@ import {
   tool,
   toolRunner,
 } from "./tool.ts";
+
+const READ_FIRST =
+  "Pass the item's revision: call get_item and send its revisions.item as revision, then retry.";
 
 /** How long a markdown doc in get_item may be before it is cut. */
 const DOC_PREVIEW_CHARS = 8000;
@@ -88,6 +95,21 @@ const ItemDetail = Schema.Struct({
     describe(`markdown files in the folder by name, cut at ${DOC_PREVIEW_CHARS} characters`),
   ),
   updatedAt: Schema.Finite,
+  revisions: Schema.Struct({
+    item: Schema.String.annotate(
+      describe("item.yaml as read now; update_item takes it as revision"),
+    ),
+    planning: Schema.String,
+    history: Schema.String,
+    kept: Schema.String,
+    film: Schema.optionalKey(
+      Schema.String.annotate(describe("the composition's revision, when there is one")),
+    ),
+  }).annotate(
+    describe(
+      "tokens of the item's files as this call read them; a write that sends one saves nothing if its file changed since",
+    ),
+  ),
 });
 
 const ListItems = tool("list_items", {
@@ -158,8 +180,17 @@ const UpdateItem = tool("update_item", {
     "Change fields of an item's item.yaml. Fields left out stay as they are, and the user can undo a change " +
     "to title, status, hook, or notes on the board. Use it to hand an item over (`status: review`), " +
     "retitle it, or record its post copy in `notes`. `sources` replaces the item's list of folders, files, and web pages that agents read when " +
-    "they work on it. Use add_video_reference to download a video link and resolve_feedback to close a request.",
-  parameters: Schema.Struct({ id: Id, ...ItemPatch.fields }),
+    "they work on it. Send `revision` as get_item gave it in revisions.item, so a change the user made since " +
+    "is never overwritten. Use add_video_reference to download a video link and resolve_feedback to close a request.",
+  parameters: Schema.Struct({
+    id: Id,
+    revision: Schema.String.annotate(
+      describe(
+        "revisions.item from get_item, the item as you read it; if it changed since, nothing is saved: call get_item again and retry",
+      ),
+    ),
+    ...ItemPatch.fields,
+  }),
   success: Schema.Struct({
     id: Schema.String,
     status: ItemStatus,
@@ -250,11 +281,15 @@ export const itemsHandlers = ItemsToolkit.toLayer(
               ]),
             );
 
-            const detail = yield* planningDetail(item);
+            const read = yield* planningRevisionDetail(item);
+            const detail = read.shown;
             const planning = "planning" in detail ? detail.planning : undefined;
             const resolve = yield* pointerBatch;
             const details = pointerDetailsWith(resolve);
-            const { kept } = yield* keptOrEmpty(item.id);
+            const keptRead = yield* loadKept(item.id);
+            const { kept } = keptRead.kept;
+            const history = yield* loadHistory(item);
+            const film = yield* currentRevision(item);
 
             const keptEvidence =
               kept.length === 0 ? {} : { kept: yield* resolve(item.id, ...asAttached(kept)) };
@@ -265,13 +300,20 @@ export const itemsHandlers = ItemsToolkit.toLayer(
                 : { planning: withoutCanvas(planning), canvas: canvasLayout(planning) };
 
             return {
-              ...item,
+              ...Struct.omit(item, ["revision"]),
               ...plan,
               ...(yield* details(id, item.doc.feedback)),
               ...keptEvidence,
               absDir: yield* ws.abs(item.dir),
               references: yield* listReferences(itemReferences(item)),
               docs: Object.fromEntries(docs),
+              revisions: {
+                item: item.revision,
+                planning: read.revision,
+                history: history.revision,
+                kept: keptRead.revision,
+                ...(Option.isSome(film) && { film: film.value.revision }),
+              },
             };
           }),
         ),
@@ -289,14 +331,20 @@ export const itemsHandlers = ItemsToolkit.toLayer(
           }),
         ),
 
-      update_item: ({ id, ...patch }) =>
+      update_item: ({ id, revision, ...patch }) =>
         run(
           Effect.gen(function* () {
             yield* workOn(id);
 
             yield* guardRun();
 
-            const item = yield* updateDetails(id, patch);
+            if (revision.trim() === "") return yield* new InvalidRequest({ message: READ_FIRST });
+            const located = yield* getItem(id);
+
+            const item = yield* updateDetails(id, patch, {
+              owner: ownerOf(located),
+              item: revision,
+            });
 
             return {
               id: item.id,

@@ -184,7 +184,12 @@ live(
       );
 
       expect(response.status).toBe(200);
-      const saved = yield* decodedOf(Planning, response);
+
+      const { planning: saved } = yield* decodedOf(
+        Schema.Struct({ planning: Planning, revision: Schema.String }),
+        response,
+      );
+
       const version = saved.versions.at(-1)!;
 
       expect(version.origin).toBe("film");

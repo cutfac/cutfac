@@ -8,11 +8,13 @@ import type { Item } from "./items.ts";
 import { Workspace } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
 
-type Kind = "planning" | "composition" | "item";
+// Taken in this order, each only when needed: composition → planning → history → item.
+type Kind = "planning" | "composition" | "history" | "item";
 
 const FOLDERS: Record<Kind, string> = {
   planning: "planning",
   composition: "compositions",
+  history: "histories",
   item: "items",
 };
 
@@ -21,13 +23,18 @@ const lockPath = (kind: Kind, id: string) => `${STATE_DIR}/${FOLDERS[kind]}/${fi
 const CONFLICT: Record<Kind, string> = {
   composition: "This edit is being saved. Read the latest composition and try again.",
   planning: "The plan is being saved. Try again.",
+  history: "Another process kept this video's history busy for 10 s. Try again.",
   item: "Another process kept this item busy for 10 s. Try again.",
 };
 
 const conflictFor = (kind: Kind) => new Conflict({ message: CONFLICT[kind] });
 
-const optionsFor = (kind: Kind): LockOptions =>
-  kind === "item" ? { timeoutMs: 10_000, baseDelayMs: 5, maxDelayMs: 100 } : { timeoutMs: 0 };
+const WAITS: Record<Kind, LockOptions> = {
+  composition: { timeoutMs: 0 },
+  planning: { timeoutMs: 5_000, baseDelayMs: 5, maxDelayMs: 100 },
+  history: { timeoutMs: 10_000, baseDelayMs: 5, maxDelayMs: 100 },
+  item: { timeoutMs: 10_000, baseDelayMs: 5, maxDelayMs: 100 },
+};
 
 const mapLockErrors = <A, E, R>(effect: Effect.Effect<A, E, R>, kind: Kind) =>
   effect.pipe(
@@ -51,7 +58,7 @@ export function withItemLease<A, E, R>(
       kind + ":" + name,
       Effect.scoped(
         Effect.gen(function* () {
-          const lease = yield* acquireLock(lockPath(kind, name), optionsFor(kind)).pipe(
+          const lease = yield* acquireLock(lockPath(kind, name), WAITS[kind]).pipe(
             Effect.catchTag("LockBusy", () => Effect.fail(conflictFor(kind))),
           );
 

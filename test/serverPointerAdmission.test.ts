@@ -232,18 +232,21 @@ describe("attached videos over HTTP", () => {
       const source = yield* createItem({ title: "Source" });
       const admitted = yield* Ref.make(false);
 
+      const around = <A, E>(path: string, read: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          if (path === `${clip.dir}/item.yaml` && (yield* Ref.getAndSet(admitted, false)))
+            yield* ws.remove(source.dir);
+          const value = yield* read;
+
+          if (path === `${source.dir}/item.yaml`) yield* Ref.set(admitted, true);
+
+          return value;
+        });
+
       const server = yield* serverOver({
         ...ws,
-        readYaml: (path, schema) =>
-          Effect.gen(function* () {
-            if (path === `${clip.dir}/item.yaml` && (yield* Ref.getAndSet(admitted, false)))
-              yield* ws.remove(source.dir);
-            const value = yield* ws.readYaml(path, schema);
-
-            if (path === `${source.dir}/item.yaml`) yield* Ref.set(admitted, true);
-
-            return value;
-          }),
+        readYaml: (path, schema) => around(path, ws.readYaml(path, schema)),
+        readText: (path) => around(path, ws.readText(path)),
       });
 
       const response = yield* server.sendJson("POST", `/api/item/edit?id=${clip.id}`, {

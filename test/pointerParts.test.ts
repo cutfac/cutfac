@@ -249,6 +249,8 @@ describe("parts of another video in a request", () => {
             ws
               .readYaml(path, schema)
               .pipe(Effect.tap(() => (path === file ? replaceOnce : Effect.void))),
+          readText: (path) =>
+            ws.readText(path).pipe(Effect.tap(() => (path === file ? replaceOnce : Effect.void))),
         }),
       );
 

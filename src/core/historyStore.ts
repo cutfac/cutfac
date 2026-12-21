@@ -1,9 +1,10 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import { fromYamlString } from "./configText.ts";
-import { WorkspaceError } from "./errors.ts";
+import { Conflict, WorkspaceError } from "./errors.ts";
 import { HistoryDoc, type HistoryEntry } from "./historySchema.ts";
-import { lockName } from "./itemOnDisk.ts";
+import { withItemLease } from "./itemLock.ts";
+import { NO_REVISION, textRevision } from "./itemRevision.ts";
 import type { Item } from "./items.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -15,7 +16,7 @@ export const MAX_ENTRIES = 200;
 
 const EMPTY: HistoryDoc = { cursor: 0, entries: [], versions: [], heads: {} };
 
-const historyFile = (item: Item) => `${item.dir}/${HISTORY_DIR}/history.yaml`;
+const historyFile = (item: Pick<Item, "dir">) => `${item.dir}/${HISTORY_DIR}/history.yaml`;
 
 const flow = Schema.fromJsonString(HistoryDoc, { space: 2 });
 
@@ -26,51 +27,69 @@ const parseHistory = Schema.decodeEffect(
 const historyError = (file: string) => (error: Schema.SchemaError) =>
   new WorkspaceError({ message: `${file}: ${error.message}` });
 
-export const readHistory = Effect.fn("history.readHistory")(function* (item: Item) {
+/** The history and the token of the text it was decoded from; none without history.yaml. */
+export const loadHistory = Effect.fn("history.loadHistory")(function* (item: Pick<Item, "dir">) {
   const ws = yield* Workspace;
   const file = historyFile(item);
 
-  if (!(yield* ws.exists(file))) return EMPTY;
+  if (!(yield* ws.exists(file))) return { doc: EMPTY, revision: NO_REVISION };
+  const text = yield* ws.readText(file);
+  const doc = yield* parseHistory(text).pipe(Effect.mapError(historyError(file)));
 
-  return (
-    (yield* parseHistory(yield* ws.readText(file)).pipe(Effect.mapError(historyError(file)))) ??
-    EMPTY
-  );
+  return { doc: doc ?? EMPTY, revision: yield* textRevision(text) };
 });
 
-export type SaveHistory = (doc: HistoryDoc) => Effect.Effect<void, WorkspaceError>;
+export const readHistory = Effect.fn("history.readHistory")(function* (item: Pick<Item, "dir">) {
+  return (yield* loadHistory(item)).doc;
+});
+
+export type SaveHistory = (doc: HistoryDoc) => Effect.Effect<void, WorkspaceError | Conflict>;
+
+const LOST =
+  "Another process took this video's history over while Cutfac was saving it. Read it again and retry.";
 
 /**
- * Read-modify-write an item's history, one at a time per item, so changes recorded together do
- * not drop each other's entries. `change` writes with the `save` it is given, as often as it
- * needs. Not reentrant, and the history is locked before item.yaml: `change` may use `mutateItem`,
- * but nothing inside `mutateItem` may come here. The turn is named by `lockName`, as item.yaml's
- * lock is.
+ * Read-modify-write an item's history, one writer at a time per item across processes, so changes
+ * recorded together do not drop each other's entries. `change` writes with the `save` it is given,
+ * as often as it needs, and gets the token of the history it was handed. Not reentrant, and the
+ * history is locked before item.yaml: `change` may use `mutateItem`, but nothing inside
+ * `mutateItem` may come here.
  */
 export const mutateHistory = Effect.fn("history.mutateHistory")(function* <A, E, R>(
   item: Item,
-  change: (doc: HistoryDoc, save: SaveHistory) => Effect.Effect<A, E, R>,
+  change: (doc: HistoryDoc, save: SaveHistory, revision: string) => Effect.Effect<A, E, R>,
 ) {
   const ws = yield* Workspace;
-  const name = yield* lockName(item.id);
 
-  return yield* ws.exclusive(
-    `history:${name}`,
+  return yield* withItemLease("history", item, (lease) =>
     Effect.gen(function* () {
-      const doc = yield* readHistory(item);
-
+      const { doc, revision } = yield* loadHistory(item);
       const file = historyFile(item);
 
-      return yield* change(doc, (next) => {
-        if (!next.versions.some((v) => v.revision !== undefined))
-          return ws.writeYaml(file, HistoryDoc, next);
+      const held = lease.check.pipe(
+        Effect.catchTag("LockLost", () => Effect.fail(new Conflict({ message: LOST }))),
+      );
 
+      const encode = (next: HistoryDoc) =>
         // JSON is valid YAML 1.2 and avoids rebuilding a YAML syntax tree for each frame edit.
-        return Schema.encodeEffect(flow)(next).pipe(
-          Effect.mapError(historyError(file)),
-          Effect.flatMap((text) => ws.writeText(file, text)),
-        );
-      });
+        next.versions.some((v) => v.revision !== undefined)
+          ? Schema.encodeEffect(flow)(next).pipe(Effect.mapError(historyError(file)), Effect.asSome)
+          : Effect.succeed(Option.none<string>());
+
+      return yield* change(
+        doc,
+        (next) =>
+          Effect.gen(function* () {
+            const text = yield* encode(next);
+
+            yield* held;
+
+            if (Option.isSome(text)) return yield* ws.writeText(file, text.value);
+
+            return yield* ws.writeYaml(file, HistoryDoc, next);
+          }),
+        revision,
+      );
     }),
   );
 });

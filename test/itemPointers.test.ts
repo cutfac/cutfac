@@ -256,6 +256,10 @@ describe("attached videos", () => {
               path === `${vanishing.dir}/item.yaml`
                 ? Effect.andThen(ws.remove(vanishing.dir), ws.readYaml(path, schema))
                 : ws.readYaml(path, schema),
+            readText: (path) =>
+              path === `${vanishing.dir}/item.yaml`
+                ? Effect.andThen(ws.remove(vanishing.dir), ws.readText(path))
+                : ws.readText(path),
           }),
         );
 

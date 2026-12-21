@@ -135,7 +135,7 @@ const ignoredChange = (rel: string) =>
   rel.split("/").some((segment) => segment.startsWith(".") || IGNORED_SEGMENTS.has(segment));
 
 /** Parse YAML text and decode it with `schema`. `label` names the source in errors. */
-const decodeYaml = Effect.fnUntraced(function* <A, I>(
+export const decodeYaml = Effect.fnUntraced(function* <A, I>(
   label: string,
   text: string,
   schema: Schema.Codec<A, I>,

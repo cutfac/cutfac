@@ -4,6 +4,7 @@ import { Context, Effect, FileSystem, Layer, Schema } from "effect";
 
 import { buildEditPrompt } from "../src/core/editPrompt.ts";
 import { requestEdit } from "../src/core/edits.ts";
+import { updateDetails } from "../src/core/history.ts";
 import { readHistory } from "../src/core/historyStore.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -18,6 +19,8 @@ const ToolList = Schema.Struct({ tools: Schema.Array(Schema.Struct({ name: Schem
 const Created = Schema.Struct({ id: Schema.String });
 
 const Updated = Schema.Struct({ status: Schema.String });
+
+const Revisions = Schema.Struct({ revisions: Schema.Struct({ item: Schema.String }) });
 
 const FreeVersion = Schema.Struct({ freeVersion: Schema.optional(Schema.String) });
 
@@ -79,9 +82,11 @@ describe("the MCP server's tools", () => {
 
         expect(created.id).toBe("demo/first-post");
 
+        const { revisions } = yield* server.call("get_item", { id: created.id }, Revisions);
+
         const updated = yield* server.call(
           "update_item",
-          { id: created.id, status: "review", hook: "One move wins" },
+          { id: created.id, revision: revisions.item, status: "review", hook: "One move wins" },
           Updated,
         );
 
@@ -90,6 +95,40 @@ describe("the MCP server's tools", () => {
         const overview = yield* server.call("workspace_overview", {}, Overview);
 
         expect(overview.items).toEqual({ review: 1 });
+      }),
+    20_000,
+  );
+
+  it.live(
+    "an agent's item update without the revision it read, or with an older one, saves nothing",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+
+        yield* upToDateAgents;
+        const server = yield* mcpServer(ws.root);
+        const item = yield* createItem({ title: "Harbor" });
+        const { revisions } = yield* server.call("get_item", { id: item.id }, Revisions);
+        yield* updateDetails(item.id, { notes: "The user's words" });
+        const text = yield* ws.readText(`${item.dir}/item.yaml`);
+
+        const unread = yield* Effect.flip(
+          server.call("update_item", { id: item.id, notes: "Mine" }, Updated),
+        );
+
+        const stale = yield* Effect.flip(
+          server.call(
+            "update_item",
+            { id: item.id, revision: revisions.item, notes: "Mine" },
+            Updated,
+          ),
+        );
+
+        expect(unread.message).toContain("revision");
+        expect(stale.message).toBe(
+          "This video's details changed since they were read. Read them again and retry.",
+        );
+        expect(yield* ws.readText(`${item.dir}/item.yaml`)).toBe(text);
       }),
     20_000,
   );
@@ -189,9 +228,15 @@ describe("the MCP server's tools", () => {
 
         expect(refused.message).toContain("License Key");
 
-        expect(yield* app.call("update_item", { id: last.id, status: "review" }, Updated)).toEqual({
-          status: "review",
-        });
+        const { revisions } = yield* app.call("get_item", { id: last.id }, Revisions);
+
+        expect(
+          yield* app.call(
+            "update_item",
+            { id: last.id, revision: revisions.item, status: "review" },
+            Updated,
+          ),
+        ).toEqual({ status: "review" });
 
         const items = free.config.paths.items;
 
@@ -201,7 +246,11 @@ describe("the MCP server's tools", () => {
         );
 
         const handmade = yield* Effect.flip(
-          app.call("update_item", { id: "handmade", status: "review" }, Updated),
+          app.call(
+            "update_item",
+            { id: "handmade", revision: "unread", status: "review" },
+            Updated,
+          ),
         );
 
         expect(handmade.message).toContain("wasn't made by create_item");

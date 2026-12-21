@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 
+import { IfMatch } from "./itemRevision.ts";
 import { CanvasCoordinate, CanvasId, MAX_CANVAS_ITEMS, RowPlace } from "./planningCanvas.ts";
 import { SketchShot } from "./storyboard.ts";
 
@@ -22,12 +23,13 @@ export const CanvasMove = Schema.Struct({ id: CanvasId, x: CanvasCoordinate, y: 
 
 /**
  * What the board sends to make a storyboard row from the current film: the production behind the
- * film, the composition revision it saw, where the row goes (and what moves to make room), and one
- * cut per scene in film order.
+ * film, the composition revision it saw, where the row goes (and what moves to make room), one
+ * cut per scene in film order, and the revisions of the item and plan the moves were computed from.
  */
 export const FilmRowRequest = Schema.Struct({
   production: Schema.NonEmptyString,
   revision: Schema.NonEmptyString,
+  ifMatch: Schema.optional(IfMatch),
   row: RowPlace,
   moves: Schema.optionalKey(Schema.Array(CanvasMove).check(Schema.isMaxLength(MAX_CANVAS_ITEMS))),
   title: Schema.String.check(Schema.isPattern(/\S/)),

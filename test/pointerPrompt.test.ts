@@ -89,19 +89,16 @@ it.effect("a retitle during a prompt cannot give the same reference two differen
       followUps: [{ id: "later", at, body: "Reuse the ending too", pointers }],
     };
 
+    const retitle = (name: string) =>
+      name === file
+        ? ws.writeText(file, JSON.stringify({ title: "Renamed", created: at }))
+        : Effect.void;
+
     const prompt = yield* buildEditPrompt(owner, request).pipe(
       Effect.provideService(Workspace, {
         ...ws,
-        readYaml: (name, schema) =>
-          ws
-            .readYaml(name, schema)
-            .pipe(
-              Effect.tap(() =>
-                name === file
-                  ? ws.writeText(file, JSON.stringify({ title: "Renamed", created: at }))
-                  : Effect.void,
-              ),
-            ),
+        readYaml: (name, schema) => ws.readYaml(name, schema).pipe(Effect.tap(() => retitle(name))),
+        readText: (name) => ws.readText(name).pipe(Effect.tap(() => retitle(name))),
       }),
     );
 

@@ -7,9 +7,11 @@ import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { fileKey } from "../src/core/fileName.ts";
 import { deriveFilmRow } from "../src/core/filmRow.ts";
 import type { FilmRowRequest } from "../src/core/filmRowSchema.ts";
+import { staleRevision } from "../src/core/itemRevision.ts";
 import { getItem } from "../src/core/items.ts";
-import { MAIN_ROW } from "../src/core/planningCanvas.ts";
-import { readPlanning } from "../src/core/planningStore.ts";
+import { MAIN_ROW, canvasOf } from "../src/core/planningCanvas.ts";
+import { loadPlanning } from "../src/core/planningFile.ts";
+import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { runChecked } from "../src/core/process.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
@@ -199,6 +201,46 @@ live(
       expect(again).toEqual(first);
       expect(yield* ws.readText(file)).toBe(text);
       expect(again.versions).toHaveLength(2);
+    }),
+  30000,
+);
+
+live(
+  "a row placed from a plan read before a note moved leaves the note where it was moved",
+  () =>
+    Effect.gen(function* () {
+      const board = yield* plainProduction();
+      const item = board.item;
+
+      yield* saveFilm(item, filmFor(board.plan), undefined);
+      const doc = Option.getOrThrow(yield* liveComposition(item));
+      const note = { id: "n1", kind: "note" as const, x: 40, y: 900, text: "Keep" };
+      yield* changePlanning(item.id, { kind: "canvas", ops: [{ op: "add", item: note }] });
+      const seen = yield* loadPlanning(yield* getItem(item.id));
+      yield* changePlanning(item.id, {
+        kind: "canvas",
+        ops: [{ op: "move", id: "n1", x: 1300, y: 600 }],
+      });
+
+      const request: FilmRowRequest = {
+        ...filmRowRequest({
+          production: board.production.id,
+          revision: doc.revision,
+          plan: board.plan,
+        }),
+        moves: [{ id: "n1", x: 40, y: 1340 }],
+        ifMatch: { owner: item.doc.created ?? "", planning: seen.revision },
+      };
+
+      const error = yield* Effect.flip(deriveFilmRow(item.id, request));
+      const book = yield* readPlanning(item);
+      const moved = canvasOf(book).items.find((entry) => entry.id === "n1");
+
+      expect(error).toStrictEqual(
+        staleRevision("planning", (yield* loadPlanning(yield* getItem(item.id))).revision),
+      );
+      expect([moved?.x, moved?.y]).toEqual([1300, 600]);
+      expect(book.versions).toHaveLength(1);
     }),
   30000,
 );

@@ -8,7 +8,8 @@ import { InvalidRequest, NotFound } from "../src/core/errors.ts";
 import { redo, restoreVersion, undo, updateDetails } from "../src/core/history.ts";
 import { recordMedia } from "../src/core/historyMedia.ts";
 import { type HistoryDoc, type HistoryEntry, sameContent } from "../src/core/historySchema.ts";
-import { MAX_ENTRIES, pushEntry, readHistory } from "../src/core/historyStore.ts";
+import { MAX_ENTRIES, loadHistory, pushEntry, readHistory } from "../src/core/historyStore.ts";
+import { NO_REVISION, staleRevision } from "../src/core/itemRevision.ts";
 import { createItem, getItem, updateItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
@@ -305,6 +306,25 @@ describe("item history", () => {
 
       expect(recorded.toSorted()).toEqual([...clips, ...titles].toSorted());
       expect(doc.cursor).toBe(clips.length + titles.length);
+    }),
+  );
+
+  it.live("an Undo of the change the user saw refuses a change captured from outside first", () =>
+    Effect.gen(function* () {
+      const { id, write, edit, content, history } = yield* fixture;
+
+      yield* edit("brighter");
+      const item = yield* getItem(id);
+      const seen = yield* loadHistory(item);
+      const entry = seen.doc.entries[seen.doc.cursor - 1]!.id;
+      yield* write("changed outside");
+
+      const ifMatch = { owner: item.doc.created ?? "", history: seen.revision, film: NO_REVISION };
+      const error = yield* Effect.flip(undo(id, ifMatch, entry));
+
+      expect(error).toStrictEqual(staleRevision("history", (yield* loadHistory(item)).revision));
+      expect(yield* content).toBe("changed outside");
+      expect((yield* history).entries.map((e) => e.id)).toEqual([entry, expect.any(String)]);
     }),
   );
 });

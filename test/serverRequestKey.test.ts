@@ -71,9 +71,9 @@ const interleavedServer = Effect.fnUntraced(function* <E>(
   return yield* boardServer().pipe(
     Effect.provideService(Workspace, {
       ...ws,
-      readYaml: (path, schema) =>
+      readText: (path) =>
         ws
-          .readYaml(path, schema)
+          .readText(path)
           .pipe(Effect.tap(() => (path === `${item.dir}/item.yaml` ? once : Effect.void))),
     }),
   );

@@ -1,9 +1,10 @@
-import { Effect, Predicate, Schema } from "effect";
+import { Effect, Option, Predicate, Result, Schema } from "effect";
 
 import { Conflict, InvalidRequest, NotFound, WorkspaceError } from "./errors.ts";
 import { withItemLease } from "./itemLock.ts";
 import { checkItemPointers } from "./itemPointers.ts";
 import { type Item, getItem, itemDir, requireItemDir } from "./itemRead.ts";
+import { type IfMatch, NO_REVISION, checkMatch, ownerOf, textRevision } from "./itemRevision.ts";
 import {
   KEPT_FILE,
   type KeptChange,
@@ -63,14 +64,29 @@ const canonical = Effect.fnUntraced(function* (file: string, kept: ReadonlyArray
   return [...seen.values()];
 });
 
-const readFile = Effect.fnUntraced(function* (owner: string) {
+const keptText = Effect.fnUntraced(function* (owner: string) {
   const ws = yield* Workspace;
   const file = keptFile(ws, owner);
 
-  if (isScene(owner) || !(yield* ws.exists(file))) return EMPTY;
-  const stored = yield* decode(yield* ws.readText(file)).pipe(Effect.mapError(fileError(file)));
+  if (isScene(owner) || !(yield* ws.exists(file))) return Option.none<string>();
+
+  return Option.some(yield* ws.readText(file));
+});
+
+/** The token of the list's raw bytes, whether or not they decode. */
+const keptRevision = (text: Option.Option<string>) =>
+  Option.match(text, { onNone: () => Effect.succeed(NO_REVISION), onSome: textRevision });
+
+const decodeKept = Effect.fnUntraced(function* (owner: string, text: Option.Option<string>) {
+  if (Option.isNone(text)) return EMPTY;
+  const file = keptFile(yield* Workspace, owner);
+  const stored = yield* decode(text.value).pipe(Effect.mapError(fileError(file)));
 
   return { ...stored, kept: yield* canonical(file, stored.kept) };
+});
+
+const readFile = Effect.fnUntraced(function* (owner: string) {
+  return yield* decodeKept(owner, yield* keptText(owner));
 });
 
 /** The videos kept on an item; none on a scene or without the file, an error when it can't be read. */
@@ -80,6 +96,21 @@ export const readKept = Effect.fn("kept.read")(function* (id: string) {
 
 /** For prompts and agents, a list that can't be read is no list. */
 export const keptOrEmpty = (id: string) => readKept(id).pipe(Effect.orElseSucceed(() => EMPTY));
+
+/** keptOrEmpty with the token of the bytes it read, for an agent to see what it was given. */
+export const loadKept = Effect.fn("kept.load")(function* (id: string) {
+  const read = yield* Effect.result(
+    Effect.flatMap(spelledOnDisk(id), (owner) =>
+      Effect.map(keptText(owner), (text) => ({ owner, text })),
+    ),
+  );
+
+  if (Result.isFailure(read)) return { kept: EMPTY, revision: NO_REVISION };
+  const { owner, text } = read.success;
+  const kept = yield* decodeKept(owner, text).pipe(Effect.orElseSucceed(() => EMPTY));
+
+  return { kept, revision: yield* keptRevision(text) };
+});
 
 /** The kept videos as attachments to resolve, titled as they were kept. */
 export const asAttached = (kept: ReadonlyArray<KeptEntry>) =>
@@ -177,9 +208,14 @@ const applied = Effect.fnUntraced(function* (
 /**
  * Change the videos kept on a video, one writer at a time under the item's lease, as item.yaml is
  * changed. A video to add or relink to is admitted before the item is locked; the item is read
- * again under the lock, so one deleted or broken meanwhile is left alone.
+ * again under the lock, so one deleted or broken meanwhile is left alone. With `ifMatch`, the
+ * list's bytes must still be the ones it names, even when they don't decode.
  */
-export const changeKept = Effect.fn("kept.change")(function* (id: string, change: KeptChange) {
+export const changeKept = Effect.fn("kept.change")(function* (
+  id: string,
+  change: KeptChange,
+  ifMatch?: IfMatch,
+) {
   const ws = yield* Workspace;
 
   yield* requireItemDir(id);
@@ -193,9 +229,15 @@ export const changeKept = Effect.fn("kept.change")(function* (id: string, change
 
   yield* withItemLease("item", { id: owner }, (lease) =>
     Effect.gen(function* () {
-      yield* getItem(owner);
+      const item = yield* getItem(owner);
+      const stored = yield* keptText(owner);
+      yield* checkMatch(ifMatch, "kept", ownerOf(item), yield* keptRevision(stored));
       const reset = "reset" in named;
-      const current = reset ? EMPTY : yield* readFile(owner).pipe(Effect.mapError(unreadableList));
+
+      const current = reset
+        ? EMPTY
+        : yield* decodeKept(owner, stored).pipe(Effect.mapError(unreadableList));
+
       const next = yield* applied(current, named, yield* nowIso);
 
       if (!reset && next === current) return;
@@ -221,19 +263,34 @@ const viewOf = (owner: string, entry: KeptEntry) =>
     }),
   );
 
-/** What the board shows of the videos kept on an item; nothing for a scene. */
-export const keptDetail = Effect.fn("kept.detail")(function* (item: Item) {
-  const owner = yield* spelledOnDisk(item.id);
-
-  if (isScene(owner)) return {};
-
-  return yield* readFile(owner).pipe(
+const keptView = (owner: string, text: Option.Option<string>) =>
+  decodeKept(owner, text).pipe(
     Effect.flatMap(({ kept }) => Effect.forEach(kept, (entry) => viewOf(owner, entry))),
     Effect.match({
       onSuccess: (kept) => ({ kept }),
       onFailure: (error) => ({ kept: [], keptError: error.message }),
     }),
   );
+
+/** What the board shows of the videos kept on an item, and the token of the bytes it read. */
+export const keptRevisionDetail = Effect.fn("kept.revisionDetail")(function* (item: Item) {
+  const owner = yield* spelledOnDisk(item.id);
+
+  if (isScene(owner)) return { shown: {}, revision: NO_REVISION };
+  const read = yield* Effect.result(keptText(owner));
+
+  if (Result.isFailure(read))
+    return { shown: { kept: [], keptError: read.failure.message }, revision: NO_REVISION };
+
+  return {
+    shown: yield* keptView(owner, read.success),
+    revision: yield* keptRevision(read.success),
+  };
+});
+
+/** What the board shows of the videos kept on an item; nothing for a scene. */
+export const keptDetail = Effect.fn("kept.detail")(function* (item: Item) {
+  return (yield* keptRevisionDetail(item)).shown;
 });
 
 /** The kept videos' titles as a request finds them, for the request to keep. */

@@ -1,6 +1,8 @@
 import { Effect, Schema } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
+import { StaleRevision } from "../core/errors.ts";
+
 /** Every error a route can fail with carries a tag and a message for the board to show. */
 export interface Failure {
   readonly _tag: string;
@@ -17,18 +19,23 @@ const STATUS_BY_TAG = new Map([
   // Request bodies that are not JSON; route misses never reach the JSON routes.
   ["HttpServerError", 400],
   ["Conflict", 409],
+  // Nothing was saved; `stale` says which part of the item changed, for the board to read again.
+  ["StaleRevision", 409],
   // The desktop app's free version made all of its videos; the board offers the paid plan.
   ["FreeLimitReached", 402],
   ["FetchFailed", 502],
 ]);
 
+const isStale = Schema.is(StaleRevision);
+
 export const failureResponse = (error: Failure) => {
   const status = STATUS_BY_TAG.get(error._tag) ?? 500;
 
-  const response = HttpServerResponse.jsonUnsafe(
-    { error: error.message || error._tag },
-    { status },
-  );
+  const body = isStale(error)
+    ? { error: error.message, stale: { part: error.part, current: error.current } }
+    : { error: error.message || error._tag };
+
+  const response = HttpServerResponse.jsonUnsafe(body, { status });
 
   return status >= 500 ? Effect.as(Effect.logError(error), response) : Effect.succeed(response);
 };

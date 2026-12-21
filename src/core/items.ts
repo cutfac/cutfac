@@ -20,6 +20,7 @@ import {
   listItems,
   requireItemDir,
 } from "./itemRead.ts";
+import { type IfMatch, checkMatch, ownerOf } from "./itemRevision.ts";
 import { keptObservations } from "./keptStore.ts";
 import {
   type RequestFiles,
@@ -152,7 +153,8 @@ export const createItem = Effect.fn("items.createItem")(function* (input: NewIte
  * server and the board writing the same item.yaml do not drop each other's changes. `change`
  * returns the next doc, or fails to leave the file as it is; it must not write the item itself.
  * `commit` writes the next doc with the `save` it is given, in one step no interruption splits;
- * `save` makes sure the item is still this process's right before it writes.
+ * `save` makes sure the item is still this process's right before it writes. With `ifMatch`, the
+ * item read under the lease must still be the one it names, or nothing changes.
  */
 export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R, E2 = never, R2 = never>(
   id: string,
@@ -160,12 +162,14 @@ export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R, E2 = ne
   commit: (
     save: Effect.Effect<void, Conflict | WorkspaceError>,
   ) => Effect.Effect<void, E2 | Conflict | WorkspaceError, R2> = (save) => save,
+  ifMatch?: IfMatch,
 ) {
   const ws = yield* Workspace;
 
   return yield* withItemLease("item", { id }, (lease) =>
     Effect.gen(function* () {
       const item = yield* getItem(id);
+      yield* checkMatch(ifMatch, "item", ownerOf(item), item.revision);
       const next = yield* change(item.doc, item);
 
       if (next === item.doc) return item;
@@ -231,13 +235,33 @@ export function findFeedback(item: Item, feedbackId: string): Effect.Effect<Feed
     : Effect.succeed(entry);
 }
 
-export const updateItem = Effect.fn("items.updateItem")(function* (id: string, patch: ItemPatch) {
+/** Patch an item; `before` is the doc the patch was applied to, as read under the item's lease. */
+export const patchItem = Effect.fn("items.patchItem")(function* (
+  id: string,
+  patch: ItemPatch,
+  ifMatch?: IfMatch,
+) {
   const { sources, ...fields } = patch;
   const cleaned = sources === undefined ? undefined : yield* cleanSources(sources);
+  const seen = yield* Ref.make(Option.none<ItemDoc>());
 
-  return yield* mutateItem(id, (doc) =>
-    Effect.succeed({ ...doc, ...fields, sources: cleaned ?? doc.sources }),
+  const item = yield* mutateItem(
+    id,
+    (doc) =>
+      Effect.as(Ref.set(seen, Option.some(doc)), {
+        ...doc,
+        ...fields,
+        sources: cleaned ?? doc.sources,
+      }),
+    undefined,
+    ifMatch,
   );
+
+  return { before: Option.getOrElse(yield* Ref.get(seen), () => item.doc), item };
+});
+
+export const updateItem = Effect.fn("items.updateItem")(function* (id: string, patch: ItemPatch) {
+  return (yield* patchItem(id, patch)).item;
 });
 
 export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (

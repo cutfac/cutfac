@@ -1,6 +1,7 @@
 import { Effect, Option, type Types } from "effect";
 
 import { captureDraft } from "./compositionHistory.ts";
+import { currentRevision } from "./compositionRevision.ts";
 import { liveComposition, withFilmLock } from "./compositionStore.ts";
 import { pruneVersions, verdictOn } from "./editVariants.ts";
 import { InvalidRequest, NotFound } from "./errors.ts";
@@ -15,8 +16,9 @@ import {
   type MediaVersion,
   type VersionCause,
 } from "./historySchema.ts";
-import { mutateHistory, pushEntry, type SaveHistory } from "./historyStore.ts";
-import { type Decision, type Item, getItem, mutateItem, shortId, updateItem } from "./items.ts";
+import { loadHistory, mutateHistory, pushEntry, type SaveHistory } from "./historyStore.ts";
+import { type IfMatch, NO_REVISION, checkMatch, ownerOf, staleRevision } from "./itemRevision.ts";
+import { type Decision, type Item, getItem, mutateItem, patchItem, shortId } from "./items.ts";
 import { type Feedback, type ItemDoc, type ItemPatch, type ItemStatus } from "./schema.ts";
 import { nowIso } from "./time.ts";
 
@@ -65,21 +67,23 @@ export function stillAt(doc: ItemDoc, expected: DetailValues, target: DetailValu
   return pickDetails(target, new Set(fields));
 }
 
-/** Update item fields and record the change so it can be undone. */
+/**
+ * Update item fields and record the change so it can be undone. With `ifMatch`, the item must
+ * still be the one it names, checked under its lease before anything is written.
+ */
 export const updateDetails = Effect.fn("history.updateDetails")(function* (
   id: string,
   patch: ItemPatch,
+  ifMatch?: IfMatch,
 ) {
   const located = yield* getItem(id);
 
   const updated = yield* mutateHistory(located, (history, save) =>
     Effect.gen(function* () {
-      // Read inside the lock, so it is the item as the change before this one left it.
-      const before = yield* getItem(id);
-      const item = yield* updateItem(id, patch);
+      const { before, item } = yield* patchItem(id, patch, ifMatch);
 
       const changed = new Set(
-        DETAIL_FIELDS.filter((field) => valueOf(before.doc, field) !== valueOf(item.doc, field)),
+        DETAIL_FIELDS.filter((field) => valueOf(before, field) !== valueOf(item.doc, field)),
       );
 
       if (changed.size === 0) return item;
@@ -88,7 +92,7 @@ export const updateDetails = Effect.fn("history.updateDetails")(function* (
         kind: "details",
         id: yield* shortId,
         at: yield* nowIso,
-        before: pickDetails(before.doc, changed),
+        before: pickDetails(before, changed),
         after: pickDetails(item.doc, changed),
       };
 
@@ -150,12 +154,13 @@ const applyEntry = Effect.fnUntraced(function* (
     const [expected, target] =
       direction === "undo" ? [entry.after, entry.before] : [entry.before, entry.after];
 
-    const current = yield* getItem(item.id);
-    const values = stillAt(current.doc, expected, target);
+    yield* mutateItem(item.id, (current) => {
+      const values = stillAt(current, expected, target);
 
-    if (Object.keys(values).length > 0) {
-      yield* mutateItem(item.id, (next) => Effect.succeed(applyDetails(next, values)));
-    }
+      return Effect.succeed(
+        Object.keys(values).length > 0 ? applyDetails(current, values) : current,
+      );
+    });
 
     return doc;
   }
@@ -202,20 +207,35 @@ const travel = Effect.fnUntraced(function* (
   }
 });
 
+const filmRevision = (item: Item) =>
+  Effect.map(currentRevision(item), (film) =>
+    Option.match(film, { onNone: () => NO_REVISION, onSome: (live) => live.revision }),
+  );
+
 /**
  * Change an item's history, with tracked media changed outside a request saved as entries first.
- * Returns the item afterwards.
+ * With `ifMatch`, the item, history and composition must still be the ones it names before
+ * anything is captured. Returns the item afterwards.
  */
 const mutateSynced = Effect.fnUntraced(function* <E, R>(
   id: string,
+  ifMatch: IfMatch | undefined,
   change: (item: Item, doc: HistoryDoc, save: SaveHistory) => Effect.Effect<void, E, R>,
 ) {
-  const item = yield* getItem(id);
+  const located = yield* getItem(id);
 
   yield* withFilmLock(
-    item,
-    mutateHistory(item, (doc, save) =>
+    located,
+    mutateHistory(located, (doc, save, revision) =>
       Effect.gen(function* () {
+        const item = yield* getItem(id);
+        const owner = ownerOf(item);
+
+        if (ifMatch !== undefined) {
+          yield* checkMatch(ifMatch, "history", owner, revision);
+          yield* checkMatch(ifMatch, "film", owner, yield* filmRevision(item));
+        }
+
         const tracked = Object.keys(doc.heads).map((media) => ({ media }));
 
         const current = doc.versions.some((v) => v.revision !== undefined)
@@ -249,19 +269,36 @@ const mutateSynced = Effect.fnUntraced(function* <E, R>(
   return yield* getItem(id);
 });
 
-export const undo = Effect.fn("history.undo")((id: string) =>
-  mutateSynced(id, (item, doc, save) =>
+/** The step Undo or Redo is about to take must be the one the user saw, `expected`. */
+const expectEntry = Effect.fnUntraced(function* (
+  item: Item,
+  next: HistoryEntry | undefined,
+  expected: string | undefined,
+) {
+  if (expected === undefined || next?.id === expected) return;
+
+  return yield* staleRevision("history", (yield* loadHistory(item)).revision);
+});
+
+export const undo = Effect.fn("history.undo")((id: string, ifMatch?: IfMatch, entry?: string) =>
+  mutateSynced(id, ifMatch, (item, doc, save) =>
     doc.cursor === 0
       ? Effect.fail(new InvalidRequest({ message: "Nothing to undo" }))
-      : travel(item, doc, doc.cursor - 1, save),
+      : Effect.andThen(
+          expectEntry(item, doc.entries[doc.cursor - 1], entry),
+          travel(item, doc, doc.cursor - 1, save),
+        ),
   ),
 );
 
-export const redo = Effect.fn("history.redo")((id: string) =>
-  mutateSynced(id, (item, doc, save) =>
+export const redo = Effect.fn("history.redo")((id: string, ifMatch?: IfMatch, entry?: string) =>
+  mutateSynced(id, ifMatch, (item, doc, save) =>
     doc.cursor >= doc.entries.length
       ? Effect.fail(new InvalidRequest({ message: "Nothing to redo" }))
-      : travel(item, doc, doc.cursor + 1, save),
+      : Effect.andThen(
+          expectEntry(item, doc.entries[doc.cursor], entry),
+          travel(item, doc, doc.cursor + 1, save),
+        ),
   ),
 );
 
@@ -269,68 +306,69 @@ export const redo = Effect.fn("history.redo")((id: string) =>
  * Put an earlier version back in its media file, as a new version and a change that can be undone.
  * A version a request put in leaves the request decided as it was then.
  */
-export const restoreVersion = Effect.fn("history.restoreVersion")((id: string, versionId: string) =>
-  mutateSynced(id, (item, doc, save) =>
-    Effect.gen(function* () {
-      const picked = versionOf(doc, versionId);
+export const restoreVersion = Effect.fn("history.restoreVersion")(
+  (id: string, versionId: string, ifMatch?: IfMatch) =>
+    mutateSynced(id, ifMatch, (item, doc, save) =>
+      Effect.gen(function* () {
+        const picked = versionOf(doc, versionId);
 
-      if (picked === undefined) {
-        return yield* new NotFound({ message: `Version ${versionId} not found on ${id}` });
-      }
+        if (picked === undefined) {
+          return yield* new NotFound({ message: `Version ${versionId} not found on ${id}` });
+        }
 
-      const head = doc.heads[picked.media];
+        const head = doc.heads[picked.media];
 
-      if (versionOf(doc, head?.version)?.file === picked.file) return;
+        if (versionOf(doc, head?.version)?.file === picked.file) return;
 
-      const made = madeBy(doc.versions, picked);
+        const made = madeBy(doc.versions, picked);
 
-      const version: MediaVersion = {
-        id: yield* shortId,
-        media: picked.media,
-        file: picked.file,
-        revision: picked.revision,
-        master: picked.master,
-        at: yield* nowIso,
-        size: picked.size,
-        cause: "version",
-        part: made.part,
-        source: picked.id,
-      };
+        const version: MediaVersion = {
+          id: yield* shortId,
+          media: picked.media,
+          file: picked.file,
+          revision: picked.revision,
+          master: picked.master,
+          at: yield* nowIso,
+          size: picked.size,
+          cause: "version",
+          part: made.part,
+          source: picked.id,
+        };
 
-      const placed = yield* putVersion(
-        item,
-        { ...doc, versions: [...doc.versions, version] },
-        version.id,
-      );
-
-      yield* save(
-        head === undefined
-          ? placed
-          : pushEntry(placed, {
-              kind: "media",
-              id: yield* shortId,
-              at: version.at,
-              media: picked.media,
-              from: head.version,
-              to: version.id,
-              cause: "version",
-            }),
-      );
-
-      const decision = made.cause === undefined ? undefined : VERDICTS.redo[made.cause];
-
-      if (made.feedbackId !== undefined && decision !== undefined) {
-        yield* decide(
+        const placed = yield* putVersion(
           item,
-          made.feedbackId,
-          made.media,
-          decision,
-          picked.file,
-          made.variant,
-          version.revision,
-          made.part,
+          { ...doc, versions: [...doc.versions, version] },
+          version.id,
         );
-      }
-    }),
-  ),
+
+        yield* save(
+          head === undefined
+            ? placed
+            : pushEntry(placed, {
+                kind: "media",
+                id: yield* shortId,
+                at: version.at,
+                media: picked.media,
+                from: head.version,
+                to: version.id,
+                cause: "version",
+              }),
+        );
+
+        const decision = made.cause === undefined ? undefined : VERDICTS.redo[made.cause];
+
+        if (made.feedbackId !== undefined && decision !== undefined) {
+          yield* decide(
+            item,
+            made.feedbackId,
+            made.media,
+            decision,
+            picked.file,
+            made.variant,
+            version.revision,
+            made.part,
+          );
+        }
+      }),
+    ),
 );

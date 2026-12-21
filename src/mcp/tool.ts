@@ -17,6 +17,7 @@ import {
   FetchFailed,
   InvalidRequest,
   NotFound,
+  StaleRevision,
   WorkspaceError,
 } from "../core/errors.ts";
 import { answeredWithError } from "../core/logFile.ts";
@@ -32,6 +33,7 @@ const CutfacFailure = Schema.Union([
   NotFound,
   InvalidRequest,
   Conflict,
+  StaleRevision,
   CommandFailed,
   FetchFailed,
   FreeLimitReached,

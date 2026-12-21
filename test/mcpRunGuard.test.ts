@@ -113,7 +113,7 @@ describe("MCP run guard", () => {
         expect(variantError.message).toContain(ENDED);
 
         const updateError = yield* Effect.flip(
-          server.call("update_item", { id, status: "review" }, Schema.Json),
+          server.call("update_item", { id, revision: "unread", status: "review" }, Schema.Json),
         );
 
         expect(updateError.message).toContain(ENDED);

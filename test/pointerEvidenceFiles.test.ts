@@ -156,11 +156,11 @@ describe("a request's files for the parts it points at", () => {
               ws
                 .writeYaml(path, schema, value)
                 .pipe(Effect.tap(() => (path === file ? Ref.set(saved, true) : Effect.void))),
-            readYaml: (path, schema) =>
+            readText: (path) =>
               Effect.flatMap(Ref.get(saved), (after) =>
                 after && path === file
                   ? Effect.fail(new WorkspaceError({ message: "Read failed" }))
-                  : ws.readYaml(path, schema),
+                  : ws.readText(path),
               ),
           }),
         ),
@@ -398,12 +398,12 @@ describe("a request's files for the parts it points at", () => {
       const repeated = yield* ask(owner, pointers, { requestKey: "same" }).pipe(
         Effect.provideService(Workspace, {
           ...ws,
-          readYaml: (path, schema) =>
+          readText: (path) =>
             path === file
               ? Effect.flatMap(Ref.getAndSet(stale, false), (old) =>
-                  ws.readYaml(old ? "before.yaml" : path, schema),
+                  ws.readText(old ? "before.yaml" : path),
                 )
-              : ws.readYaml(path, schema),
+              : ws.readText(path),
         }),
       );
 

@@ -2,9 +2,10 @@ import { Effect, Schema } from "effect";
 
 import { InvalidRequest, itemNotFoundMessage, NotFound, type WorkspaceError } from "./errors.ts";
 import { MAX_FILE_NAME_BYTES, byteLength } from "./fileName.ts";
+import { textRevision } from "./itemRevision.ts";
 import { type MediaFile, toMediaFiles } from "./media.ts";
 import { ItemDoc, StoredItemStatus } from "./schema.ts";
-import { Workspace, type WorkspaceService } from "./workspace.ts";
+import { Workspace, type WorkspaceService, decodeYaml } from "./workspace.ts";
 
 export const ITEM_FILE = "item.yaml";
 
@@ -17,6 +18,8 @@ export interface Item {
   /** Workspace-relative folder. */
   readonly dir: string;
   readonly doc: ItemDoc;
+  /** The token of the item.yaml text `doc` was decoded from. */
+  readonly revision: string;
   readonly media: ReadonlyArray<MediaFile>;
   /** Markdown files in the item folder, by name. */
   readonly docs: ReadonlyArray<string>;
@@ -114,8 +117,11 @@ export const getItem = Effect.fn("items.getItem")(function* (id: string) {
   );
 
   const updatedAt = Math.max(0, ...entries.map((entry) => entry.mtime));
-  const doc = upgradeItemDoc(yield* ws.readYaml(`${dir}/${ITEM_FILE}`, StoredItemDoc));
-  const item: Item = { id, dir, doc, media, docs, updatedAt };
+  const file = `${dir}/${ITEM_FILE}`;
+  const text = yield* ws.readText(file);
+  const doc = upgradeItemDoc(yield* decodeYaml(file, text, StoredItemDoc));
+  const revision = yield* textRevision(text);
+  const item: Item = { id, dir, doc, revision, media, docs, updatedAt };
 
   return item;
 });

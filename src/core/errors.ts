@@ -22,6 +22,25 @@ export class Conflict extends Schema.TaggedError<Conflict>()("Conflict", {
   message: Schema.String,
 }) {}
 
+export const ItemPart = Schema.Literals([
+  "owner",
+  "item",
+  "planning",
+  "history",
+  "kept",
+  "film",
+  "style",
+]);
+
+export type ItemPart = typeof ItemPart.Type;
+
+/** A write was computed from a part of the item that has changed since; nothing was saved. */
+export class StaleRevision extends Schema.TaggedError<StaleRevision>()("StaleRevision", {
+  message: Schema.String,
+  part: ItemPart,
+  current: Schema.String,
+}) {}
+
 /** An external command (ffmpeg, ffprobe, yt-dlp, an agent CLI) is missing or exited non-zero. */
 export class CommandFailed extends Schema.TaggedError<CommandFailed>()("CommandFailed", {
   message: Schema.String,
@@ -37,6 +56,7 @@ export type CutfacError =
   | NotFound
   | InvalidRequest
   | Conflict
+  | StaleRevision
   | CommandFailed
   | FetchFailed;
 

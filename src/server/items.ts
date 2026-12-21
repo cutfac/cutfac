@@ -1,17 +1,19 @@
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Schema, Struct } from "effect";
 import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import { RunRegistry } from "../core/agentRun.ts";
 import type { Approval } from "../core/approval.ts";
 import { sourceFile } from "../core/compositionRevision.ts";
 import { awaitsDecision } from "../core/editVariants.ts";
-import { readHistory } from "../core/historyStore.ts";
+import { loadHistory } from "../core/historyStore.ts";
+import { IfMatch } from "../core/itemRevision.ts";
 import { type Item, getItem, listItems } from "../core/items.ts";
-import { keptDetail } from "../core/keptStore.ts";
+import { keptRevisionDetail } from "../core/keptStore.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
 import { importMedia } from "../core/mediaImport.ts";
 import { PlanningChange } from "../core/planning.ts";
-import { changePlanning, planningDetail } from "../core/planningStore.ts";
+import { planningRevisionDetail } from "../core/planningFile.ts";
+import { changePlanningWithRevision } from "../core/planningStore.ts";
 import {
   addReferences,
   itemReferences,
@@ -25,6 +27,7 @@ import { frameRate, verifyItem } from "../core/verify.ts";
 import { Workspace } from "../core/workspace.ts";
 import { createCountedItem, workOn } from "../plan.ts";
 import { trackUsage } from "../usageStats.ts";
+import { planningAnswer } from "./planningAnswer.ts";
 import { json, withId } from "./respond.ts";
 import { applyScenes, sceneTrack, trim } from "./scenes.ts";
 import { MediaForm, ReferencesForm, uploadsOf } from "./uploads.ts";
@@ -36,6 +39,8 @@ const NewItemBody = Schema.Struct({
   notes: Schema.optional(Schema.String),
   inputs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
+
+const PlanningBody = Schema.Struct({ change: PlanningChange, ifMatch: Schema.optional(IfMatch) });
 
 const ReferenceBody = Schema.Struct({ path: Schema.NonEmptyString });
 
@@ -65,11 +70,14 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
       : Option.none();
 
   const active = yield* runs.active(item.id);
+  const planning = yield* planningRevisionDetail(item);
+  const kept = yield* keptRevisionDetail(item);
+  const history = yield* loadHistory(item);
 
   return {
-    ...item,
-    ...(yield* planningDetail(item)),
-    ...(yield* keptDetail(item)),
+    ...Struct.omit(item, ["revision"]),
+    ...planning.shown,
+    ...kept.shown,
     sequence: Option.getOrUndefined(
       yield* sceneTrack(item).pipe(Effect.orElseSucceed(Option.none)),
     ),
@@ -80,12 +88,18 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
       ),
     ),
     docs: Object.fromEntries(docs),
-    history: yield* readHistory(item),
+    history: history.doc,
     references: yield* listReferences(itemReferences(item)),
     running: Option.isSome(active),
     active: Option.getOrUndefined(
       Option.map(active, ({ input: { agent, model, effort } }) => ({ agent, model, effort })),
     ),
+    revisions: {
+      item: item.revision,
+      planning: planning.revision,
+      history: history.revision,
+      kept: kept.revision,
+    },
   };
 });
 
@@ -117,6 +131,7 @@ const itemSummary = Effect.fn("server.itemSummary")(function* (
 
   return {
     id: item.id,
+    revision: item.revision,
     created: item.doc.created,
     dir: item.dir,
     title: item.doc.title,
@@ -150,10 +165,10 @@ export const itemRoutes = HttpRouter.addAll([
     "/api/item/planning",
     withId((id) =>
       Effect.gen(function* () {
-        const command = yield* HttpServerRequest.schemaBodyJson(PlanningChange);
+        const { change, ifMatch } = yield* HttpServerRequest.schemaBodyJson(PlanningBody);
         yield* workOn(id);
 
-        return yield* changePlanning(id, command);
+        return planningAnswer(yield* changePlanningWithRevision(id, change, ifMatch));
       }),
     ),
   ),

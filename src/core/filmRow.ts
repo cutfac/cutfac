@@ -7,10 +7,11 @@ import { Conflict, InvalidRequest } from "./errors.ts";
 import type { FilmRowRequest } from "./filmRowSchema.ts";
 import { sceneStills } from "./filmRowStills.ts";
 import { withItemLock } from "./itemLock.ts";
+import { checkMatch, checkOwner, ownerOf } from "./itemRevision.ts";
 import { getItem, type Item } from "./items.ts";
 import type { Planning, PlanVersion } from "./planning.ts";
 import { applyCanvasOps, canvasOf, type CanvasOp } from "./planningCanvas.ts";
-import { readPlanning, writePlanning } from "./planningFile.ts";
+import { loadPlanning, readPlanning, savePlanning } from "./planningFile.ts";
 import { sceneDigest } from "./sceneDigest.ts";
 import { Concept } from "./storyboard.ts";
 import { nowIso } from "./time.ts";
@@ -50,10 +51,82 @@ const produceOf = (item: Item, production: string) => {
 };
 
 /**
+ * In the planning lock, the row lands on the item and plan as they are now: the film must still be
+ * the one the request saw and, with `ifMatch`, the item and plan the ones it names. A row this
+ * request already made is its answer again, for the same owner only.
+ */
+const placeRow = Effect.fnUntraced(function* (
+  id: string,
+  request: FilmRowRequest,
+  concept: Option.Option<Concept>,
+) {
+  const item = yield* getItem(id);
+  const owner = ownerOf(item);
+  yield* checkOwner(request.ifMatch, owner);
+  const latest = yield* liveComposition(item);
+
+  if (!Option.exists(latest, (now) => now.revision === request.revision)) return yield* changed();
+
+  const read = yield* loadPlanning(item);
+  const { book } = read;
+  const current = rowState(book, request.row.id);
+
+  if (current === "film") return read;
+  yield* checkMatch(request.ifMatch, "planning", owner, read.revision);
+
+  if (current === "taken") return yield* rowTaken();
+
+  if (Option.isNone(concept)) return yield* changed();
+  const production = yield* Effect.fromResult(produceOf(item, request.production));
+  const parentBase = production.creative.base;
+
+  const parent =
+    parentBase !== undefined && book.versions.some((version) => version.id === parentBase)
+      ? parentBase
+      : undefined;
+
+  const version: PlanVersion = {
+    id: yield* newUuid,
+    feedbackId: production.entry.id,
+    index: 0,
+    at: yield* nowIso,
+    ...(parent !== undefined && { parent }),
+    manual: true,
+    origin: "film",
+    value: { kind: "board", plan: concept.value },
+  };
+
+  const versions = [...book.versions, version];
+
+  const ops: ReadonlyArray<CanvasOp> = [
+    { op: "add", item: { kind: "row", ...request.row, version: version.id } },
+    ...(request.moves ?? []).map((move): CanvasOp => ({
+      op: "move",
+      id: move.id,
+      x: move.x,
+      y: move.y,
+    })),
+  ];
+
+  const placed = applyCanvasOps(canvasOf(book), ops, versions, (book.revision ?? 0) + 1);
+
+  if (Result.isFailure(placed))
+    return yield* placed.failure.conflict
+      ? new Conflict({ message: placed.failure.message })
+      : invalid(placed.failure.message);
+
+  return yield* savePlanning(item, { ...book, versions, canvas: placed.success });
+});
+
+const inPlanningLock = <A, E, R>(id: string, work: Effect.Effect<A, E, R>) =>
+  withItemLock("planning", { id }, work);
+
+/**
  * Make a throwaway storyboard row from the current film: one cut per scene, its still taken at the
  * requested frame and pinned, in one planning write unless that row already exists from a film.
+ * The plan afterwards and the token of its bytes on disk.
  */
-export const deriveFilmRow = Effect.fn("filmRow.derive")(function* (
+export const deriveFilmRowWithRevision = Effect.fn("filmRow.derive")(function* (
   id: string,
   request: FilmRowRequest,
 ) {
@@ -84,10 +157,9 @@ export const deriveFilmRow = Effect.fn("filmRow.derive")(function* (
   }
 
   const production = yield* Effect.fromResult(produceOf(item, request.production));
-  const before = yield* readPlanning(item);
-  const state = rowState(before, request.row.id);
+  const state = rowState(yield* readPlanning(item), request.row.id);
 
-  if (state === "film") return before;
+  if (state === "film") return yield* inPlanningLock(id, placeRow(id, request, Option.none()));
 
   if (state === "taken") return yield* rowTaken();
 
@@ -139,60 +211,12 @@ export const deriveFilmRow = Effect.fn("filmRow.derive")(function* (
     ),
   );
 
-  return yield* withItemLock(
-    "planning",
-    { id },
-    Effect.gen(function* () {
-      const latest = yield* liveComposition(item);
+  return yield* inPlanningLock(id, placeRow(id, request, Option.some(concept)));
+});
 
-      if (!Option.exists(latest, (now) => now.revision === request.revision))
-        return yield* changed();
-
-      const book = yield* readPlanning(item);
-      const current = rowState(book, request.row.id);
-
-      if (current === "film") return book;
-
-      if (current === "taken") return yield* rowTaken();
-
-      const parentBase = production.creative.base;
-
-      const parent =
-        parentBase !== undefined && book.versions.some((version) => version.id === parentBase)
-          ? parentBase
-          : undefined;
-
-      const version: PlanVersion = {
-        id: yield* newUuid,
-        feedbackId: production.entry.id,
-        index: 0,
-        at: yield* nowIso,
-        ...(parent !== undefined && { parent }),
-        manual: true,
-        origin: "film",
-        value: { kind: "board", plan: concept },
-      };
-
-      const versions = [...book.versions, version];
-
-      const ops: ReadonlyArray<CanvasOp> = [
-        { op: "add", item: { kind: "row", ...request.row, version: version.id } },
-        ...(request.moves ?? []).map((move): CanvasOp => ({
-          op: "move",
-          id: move.id,
-          x: move.x,
-          y: move.y,
-        })),
-      ];
-
-      const placed = applyCanvasOps(canvasOf(book), ops, versions, (book.revision ?? 0) + 1);
-
-      if (Result.isFailure(placed))
-        return yield* placed.failure.conflict
-          ? new Conflict({ message: placed.failure.message })
-          : invalid(placed.failure.message);
-
-      return yield* writePlanning(item, { ...book, versions, canvas: placed.success });
-    }),
-  );
+export const deriveFilmRow = Effect.fn("filmRow.deriveBook")(function* (
+  id: string,
+  request: FilmRowRequest,
+) {
+  return (yield* deriveFilmRowWithRevision(id, request)).book;
 });
