@@ -296,7 +296,8 @@ export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
  * goes back to review. Its attachments are admitted here, before the item is locked, unless
  * `admitted` already holds them. The item is named as its folder is on disk. The parts' files are
  * staged before the item is locked; its id is picked under the lock, and the files move into the
- * request's folder as it is saved.
+ * request's folder as it is saved. A request sent before is found by its key before `ifMatch` is
+ * checked, so a retry still finds what its first send saved.
  */
 export const addFeedback = Effect.fn("items.addFeedback")(function* (
   id: string,
@@ -307,6 +308,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   startAtAcceptance: boolean = false,
   admitted?: CheckedPointers,
   notesKept: boolean = false,
+  ifMatch?: IfMatch,
 ) {
   yield* requireItemDir(id);
   const owner = Option.getOrElse(yield* itemOnDisk(id), () => id);
@@ -324,6 +326,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
     (files: RequestFiles, staged: ReadonlyArray<StagedPart>) => (doc: ItemDoc, current: Item) =>
       Effect.gen(function* () {
         if (Option.isSome(feedbackForKey(current, input.requestKey))) return doc;
+        yield* checkMatch(ifMatch, "item", ownerOf(current), current.revision);
         const kept = notesKept ? yield* keptObservations(owner) : [];
         const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
 
@@ -390,6 +393,10 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   );
 });
 
+/**
+ * Resolve an open request. One already resolved or decided keeps that resolution, such as the
+ * user's when an agent finishes after them; the running agent's suggestion still attaches.
+ */
 export const resolveFeedback = (
   id: string,
   feedbackId: string,
@@ -398,18 +405,26 @@ export const resolveFeedback = (
 ) =>
   Effect.flatMap(nowIso, (resolvedAt) =>
     mutateItem(id, (doc) =>
-      updateFeedback(doc, id, feedbackId, (entry) => ({
-        ...entry,
-        status: "resolved",
-        resolution,
-        resolvedAt,
-        run:
+      updateFeedback(doc, id, feedbackId, (entry) => {
+        const run =
           entry.run?.status === "running"
             ? { ...entry.run, suggestion: Option.getOrUndefined(suggestedPrompt(suggestion)) }
-            : entry.run,
-      })),
+            : entry.run;
+
+        return entry.status === "open" && entry.decision === undefined
+          ? { ...entry, status: "resolved", resolution, resolvedAt, run }
+          : { ...entry, run };
+      }),
     ),
   );
+
+/** Fails when the item on disk is no longer the one `ifMatch` names. */
+export const checkItem = (id: string, ifMatch: IfMatch | undefined) =>
+  ifMatch === undefined
+    ? Effect.void
+    : Effect.flatMap(getItem(id), (item) =>
+        checkMatch(ifMatch, "item", ownerOf(item), item.revision),
+      );
 
 /** The agent's run on the request ended with it still open: it asked the user and waits. */
 export const asksUser = (f: Feedback) =>

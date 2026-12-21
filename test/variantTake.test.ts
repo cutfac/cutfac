@@ -6,7 +6,7 @@ import { defineVideo } from "../src/core/composition.ts";
 import { liveComposition, saveCommand, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
-import { Conflict, InvalidRequest } from "../src/core/errors.ts";
+import { InvalidRequest, StaleRevision } from "../src/core/errors.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { testEffect } from "./effect.ts";
 import { tempWorkspace } from "./support.ts";
@@ -50,7 +50,8 @@ it.live("a take saved with the compose revision after a board edit is a conflict
       saveVariant(id, feedback.id, "faster", undefined, composed.revision),
     );
 
-    expect(error).toBeInstanceOf(Conflict);
+    expect(error).toBeInstanceOf(StaleRevision);
+    expect(error).toMatchObject({ part: "film", current: edited.revision });
     expect(error.message).toBe(
       "The video changed after your compose. Call compose with the item id, make this take again on the latest revision, then save it.",
     );

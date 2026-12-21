@@ -18,6 +18,7 @@ import {
 } from "../src/core/composition.ts";
 import { exportComposition, exportPlan } from "../src/core/compositionExport.ts";
 import { liveComposition, loadFilm, saveFilm, sourceFile } from "../src/core/compositionStore.ts";
+import { StaleRevision } from "../src/core/errors.ts";
 import { undo, redo } from "../src/core/history.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { runChecked } from "../src/core/process.ts";
@@ -87,7 +88,11 @@ it.live("rejects edits based on a stale revision and refuses out-of-item sources
     const item = yield* createItem({ title: "Safe" });
     yield* saveFilm(item, film("One"), undefined);
     const stale = yield* Effect.flip(saveFilm(item, film("Two"), undefined));
-    expect(stale._tag).toBe("Conflict");
+    expect(stale).toBeInstanceOf(StaleRevision);
+    expect(stale).toMatchObject({
+      part: "film",
+      message: "The composition changed. Read it again before saving.",
+    });
     expect(yield* loadFilm(item)).toEqual(film("One"));
     yield* ws.writeText(
       sourceFile(item),

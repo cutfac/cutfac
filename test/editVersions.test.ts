@@ -283,8 +283,13 @@ describe("versions to compare", () => {
       const again = yield* render(id, feedbackId, "Take 1", "Take 1, louder");
 
       expect(again.saved).toBe(MAX_VARIANTS);
-      expect(again.variant.id).toBe(takes[0]?.variant.id ?? "");
+      expect(again.variant.id).not.toBe(takes[0]?.variant.id);
       expect(yield* read(id, again.variant.file)).toBe("Take 1, louder");
+
+      const saved = feedbackOf(yield* getItem(id), feedbackId)?.variants?.saved ?? [];
+
+      expect(saved.map((take) => take.label)).toEqual(labels);
+      expect(saved[0]?.id).toBe(again.variant.id);
 
       const note = yield* addFeedback(id, { body: "Note", media: VIDEO });
 

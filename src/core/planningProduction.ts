@@ -1,15 +1,18 @@
 import { Effect, Option, Schema } from "effect";
 
 import { adoptedPlan } from "./adoption.ts";
+import type { CanvasRequest } from "./canvasChange.ts";
+import { canvasRequestOf } from "./canvasEdit.ts";
 import { syncRowBindings } from "./canvasFigureEdit.ts";
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { fileKey } from "./fileName.ts";
 import { withItemLock } from "./itemLock.ts";
+import { type IfMatch, checkMatch, checkOwner, ownerOf } from "./itemRevision.ts";
 import { getItem, type Item } from "./items.ts";
 import { creativeFor, type Planning, type PlanVersion } from "./planning.ts";
 import { advanceRows, canvasOf, rowOf } from "./planningCanvas.ts";
-import { readPlanning, writePlanning } from "./planningFile.ts";
+import { loadPlanning, writePlanning } from "./planningFile.ts";
 import { PlanValue } from "./planningResult.ts";
 import { feedbackForKey } from "./requestKey.ts";
 import { type Feedback, type FeedbackInput, ItemPointer } from "./schema.ts";
@@ -74,96 +77,153 @@ const sameOutline = Schema.toEquivalence(Outline);
 
 const sameIdeas = Schema.toEquivalence(Schema.Array(Pitch));
 
-export const preparePlanning = Effect.fn("planning.prepare")(
-  function* (id: string, input: FeedbackInput) {
-    const target = input.storyboard ?? input.creative;
-    const base = target?.base;
-    const row = input.creative?.kind === "produce" ? input.creative.row : undefined;
+/** The request as it will be saved, and the plan once a draft it was made from is a version. */
+const checkpointRequest = Effect.fnUntraced(function* (
+  item: Item,
+  original: Planning,
+  input: FeedbackInput,
+) {
+  const target = input.storyboard ?? input.creative;
+  const base = target?.base;
+  const row = input.creative?.kind === "produce" ? input.creative.row : undefined;
+  const unchanged = { input, book: original };
 
-    if (base === undefined && row === undefined) return input;
-    const item = yield* getItem(id);
-    const existing = feedbackForKey(item, input.requestKey);
-
-    // A draft made after the first send must not be checkpointed by its retry.
-    if (Option.isSome(existing))
-      return { duplicate: true as const, item, feedback: existing.value };
-
-    const original = yield* readPlanning(item);
-
-    if (target === undefined || base === undefined) {
-      if (row !== undefined && Option.isNone(rowOf(canvasOf(original), original.versions, { row })))
-        return yield* invalid(
-          "That storyboard row was removed. Pick a row to make the video from.",
-        );
-
-      return input;
-    }
-
-    const from = yield* versionOf(original, base);
-
-    if (target.parent !== from.feedbackId) return yield* conflict();
-    const { book, version } = yield* checkpoint(original, from);
-    const selection = original.drafts.find((d) => d.base === base)?.value;
-    const selected = selection?.kind === "ideas" ? selection.selected : undefined;
-
-    const current = yield* creativeFor(version, item.doc.feedback, selected).pipe(
-      Effect.fromOption,
-      Effect.mapError(conflict),
-    );
-
-    const submitted = target.plan;
-
-    if (
-      submitted !== undefined &&
-      (current.plan === undefined || !samePlan(submitted, current.plan))
-    )
-      return yield* conflict();
-
-    if (
-      input.creative?.outline !== undefined &&
-      (current.outline === undefined || !sameOutline(input.creative.outline, current.outline))
-    )
-      return yield* conflict();
-
-    const request = input.creative;
-
-    if (
-      request !== undefined &&
-      (request.kind !== "ideas" || request.conversation === true) &&
-      !sameIdeas(request.ideas ?? [], current.ideas ?? [])
-    )
-      return yield* conflict();
-
-    if (input.storyboard !== undefined && current.plan === undefined) return yield* conflict();
-
-    if (row !== undefined && Option.isNone(rowOf(canvasOf(book), book.versions, { row })))
+  if (target === undefined || base === undefined) {
+    if (row !== undefined && Option.isNone(rowOf(canvasOf(original), original.versions, { row })))
       return yield* invalid("That storyboard row was removed. Pick a row to make the video from.");
 
-    if (request?.kind === "produce" && current.plan !== undefined) {
-      const whole = current.plan;
+    return unchanged;
+  }
 
-      const plan =
-        request.adopt === undefined ? whole : Option.getOrElse(adoptedPlan(request), () => whole);
+  const from = yield* versionOf(original, base);
 
-      yield* checkArtwork(item, plan);
-    }
+  if (target.parent !== from.feedbackId) return yield* conflict();
+  const { book, version } = yield* checkpoint(original, from);
+  const selection = original.drafts.find((d) => d.base === base)?.value;
+  const selected = selection?.kind === "ideas" ? selection.selected : undefined;
 
-    if (book !== original) yield* writePlanning(item, book);
+  const current = yield* creativeFor(version, item.doc.feedback, selected).pipe(
+    Effect.fromOption,
+    Effect.mapError(conflict),
+  );
 
-    if (input.storyboard !== undefined) {
-      const plan = current.plan!;
-      const shotIds = input.storyboard.selected.map((n) => plan.shots[n - 1]!.id!);
+  const submitted = target.plan;
 
-      return { ...input, storyboard: { ...input.storyboard, plan, base: version.id, shotIds } };
-    }
+  if (submitted !== undefined && (current.plan === undefined || !samePlan(submitted, current.plan)))
+    return yield* conflict();
 
-    if (request === undefined) return yield* invalid("Choose a planning request.");
-    const fresh = request.kind === "ideas" && request.conversation !== true ? {} : current;
+  if (
+    input.creative?.outline !== undefined &&
+    (current.outline === undefined || !sameOutline(input.creative.outline, current.outline))
+  )
+    return yield* conflict();
 
-    return { ...input, creative: { ...request, ...fresh, kind: request.kind, base: version.id } };
-  },
-  (effect, id) => withItemLock("planning", { id }, effect),
-);
+  const request = input.creative;
+
+  if (
+    request !== undefined &&
+    (request.kind !== "ideas" || request.conversation === true) &&
+    !sameIdeas(request.ideas ?? [], current.ideas ?? [])
+  )
+    return yield* conflict();
+
+  if (input.storyboard !== undefined && current.plan === undefined) return yield* conflict();
+
+  if (row !== undefined && Option.isNone(rowOf(canvasOf(book), book.versions, { row })))
+    return yield* invalid("That storyboard row was removed. Pick a row to make the video from.");
+
+  if (request?.kind === "produce" && current.plan !== undefined) {
+    const whole = current.plan;
+
+    const plan =
+      request.adopt === undefined ? whole : Option.getOrElse(adoptedPlan(request), () => whole);
+
+    yield* checkArtwork(item, plan);
+  }
+
+  if (input.storyboard !== undefined) {
+    const plan = current.plan!;
+    const shotIds = input.storyboard.selected.map((n) => plan.shots[n - 1]!.id!);
+
+    return {
+      input: { ...input, storyboard: { ...input.storyboard, plan, base: version.id, shotIds } },
+      book,
+    };
+  }
+
+  if (request === undefined) return yield* invalid("Choose a planning request.");
+  const fresh = request.kind === "ideas" && request.conversation !== true ? {} : current;
+
+  return {
+    input: { ...input, creative: { ...request, ...fresh, kind: request.kind, base: version.id } },
+    book,
+  };
+});
+
+/**
+ * Under the planning lock, from one read of the plan: check it is still the one `ifMatch` names,
+ * checkpoint the draft a request on a version was made from, and fix the request's canvas
+ * selection. A request sent before is found by its key first, so a retry never checkpoints a draft
+ * made after its first send. `authorize` runs once the request is found valid, before the
+ * checkpoint is saved.
+ */
+export type PlanningRequest =
+  | { readonly duplicate: true; readonly item: Item; readonly feedback: Feedback }
+  | {
+      readonly duplicate: false;
+      readonly input: FeedbackInput;
+      readonly canvas: CanvasRequest | undefined;
+    };
+
+const ready = (input: FeedbackInput, canvas: CanvasRequest | undefined): PlanningRequest => ({
+  duplicate: false,
+  input,
+  canvas,
+});
+
+export const preparePlanning = <E = never, R = never>(
+  id: string,
+  input: FeedbackInput,
+  ifMatch?: IfMatch,
+  authorize: Effect.Effect<void, E, R> = Effect.void,
+) =>
+  withItemLock(
+    "planning",
+    { id },
+    Effect.gen(function* () {
+      const item = yield* getItem(id);
+      const existing = feedbackForKey(item, input.requestKey);
+
+      if (Option.isSome(existing))
+        return { duplicate: true, item, feedback: existing.value } satisfies PlanningRequest;
+      const owner = ownerOf(item);
+      yield* checkOwner(ifMatch, owner);
+      const target = input.storyboard ?? input.creative;
+
+      const reads =
+        target?.base !== undefined ||
+        (input.creative?.kind === "produce" && input.creative.row !== undefined) ||
+        input.canvas !== undefined ||
+        ifMatch?.planning !== undefined;
+
+      if (!reads) return ready(input, undefined);
+      const read = yield* loadPlanning(item);
+      yield* checkMatch(ifMatch, "planning", owner, read.revision);
+      const checked = yield* checkpointRequest(item, read.book, input);
+
+      const selection =
+        input.canvas === undefined ? undefined : yield* canvasRequestOf(checked.book, input.canvas);
+
+      if (checked.book === read.book) return ready(checked.input, selection);
+      yield* authorize;
+      const saved = yield* writePlanning(item, checked.book);
+
+      return ready(
+        checked.input,
+        selection === undefined ? undefined : { ...selection, revision: saved.revision ?? 0 },
+      );
+    }),
+  );
 
 export const ProductionCopy = Schema.Struct({
   version: Schema.Literal(1),

@@ -2,9 +2,11 @@ import { Effect, Option, Schema } from "effect";
 
 import { adoptedPlan } from "./adoption.ts";
 import type { Composition, LiveComposition } from "./composition.ts";
+import { filmToken } from "./compositionEdits.ts";
 import { liveComposition } from "./compositionStore.ts";
 import { type CutfacError, InvalidRequest } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
+import { type IfMatch, NO_REVISION, checkMatch, ownerOf, textRevision } from "./itemRevision.ts";
 import { getItem, type Item } from "./items.ts";
 import type { Concept } from "./storyboard.ts";
 import { prunePairs, removePair, renderPair } from "./styleCheckPairs.ts";
@@ -143,17 +145,32 @@ const checkFrame = (shot: PlanFramedShot, frame: number, film: Composition | und
   return Effect.void;
 };
 
-export const readStyleCheck = Effect.fn("styleCheck.read")(function* (
+/** The saved check, if it reads, and the token of its bytes: "none" without the file. */
+export const loadStyleCheck = Effect.fn("styleCheck.load")(function* (
   item: Pick<Item, "dir">,
   production: string,
 ) {
   const ws = yield* Workspace;
   const file = fileOf(item, production);
   const found = yield* ws.exists(file).pipe(Effect.option);
+  const absent = { doc: Option.none<StyleCheckDoc>(), revision: NO_REVISION };
 
-  if (!Option.contains(found, true)) return Option.none<StyleCheckDoc>();
+  if (!Option.contains(found, true)) return absent;
+  const text = yield* ws.readText(file).pipe(Effect.option);
 
-  return yield* ws.readText(file).pipe(Effect.flatMap(decodeDoc), Effect.option);
+  if (Option.isNone(text)) return absent;
+
+  return {
+    doc: yield* decodeDoc(text.value).pipe(Effect.option),
+    revision: yield* textRevision(text.value),
+  };
+});
+
+export const readStyleCheck = Effect.fn("styleCheck.read")(function* (
+  item: Pick<Item, "dir">,
+  production: string,
+) {
+  return (yield* loadStyleCheck(item, production)).doc;
 });
 
 const writeStyleCheck = Effect.fnUntraced(function* (
@@ -180,10 +197,12 @@ export const styleCheckView = Effect.fn("styleCheck.view")(function* (
   const item = yield* getItem(id);
   const { plan, adopted } = yield* productionOf(item, production);
   const framed = framedShots(plan);
-  const saved = Option.getOrNull(yield* readStyleCheck(item, production));
+  const loaded = yield* loadStyleCheck(item, production);
+  const saved = Option.getOrNull(loaded.doc);
+  const { revision } = loaded;
   const live = yield* liveComposition(item);
 
-  if (Option.isNone(live)) return { saved, current: [] } satisfies StyleCheckView;
+  if (Option.isNone(live)) return { saved, current: [], revision } satisfies StyleCheckView;
 
   const film = bySceneFilm(live.value.film, adopted);
 
@@ -198,12 +217,21 @@ export const styleCheckView = Effect.fn("styleCheck.view")(function* (
     return checkShot(film, target.framed, target.number, frame, "auto");
   });
 
-  return { saved, current } satisfies StyleCheckView;
+  return { saved, current, revision } satisfies StyleCheckView;
 });
 
+/**
+ * The user picks the frame that represents a shot. With `ifMatch`, the item's incarnation, the
+ * saved check and the film must still be the ones it names, so a late choice never overwrites a
+ * newer one.
+ */
 export const chooseStyleFrame = Effect.fn("styleCheck.chooseFrame")(
-  function* (id: string, choice: StyleFrameChoice) {
+  function* (id: string, choice: StyleFrameChoice, ifMatch?: IfMatch) {
     const item = yield* getItem(id);
+    const owner = ownerOf(item);
+    yield* checkMatch(ifMatch, "film", owner, yield* filmToken(item));
+    const existing = yield* loadStyleCheck(item, choice.production);
+    yield* checkMatch(ifMatch, "style", owner, existing.revision);
     const { plan, adopted } = yield* productionOf(item, choice.production);
     const target = framedShots(plan).find((shot) => shot.id === choice.shot);
 
@@ -214,9 +242,7 @@ export const chooseStyleFrame = Effect.fn("styleCheck.chooseFrame")(
     const film = Option.getOrUndefined(Option.map(live, (doc) => bySceneFilm(doc.film, adopted)));
 
     yield* checkFrame(target, choice.frame, film);
-
-    const existing = yield* readStyleCheck(item, choice.production);
-    const previous = Option.getOrNull(existing);
+    const previous = Option.getOrNull(existing.doc);
 
     const check =
       film === undefined

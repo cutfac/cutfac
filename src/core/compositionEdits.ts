@@ -3,6 +3,7 @@ import { Effect, Option } from "effect";
 import { type LiveComposition } from "./composition.ts";
 import { commitRevision, trackDraft, type RevisionEdit } from "./compositionHistory.ts";
 import {
+  currentRevision,
   matchesRevision,
   openRevision,
   rememberRevision,
@@ -17,6 +18,7 @@ import {
   withFilmLock,
 } from "./compositionStore.ts";
 import { Conflict } from "./errors.ts";
+import { NO_REVISION } from "./itemRevision.ts";
 import type { Item } from "./items.ts";
 import type { Feedback, EditContext } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
@@ -105,46 +107,58 @@ export const returnToSelection = Effect.fnUntraced(function* (
   yield* withFilmLock(item, returnToSelectionInLock(item, f, revision));
 });
 
+/** The token of the live film; "none" without one. */
+export const filmToken = (item: Pick<Item, "dir">) =>
+  Effect.map(currentRevision(item), (film) =>
+    Option.match(film, { onNone: () => NO_REVISION, onSome: (live) => live.revision }),
+  );
+
+/**
+ * Make a saved revision the live film. With `expected`, the film it replaces must still be that
+ * one, or a revision equal to it. Caller holds the item's composition lock (withFilmLock).
+ */
+export const chooseRevisionInLock = Effect.fnUntraced(function* (
+  item: Item,
+  revision: string,
+  edit: RevisionEdit,
+  expected?: string,
+) {
+  const current = yield* liveComposition(item);
+  const next = yield* openRevision(item, revision);
+
+  if (
+    Option.isNone(current) &&
+    edit.variant !== undefined &&
+    item.doc.feedback.some(
+      (f) =>
+        f.id === edit.feedbackId && f.media === undefined && f.variants?.media === next.film.output,
+    )
+  )
+    yield* assertOutput(item, next.film);
+  else if (!Option.exists(current, (c) => c.film.output === next.film.output))
+    return yield* new Conflict({ message: "This version belongs to another video." });
+
+  if (
+    expected !== undefined &&
+    Option.isSome(current) &&
+    current.value.revision !== next.revision &&
+    !(yield* matchesRevision(item, current.value, expected))
+  )
+    return yield* new Conflict({
+      message: "There are newer edits. Review the video history before restoring this request.",
+    });
+
+  if (edit.master !== undefined) yield* placeRevision(item, revision, edit.master);
+  yield* commitRevision(item, current, next, edit);
+
+  return { after: revisionFile(next.revision), revision: next.revision };
+});
+
 export const chooseRevision = Effect.fn("composition.chooseRevision")(function* (
   item: Item,
   revision: string,
   edit: RevisionEdit,
   expected?: string,
 ) {
-  return yield* withFilmLock(
-    item,
-    Effect.gen(function* () {
-      const current = yield* liveComposition(item);
-      const next = yield* openRevision(item, revision);
-
-      if (
-        Option.isNone(current) &&
-        edit.variant !== undefined &&
-        item.doc.feedback.some(
-          (f) =>
-            f.id === edit.feedbackId &&
-            f.media === undefined &&
-            f.variants?.media === next.film.output,
-        )
-      )
-        yield* assertOutput(item, next.film);
-      else if (!Option.exists(current, (c) => c.film.output === next.film.output))
-        return yield* new Conflict({ message: "This version belongs to another video." });
-
-      if (
-        expected !== undefined &&
-        Option.isSome(current) &&
-        current.value.revision !== next.revision &&
-        !(yield* matchesRevision(item, current.value, expected))
-      )
-        return yield* new Conflict({
-          message: "There are newer edits. Review the video history before restoring this request.",
-        });
-
-      if (edit.master !== undefined) yield* placeRevision(item, revision, edit.master);
-      yield* commitRevision(item, current, next, edit);
-
-      return { after: revisionFile(next.revision), revision: next.revision };
-    }),
-  );
+  return yield* withFilmLock(item, chooseRevisionInLock(item, revision, edit, expected));
 });

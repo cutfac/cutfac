@@ -45,7 +45,6 @@ const importPath = (id: string) => `${IMPORTS_DIR}/${id}.yaml`;
 export const importFiles = (id: string): ReferenceFolder => ({
   owner: `${IMPORTS_DIR}/${id}`,
   name: "files",
-  lock: `import-files:${id}`,
 });
 
 export const getImport = Effect.fn("imports.getImport")(function* (id: string) {

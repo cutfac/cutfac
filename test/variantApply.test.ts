@@ -6,7 +6,7 @@ import { type Composition, defineScene, defineVideo } from "../src/core/composit
 import { revisionFile } from "../src/core/compositionRevision.ts";
 import { pickVariant, requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { saveVariant } from "../src/core/editVariants.ts";
-import { Conflict } from "../src/core/errors.ts";
+import { StaleRevision } from "../src/core/errors.ts";
 import { redo, undo } from "../src/core/history.ts";
 import { createItem, getItem, mutateItem } from "../src/core/items.ts";
 import { applyVariantMerge, previewVariantMerge } from "../src/core/variantApply.ts";
@@ -292,8 +292,12 @@ it.live("an old preview revision conflicts and leaves the video, then a new prev
       applyVariantMerge(id, feedbackId, variant.id, { revision: first.revision }),
     );
 
-    expect(conflict).toBeInstanceOf(Conflict);
-    expect(conflict.message).toBe("The video changed since the preview. Check the preview again.");
+    expect(conflict).toBeInstanceOf(StaleRevision);
+    expect(conflict).toMatchObject({
+      part: "film",
+      current: laterRevision,
+      message: "The video changed since the preview. Check the preview again.",
+    });
     expect((yield* liveOf(id)).revision).toBe(laterRevision);
 
     const again = yield* previewVariantMerge(id, feedbackId, variant.id);

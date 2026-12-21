@@ -30,7 +30,7 @@ export { planningDetail, readPlanning, writePlanning };
 
 export { changePlanning, changePlanningWithRevision } from "./planningChange.ts";
 
-export { freezeProduction, preparePlanning } from "./planningProduction.ts";
+export { freezeProduction, type PlanningRequest, preparePlanning } from "./planningProduction.ts";
 
 const invalid = (message: string) => new InvalidRequest({ message });
 

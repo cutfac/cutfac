@@ -5,6 +5,7 @@ import { acceptEdit, skipsMedia, steerEdit } from "../core/editAccept.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
 import { leftLine, waitingLine, waitingPick } from "../core/editWaiting.ts";
 import { hasItemPointers } from "../core/itemPointers.ts";
+import type { IfMatch } from "../core/itemRevision.ts";
 import { findFeedback, getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";
 import { feedbackForKey } from "../core/requestKey.ts";
@@ -90,7 +91,8 @@ const resent = Effect.fnUntraced(function* (id: string, seen: Feedback, steered:
 /**
  * Only the active agent can take a message mid-run, and not one that attaches videos. Separate
  * requests keep their place in line. `authorize` runs at most once, when a new request is found
- * valid, before any of it is saved or steered.
+ * valid, before any of it is saved or steered. A request sent before is answered as its first send
+ * was before `ifMatch` is looked at, since that send's own writes changed the item.
  */
 export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
   id: string,
@@ -99,6 +101,7 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
   settings: ModelSettings,
   delivery: Delivery = "queue",
   authorize: Effect.Effect<void, E, R> = Effect.void,
+  ifMatch?: IfMatch,
 ) {
   const runs = yield* RunRegistry;
   const material = yield* EditMaterial;
@@ -123,7 +126,7 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
 
   const accept = Effect.fnUntraced(function* (pick?: AgentPick) {
     const target = via === "queue" && skipsMedia(input) ? item : id;
-    const accepted = yield* acceptEdit(target, input, pick, authorizeOnce);
+    const accepted = yield* acceptEdit(target, input, pick, authorizeOnce, ifMatch);
 
     if (accepted.duplicate !== true)
       yield* material.prepare(id, accepted.feedback.id, accepted.live);
@@ -162,6 +165,7 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
       input,
       steerTarget.steer,
       authorizeOnce,
+      ifMatch,
     );
 
     if (Option.isSome(steered)) {
@@ -209,7 +213,8 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
     });
   }
 
-  // The run's first save takes the request out of the line; this answer shows it out already.
+  // The run's first save takes the request out of the line; this answer shows it out already,
+  // with the revision of what this send saved (leftLine).
   const left = leftLine(accepted.item, accepted.feedback.id);
   const feedback = yield* findFeedback(left, accepted.feedback.id);
 

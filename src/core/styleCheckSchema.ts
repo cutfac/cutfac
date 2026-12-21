@@ -93,6 +93,8 @@ export type StyleCheckDoc = typeof StyleCheckDoc.Type;
 export const StyleCheckView = Schema.Struct({
   saved: Schema.NullOr(StyleCheckDoc),
   current: Schema.Array(ShotCheck),
+  /** The token of the saved check's bytes, "none" without one, for a frame choice to send back. */
+  revision: Schema.String,
 });
 
 export type StyleCheckView = typeof StyleCheckView.Type;

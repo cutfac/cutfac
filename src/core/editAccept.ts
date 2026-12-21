@@ -1,7 +1,6 @@
 import { Effect, Option, Predicate, Result } from "effect";
 
 import { checkAdoption } from "./adoption.ts";
-import { prepareCanvasRequest } from "./canvasEdit.ts";
 import { anchorSelection } from "./clipSelection.ts";
 import { type LiveComposition, sources } from "./composition.ts";
 import { checkSource, rememberRevision } from "./compositionRevision.ts";
@@ -13,6 +12,7 @@ import { editImages, followUpPrompt } from "./editPrompt.ts";
 import { saveBefore } from "./editSnapshots.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { type CheckedPointers, checkItemPointers, hasItemPointers } from "./itemPointers.ts";
+import { type IfMatch, checkOwner, ownerOf } from "./itemRevision.ts";
 import {
   type Item,
   addFeedback,
@@ -24,7 +24,7 @@ import {
   updateFeedback,
 } from "./items.ts";
 import { isPlanning } from "./planningResult.ts";
-import { freezeProduction, preparePlanning } from "./planningStore.ts";
+import { type PlanningRequest, freezeProduction, preparePlanning } from "./planningStore.ts";
 import { feedbackForKey } from "./requestKey.ts";
 import type { Steer } from "./runRegistry.ts";
 import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
@@ -51,6 +51,10 @@ export interface EditAccepted {
 
 const planningOrCanvas = (input: FeedbackInput) =>
   input.canvas !== undefined || isPlanning({ ...input, body: input.body.trim() });
+
+/** A request is checked against the item's incarnation only; its film has its own revision. */
+const ownerOnly = (ifMatch: IfMatch | undefined): IfMatch | undefined =>
+  ifMatch === undefined ? undefined : { owner: ifMatch.owner };
 
 export const skipsMedia = (input: FeedbackInput) => {
   // Trimming alone must not turn a message with a media selection into a command that ignores it.
@@ -104,9 +108,11 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* <E = never, R = 
   input: FeedbackInput,
   steer: Steer,
   authorize: Effect.Effect<void, E, R> = Effect.void,
+  ifMatch?: IfMatch,
 ) {
   if (hasItemPointers(input)) return Option.none<EditRequested>();
   const current = yield* getItem(id);
+  yield* checkOwner(ifMatch, ownerOf(current));
   const original = yield* findFeedback(current, feedbackId);
   const media = yield* editMedia(current, input);
   const message = yield* feedbackMessage(id, input, yield* newUuid);
@@ -139,15 +145,19 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* <E = never, R = 
     return Option.none<EditRequested>();
   }
 
-  const item = yield* mutateItem(id, (doc) =>
-    updateFeedback(doc, id, feedbackId, (entry) => ({
-      ...entry,
-      followUps: [...(entry.followUps ?? []), followUp],
-      variants:
-        input.variants !== undefined && input.variants > 1
-          ? { saved: [], ...entry.variants, wanted: input.variants }
-          : entry.variants,
-    })),
+  const item = yield* mutateItem(
+    id,
+    (doc) =>
+      updateFeedback(doc, id, feedbackId, (entry) => ({
+        ...entry,
+        followUps: [...(entry.followUps ?? []), followUp],
+        variants:
+          input.variants !== undefined && input.variants > 1
+            ? { saved: [], ...entry.variants, wanted: input.variants }
+            : entry.variants,
+      })),
+    undefined,
+    ownerOnly(ifMatch),
   );
 
   return Option.some<EditRequested>({
@@ -176,10 +186,14 @@ const checkSaving = Effect.fnUntraced(function* (
     if (film.assets[src] === "missing") yield* checkSource(item, src, "missing");
 });
 
+const targetsPlan = (input: FeedbackInput) =>
+  input.canvas !== undefined || input.storyboard !== undefined || input.creative !== undefined;
+
 const selectEdit = Effect.fnUntraced(function* <E, R>(
   current: Item,
   input: FeedbackInput,
   authorize: Effect.Effect<void, E, R>,
+  ifMatch: IfMatch | undefined,
 ) {
   const { id } = current;
   const pointed = yield* checkItemPointers(id, input.pointers);
@@ -187,26 +201,19 @@ const selectEdit = Effect.fnUntraced(function* <E, R>(
 
   yield* checkSaving(current, input, pointed, media?.live);
 
-  const planned =
-    input.storyboard?.base !== undefined ||
-    input.creative?.base !== undefined ||
-    (input.creative?.kind === "produce" && input.creative.row !== undefined);
-
   // Preparing a plan saves its draft as a version as it checks the request.
-  if (planned) yield* authorize;
-  const prepared = planned ? yield* preparePlanning(id, input) : input;
+  const planning: PlanningRequest = targetsPlan(input)
+    ? yield* preparePlanning(id, input, ifMatch, authorize)
+    : { duplicate: false, input, canvas: undefined };
 
-  if ("duplicate" in prepared) return prepared;
+  if (planning.duplicate) return planning;
+  const prepared = planning.input;
   const adopted = prepared.creative;
 
   if (adopted?.adopt !== undefined) yield* checkAdoption(current, adopted);
+  yield* authorize;
 
-  const canvas =
-    input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas);
-
-  if (!planned) yield* authorize;
-
-  return { media, prepared, canvas, pointed };
+  return { duplicate: false as const, media, prepared, canvas: planning.canvas, pointed };
 });
 
 const duplicate = (item: Item, feedback: Feedback): EditAccepted => ({
@@ -225,21 +232,25 @@ const priorRequest = (item: Item, key: string | undefined) =>
  * range or frame must be made later. A request without media is about the item as a whole, such
  * as making its first video. A request `waiting` for the board's agent gets its "before" side
  * when its turn comes, so it starts from what the requests before it left. `authorize` runs once
- * a new request is found valid, before any of it is saved; a request sent before skips it.
+ * a new request is found valid, before any of it is saved; a request sent before skips it, and
+ * so does `ifMatch`: the item must still be the incarnation it names, and a request on the plan
+ * the plan it names, checked as the draft it was made from is saved.
  */
 export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R = never>(
   target: string | Item,
   input: FeedbackInput,
   waiting?: AgentPick,
   authorize: Effect.Effect<void, E, R> = Effect.void,
+  ifMatch?: IfMatch,
 ) {
   const current = Predicate.isString(target) ? yield* getItem(target) : target;
   const { id } = current;
   const existing = priorRequest(current, input.requestKey);
 
   if (Option.isSome(existing)) return existing.value;
-
-  const selection = yield* Effect.result(selectEdit(current, input, authorize));
+  yield* checkOwner(ifMatch, ownerOf(current));
+  const once = yield* Effect.cached(authorize);
+  const selection = yield* Effect.result(selectEdit(current, input, once, ifMatch));
 
   if (Result.isFailure(selection)) {
     if (input.requestKey !== undefined) {
@@ -251,7 +262,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R 
     return yield* Effect.fail(selection.failure);
   }
 
-  if ("duplicate" in selection.success)
+  if (selection.success.duplicate)
     return duplicate(selection.success.item, selection.success.feedback);
 
   const { media, prepared, canvas, pointed } = selection.success;
@@ -293,6 +304,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R 
     startAtAcceptance,
     pointed,
     true,
+    ownerOnly(ifMatch),
   );
 
   if (fresh.duplicate === true) return duplicate(fresh.item, fresh.feedback);

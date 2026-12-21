@@ -2,7 +2,8 @@ import { Effect, Ref } from "effect";
 
 import { editDir } from "./editFiles.ts";
 import { saveBefore } from "./editSnapshots.ts";
-import { InvalidRequest, type NotFound } from "./errors.ts";
+import { InvalidRequest, type NotFound, type StaleRevision } from "./errors.ts";
+import { type IfMatch, staleRevision } from "./itemRevision.ts";
 import { findFeedback, getItem, type Item, mutateItem, updateFeedback } from "./items.ts";
 import type { AgentName, AgentPick, Feedback, ItemDoc } from "./schema.ts";
 import { nowIso } from "./time.ts";
@@ -65,7 +66,10 @@ export const beginEdit = Effect.fn("edits.beginEdit")(function* (id: string, fee
   return { item: next, feedback: yield* findFeedback(next, feedbackId) };
 });
 
-/** `item` once the run started for the request saves it: out of the waiting line. */
+/**
+ * `item` as the run started for the request will save it: out of the waiting line. For display
+ * only: `revision` stays the token of the bytes `item` was read from, which this doc no longer is.
+ */
 export const leftLine = (item: Item, feedbackId: string): Item => ({
   ...item,
   doc: {
@@ -78,41 +82,59 @@ export const leftLine = (item: Item, feedbackId: string): Item => ({
   },
 });
 
-/** Change what a request still waiting for its turn asks for. */
+/**
+ * Change what a request still waiting for its turn asks for. With `seenBody`, it must still ask
+ * what the user saw; with `ifMatch`, the item must still be the one it names.
+ */
 export const rewordWaiting = Effect.fn("edits.rewordWaiting")(function* (
   id: string,
   feedbackId: string,
   body: string,
+  seenBody?: string,
+  ifMatch?: IfMatch,
 ) {
   const text = body.trim();
 
   if (text === "") return yield* new InvalidRequest({ message: "A request needs a message" });
 
-  return yield* mutateItem(id, (doc): Effect.Effect<ItemDoc, InvalidRequest | NotFound> =>
-    doc.feedback.some((f) => f.id === feedbackId && isWaiting(f))
-      ? updateFeedback(doc, id, feedbackId, (entry) => ({ ...entry, body: text }))
-      : Effect.fail(new InvalidRequest({ message: "Only a waiting request can be changed" })),
+  return yield* mutateItem(
+    id,
+    (doc, item): Effect.Effect<ItemDoc, InvalidRequest | NotFound | StaleRevision> => {
+      const entry = doc.feedback.find((f) => f.id === feedbackId && isWaiting(f));
+
+      if (entry === undefined)
+        return Effect.fail(
+          new InvalidRequest({ message: "Only a waiting request can be changed" }),
+        );
+
+      if (seenBody !== undefined && entry.body !== seenBody)
+        return Effect.fail(staleRevision("item", item.revision));
+
+      return updateFeedback(doc, id, feedbackId, (current) => ({ ...current, body: text }));
+    },
+    undefined,
+    ifMatch,
   );
 });
 
 /**
- * Take requests out of the item's waiting line: the one named, or all of them. They never ran, so
- * they go, with the files made for them, once the item is saved without them.
+ * Take requests out of the item's waiting line: the one named, the ones listed that still wait,
+ * or all of them. They never ran, so they go, with the files made for them, once the item is
+ * saved without them. With `ifMatch`, the item must still be the one it names.
  */
 export const cancelWaiting = Effect.fn("edits.cancelWaiting")(function* (
   id: string,
   feedbackId?: string,
+  feedbackIds?: ReadonlyArray<string>,
+  ifMatch?: IfMatch,
 ) {
   const ws = yield* Workspace;
+  const listed = feedbackIds === undefined ? undefined : new Set(feedbackIds);
 
   const cancelled = (f: Feedback) =>
-    isWaiting(f) && (feedbackId === undefined || f.id === feedbackId);
-
-  const { doc } = yield* getItem(id);
-
-  if (feedbackId !== undefined && !doc.feedback.some(cancelled)) {
-    return yield* new InvalidRequest({ message: "Only a waiting request can be cancelled" });
-  }
+    isWaiting(f) &&
+    (feedbackId === undefined || f.id === feedbackId) &&
+    (listed === undefined || listed.has(f.id));
 
   const folders = yield* Ref.make<ReadonlyArray<string>>([]);
   const committed = yield* Ref.make(false);
@@ -129,7 +151,12 @@ export const cancelWaiting = Effect.fn("edits.cancelWaiting")(function* (
     id,
     (current, item) =>
       Effect.gen(function* () {
+        if (feedbackId !== undefined && !current.feedback.some(cancelled))
+          return yield* new InvalidRequest({ message: "Only a waiting request can be cancelled" });
+
         const feedback = current.feedback.filter((f) => !cancelled(f));
+
+        if (feedback.length === current.feedback.length) return current;
         const kept = new Set(feedback.map((f) => f.id));
 
         const gone = current.feedback
@@ -141,5 +168,6 @@ export const cancelWaiting = Effect.fn("edits.cancelWaiting")(function* (
         return { ...current, feedback };
       }),
     (save) => Effect.andThen(save, Ref.set(committed, true)),
+    ifMatch,
   ).pipe(Effect.ensuring(takeBack));
 });

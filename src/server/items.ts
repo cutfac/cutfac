@@ -42,7 +42,11 @@ const NewItemBody = Schema.Struct({
 
 const PlanningBody = Schema.Struct({ change: PlanningChange, ifMatch: Schema.optional(IfMatch) });
 
-const ReferenceBody = Schema.Struct({ path: Schema.NonEmptyString });
+/** `expect`: the reference as the board listed it, so a file put under its name since stays. */
+const ReferenceBody = Schema.Struct({
+  path: Schema.NonEmptyString,
+  expect: Schema.Struct({ size: Schema.Finite, mtime: Schema.Finite }),
+});
 
 /** A video link to download into an item's references. */
 const LinkBody = Schema.Struct({ url: Schema.NonEmptyString });
@@ -239,8 +243,8 @@ export const itemRoutes = HttpRouter.addAll([
     "/api/item/references/remove",
     withId((id) =>
       Effect.gen(function* () {
-        const { path } = yield* HttpServerRequest.schemaBodyJson(ReferenceBody);
-        yield* removeReference(yield* getItem(id), path);
+        const { path, expect } = yield* HttpServerRequest.schemaBodyJson(ReferenceBody);
+        yield* removeReference(yield* getItem(id), path, expect);
 
         return yield* itemDetail(yield* getItem(id));
       }),

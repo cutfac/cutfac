@@ -10,6 +10,7 @@ import {
   resolvedFigure,
   syncRowBindings,
 } from "./canvasFigureEdit.ts";
+import { canvasFingerprint } from "./canvasFingerprint.ts";
 import { canvasLookup, NOTE_HEIGHT, NOTE_WIDTH } from "./canvasLayout.ts";
 import type { BindLookup } from "./figureModel.ts";
 import { slugify } from "./fileName.ts";
@@ -40,8 +41,19 @@ export const CanvasTarget = Schema.Struct({
 
 export type CanvasTarget = typeof CanvasTarget.Type;
 
-/** What a request stores: the selection and the planning revision the user saw when sending it. */
-export const CanvasRequest = Schema.Struct({ ...CanvasTarget.fields, revision });
+const Fingerprints = Schema.Record(CanvasId, Schema.String);
+
+/**
+ * What a request stores: the selection, the planning revision the user saw when sending it, and
+ * the fingerprint of each item it may change as it was then. An item changed since if its revision
+ * is newer or its fingerprint differs, which a restore that moved the revision back still shows.
+ * Requests from before fingerprints compare revisions only.
+ */
+export const CanvasRequest = Schema.Struct({
+  ...CanvasTarget.fields,
+  revision,
+  fingerprints: Schema.optionalKey(Fingerprints),
+});
 
 export type CanvasRequest = typeof CanvasRequest.Type;
 
@@ -66,6 +78,8 @@ export const CanvasChangeRecord = Schema.Struct({
   ops: Schema.Array(CanvasEditOp),
   entries: Schema.Array(CanvasChangeEntry),
   skipped: Schema.Array(CanvasSkip),
+  /** Each added or changed item as the change left it, for undo to tell whether it moved on. */
+  fingerprints: Schema.optionalKey(Fingerprints),
   undone: Schema.optionalKey(
     Schema.Struct({ revision, at: Schema.String, skipped: Schema.Array(CanvasSkip) }),
   ),
@@ -177,7 +191,20 @@ export function applyCanvasEdit(
   const originalIndex = new Map(canvas.items.map((item, index) => [item.id, index]));
   const selected = new Set(request.selected);
   const taken = new Set(byId.keys());
-  const stale = (id: string) => (byId.get(id)?.rev ?? 0) > request.revision;
+  const seen = request.fingerprints;
+
+  const stale = (id: string) => {
+    const item = byId.get(id);
+
+    if (item === undefined) return false;
+
+    return (
+      (item.rev ?? 0) > request.revision ||
+      (seen !== undefined && seen[id] !== canvasFingerprint(item))
+    );
+  };
+
+  const gone = (id: string) => seen?.[id] !== undefined && !byId.has(id);
 
   const removedNotes = new Set(
     edit.ops.flatMap((op) =>
@@ -200,6 +227,11 @@ export function applyCanvasEdit(
   const changes = new Map<string, CanvasChangeEntry>();
   const skipped: CanvasSkip[] = [];
   const reportedStale = new Set<string>();
+
+  const skipStale = (id: string) => {
+    if (!reportedStale.has(id)) skipped.push({ id, reason: staleReason });
+    reportedStale.add(id);
+  };
 
   const insert = (item: CanvasItem) => {
     taken.add(item.id);
@@ -276,6 +308,11 @@ export function applyCanvasEdit(
     if (target === undefined) {
       if (taken.has(op.id)) continue;
 
+      if (gone(op.id)) {
+        skipStale(op.id);
+        continue;
+      }
+
       return refuse(
         `Canvas item ${op.id} does not exist. Read the canvas layout and use an existing item id.`,
       );
@@ -287,8 +324,7 @@ export function applyCanvasEdit(
       );
 
     if (stale(op.id)) {
-      if (!reportedStale.has(op.id)) skipped.push({ id: op.id, reason: staleReason });
-      reportedStale.add(op.id);
+      skipStale(op.id);
       continue;
     }
 
@@ -336,6 +372,16 @@ export function applyCanvasEdit(
       ? staged
       : (syncRowBindings(input.book, { ...input.book, canvas: staged }).canvas ?? staged);
 
+  const left = new Map(nextCanvas.items.map((item) => [item.id, item]));
+
+  const fingerprints = Object.fromEntries(
+    entries.flatMap((entry) => {
+      const item = entry.change === "removed" ? undefined : left.get(entry.id);
+
+      return item === undefined ? [] : [[entry.id, canvasFingerprint(item)]];
+    }),
+  );
+
   const record: CanvasChangeRecord = {
     feedback,
     revision: stamp,
@@ -343,6 +389,7 @@ export function applyCanvasEdit(
     ops: edit.ops,
     entries,
     skipped,
+    fingerprints,
   };
 
   const changed: string[] = [];

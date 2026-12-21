@@ -87,7 +87,11 @@ describe("canvas requests on the board server", () => {
         const stored = yield* getItem("clip");
 
         expect(stored.doc.feedback).toHaveLength(2);
-        expect(stored.doc.feedback.at(-1)?.canvas).toEqual({ selected: [], revision: 0 });
+        expect(stored.doc.feedback.at(-1)?.canvas).toEqual({
+          selected: [],
+          revision: 0,
+          fingerprints: {},
+        });
         expect(stored.doc.feedback.at(-1)?.waiting).toBe("claude");
 
         const after = yield* endings(server, "clip");

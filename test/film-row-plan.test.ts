@@ -60,6 +60,7 @@ const production = (content: Concept): Production => ({
 
 const checkView = (frames: Readonly<Record<string, number>>): StyleCheckView => ({
   saved: null,
+  revision: "none",
   current: Object.entries(frames).map(([id, frame], index) => ({
     shot: id,
     number: index + 1,

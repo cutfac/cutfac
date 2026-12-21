@@ -1,15 +1,17 @@
+// @effect-diagnostics strictEffectProvide:off
 import { expect } from "bun:test";
 import { join } from "node:path";
 
 import { Effect, FileSystem } from "effect";
 
 import { editImages } from "../src/core/editPrompt.ts";
-import { InvalidRequest, NotFound } from "../src/core/errors.ts";
+import { Conflict, InvalidRequest, NotFound } from "../src/core/errors.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
 import {
   addReferences,
   itemReferences,
   listReferences,
+  type ReferenceStamp,
   removeReference,
 } from "../src/core/references.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -35,8 +37,14 @@ const add = (id: string, files: ReadonlyArray<{ source: string; path: string }>)
 const list = (id: string) =>
   Effect.flatMap(getItem(id), (item) => listReferences(itemReferences(item)));
 
-const remove = (id: string, path: string) =>
-  Effect.flatMap(getItem(id), (item) => removeReference(item, path));
+/** Remove a reference as the board listed it, or with `stamp` for one listed earlier. */
+const remove = (id: string, path: string, stamp?: ReferenceStamp) =>
+  Effect.gen(function* () {
+    const item = yield* getItem(id);
+    const shown = (yield* listReferences(itemReferences(item))).find((r) => r.path === path);
+
+    yield* removeReference(item, path, stamp ?? shown ?? { size: 0, mtime: 0 });
+  });
 
 it.live("keeps dropped files and folders, with a folder's structure, and lists them", () =>
   Effect.gen(function* () {
@@ -138,7 +146,55 @@ it.live("removes one file or folder, and nothing outside the references", () =>
       expect(yield* Effect.flip(remove(item.id, path))).toBeInstanceOf(InvalidRequest);
     }
 
-    expect(yield* Effect.flip(remove(item.id, "references/gone.png"))).toBeInstanceOf(NotFound);
+    yield* remove(item.id, "references/gone.png");
+  }),
+);
+
+// Regression: deleting a reference the user saw removed a different file put under its name since.
+it.live("a reference replaced since it was listed stays, and one already gone is left so", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const item = yield* createItem({ title: "Launch" });
+
+    yield* add(item.id, [{ source: yield* upload("logo.png", "old"), path: "logo.png" }]);
+    const [seen] = yield* list(item.id);
+    const file = `${item.dir}/references/logo.png`;
+    yield* ws.writeText(file, "the new logo");
+
+    const error = yield* Effect.flip(remove(item.id, "references/logo.png", seen));
+
+    expect(error).toBeInstanceOf(Conflict);
+    expect(yield* ws.readText(file)).toBe("the new logo");
+
+    yield* ws.remove(file);
+    yield* remove(item.id, "references/logo.png", seen);
+    expect(yield* list(item.id)).toEqual([]);
+  }),
+);
+
+// Regression: two processes adding at once both took the free name, and one file replaced the other.
+it.live("two processes adding at once never take the same name", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const item = yield* createItem({ title: "Launch" });
+    const other = Workspace.layer(ws.root);
+    const names = Array.from({ length: 12 }, (_, n) => `shot-${n}.png`);
+
+    const drop = (label: string) =>
+      Effect.forEach(names, (name) =>
+        Effect.map(upload(name, `${label} ${name}`), (source) => ({ source, path: name })),
+      );
+
+    const board = yield* drop("board");
+    const agent = yield* drop("agent");
+
+    yield* Effect.all([add(item.id, board), add(item.id, agent).pipe(Effect.provide(other))], {
+      concurrency: "unbounded",
+    });
+
+    const listed = yield* list(item.id);
+
+    expect(listed).toHaveLength(names.length * 2);
   }),
 );
 

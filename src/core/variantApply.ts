@@ -9,12 +9,14 @@ import {
   timeline,
   totalFrames,
 } from "./composition.ts";
+import { filmToken } from "./compositionEdits.ts";
 import { describeFilm, openRevision, revisionFile } from "./compositionRevision.ts";
 import { requestSelection } from "./compositionSelection.ts";
 import { liveComposition, saveFilmInLock, withFilmLock } from "./compositionStore.ts";
 import { showsBaseline, snapshotAfter } from "./editSnapshots.ts";
 import { markKept, versionChoices } from "./editVariants.ts";
-import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
+import { Conflict, type CutfacError, InvalidRequest, StaleRevision } from "./errors.ts";
+import { type IfMatch, checkMatch, ownerOf } from "./itemRevision.ts";
 import { findFeedback, getItem } from "./items.ts";
 import {
   type MergeBlock,
@@ -278,68 +280,75 @@ export const previewVariantMerge = Effect.fn("variantApply.previewVariantMerge")
   };
 });
 
+/**
+ * Take part of a version into the film, as previewed at `options.revision`. Everything the merge
+ * depends on is checked under the film lock before anything changes: the item and film `ifMatch`
+ * names, the preview's revision, its choices and the version.
+ */
 export const applyVariantMerge = Effect.fn("variantApply.applyVariantMerge")(function* (
   id: string,
   feedbackId: string,
   variantId: string,
   options: VariantMergeOptions & { readonly revision: string },
   before?: Effect.Effect<void, CutfacError, Workspace>,
+  ifMatch?: IfMatch,
 ) {
-  const item = yield* withFilmLock(
+  return yield* withFilmLock(
     { id },
     Effect.gen(function* () {
       if (before !== undefined) yield* before;
+      const read = yield* getItem(id);
+      const owner = ownerOf(read);
+      yield* checkMatch(ifMatch, "item", owner, read.revision);
+      yield* checkMatch(ifMatch, "film", owner, yield* filmToken(read));
+      const f = yield* findFeedback(read, feedbackId);
+      const preview = yield* previewVariantMerge(id, feedbackId, variantId, options);
 
-      return yield* snapshotAfter(id, feedbackId, true);
-    }),
-  );
+      if (preview.status !== "ready")
+        return yield* new InvalidRequest({ message: preview.message });
 
-  const f = yield* findFeedback(item, feedbackId);
-  const preview = yield* previewVariantMerge(id, feedbackId, variantId, options);
+      if (preview.revision !== options.revision)
+        return yield* new StaleRevision({
+          message: "The video changed since the preview. Check the preview again.",
+          part: "film",
+          current: preview.revision,
+        });
 
-  if (preview.status !== "ready") return yield* new InvalidRequest({ message: preview.message });
+      const ids = new Set(preview.items.map((entry) => entry.id));
+      const stale = Object.keys(options.choices ?? {}).find((key) => !ids.has(key));
 
-  if (preview.revision !== options.revision)
-    return yield* new Conflict({
-      message: "The video changed since the preview. Check the preview again.",
-    });
+      if (stale !== undefined)
+        return yield* new InvalidRequest({
+          message: `Check the preview again: ${stale} is no longer a choice.`,
+        });
 
-  const ids = new Set(preview.items.map((entry) => entry.id));
-  const stale = Object.keys(options.choices ?? {}).find((key) => !ids.has(key));
+      const chosen = f.variants?.saved.find((variant) => variant.id === variantId);
 
-  if (stale !== undefined)
-    return yield* new InvalidRequest({
-      message: `Check the preview again: ${stale} is no longer a choice.`,
-    });
+      if (chosen === undefined)
+        return yield* new InvalidRequest({
+          message: `No version ${variantId} on ${feedbackId}. ${versionChoices(f)}`,
+        });
 
-  if (preview.taken === 0) return { item, revision: undefined, taken: 0 };
+      // The preview already counts the film as back on the request's selection.
+      const item = yield* snapshotAfter(id, feedbackId, true);
 
-  const chosen = f.variants?.saved.find((variant) => variant.id === variantId);
+      if (preview.taken === 0) return { item, revision: undefined, taken: 0 };
 
-  if (chosen === undefined)
-    return yield* new InvalidRequest({
-      message: `No version ${variantId} on ${feedbackId}. ${versionChoices(f)}`,
-    });
+      const part = {
+        start: secondsAt(preview.film.film.fps, preview.range.from),
+        end: secondsAt(preview.film.film.fps, preview.range.until),
+      };
 
-  const part = {
-    start: secondsAt(preview.film.film.fps, preview.range.from),
-    end: secondsAt(preview.film.film.fps, preview.range.until),
-  };
-
-  return yield* withFilmLock(
-    item,
-    Effect.gen(function* () {
       const saved = yield* saveFilmInLock(
         item,
         preview.film.film,
         options.revision,
-        {
-          cause: "edit",
-          feedbackId,
-          variant: chosen.label,
-          part,
-        },
+        { cause: "edit", feedbackId, variant: chosen.label, part },
         before,
+      ).pipe(
+        Effect.catchTag("StaleRevision", () =>
+          Effect.fail(new Conflict({ message: "The video changed while taking this part." })),
+        ),
       );
 
       const kept = yield* markKept(

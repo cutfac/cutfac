@@ -10,6 +10,7 @@ import {
   type CanvasRequest,
   type CanvasTarget,
 } from "./canvasChange.ts";
+import { canvasFingerprints } from "./canvasFingerprint.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
 import { getItem, type Item } from "./items.ts";
@@ -35,28 +36,32 @@ const appliedOf = (record: CanvasChangeRecord, replay: boolean): CanvasApplied =
 };
 
 /**
- * Check a board selection against the saved canvas and record the planning revision it was made
- * at. Fails with InvalidRequest naming any selected id that is no longer on the canvas.
+ * Check a board selection against `book`'s canvas and record the planning revision it was made at,
+ * with the fingerprint of each item the request may change. Fails with InvalidRequest when a
+ * selected id is no longer on the canvas.
  */
+export const canvasRequestOf = (book: Planning, target: CanvasTarget) => {
+  const { items } = canvasOf(book);
+  const ids = new Set(items.map((entry) => entry.id));
+
+  if (target.selected.some((id) => !ids.has(id)))
+    return Effect.fail(
+      new InvalidRequest({ message: "Some selected canvas items are gone. Select them again." }),
+    );
+
+  return Effect.succeed<CanvasRequest>({
+    selected: target.selected,
+    revision: book.revision ?? 0,
+    fingerprints: canvasFingerprints(items, target.selected),
+  });
+};
+
+/** `canvasRequestOf` the item's saved plan. */
 export const prepareCanvasRequest = Effect.fn("canvas.prepareRequest")(function* (
   itemId: string,
   target: CanvasTarget,
 ) {
-  const item = yield* getItem(itemId);
-  const book = yield* readPlanning(item);
-  const ids = new Set(canvasOf(book).items.map((entry) => entry.id));
-
-  if (target.selected.some((id) => !ids.has(id)))
-    return yield* new InvalidRequest({
-      message: "Some selected canvas items are gone. Select them again.",
-    });
-
-  const request: CanvasRequest = {
-    selected: target.selected,
-    revision: book.revision ?? 0,
-  };
-
-  return request;
+  return yield* canvasRequestOf(yield* readPlanning(yield* getItem(itemId)), target);
 });
 
 /**

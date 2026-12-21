@@ -59,7 +59,7 @@ const ListOpenFeedback = tool("list_open_feedback", {
 const ResolveFeedback = tool("resolve_feedback", {
   description:
     "Mark a request as complete and describe what you delivered, including text-only answers, edits and reference downloads. " +
-    "When you need the user's answer, ask in your reply and leave the request open. " +
+    "When you need the user's answer, ask in your reply and leave the request open. A request the user already closed keeps their resolution. " +
     "Only edited media gets an 'after' version to compare and approve. Leave a downloaded reference in references/. " +
     "With versions saved by save_variant, the media goes back to how it was until the user picks one on the board.",
   parameters: Schema.Struct({

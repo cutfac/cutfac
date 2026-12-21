@@ -86,28 +86,33 @@ describe("cancelling waiting requests", () => {
     }),
   );
 
-  it.live("cancelling the line takes the files of a request that joined after it was read", () =>
+  // Regression: Cancel all on a board that read the line took a request that joined after the read.
+  it.live(
+    "cancelling the listed requests keeps one that joined after the board read the line",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const owner = yield* createItem({ title: "Owner" });
+        const one = yield* lineUp(owner, "one");
+        const seen = (yield* getItem(owner.id)).doc.feedback.map((f) => f.id);
+        const two = yield* lineUp(owner, "two");
+
+        yield* cancelWaiting(owner.id, undefined, seen);
+
+        expect(seen).toStrictEqual([one]);
+        expect((yield* getItem(owner.id)).doc.feedback.map((f) => f.id)).toStrictEqual([two]);
+        expect(yield* requestFolders(ws, owner)).toStrictEqual([two]);
+      }),
+  );
+
+  it.live("cancelling the line without a list takes every waiting request and its files", () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;
       const owner = yield* createItem({ title: "Owner" });
-      const file = `${owner.dir}/item.yaml`;
-      const stale = yield* Ref.make(true);
 
       yield* lineUp(owner, "one");
-      yield* ws.copy(file, "before.yaml");
       yield* lineUp(owner, "two");
-
-      yield* cancelWaiting(owner.id).pipe(
-        Effect.provideService(Workspace, {
-          ...ws,
-          readText: (path) =>
-            path === file
-              ? Effect.flatMap(Ref.getAndSet(stale, false), (old) =>
-                  ws.readText(old ? "before.yaml" : path),
-                )
-              : ws.readText(path),
-        }),
-      );
+      yield* cancelWaiting(owner.id);
 
       expect((yield* getItem(owner.id)).doc.feedback).toStrictEqual([]);
       expect(yield* requestFolders(ws, owner)).toStrictEqual([]);

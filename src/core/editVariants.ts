@@ -1,12 +1,13 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Ref } from "effect";
 
 import type { LiveComposition } from "./composition.ts";
 import { rememberRevision } from "./compositionRevision.ts";
 import { liveComposition } from "./compositionStore.ts";
 import { saveCodeTo } from "./editCode.ts";
 import { isKeptFile, itemRel, variantCodeDir, variantsDir } from "./editFiles.ts";
-import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
+import { type CutfacError, InvalidRequest, StaleRevision } from "./errors.ts";
 import { withItemLock } from "./itemLock.ts";
+import type { IfMatch } from "./itemRevision.ts";
 import {
   type Decision,
   type Item,
@@ -71,7 +72,8 @@ export const versionChoices = (f: Feedback) => {
 
 /**
  * Save the media as it is now as one version of a request, for the user to compare with the
- * others and pick from. Saving again under the same label replaces that version.
+ * others and pick from. Saving again under the same label replaces that version with a new id.
+ * The request must still await the user's decision when the take is recorded.
  */
 export const saveVariant = Effect.fn("edits.saveVariant")(
   function* (
@@ -88,14 +90,11 @@ export const saveVariant = Effect.fn("edits.saveVariant")(
     const f = yield* findFeedback(item, feedbackId);
     const film = Option.getOrUndefined(yield* liveComposition(item));
     const { name, live } = variantSave(item, f, mediaName, film);
-    const fixed = f.variants?.media ?? f.media;
     const title = label.trim();
     const saved = f.variants?.saved ?? [];
     const replaced = saved.find((v) => v.label === title);
 
-    if (f.decision !== undefined) {
-      return yield* new InvalidRequest({ message: `The user already decided on ${feedbackId}` });
-    }
+    yield* savable(f, feedbackId);
 
     if (title === "") return yield* new InvalidRequest({ message: "A version needs a label" });
 
@@ -103,9 +102,7 @@ export const saveVariant = Effect.fn("edits.saveVariant")(
       return yield* new InvalidRequest({ message: "Name the media file this is a version of" });
     }
 
-    if (fixed !== undefined && name !== fixed) {
-      return yield* new InvalidRequest({ message: `Versions of this request are of ${fixed}` });
-    }
+    yield* sameMedia(f, name);
 
     if (live === undefined && !item.media.some((m) => m.name === name)) {
       return yield* new InvalidRequest({ message: `No media named ${name} on ${id}` });
@@ -118,11 +115,7 @@ export const saveVariant = Effect.fn("edits.saveVariant")(
       });
     }
 
-    if (replaced === undefined && saved.length >= MAX_VARIANTS) {
-      return yield* new InvalidRequest({
-        message: `A request holds at most ${MAX_VARIANTS} versions; save under a label already used to replace one`,
-      });
-    }
+    if (replaced === undefined && saved.length >= MAX_VARIANTS) return yield* full();
 
     if (live !== undefined) {
       if (expected === undefined) {
@@ -133,14 +126,18 @@ export const saveVariant = Effect.fn("edits.saveVariant")(
       }
 
       if (expected !== live.revision) {
-        return yield* new Conflict({
+        return yield* new StaleRevision({
           message:
             "The video changed after your compose. Call compose with the item id, make this take again on the latest revision, then save it.",
+          part: "film",
+          current: live.revision,
         });
       }
     }
 
-    const variantId = replaced?.id ?? (yield* shortId);
+    // A new take gets a new id, even under a label already used, so a pick of the take the user
+    // saw never keeps another.
+    const variantId = yield* shortId;
     const revision = live?.revision;
 
     const base =
@@ -172,17 +169,36 @@ export const saveVariant = Effect.fn("edits.saveVariant")(
       at: yield* nowIso,
     };
 
-    const next = yield* mutateItem(id, (doc) =>
-      updateFeedback(doc, id, feedbackId, (entry) => {
-        const current = entry.variants?.saved ?? [];
+    const dropped = yield* Ref.make(Option.none<Variant>());
 
-        const versions = current.some((v) => v.id === variantId)
-          ? current.map((v) => (v.id === variantId ? variant : v))
-          : [...current, variant];
+    const next = yield* mutateItem(id, (doc, current) =>
+      Effect.gen(function* () {
+        const entry = yield* findFeedback(current, feedbackId);
+        yield* savable(entry, feedbackId);
+        yield* sameMedia(entry, name);
+        const versions = entry.variants?.saved ?? [];
+        const old = versions.find((v) => v.label === title);
 
-        return { ...entry, variants: { ...entry.variants, media: name, saved: versions } };
+        if (old === undefined && versions.length >= MAX_VARIANTS) return yield* full();
+        yield* Ref.set(dropped, Option.fromUndefinedOr(old));
+
+        return yield* updateFeedback(doc, id, feedbackId, (found) => ({
+          ...found,
+          variants: {
+            ...found.variants,
+            media: name,
+            saved:
+              old === undefined
+                ? [...versions, variant]
+                : versions.map((v) => (v.id === old.id ? variant : v)),
+          },
+        }));
       }),
-    );
+    ).pipe(Effect.onError(() => dropTake(item, f, variant)));
+
+    const old = yield* Ref.get(dropped);
+
+    if (Option.isSome(old)) yield* dropTake(next, f, old.value);
 
     const variants = (yield* findFeedback(next, feedbackId)).variants;
 
@@ -190,6 +206,34 @@ export const saveVariant = Effect.fn("edits.saveVariant")(
   },
   (effect, id) => withItemLock("composition", { id }, effect),
 );
+
+const savable = (f: Feedback, feedbackId: string) =>
+  f.decision === undefined
+    ? Effect.void
+    : Effect.fail(new InvalidRequest({ message: `The user already decided on ${feedbackId}` }));
+
+const sameMedia = (f: Feedback, name: string) => {
+  const fixed = f.variants?.media ?? f.media;
+
+  return fixed === undefined || name === fixed
+    ? Effect.void
+    : Effect.fail(new InvalidRequest({ message: `Versions of this request are of ${fixed}` }));
+};
+
+const full = () =>
+  new InvalidRequest({
+    message: `A request holds at most ${MAX_VARIANTS} versions; save under a label already used to replace one`,
+  });
+
+/** The files of a take a new one replaced under its label: its copy and its code. */
+const dropTake = Effect.fnUntraced(function* (item: Item, f: Feedback, old: Variant) {
+  const ws = yield* Workspace;
+  const dir = variantsDir(item, f.id);
+  const copy = `${item.dir}/${old.file}`;
+
+  if (copy.startsWith(`${dir}/`)) yield* Effect.ignore(ws.remove(copy));
+  yield* Effect.ignore(ws.remove(variantCodeDir(item, f.id, old.id)));
+});
 
 /** The user kept `picked`, whose copy is `after`; the other versions stay to switch to. */
 export const markKept = Effect.fnUntraced(function* (
@@ -279,35 +323,44 @@ export const verdictOn = (
 };
 
 /**
- * Delete the versions the user didn't keep once the item is done. Requests still
- * waiting for a pick keep theirs; the kept copies stay for undo.
+ * Delete the versions the user didn't keep once the item is done. Requests still waiting for a
+ * pick keep theirs; the kept copies stay for undo. Which requests are settled, and whether the item
+ * is done, is read under the item's lease; with `ifMatch`, the item must still be the one it names.
  */
-export const pruneVersions = Effect.fn("edits.pruneVersions")(function* (id: string) {
+export const pruneVersions = Effect.fn("edits.pruneVersions")(function* (
+  id: string,
+  ifMatch?: IfMatch,
+) {
   const ws = yield* Workspace;
-  const item = yield* getItem(id);
+  const pruned = yield* Ref.make<ReadonlyArray<string>>([]);
 
-  if (item.doc.status !== "done") return item;
+  const next = yield* mutateItem(
+    id,
+    (doc) => {
+      if (doc.status !== "done") return Effect.succeed(doc);
+      const settled = doc.feedback.filter((f) => f.decision !== undefined && hasVersions(f));
 
-  const settled = new Set(
-    item.doc.feedback.filter((f) => f.decision !== undefined && hasVersions(f)).map((f) => f.id),
+      if (settled.length === 0) return Effect.succeed(doc);
+      const ids = new Set(settled.map((f) => f.id));
+
+      return Effect.as(Ref.set(pruned, [...ids]), {
+        ...doc,
+        feedback: doc.feedback.map((f) =>
+          ids.has(f.id) && f.variants !== undefined
+            ? { ...f, variants: { ...f.variants, saved: [] } }
+            : f,
+        ),
+      });
+    },
+    undefined,
+    ifMatch,
   );
 
-  if (settled.size === 0) return item;
-
-  const next = yield* mutateItem(id, (doc) =>
-    Effect.succeed({
-      ...doc,
-      feedback: doc.feedback.map((f) =>
-        settled.has(f.id) && f.variants !== undefined
-          ? { ...f, variants: { ...f.variants, saved: [] } }
-          : f,
-      ),
-    }),
+  yield* Effect.forEach(
+    yield* Ref.get(pruned),
+    (feedbackId) => ws.remove(variantsDir(next, feedbackId)),
+    { discard: true },
   );
-
-  yield* Effect.forEach(settled, (feedbackId) => ws.remove(variantsDir(item, feedbackId)), {
-    discard: true,
-  });
 
   return next;
 });

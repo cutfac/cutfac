@@ -26,7 +26,8 @@ import {
   withFilmLock,
 } from "./compositionStore.ts";
 import { newUuid, sha256 } from "./crypto.ts";
-import { CommandFailed, Conflict, InvalidRequest } from "./errors.ts";
+import { CommandFailed, Conflict, InvalidRequest, StaleRevision } from "./errors.ts";
+import { NO_REVISION } from "./itemRevision.ts";
 import { type Item } from "./items.ts";
 import { parseProbe, probeStreams } from "./media.ts";
 import { stopPath } from "./renderState.ts";
@@ -57,7 +58,11 @@ export const exportPlan = Effect.fn("composition.plan")(function* (
   const { film } = current.value;
 
   if (revision !== current.value.revision)
-    return yield* new Conflict({ message: "Read the latest composition before rendering." });
+    return yield* new StaleRevision({
+      message: "Read the latest composition before rendering.",
+      part: "film",
+      current: current.value.revision,
+    });
 
   if (range !== undefined && range.until > totalFrames(film))
     return yield* new InvalidRequest({ message: "Range is outside the video." });
@@ -162,8 +167,10 @@ const checkRevision = Effect.fnUntraced(function* (
   const now = yield* currentRevision(item);
 
   if (!Option.exists(now, (n) => n.revision === doc.revision))
-    return yield* new Conflict({
+    return yield* new StaleRevision({
       message: "The composition changed during the export. Render its latest revision.",
+      part: "film",
+      current: Option.match(now, { onNone: () => NO_REVISION, onSome: (n) => n.revision }),
     });
 });
 
@@ -242,8 +249,10 @@ export const exportComposition = Effect.fn("composition.export")(
       plan.download === undefined ? yield* liveComposition(item) : Option.some(plan.download);
 
     if (Option.isNone(snapshot) || snapshot.value.revision !== plan.revision)
-      return yield* new Conflict({
+      return yield* new StaleRevision({
         message: "The composition changed. Read it again before exporting.",
+        part: "film",
+        current: Option.match(snapshot, { onNone: () => NO_REVISION, onSome: (d) => d.revision }),
       });
     const doc = snapshot.value;
     const { film } = doc;

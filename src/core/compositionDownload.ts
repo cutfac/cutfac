@@ -3,13 +3,15 @@ import { Duration, Effect, Option } from "effect";
 import { COMPOSITION_COMMAND, type TimelineFrame } from "./composition.ts";
 import { retainMaster, savedMaster } from "./compositionHistory.ts";
 import { assertOutput, liveComposition, withFilmLock } from "./compositionStore.ts";
-import { CommandFailed, Conflict } from "./errors.ts";
+import { CommandFailed, Conflict, StaleRevision } from "./errors.ts";
+import { NO_REVISION } from "./itemRevision.ts";
 import type { Item } from "./items.ts";
 import type { RenderJobs } from "./render.ts";
 import { Workspace } from "./workspace.ts";
 
-const outdated = () =>
-  new Conflict({ message: "The video has changed. Check the latest edit before exporting." });
+const OUTDATED = "The video has changed. Check the latest edit before exporting.";
+
+const outdated = () => new Conflict({ message: OUTDATED });
 
 export const downloadComposition = Effect.fn("composition.download")(function* <E, R>(
   item: Item,
@@ -23,7 +25,12 @@ export const downloadComposition = Effect.fn("composition.download")(function* <
   const read = Effect.gen(function* () {
     const doc = yield* liveComposition(item);
 
-    if (Option.isNone(doc) || doc.value.revision !== revision) return yield* outdated();
+    if (Option.isNone(doc) || doc.value.revision !== revision)
+      return yield* new StaleRevision({
+        message: OUTDATED,
+        part: "film",
+        current: Option.match(doc, { onNone: () => NO_REVISION, onSome: (d) => d.revision }),
+      });
 
     return doc.value;
   });
@@ -91,7 +98,9 @@ export const downloadComposition = Effect.fn("composition.download")(function* <
   if (state.status !== "done")
     return yield* new CommandFailed({ message: state.log.at(-1) ?? "Could not export video." });
 
-  if (state.digest === undefined) return yield* existing;
+  // The render saved its output, so a film changed since is no longer a stale request.
+  if (state.digest === undefined)
+    return yield* existing.pipe(Effect.catchTag("StaleRevision", () => Effect.fail(outdated())));
   const file = `${item.dir}/${savedMaster(state.digest)}`;
 
   yield* ws.regularFile(file);

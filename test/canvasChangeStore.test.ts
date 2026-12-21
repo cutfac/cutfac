@@ -71,7 +71,11 @@ it.effect(
 
       const request = yield* prepareCanvasRequest(item.id, { selected: ["n1"] });
 
-      expect(request).toEqual({ selected: ["n1"], revision: 2 });
+      expect(request).toEqual({
+        selected: ["n1"],
+        revision: 2,
+        fingerprints: { n1: expect.any(String) },
+      });
       expect(yield* ws.readText(file)).toBe(before);
 
       const failure = yield* Effect.flip(

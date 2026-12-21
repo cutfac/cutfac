@@ -2,6 +2,7 @@ import { Option, Schema } from "effect";
 
 import type { CanvasRequest } from "./canvasChange.ts";
 import { BindTarget, FigureKind, isFigure } from "./canvasFigure.ts";
+import { canvasFingerprint } from "./canvasFingerprint.ts";
 import { CutFigures } from "./cutFigure.ts";
 import { canvasFigureToGeom, storedFigureBounds } from "./figureAdapt.ts";
 import { boxBindBox, figureBounds, resolveConnector } from "./figureGeometry.ts";
@@ -327,10 +328,17 @@ export function canvasSelection(book: Planning, request: CanvasRequest): CanvasS
   const checkIds =
     request.selected.length > 0 ? request.selected : canvas.items.map((item) => item.id);
 
+  const seen = request.fingerprints;
+
   const changedSinceRequest = checkIds.filter((id) => {
     const item = itemById.get(id);
 
-    return item !== undefined && (item.rev ?? 0) > request.revision;
+    if (item === undefined) return false;
+
+    return (
+      (item.rev ?? 0) > request.revision ||
+      (seen !== undefined && seen[id] !== canvasFingerprint(item))
+    );
   });
 
   return {

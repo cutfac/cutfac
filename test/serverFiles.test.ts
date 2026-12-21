@@ -119,8 +119,20 @@ describe("routes", () => {
 
         expect(prompt).toContain(`${ws.root}/items/clip/references/logo.png`);
 
+        const listed = yield* decodedOf(
+          Schema.Struct({
+            references: Schema.Array(
+              Schema.Struct({ path: Schema.String, size: Schema.Finite, mtime: Schema.Finite }),
+            ),
+          }),
+          yield* send("/api/item?id=clip"),
+        );
+
+        const photos = listed.references.find((r) => r.path === "references/photos");
+
         const removed = yield* sendJson("POST", "/api/item/references/remove?id=clip", {
           path: "references/photos",
+          expect: { size: photos?.size ?? 0, mtime: photos?.mtime ?? 0 },
         });
 
         expect(yield* jsonOf(removed)).toMatchObject({
@@ -129,6 +141,7 @@ describe("routes", () => {
 
         const outside = yield* sendJson("POST", "/api/item/references/remove?id=clip", {
           path: "item.yaml",
+          expect: { size: 0, mtime: 0 },
         });
 
         expect(outside.status).toBe(400);

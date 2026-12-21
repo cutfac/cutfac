@@ -85,6 +85,7 @@ describe("canvas requests", () => {
       expect(requested.feedback.canvas).toEqual({
         selected: ["n1"],
         revision: book.revision ?? 0,
+        fingerprints: { n1: expect.any(String) },
       });
 
       const stored = yield* getItem(item.id);

@@ -1,0 +1,157 @@
+import { expect } from "bun:test";
+
+import { Effect } from "effect";
+
+import { acceptEdit } from "../src/core/editAccept.ts";
+import { requestEdit, resolveEdit } from "../src/core/edits.ts";
+import { rewordWaiting } from "../src/core/editWaiting.ts";
+import { StaleRevision } from "../src/core/errors.ts";
+import { ownerOf } from "../src/core/itemRevision.ts";
+import { type Item, addFeedback, createItem, getItem } from "../src/core/items.ts";
+import { loadPlanning } from "../src/core/planningFile.ts";
+import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
+import type { FeedbackInput } from "../src/core/schema.ts";
+import { testEffect } from "./effect.ts";
+import { itemFiles } from "./itemFiles.ts";
+import { tempWorkspace } from "./support.ts";
+
+const it = testEffect(tempWorkspace("requests"));
+
+const frame = { sketch: "", visual: "Platform", purpose: "Opening", seconds: 2, line: "Go" };
+
+const concept = {
+  title: "Return",
+  why: "Waiting",
+  shots: [frame, { ...frame, visual: "Steps", line: "Stay" }],
+};
+
+const entryOf = (item: Item, feedbackId: string) =>
+  item.doc.feedback.find((f) => f.id === feedbackId);
+
+/** A storyboard the user is editing: a draft on its first version, and the plan's revision. */
+const drafting = Effect.fnUntraced(function* () {
+  const item = yield* createItem({ title: "Return" });
+  const { feedback } = yield* requestEdit(item.id, { body: "Plan", creative: { kind: "board" } });
+
+  const resolved = yield* resolveEdit(item.id, feedback.id, "Ready", undefined, {
+    concepts: [concept],
+  });
+
+  const version = (yield* readPlanning(resolved)).versions[0]!;
+
+  if (version.value.kind !== "board") return yield* Effect.die("Missing storyboard");
+  const plan = { ...version.value.plan, title: "Coming back" };
+
+  yield* changePlanning(item.id, {
+    kind: "draft",
+    base: version.id,
+    expected: null,
+    value: { kind: "board", plan },
+  });
+
+  const current = yield* getItem(item.id);
+  const { revision } = yield* loadPlanning(current);
+
+  const input: FeedbackInput = {
+    body: "Make the opening slower",
+    requestKey: "send-1",
+    storyboard: { parent: feedback.id, base: version.id, plan, selected: [1] },
+  };
+
+  return { id: item.id, input, ifMatch: { owner: ownerOf(current), planning: revision } };
+});
+
+// Regression: a request sent from a plan another window changed saved the user's draft as a
+// version first and only then failed.
+it.live("a storyboard request on a plan changed since it was read saves nothing", () =>
+  Effect.gen(function* () {
+    const { id, input, ifMatch } = yield* drafting();
+
+    yield* changePlanning(id, {
+      kind: "canvas",
+      ops: [{ op: "add", item: { id: "n1", kind: "note", x: 0, y: 900, text: "Later" } }],
+    });
+
+    const before = yield* itemFiles(id);
+    const error = yield* Effect.flip(acceptEdit(id, input, undefined, Effect.void, ifMatch));
+
+    expect(error).toBeInstanceOf(StaleRevision);
+    expect(error).toMatchObject({ part: "planning" });
+    expect(yield* itemFiles(id)).toEqual(before);
+  }),
+);
+
+// Regression: a send retried after its first attempt landed was refused as stale, because that
+// attempt's own checkpoint changed the plan the retry names.
+it.live("a send retried with its request key is answered as the first send was", () =>
+  Effect.gen(function* () {
+    const { id, input, ifMatch } = yield* drafting();
+    const first = yield* acceptEdit(id, input, undefined, Effect.void, ifMatch);
+    const again = yield* acceptEdit(id, input, undefined, Effect.void, ifMatch);
+
+    expect(again.duplicate).toBe(true);
+    expect(again.feedback.id).toBe(first.feedback.id);
+  }),
+);
+
+// Regression: a comment added from a board that read the item before another change was saved
+// as if the board had seen that change.
+it.live("a comment added from a stale read is refused", () =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Clip" });
+    const ifMatch = { owner: ownerOf(item), item: item.revision };
+    yield* addFeedback(item.id, { body: "From another window" });
+    const before = yield* itemFiles(item.id);
+
+    const error = yield* Effect.flip(
+      addFeedback(
+        item.id,
+        { body: "Late" },
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        false,
+        ifMatch,
+      ),
+    );
+
+    expect(error).toBeInstanceOf(StaleRevision);
+    expect(error).toMatchObject({ part: "item" });
+    expect(yield* itemFiles(item.id)).toEqual(before);
+  }),
+);
+
+// Regression: rewording a waiting request replaced the text another window had just given it.
+it.live("rewording a request whose text changed since it was read keeps the newer text", () =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Clip" });
+    const asked = "Make it short";
+    const { feedback } = yield* addFeedback(item.id, { body: asked }, { agent: "claude" });
+
+    yield* rewordWaiting(item.id, feedback.id, "Make it shorter", asked);
+    const error = yield* Effect.flip(rewordWaiting(item.id, feedback.id, "Make it red", asked));
+
+    expect(error).toBeInstanceOf(StaleRevision);
+    expect(error).toMatchObject({ part: "item" });
+    expect(entryOf(yield* getItem(item.id), feedback.id)?.body).toBe("Make it shorter");
+  }),
+);
+
+// Regression: an agent resolving a request after the user closed it replaced the user's
+// resolution with the agent's.
+it.live("an agent resolving a request the user already closed keeps the user's resolution", () =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Clip" });
+    const { feedback } = yield* addFeedback(item.id, { body: "Tighten the cut" });
+
+    yield* resolveEdit(item.id, feedback.id, "Fine as it is");
+    const after = yield* resolveEdit(item.id, feedback.id, "Tightened the second scene");
+
+    expect(entryOf(after, feedback.id)).toMatchObject({
+      status: "resolved",
+      resolution: "Fine as it is",
+    });
+  }),
+);

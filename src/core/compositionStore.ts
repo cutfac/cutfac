@@ -28,10 +28,11 @@ import { checkReplacement, editableSource } from "./compositionSource.ts";
 
 export { describeFilm, encodeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
 
-import { Conflict, type CutfacError, InvalidRequest } from "./errors.ts";
+import { Conflict, type CutfacError, InvalidRequest, StaleRevision } from "./errors.ts";
 import { byteLength } from "./fileName.ts";
 import { readHistory } from "./historyStore.ts";
 import { withItemLock } from "./itemLock.ts";
+import { NO_REVISION, staleRevision } from "./itemRevision.ts";
 import { getItem, type Item } from "./items.ts";
 import { applyArtwork, resizedArtwork } from "./styleFrameStore.ts";
 import { Workspace, type FileStat } from "./workspace.ts";
@@ -140,11 +141,9 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
 ) {
   const ws = yield* Workspace;
   const current = yield* currentRevision(item);
+  const revision = Option.getOrUndefined(Option.map(current, (doc) => doc.revision));
 
-  if (Option.getOrUndefined(Option.map(current, (doc) => doc.revision)) !== expected)
-    return yield* new Conflict({
-      message: "The composition changed. Read it again before saving.",
-    });
+  if (revision !== expected) return yield* staleRevision("film", revision ?? NO_REVISION);
 
   const initial = Option.orElse(current, () => Option.fromUndefinedOr(edit?.base));
 
@@ -239,7 +238,11 @@ export const saveCommand = Effect.fn("composition.saveCommand")(function* (
         const base = yield* editableSource(item, source);
 
         if (base.revision !== revision)
-          return yield* new Conflict({ message: "The source video changed. Open it again." });
+          return yield* new StaleRevision({
+            message: "The source video changed. Open it again.",
+            part: "film",
+            current: base.revision,
+          });
 
         return yield* writeFilm(item, command, undefined, { cause: "edit", base });
       }

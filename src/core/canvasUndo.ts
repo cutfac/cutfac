@@ -2,6 +2,7 @@ import { Result } from "effect";
 
 import type { CanvasChangeRecord, CanvasSkip } from "./canvasChange.ts";
 import { frozenArrows } from "./canvasFigureEdit.ts";
+import { canvasFingerprint } from "./canvasFingerprint.ts";
 import { canvasLookup } from "./canvasLayout.ts";
 import type { Planning } from "./planning.ts";
 import {
@@ -17,7 +18,8 @@ const undoSkipReason = "changed after the agent's change";
 
 /**
  * Put the items a recorded change touched back the way they were. Items changed after the change
- * (`rev !== record.revision`) are skipped and reported. Returns the record marked undone.
+ * (content unlike the change left it; for older records, `rev !== record.revision`) are skipped
+ * and reported. Returns the record marked undone.
  */
 export function undoCanvasEdit(
   canvas: PlanningCanvas,
@@ -32,6 +34,12 @@ export function undoCanvasEdit(
   const skipped: CanvasSkip[] = [];
   const restore: Array<{ index: number; item: CanvasItem }> = [];
   const removed: string[] = [];
+  const left = record.fingerprints;
+
+  const asLeft = (item: CanvasItem | undefined): item is CanvasItem =>
+    item !== undefined &&
+    item.rev === record.revision &&
+    (left === undefined || left[item.id] === canvasFingerprint(item));
 
   for (const entry of record.entries) {
     const index = items.findIndex((item) => item.id === entry.id);
@@ -39,7 +47,7 @@ export function undoCanvasEdit(
     if (entry.change === "added") {
       const item = items[index];
 
-      if (item !== undefined && item.rev === record.revision) {
+      if (asLeft(item)) {
         removed.push(item.id);
         items = items.toSpliced(index, 1);
       } else {
@@ -52,11 +60,7 @@ export function undoCanvasEdit(
     if (entry.change === "changed") {
       const item = items[index];
 
-      if (
-        item?.rev !== record.revision ||
-        entry.before === undefined ||
-        entry.before.id !== entry.id
-      ) {
+      if (!asLeft(item) || entry.before === undefined || entry.before.id !== entry.id) {
         skipped.push({ id: entry.id, reason: undoSkipReason });
         continue;
       }

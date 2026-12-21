@@ -23,7 +23,7 @@ import {
   saveFilm,
   saveCommand,
 } from "../core/compositionStore.ts";
-import { Conflict, NotFound } from "../core/errors.ts";
+import { Conflict, NotFound, StaleRevision } from "../core/errors.ts";
 import { getItem, requireItemDir } from "../core/items.ts";
 import { Renders } from "../core/render.ts";
 import { ScrubPreview } from "../core/scrubPreview.ts";
@@ -159,9 +159,16 @@ export const compositionRoutes = HttpRouter.addAll(
             if (source === undefined) yield* saveFilm(item, film, revision, { cause: "edit" });
             else {
               const base = yield* editableSource(item, source);
+              const reopen = "Open the latest video before editing it.";
 
-              if (base.revision !== revision || film.output !== base.film.output)
-                return yield* new Conflict({ message: "Open the latest video before editing it." });
+              if (base.revision !== revision)
+                return yield* new StaleRevision({
+                  message: reopen,
+                  part: "film",
+                  current: base.revision,
+                });
+
+              if (film.output !== base.film.output) return yield* new Conflict({ message: reopen });
               yield* saveFilm(item, film, undefined, { cause: "edit", base });
             }
 

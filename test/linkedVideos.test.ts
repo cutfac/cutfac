@@ -15,7 +15,6 @@ const it = testEffect(Layer.merge(tempWorkspace(), fakeAgents));
 const folder: ReferenceFolder = {
   owner: "items/rice",
   name: "references",
-  lock: "references:rice",
 };
 
 const listed = (...path: string[]) =>

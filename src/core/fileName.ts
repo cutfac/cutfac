@@ -25,7 +25,7 @@ const FNV_OFFSET = 0xcbf29ce484222325n;
 const FNV_PRIME = 0x100000001b3n;
 
 /** FNV-1a: a stable 64-bit hash of `text`, the same in every process that reads the name. */
-const fnv1a = (text: string) => {
+export const fnv1a = (text: string) => {
   let hash = FNV_OFFSET;
 
   for (const byte of encoder.encode(text)) {

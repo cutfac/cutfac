@@ -1,9 +1,12 @@
 import { Effect, Option } from "effect";
 
-import { InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
+import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
+import { withLock } from "./fileLock.ts";
+import { fileKey } from "./fileName.ts";
 import type { Item } from "./items.ts";
 import { extension, type MediaKind, mediaKind } from "./media.ts";
 import { Workspace, type WorkspaceService } from "./workspace.ts";
+import { STATE_DIR } from "./workspaceRoot.ts";
 
 /** The folder in an item for what the user hands the agent to work from: a logo, a script, photos. */
 export const REFERENCES = "references";
@@ -17,16 +20,42 @@ export interface ReferenceFolder {
   readonly owner: string;
   /** The folder inside `owner` that holds the files. */
   readonly name: string;
-  /** Held while files are added, so two drops at once never take the same name. */
-  readonly lock: string;
 }
 
 /** An item's references folder. */
 export const itemReferences = (item: Item): ReferenceFolder => ({
   owner: item.dir,
   name: REFERENCES,
-  lock: `references:${item.id}`,
 });
+
+const LEASE = { timeoutMs: 10_000, baseDelayMs: 5, maxDelayMs: 100 };
+
+const busy = () =>
+  new Conflict({ message: "Another process kept these files busy for 10 s. Try again." });
+
+/**
+ * Hold a references folder across processes, so two drops at once never take the same name and
+ * a removal never races an addition. Named by the owner's spelling on disk; taken alone, never
+ * while holding another lock.
+ */
+const withReferences = <A, E, R>(folder: ReferenceFolder, work: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+
+    const owner = Option.getOrElse(
+      yield* ws.onDisk(folder.owner).pipe(Effect.orElseSucceed(() => Option.none<string>())),
+      () => folder.owner,
+    );
+
+    const lease = `${STATE_DIR}/references/${fileKey(`${owner}/${folder.name}`)}.lock`;
+
+    return yield* ws.exclusive(
+      lease,
+      withLock(lease, () => work, LEASE).pipe(
+        Effect.catchTag("LockBusy", () => Effect.fail(busy())),
+      ),
+    );
+  });
 
 export interface Reference {
   /** Relative to the folder's owner, such as `references/logo.png` in an item. */
@@ -167,8 +196,8 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
     }
   }
 
-  return yield* ws.exclusive(
-    folder.lock,
+  return yield* withReferences(
+    folder,
     Effect.gen(function* () {
       const taken = new Set((yield* ws.list(root)).map((entry) => entry.name.toLowerCase()));
       const added: string[] = [];
@@ -195,25 +224,47 @@ const topLevelName = (path: string) =>
     folder === REFERENCES && rest.length === 0 ? Option.fromUndefinedOr(name) : Option.none(),
   );
 
-/** Delete one file or folder from an item's references. */
+/** What the board shows of a reference, to tell it from another put under the same name. */
+export interface ReferenceStamp {
+  readonly size: number;
+  readonly mtime: number;
+}
+
+/**
+ * Delete one file or folder from an item's references, if it is still the one the user saw,
+ * `expect`, as `listReferences` showed it. One already gone is left so; one put in its place under
+ * the same name stays, and the removal fails with Conflict.
+ */
 export const removeReference = Effect.fn("references.removeReference")(function* (
   item: Item,
   path: string,
+  expect: ReferenceStamp,
 ) {
-  const ws = yield* Workspace;
   const name = topLevelName(path);
 
   if (Option.isNone(name)) {
     return yield* new InvalidRequest({ message: `Not a reference of the item: ${path}` });
   }
 
-  const rel = `${item.dir}/${REFERENCES}/${name.value}`;
+  const folder = itemReferences(item);
 
-  if (!(yield* ws.exists(rel))) {
-    return yield* new NotFound({ message: `No ${path} in ${item.id}` });
-  }
+  yield* withReferences(
+    folder,
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const shown = yield* listReferences(folder);
+      const current = shown.find((entry) => entry.name === name.value);
 
-  yield* ws.remove(rel);
+      if (current === undefined) return;
+
+      if (current.size !== expect.size || current.mtime !== expect.mtime)
+        return yield* new Conflict({
+          message: `${path} was replaced since it was listed, so it stays. Look at it again.`,
+        });
+
+      yield* ws.remove(`${folder.owner}/${REFERENCES}/${name.value}`);
+    }),
+  );
 });
 
 /**

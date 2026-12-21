@@ -3,14 +3,18 @@ import { expect } from "bun:test";
 import { Effect, Layer, Option, Schema } from "effect";
 
 import { defineVideo, type Composition, type Visual } from "../src/core/composition.ts";
+import { filmToken } from "../src/core/compositionEdits.ts";
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit } from "../src/core/edits.ts";
-import { createItem } from "../src/core/items.ts";
+import { StaleRevision } from "../src/core/errors.ts";
+import { NO_REVISION, ownerOf } from "../src/core/itemRevision.ts";
+import { createItem, getItem } from "../src/core/items.ts";
 import { ShotCheck } from "../src/core/styleCheckSchema.ts";
 import {
   checkStyleFrames,
   chooseStyleFrame,
   styleCheckNeeded,
+  styleCheckView,
 } from "../src/core/styleCheckStore.ts";
 import type { StyleFrame } from "../src/core/styleFrame.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -322,4 +326,24 @@ it.live(
       expect(result.next).not.toContain("noted as intended");
     }),
   30_000,
+);
+
+// Regression: a frame choice the board sent late replaced the one another window made since.
+it.live("a late first frame choice is refused once another window chose a frame", () =>
+  Effect.gen(function* () {
+    const { item, feedback } = yield* produce();
+    yield* saveFilm(item, cut(90), undefined);
+    const shown = yield* getItem(item.id);
+    const view = yield* styleCheckView(item.id, feedback.id);
+    const ifMatch = { owner: ownerOf(shown), style: view.revision, film: yield* filmToken(shown) };
+    const choice = { production: feedback.id, shot: "shot-5" };
+
+    yield* chooseStyleFrame(item.id, { ...choice, frame: 20 });
+    const error = yield* Effect.flip(chooseStyleFrame(item.id, { ...choice, frame: 10 }, ifMatch));
+
+    expect(view.revision).toBe(NO_REVISION);
+    expect(error).toBeInstanceOf(StaleRevision);
+    expect(error).toMatchObject({ part: "style" });
+    expect((yield* styleCheckView(item.id, feedback.id)).saved?.shots[0]?.frame).toBe(20);
+  }),
 );
