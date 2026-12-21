@@ -24,6 +24,7 @@ import {
   listItems,
   requireItemDir,
 } from "./itemRead.ts";
+import { keptObservations } from "./keptStore.ts";
 import {
   type RequestFiles,
   type StagedPart,
@@ -285,6 +286,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   preparedCanvas?: CanvasRequest,
   startAtAcceptance: boolean = false,
   admitted?: CheckedPointers,
+  notesKept: boolean = false,
 ) {
   yield* requireItemDir(id);
   const owner = Option.getOrElse(yield* itemOnDisk(id), () => id);
@@ -302,6 +304,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
     (files: RequestFiles, staged: ReadonlyArray<StagedPart>) => (doc: ItemDoc, current: Item) =>
       Effect.gen(function* () {
         if (Option.isSome(feedbackForKey(current, input.requestKey))) return doc;
+        const kept = notesKept ? yield* keptObservations(owner) : [];
         const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
 
         const canvas =
@@ -316,6 +319,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
 
         const entry: Feedback = {
           ...message,
+          keptObservations: kept.length === 0 ? undefined : kept,
           author: input.author ?? "you",
           storyboard: input.storyboard,
           creative: input.creative,

@@ -270,6 +270,13 @@ const locale = Schema.optional(
   ),
 );
 
+const observed = (videos: string) =>
+  Schema.optional(
+    Schema.Array(PointerObservation).annotate(
+      describe(`${videos} titles when the request was taken`),
+    ),
+  );
+
 const messageFields = {
   id: Schema.String,
   at: Schema.String,
@@ -277,11 +284,7 @@ const messageFields = {
   ...targetFields,
   attachments,
   pointers,
-  pointerObservations: Schema.optional(
-    Schema.Array(PointerObservation).annotate(
-      describe("the attached videos' titles when the request was taken"),
-    ),
-  ),
+  pointerObservations: observed("the attached videos'"),
   context: Schema.optional(EditContext),
 };
 
@@ -301,6 +304,7 @@ export type FollowUp = typeof FollowUp.Type;
 
 export const Feedback = Schema.Struct({
   ...messageFields,
+  keptObservations: observed("the videos kept on the item and their"),
   requestKey,
   canvas: Schema.optional(
     CanvasRequest.annotate(

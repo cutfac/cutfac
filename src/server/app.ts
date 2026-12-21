@@ -28,6 +28,7 @@ import { requestGuard } from "./guard.ts";
 import { historyRoutes } from "./history.ts";
 import { importRoutes } from "./imports.ts";
 import { itemRoutes } from "./items.ts";
+import { keptRoutes } from "./kept.ts";
 import { learnedRoutes } from "./learned.ts";
 import { pointerFrameRoutes } from "./pointerFrames.ts";
 import { previewRoutes } from "./previews.ts";
@@ -84,6 +85,7 @@ export const routes = (options: ServerOptions) => {
     workspaceRoutes,
     agentRoutes(options.cli),
     itemRoutes,
+    keptRoutes,
     sampleRoutes,
     styleCheckRoutes,
     adoptionRoutes,

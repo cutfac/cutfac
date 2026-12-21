@@ -5,14 +5,16 @@ import { CanvasLayout, canvasLayout } from "../core/canvasLayout.ts";
 import { awaitsDecision } from "../core/editVariants.ts";
 import { updateDetails } from "../core/history.ts";
 import { getItem, listItems } from "../core/items.ts";
+import { asAttached, keptOrEmpty } from "../core/keptStore.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
 import { Planning } from "../core/planning.ts";
 import { planningDetail } from "../core/planningStore.ts";
+import { PointerEvidence, pointerBatch } from "../core/pointerEvidence.ts";
 import { itemReferences, listReferences } from "../core/references.ts";
 import { Aspect, ItemDoc, ItemPatch, ItemStatus } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
 import { createCountedItem, freeVersionNote, planStatus, workOn } from "../plan.ts";
-import { PointerDetails, pointerDetailsForCall } from "./pointerDetails.ts";
+import { PointerDetails, pointerDetailsWith } from "./pointerDetails.ts";
 import { guardRun } from "./runGuard.ts";
 import {
   AbsDir,
@@ -69,6 +71,13 @@ const ItemDetail = Schema.Struct({
   absDir: AbsDir,
   doc: ItemDoc,
   pointerDetails: Schema.optionalKey(PointerDetails),
+  kept: Schema.optionalKey(
+    Schema.Array(PointerEvidence).annotate(
+      describe(
+        "videos the user keeps on this item for every run, read live; read them, never edit them",
+      ),
+    ),
+  ),
   media: Schema.Array(MediaFile),
   references: Schema.Array(ReferenceFile).annotate(
     describe(
@@ -243,7 +252,12 @@ export const itemsHandlers = ItemsToolkit.toLayer(
 
             const detail = yield* planningDetail(item);
             const planning = "planning" in detail ? detail.planning : undefined;
-            const details = yield* pointerDetailsForCall;
+            const resolve = yield* pointerBatch;
+            const details = pointerDetailsWith(resolve);
+            const { kept } = yield* keptOrEmpty(item.id);
+
+            const keptEvidence =
+              kept.length === 0 ? {} : { kept: yield* resolve(item.id, ...asAttached(kept)) };
 
             const plan =
               planning === undefined
@@ -254,6 +268,7 @@ export const itemsHandlers = ItemsToolkit.toLayer(
               ...item,
               ...plan,
               ...(yield* details(id, item.doc.feedback)),
+              ...keptEvidence,
               absDir: yield* ws.abs(item.dir),
               references: yield* listReferences(itemReferences(item)),
               docs: Object.fromEntries(docs),

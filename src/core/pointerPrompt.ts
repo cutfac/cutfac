@@ -180,8 +180,11 @@ const describePart = Effect.fnUntraced(function* (
   return lines;
 });
 
+export const sourceLabel = (source: Pick<PointerEvidence, "id" | "title">) =>
+  `- ${quotePointerData(source.title)} (item ${displayId(source.id)})`;
+
 function describe(source: PointerEvidence, part: string[]) {
-  const label = `- ${quotePointerData(source.title)} (item ${displayId(source.id)})`;
+  const label = sourceLabel(source);
 
   if (source.state !== "available") {
     const reason = source.state === "replaced" ? "was replaced" : `is ${source.state}`;
@@ -245,6 +248,8 @@ function describe(source: PointerEvidence, part: string[]) {
 
   return lines;
 }
+
+export const describeWholeVideo = (source: PointerEvidence) => describe(source, []);
 
 export const pointerLines = Effect.fn("edits.pointerLines")(function* (
   ownerId: string,

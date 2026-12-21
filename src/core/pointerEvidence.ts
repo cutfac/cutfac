@@ -3,6 +3,7 @@ import { Cache, type Crypto, Effect, Option, Result, Schema } from "effect";
 import { secondsAt, totalFrames } from "./composition.ts";
 import { describeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
 import { WorkspaceError } from "./errors.ts";
+import { itemOnDisk } from "./itemPointers.ts";
 import { getItem, type Item, ITEM_FILE, itemDir, requireItemDir } from "./itemRead.ts";
 import { planTitle } from "./planning.ts";
 import { planFile, readPlanning } from "./planningFile.ts";
@@ -247,29 +248,39 @@ const readIdentity = Effect.fn("pointerEvidence.identity")(
   Effect.orElseSucceed(() => ({ state: "unavailable" as const })),
 );
 
-/** Share reads within one result, never titles observed on different messages. */
+/** The id as the item's folder is spelled on disk, or as given when no such folder is reached. */
+export const spelledOnDisk = (id: string) =>
+  Effect.map(
+    itemOnDisk(id),
+    Option.getOrElse(() => id),
+  );
+
+/**
+ * Share reads within one result, never titles observed on different messages. Each video is read
+ * by its folder's spelling now; what was observed is matched by the id the message stored.
+ */
 export const pointerBatch = Effect.gen(function* () {
   const ws = yield* Workspace;
   const sources = yield* Cache.make({ lookup: readIdentity, capacity: Infinity });
+  const spellings = yield* Cache.make({ lookup: spelledOnDisk, capacity: Infinity });
 
   return Effect.fn("pointerEvidence.resolve")(function* (
     ownerId: string,
     pointers: ReadonlyArray<ItemPointer>,
     observations: ReadonlyArray<PointerObservation> = [],
   ): Effect.fn.Return<ReadonlyArray<PointerEvidence>, never, Crypto.Crypto> {
-    const parent = videoId(ownerId);
+    const owner = yield* Cache.get(spellings, ownerId);
+    const parent = videoId(owner);
 
     return yield* Effect.forEach(pointers, (pointer, index) =>
       Effect.gen(function* () {
-        const {
-          item: { id, created },
-          part,
-        } = pointer;
-
+        const { created } = pointer.item;
+        const { part } = pointer;
+        const id = yield* Cache.get(spellings, pointer.item.id);
         const seen = Option.getOrUndefined(observationFor(pointer, observations[index]));
 
         const source =
-          id === ownerId || id === parent
+          id === owner || id === parent
             ? { state: "unavailable" as const }
             : yield* Cache.get(sources, id);
 
@@ -289,7 +300,7 @@ export const pointerBatch = Effect.gen(function* () {
 
         return {
           ...evidence,
-          part: yield* partEvidence(ws, itemDir(ws, ownerId), part, seen, current),
+          part: yield* partEvidence(ws, itemDir(ws, owner), part, seen, current),
         };
       }),
     );

@@ -5,11 +5,15 @@ import { sourceFile } from "./compositionStore.ts";
 import { editDir } from "./editFiles.ts";
 import type { WorkspaceError } from "./errors.ts";
 import type { Item } from "./items.ts";
+import { KEPT_FILE } from "./keptPointers.ts";
 import { REFERENCES } from "./references.ts";
 import { type Entry, Workspace } from "./workspace.ts";
 
 /** What Cutfac keeps in an item folder itself, which putting the agent's code back leaves alone. */
 const CUTFAC_OWN = new Set(["item.yaml", "history", "edits", "review"]);
+
+/** The kept videos' list, in any spelling a case-insensitive disk opens it by. */
+const isKeptList = (path: string) => path.normalize("NFC").toLowerCase() === KEPT_FILE;
 
 /** Folders of installed packages, which the agent's tools rebuild rather than edit. */
 const PACKAGES = "node_modules";
@@ -100,6 +104,7 @@ export const saveCodeTo = Effect.fnUntraced(function* (item: Item, dir: string) 
     item.dir,
     (path, entry) =>
       CUTFAC_OWN.has(path) ||
+      isKeptList(path) ||
       media.has(path) ||
       entry.name === PACKAGES ||
       (!entry.dir && entry.size > CODE_BYTES),
@@ -121,12 +126,15 @@ export const saveCodeTo = Effect.fnUntraced(function* (item: Item, dir: string) 
 export const restoreCode = (item: Item, feedbackId: string) =>
   restoreCodeFrom(item, codeDir(item, feedbackId));
 
-/** Put the agent's code back as `saveCodeTo` saved it in `dir`; nothing when none was saved. */
+/**
+ * Put the agent's code back as `saveCodeTo` saved it in `dir`; nothing when none was saved. Code
+ * saved before the kept videos were Cutfac's own may hold their list, which stays as it is now.
+ */
 export const restoreCodeFrom = Effect.fnUntraced(function* (item: Item, dir: string) {
   const ws = yield* Workspace;
 
   if (!(yield* ws.exists(dir))) return;
-  const files = yield* filesUnder(dir, () => false);
+  const files = yield* filesUnder(dir, isKeptList);
 
   yield* Effect.forEach(files, ({ path }) => ws.copy(`${dir}/${path}`, `${item.dir}/${path}`), {
     discard: true,

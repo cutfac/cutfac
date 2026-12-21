@@ -162,7 +162,7 @@ The board's video and selection give each message context. Only change the cut w
 
 `get_item` lists what's available, not what to use. Use only files and links the user attached or named in this request or an earlier request it builds on.
 
-Other workspace videos attached to a request are live, read-only references, not snapshots. Find them by message ID in `pointerDetails`. Read only what this request needs, using the given paths or `compose` and `get_item` with the reference ID alone. Never edit, render or export a referenced video, or carry it into later requests. Report a missing or replaced source instead of substituting another video.
+Other workspace videos attached to a request are live, read-only references, not snapshots. Find them by message ID in `pointerDetails`. Read only what this request needs, using the given paths or `compose` and `get_item` with the reference ID alone. Never edit, render or export a referenced video, or carry it into later requests. Report a missing or replaced source instead of substituting another video. Videos kept on an item (`kept` in `get_item`) come with every run on it; the user manages that list on the board, so read them and never edit them or the list.
 
 For an attached `part`, start with its saved `excerpt` (scenes as composition JSON, assets relative to the source folder) and `frame` when present. They show what the user saw when sending. `part.shot` names storyboard cuts of the other video; read their intent, lines and style frames with `get_item` on that video. A part with no timecode or box is the whole saved version the user picked. `part.now` gives the current position in seconds, `gone` or `unknown`. If the source is missing or replaced, use only the saved files.
 

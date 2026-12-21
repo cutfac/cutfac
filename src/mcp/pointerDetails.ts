@@ -7,13 +7,9 @@ export const PointerDetails = Schema.Array(
   Schema.Struct({ messageId: Schema.String, pointers: Schema.Array(PointerEvidence) }),
 );
 
-export const pointerDetailsForCall = Effect.gen(function* () {
-  const resolve = yield* pointerBatch;
-
-  return Effect.fn("mcp.pointerDetails")(function* (
-    ownerId: string,
-    entries: ReadonlyArray<Feedback>,
-  ) {
+/** The videos each message attaches, read through `resolve`, which one call shares. */
+export const pointerDetailsWith = (resolve: Effect.Success<typeof pointerBatch>) =>
+  Effect.fn("mcp.pointerDetails")(function* (ownerId: string, entries: ReadonlyArray<Feedback>) {
     const pointerDetails: Array<(typeof PointerDetails.Type)[number]> = [];
 
     for (const entry of entries) {
@@ -28,4 +24,5 @@ export const pointerDetailsForCall = Effect.gen(function* () {
 
     return pointerDetails.length === 0 ? {} : { pointerDetails };
   });
-});
+
+export const pointerDetailsForCall = Effect.map(pointerBatch, pointerDetailsWith);

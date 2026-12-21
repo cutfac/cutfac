@@ -17,15 +17,17 @@ import {
   versionsWanted,
 } from "./editTarget.ts";
 import { itemFormat } from "./formatSpec.ts";
+import { itemDir } from "./itemRead.ts";
 import type { Item } from "./items.ts";
+import { asAttached, keptOrEmpty } from "./keptStore.ts";
 import { languageName } from "./language.ts";
 import type { Format } from "./library.ts";
 import { mediaKind } from "./media.ts";
 import { planContext } from "./planning.ts";
 import { readPlanning } from "./planningStore.ts";
-import { pointerBatch, resolveItemPointers } from "./pointerEvidence.ts";
+import { pointerBatch, resolveItemPointers, spelledOnDisk } from "./pointerEvidence.ts";
 import { observationFor, partFile } from "./pointerPartEvidence.ts";
-import { pointerLines } from "./pointerPrompt.ts";
+import { describeWholeVideo, pointerLines, sourceLabel } from "./pointerPrompt.ts";
 import { savedFilmLines } from "./productionPrompt.ts";
 import { REFERENCES } from "./references.ts";
 import { DRAFT_FRAME, PREVIEW_HINT } from "./renderProgress.ts";
@@ -58,6 +60,34 @@ const sourceLines = Effect.fnUntraced(function* (item: Item) {
   ];
 });
 
+/** The videos kept on the item, as they are now, but those this request attaches itself. */
+const keptLines = Effect.fnUntraced(function* (
+  item: Item,
+  f: Feedback,
+  resolve: typeof resolveItemPointers,
+) {
+  const attached = new Set(
+    yield* Effect.forEach(f.pointers ?? [], (pointer) => spelledOnDisk(pointer.item.id)),
+  );
+
+  const { kept } = yield* keptOrEmpty(item.id);
+  const fresh = kept.filter((entry) => !attached.has(entry.pointer.item.id));
+
+  if (fresh.length === 0) return [];
+
+  const sources = yield* resolve(item.id, ...asAttached(fresh));
+
+  return [
+    "References kept on this video (every run; the user manages them):",
+    ...sources.flatMap((source) =>
+      source.state === "available"
+        ? describeWholeVideo(source)
+        : [`${sourceLabel(source)}: can't be found; don't substitute a similarly titled item.`],
+    ),
+    "",
+  ];
+});
+
 /**
  * The pictures an agent should see with a request, as absolute paths: the marked frame, then the
  * attached images. A picture removed from the references while the request waited is left out.
@@ -72,11 +102,15 @@ export const editImages = Effect.fn("edits.editImages")(function* (item: Item, f
 
   const kept = yield* Effect.filter(pictures, (path) => ws.exists(`${item.dir}/${path}`));
   const images = yield* Effect.forEach(kept, (path) => itemAbs(item, path));
+  const pointers = f.pointers ?? [];
 
-  for (const [index, pointer] of (f.pointers ?? []).entries()) {
+  if (pointers.every((pointer) => pointer.part === undefined)) return images;
+  const dir = itemDir(ws, yield* spelledOnDisk(item.id));
+
+  for (const [index, pointer] of pointers.entries()) {
     if (pointer.part === undefined) continue;
     const seen = Option.getOrUndefined(observationFor(pointer, f.pointerObservations?.[index]));
-    const frame = yield* partFile(ws, item.dir, pointer.part.key, seen?.evidence, "frame");
+    const frame = yield* partFile(ws, dir, pointer.part.key, seen?.evidence, "frame");
 
     if (Option.isSome(frame)) images.push(frame.value);
   }
@@ -112,7 +146,7 @@ const referenceLines = Effect.fnUntraced(function* (item: Item) {
   return [
     "The current media and selection give context. Only create or edit media when asked. This also applies to follow-ups.",
     `Reference folder: ${yield* itemAbs(item, REFERENCES)}. It holds the user's material. Never write your own files there; keep them in another item folder such as sound/.`,
-    "Use get_item to find earlier links. It lists what's available, not what to use. Reuse only files or links the user attached or named in this request or an earlier request it builds on. Use an attached workspace video only for the request it came with. To download a video here, call add_video_reference with this item's id and the URL.",
+    "Use get_item to find earlier links. It lists what's available, not what to use. Reuse only files or links the user attached or named in this request or an earlier request it builds on. Use an attached workspace video only for the request it came with; a video kept on this item applies to every run of it. To download a video here, call add_video_reference with this item's id and the URL.",
     "For a download, comparison or question alone, leave the cut and its code untouched. The board shows references separately. Do not render, create another item or put downloads in the item root.",
     "",
   ];
@@ -302,6 +336,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   const notes = format === undefined ? undefined : yield* formatLines(format);
   const brief = yield* itemBriefLines(item, format, notes);
   const sources = yield* sourceLines(item);
+  const kept = yield* keptLines(item, f, resolve);
   const purpose = yield* workspaceBriefLines();
   const about = yield* aboutLines();
 
@@ -352,6 +387,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     ...references,
     ...brief,
     ...sources,
+    ...kept,
     ...purpose,
     ...about,
     ...learned,

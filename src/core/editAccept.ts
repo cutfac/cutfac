@@ -292,6 +292,7 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R 
     canvas,
     startAtAcceptance,
     pointed,
+    true,
   );
 
   if (fresh.duplicate === true) return duplicate(fresh.item, fresh.feedback);
