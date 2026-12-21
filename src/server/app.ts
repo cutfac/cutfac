@@ -29,6 +29,7 @@ import { historyRoutes } from "./history.ts";
 import { importRoutes } from "./imports.ts";
 import { itemRoutes } from "./items.ts";
 import { learnedRoutes } from "./learned.ts";
+import { pointerFrameRoutes } from "./pointerFrames.ts";
 import { previewRoutes } from "./previews.ts";
 import { renderRoutes } from "./render.ts";
 import { reportRoutes } from "./reports.ts";
@@ -96,6 +97,7 @@ export const routes = (options: ServerOptions) => {
     renderRoutes,
     importRoutes(options.cli),
     learnedRoutes,
+    pointerFrameRoutes,
     previewRoutes,
     reportRoutes,
     briefRoutes,

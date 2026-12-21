@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Ref } from "effect";
 
 import { editDir } from "./editFiles.ts";
 import { saveBefore } from "./editSnapshots.ts";
@@ -97,7 +97,7 @@ export const rewordWaiting = Effect.fn("edits.rewordWaiting")(function* (
 
 /**
  * Take requests out of the item's waiting line: the one named, or all of them. They never ran, so
- * they go, with the files made for them.
+ * they go, with the files made for them, once the item is saved without them.
  */
 export const cancelWaiting = Effect.fn("edits.cancelWaiting")(function* (
   id: string,
@@ -114,14 +114,32 @@ export const cancelWaiting = Effect.fn("edits.cancelWaiting")(function* (
     return yield* new InvalidRequest({ message: "Only a waiting request can be cancelled" });
   }
 
-  // One may have started since it was read; it stays.
-  const next = yield* mutateItem(id, (current) =>
-    Effect.succeed({ ...current, feedback: current.feedback.filter((f) => !cancelled(f)) }),
-  );
+  const folders = yield* Ref.make<ReadonlyArray<string>>([]);
+  const committed = yield* Ref.make(false);
 
-  const kept = new Set(next.doc.feedback.map((f) => f.id));
-  const gone = doc.feedback.filter((f) => cancelled(f) && !kept.has(f.id));
-  yield* Effect.forEach(gone, (f) => ws.remove(editDir(next, f.id)), { discard: true });
+  const takeBack = Effect.gen(function* () {
+    if (!(yield* Ref.get(committed))) return;
 
-  return next;
+    for (const folder of yield* Ref.get(folders)) yield* Effect.ignore(ws.remove(folder));
+  });
+
+  // One may have started since it was read; it stays. Only folders there while the item is locked
+  // are taken: a new request's id never names one, so none of them can be a newer request's.
+  return yield* mutateItem(
+    id,
+    (current, item) =>
+      Effect.gen(function* () {
+        const feedback = current.feedback.filter((f) => !cancelled(f));
+        const kept = new Set(feedback.map((f) => f.id));
+
+        const gone = current.feedback
+          .filter((f) => cancelled(f) && !kept.has(f.id))
+          .map((f) => editDir(item, f.id));
+
+        yield* Ref.set(folders, yield* Effect.filter(gone, (folder) => ws.exists(folder)));
+
+        return { ...current, feedback };
+      }),
+    (save) => Effect.andThen(save, Ref.set(committed, true)),
+  ).pipe(Effect.ensuring(takeBack));
 });

@@ -1,7 +1,7 @@
 import { Schema, SchemaTransformation } from "effect";
 
 import { CanvasRequest, CanvasTarget } from "./canvasChange.ts";
-import { SelectionAnchor } from "./compositionTime.ts";
+import { FrameRange, SelectionAnchor } from "./compositionTime.ts";
 import { CreativeRequest, planningOnly } from "./creative.ts";
 import { Url, describe, withDefault, FrameBox, insideFrame } from "./schemaFields.ts";
 import { ShotRef } from "./shotRef.ts";
@@ -194,17 +194,62 @@ const attachments = Schema.optional(
   ),
 );
 
+const rangeIsOrdered = Schema.makeFilter(
+  (t: { readonly timecode?: number | undefined; readonly end?: number | undefined }) =>
+    t.end === undefined ||
+    (t.timecode !== undefined && t.end > t.timecode) ||
+    "Range end must come after its start",
+  { title: "ordered range" },
+);
+
 export const MAX_ITEM_POINTERS = 5;
+
+/** A range, a frame, or a box on one video's saved film that a request points at. */
+export const PointerPart = Schema.Struct({
+  key: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/)),
+  revision: Schema.NonEmptyString,
+  timecode: Schema.optional(Seconds),
+  end: Schema.optional(Seconds),
+  region: Schema.optional(Region),
+  frame: Schema.optional(Schema.String),
+}).check(
+  rangeIsOrdered,
+  Schema.makeFilter(
+    (part) =>
+      part.timecode !== undefined ||
+      part.region !== undefined ||
+      "A part needs a timecode or a region",
+  ),
+);
+
+export type PointerPart = typeof PointerPart.Type;
 
 /** A live reference to another workspace video for one request. */
 export const ItemPointer = Schema.Struct({
   kind: Schema.Literal("item"),
   item: Schema.Struct({ id: Schema.NonEmptyString, created: Schema.optional(Schema.String) }),
+  part: Schema.optional(PointerPart),
 });
 
 export type ItemPointer = typeof ItemPointer.Type;
 
-export const PointerObservation = Schema.Struct({ id: Schema.String, title: Schema.String });
+/** The identity an attachment is deduplicated by: its part key, or the video id for a whole video. */
+export const pointerKey = (pointer: ItemPointer): string => pointer.part?.key ?? pointer.item.id;
+
+export const PointerObservation = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  key: Schema.optional(Schema.String),
+  opened: Schema.optional(Schema.String),
+  frames: Schema.optional(FrameRange),
+  anchor: Schema.optionalKey(SelectionAnchor),
+  evidence: Schema.optional(
+    Schema.Struct({
+      excerpt: Schema.String,
+      frame: Schema.optional(Schema.String),
+    }),
+  ),
+});
 
 export type PointerObservation = typeof PointerObservation.Type;
 
@@ -214,14 +259,6 @@ const pointers = Schema.optional(
       "other videos in the workspace the user attached to the request; the agent reads them live",
     ),
   ),
-);
-
-const rangeIsOrdered = Schema.makeFilter(
-  (t: { readonly timecode?: number | undefined; readonly end?: number | undefined }) =>
-    t.end === undefined ||
-    (t.timecode !== undefined && t.end > t.timecode) ||
-    "Range end must come after its start",
-  { title: "ordered range" },
 );
 
 const locale = Schema.optional(

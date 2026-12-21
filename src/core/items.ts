@@ -1,13 +1,19 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Ref, Result, Struct } from "effect";
 
 import type { CanvasRequest } from "./canvasChange.ts";
 import { prepareCanvasRequest } from "./canvasEdit.ts";
 import { newUuid } from "./crypto.ts";
 import { suggestedPrompt } from "./editReply.ts";
-import { Conflict, InvalidRequest, NotFound } from "./errors.ts";
+import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
+import { type Admission, admitAttachments } from "./feedbackAdmission.ts";
 import { inputFieldsOf, resolveInputs } from "./formatSpec.ts";
 import { withItemLease } from "./itemLock.ts";
-import { type CheckedPointers, checkItemPointers } from "./itemPointers.ts";
+import {
+  type CheckedPointers,
+  checkItemPointers,
+  hasItemPointers,
+  itemOnDisk,
+} from "./itemPointers.ts";
 import {
   ITEM_FILE,
   type Item,
@@ -16,7 +22,17 @@ import {
   itemDir,
   listItemIds,
   listItems,
+  requireItemDir,
 } from "./itemRead.ts";
+import {
+  type RequestFiles,
+  type StagedPart,
+  committing,
+  newRequestId,
+  stagePointerEvidence,
+  storingRequest,
+  withEvidence,
+} from "./pointerEvidenceFiles.ts";
 import { checkAttachments } from "./references.ts";
 import { feedbackForKey, feedbackForRequest } from "./requestKey.ts";
 import {
@@ -138,10 +154,15 @@ export const createItem = Effect.fn("items.createItem")(function* (input: NewIte
  * Read-modify-write an item, one at a time per item across processes, so an agent run, an MCP
  * server and the board writing the same item.yaml do not drop each other's changes. `change`
  * returns the next doc, or fails to leave the file as it is; it must not write the item itself.
+ * `commit` writes the next doc with the `save` it is given, in one step no interruption splits;
+ * `save` makes sure the item is still this process's right before it writes.
  */
-export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R>(
+export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R, E2 = never, R2 = never>(
   id: string,
   change: (doc: ItemDoc, item: Item) => Effect.Effect<ItemDoc, E, R>,
+  commit: (
+    save: Effect.Effect<void, Conflict | WorkspaceError>,
+  ) => Effect.Effect<void, E2 | Conflict | WorkspaceError, R2> = (save) => save,
 ) {
   const ws = yield* Workspace;
 
@@ -152,7 +173,8 @@ export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R>(
 
       if (next === item.doc) return item;
       const updated = yield* nowIso;
-      yield* lease.check.pipe(
+
+      const held = lease.check.pipe(
         Effect.catchTag("LockLost", () =>
           Effect.fail(
             new Conflict({
@@ -162,7 +184,13 @@ export const mutateItem = Effect.fn("items.mutateItem")(function* <E, R>(
           ),
         ),
       );
-      yield* ws.writeYaml(`${item.dir}/${ITEM_FILE}`, ItemDoc, { ...next, updated });
+
+      const save = Effect.andThen(
+        held,
+        ws.writeYaml(`${item.dir}/${ITEM_FILE}`, ItemDoc, { ...next, updated }),
+      );
+
+      yield* Effect.uninterruptible(commit(save));
 
       return yield* getItem(id);
     }),
@@ -238,13 +266,16 @@ export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
     end: input.end,
     region: input.region,
     attachments,
-    ...pointed,
+    ...Struct.omit(pointed, ["staged"]),
   };
 });
 
 /**
  * Append a comment or edit request; `waiting` lines it up for the board's agent. An approved item
- * goes back to review. Its attached videos are admitted here unless `admitted` already holds them.
+ * goes back to review. Its attachments are admitted here, before the item is locked, unless
+ * `admitted` already holds them. The item is named as its folder is on disk, so every spelling of
+ * it takes the same lock. The parts' files are staged before the item is locked; its id is picked
+ * under the lock, and the files move into the request's folder as it is saved.
  */
 export const addFeedback = Effect.fn("items.addFeedback")(function* (
   id: string,
@@ -255,61 +286,84 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   startAtAcceptance: boolean = false,
   admitted?: CheckedPointers,
 ) {
-  const feedbackId = yield* shortId;
+  yield* requireItemDir(id);
+  const owner = Option.getOrElse(yield* itemOnDisk(id), () => id);
 
-  const item = yield* mutateItem(id, (doc, current) =>
-    Effect.gen(function* () {
-      if (Option.isSome(feedbackForKey(current, input.requestKey))) return doc;
-      const pointed = admitted ?? (yield* checkItemPointers(id, input.pointers));
-      const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
+  const admission: Admission =
+    admitted !== undefined || !hasItemPointers(input)
+      ? Result.succeed(admitted ?? {})
+      : yield* admitAttachments(owner, input);
 
-      const canvas =
-        preparedCanvas ??
-        (input.canvas === undefined ? undefined : yield* prepareCanvasRequest(id, input.canvas));
+  if (Result.isFailure(admission)) return admission.failure;
+  const checked = admission.success;
+  const dir = itemDir(yield* Workspace, owner);
 
-      const message = yield* feedbackMessage(id, input, feedbackId, pointed);
+  const addTo =
+    (files: RequestFiles, staged: ReadonlyArray<StagedPart>) => (doc: ItemDoc, current: Item) =>
+      Effect.gen(function* () {
+        if (Option.isSome(feedbackForKey(current, input.requestKey))) return doc;
+        const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
 
-      const entry: Feedback = {
-        ...message,
-        author: input.author ?? "you",
-        storyboard: input.storyboard,
-        creative: input.creative,
-        shot,
-        canvas,
-        requestKey: input.requestKey,
-        locale: input.locale,
-        variants:
-          input.variants === undefined || input.variants < 2
+        const canvas =
+          preparedCanvas ??
+          (input.canvas === undefined
             ? undefined
-            : { wanted: input.variants, media: input.media, saved: [] },
-        waiting: waiting?.agent,
-        model: waiting?.model,
-        effort: waiting?.effort,
-        context,
-        baseline: startAtAcceptance ? message.at : undefined,
-        status: "open",
-      };
+            : yield* prepareCanvasRequest(owner, input.canvas));
 
-      const added: ItemDoc = {
-        ...doc,
-        title:
-          doc.feedback[0]?.creative?.placeholder === doc.title
-            ? (input.creative?.plan?.title ??
-              input.creative?.outline?.title ??
-              (input.creative?.ideas?.length === 1 ? input.creative.ideas[0]?.title : undefined) ??
-              doc.title)
-            : doc.title,
-        feedback: [...doc.feedback, entry],
-        status: doc.status === "done" ? "review" : doc.status,
-      };
+        const feedbackId = yield* newRequestId(dir, doc, files, shortId);
+        const pointed = withEvidence(checked, feedbackId, staged);
+        const message = yield* feedbackMessage(owner, input, feedbackId, pointed);
 
-      return startAtAcceptance ? withAnswers(added, feedbackId, message.at) : added;
+        const entry: Feedback = {
+          ...message,
+          author: input.author ?? "you",
+          storyboard: input.storyboard,
+          creative: input.creative,
+          shot,
+          canvas,
+          requestKey: input.requestKey,
+          locale: input.locale,
+          variants:
+            input.variants === undefined || input.variants < 2
+              ? undefined
+              : { wanted: input.variants, media: input.media, saved: [] },
+          waiting: waiting?.agent,
+          model: waiting?.model,
+          effort: waiting?.effort,
+          context,
+          baseline: startAtAcceptance ? message.at : undefined,
+          status: "open",
+        };
+
+        const added: ItemDoc = {
+          ...doc,
+          title:
+            doc.feedback[0]?.creative?.placeholder === doc.title
+              ? (input.creative?.plan?.title ??
+                input.creative?.outline?.title ??
+                (input.creative?.ideas?.length === 1
+                  ? input.creative.ideas[0]?.title
+                  : undefined) ??
+                doc.title)
+              : doc.title,
+          feedback: [...doc.feedback, entry],
+          status: doc.status === "done" ? "review" : doc.status,
+        };
+
+        return startAtAcceptance ? withAnswers(added, feedbackId, message.at) : added;
+      });
+
+  return yield* storingRequest(checked, (files) =>
+    Effect.gen(function* () {
+      const staged = yield* stagePointerEvidence(files, checked);
+      const item = yield* mutateItem(owner, addTo(files, staged), committing(dir, files, staged));
+      const stored = yield* Ref.get(files.committed);
+      const key = stored ? undefined : input.requestKey;
+      const { feedback } = feedbackForRequest(item, key, item.doc.feedback.at(-1)!);
+
+      return { item, feedback, ...(!stored && { duplicate: true as const }) };
     }),
   );
-
-  const { feedback } = feedbackForRequest(item, input.requestKey, item.doc.feedback.at(-1)!);
-
-  return { item, feedback, ...(feedback.id !== feedbackId && { duplicate: true as const }) };
 });
 
 export const resolveFeedback = (

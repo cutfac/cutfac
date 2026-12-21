@@ -23,10 +23,11 @@ export interface TimedSelection {
   readonly region?: ({ readonly at: number } & Partial<Region>) | undefined;
 }
 
-export function anchorSelection(
+/** The global frames [from, until) a selection covers in `film`; none when it starts past the end. */
+export function selectionFrames(
   film: Composition,
   target: TimedSelection,
-): Option.Option<SelectionAnchor> {
+): Option.Option<FrameRange> {
   const at = target.start ?? target.region?.at;
 
   if (at === undefined) return Option.none();
@@ -40,6 +41,20 @@ export function anchorSelection(
     target.end === undefined
       ? from + 1
       : Math.min(frames, Math.max(from + 1, frameUntil(fps, target.end)));
+
+  return Option.some({ from, until });
+}
+
+export function anchorSelection(
+  film: Composition,
+  target: TimedSelection,
+): Option.Option<SelectionAnchor> {
+  const range = selectionFrames(film, target);
+
+  if (Option.isNone(range)) return Option.none();
+  const { fps } = film;
+  const { from, until } = range.value;
+  const frames = totalFrames(film);
 
   const mark =
     target.region !== undefined ? Math.min(frames - 1, frameAt(fps, target.region.at)) : undefined;
