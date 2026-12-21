@@ -47,6 +47,7 @@ const ListOpenFeedback = tool("list_open_feedback", {
     "(timecode → end, seconds) and a region (x, y, w, h as fractions of the frame at `at` seconds). " +
     "context holds item-relative files prepared for you: clip (the range), frame (red box = region), before (saved copy). " +
     "pointerDetails describes live, read-only videos attached to this request by message id. " +
+    "A part includes saved excerpt and frame paths when available. part.now gives its current position in seconds or reports gone or unknown. " +
     "variants.wanted asks for that many versions to compare (see save_variant); variants.saved lists the ones saved so far. " +
     "For a planning request, return the structured result in resolve_feedback.planning. " +
     "A request with canvas includes a canvas view of its selection (whole when the whole canvas is targeted, missing for ids gone, changedSinceRequest for items changed since it was sent); get_item.canvas has the full layout. " +

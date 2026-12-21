@@ -164,6 +164,8 @@ The board's video and selection give each message context. Only change the cut w
 
 Other workspace videos attached to a request are live, read-only references, not snapshots. Find them by message ID in `pointerDetails`. Read only what this request needs, using the given paths or `compose` and `get_item` with the reference ID alone. Never edit, render or export a referenced video, or carry it into later requests. Report a missing or replaced source instead of substituting another video.
 
+For an attached `part`, start with its saved `excerpt` (scenes as composition JSON, assets relative to the source folder) and `frame` when present. They show what the user saw when sending. `part.now` gives the current position in seconds, `gone` or `unknown`. If the source is missing or replaced, use only the saved files.
+
 To download a video call `add_video_reference`; keep its `references/` path even when the user wants to see it. Never create another item or replace the cut to show a reference; explain a failed download. A download alone skips render and review; once saved resolve with `resolve_feedback` and tell the user where it is.
 
 ## Handle feedback

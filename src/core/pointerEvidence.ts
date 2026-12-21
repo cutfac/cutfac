@@ -1,13 +1,15 @@
 import { Cache, Effect, Option, Result, Schema } from "effect";
 
-import { secondsAt, totalFrames } from "./composition.ts";
+import { type Composition, secondsAt, totalFrames } from "./composition.ts";
 import { loadFilm, sourceFile } from "./compositionRevision.ts";
-import { getItem, type Item, ITEM_FILE, requireItemDir } from "./items.ts";
+import { getItem, type Item, ITEM_FILE, itemDir, requireItemDir } from "./itemRead.ts";
 import { planTitle } from "./planning.ts";
 import { planFile, readPlanning } from "./planningFile.ts";
+import { observationFor, PartEvidence, partEvidence } from "./pointerPartEvidence.ts";
 import { readRender } from "./renderState.ts";
 import { videoId } from "./sceneSchema.ts";
 import { type ItemPointer, ItemStatus, type PointerObservation } from "./schema.ts";
+import { liveTakes } from "./variantTakes.ts";
 import { Workspace } from "./workspace.ts";
 
 const CompositionDetail = Schema.Struct({
@@ -46,6 +48,7 @@ export const PointerEvidence = Schema.Union([
     state: Schema.Literal("available"),
     id: Schema.String,
     title: Schema.String,
+    part: Schema.optionalKey(PartEvidence),
     status: ItemStatus,
     absDir: Schema.String,
     composition: Schema.optionalKey(CompositionDetail),
@@ -59,41 +62,30 @@ export const PointerEvidence = Schema.Union([
     state: Schema.Literals(["missing", "replaced", "unavailable"]),
     id: Schema.String,
     title: Schema.String,
+    part: Schema.optionalKey(PartEvidence),
   }),
 ]);
 
 export type PointerEvidence = typeof PointerEvidence.Type;
 
-// While making variants the agent overwrites the live files, even before saving the first take.
-const temporaryTakes = (item: Item, output: string | undefined) =>
-  new Set(
-    item.doc.feedback
-      .filter(
-        (f) =>
-          f.status === "open" &&
-          f.waiting === undefined &&
-          f.decision === undefined &&
-          f.variants !== undefined &&
-          ((f.variants.wanted ?? 1) > 1 || f.variants.saved.length > 0),
-      )
-      .map((f) => f.media ?? f.variants?.media ?? output),
-  );
-
 const editableFilm = Effect.fnUntraced(function* (item: Item) {
   const ws = yield* Workspace;
   const file = sourceFile(item);
 
-  if (!(yield* ws.exists(file))) return Option.none<typeof CompositionDetail.Type>();
+  if (!(yield* ws.exists(file)))
+    return Option.none<{ film: Composition; detail: typeof CompositionDetail.Type }>();
   const film = yield* loadFilm(item);
 
-  return Option.some({
+  const detail = {
     path: yield* ws.abs(file),
     scenes: film.scenes.length,
     seconds: secondsAt(film.fps, totalFrames(film)),
     width: film.width,
     height: film.height,
     output: film.output,
-  });
+  };
+
+  return Option.some({ film, detail });
 });
 
 const savedPlan = Effect.fnUntraced(function* (item: Item) {
@@ -170,28 +162,7 @@ const outputMedia = Effect.fnUntraced(function* (
   return { ...selection, media };
 });
 
-const readIdentity = Effect.fn("pointerEvidence.identity")(
-  function* ({ id, created }: ItemPointer["item"]) {
-    const ws = yield* Workspace;
-    const dir = yield* requireItemDir(id);
-    yield* ws.regularFile(`${dir}/${ITEM_FILE}`);
-    const item = yield* getItem(id);
-
-    if (created !== undefined && item.doc.created !== created)
-      return { state: "replaced" as const };
-
-    return { state: "available" as const, item, absDir: yield* ws.abs(dir) };
-  },
-  Effect.catchTag("NotFound", () => Effect.succeed({ state: "missing" as const })),
-  Effect.orElseSucceed(() => ({ state: "unavailable" as const })),
-);
-
-const readSource = Effect.fn("pointerEvidence.read")(function* (key: ItemPointer["item"]) {
-  const source = yield* readIdentity(key);
-
-  if (source.state !== "available") return source;
-
-  const { item, absDir } = source;
+const readSource = Effect.fn("pointerEvidence.read")(function* (item: Item, absDir: string) {
   const notes: string[] = [];
 
   const detail = <A, E>(result: Result.Result<Option.Option<A>, E>, name: string) => {
@@ -202,10 +173,10 @@ const readSource = Effect.fn("pointerEvidence.read")(function* (key: ItemPointer
   };
 
   const loaded = yield* Effect.result(editableFilm(item));
-  const film = detail(loaded, "composition.json");
-  const output = Option.getOrUndefined(film)?.output;
-  const temporary = temporaryTakes(item, output);
-  const composition = Option.filter(film, (current) => !temporary.has(current.output));
+  const saved = detail(loaded, "composition.json");
+  const output = Option.getOrUndefined(saved)?.film.output;
+  const temporary = liveTakes(item, output);
+  const composition = Option.filter(saved, (current) => !temporary.has(current.film.output));
   const plan = detail(yield* Effect.result(savedPlan(item)), "planning.json");
 
   // Only a video with no composition can use another root file as its output.
@@ -219,23 +190,43 @@ const readSource = Effect.fn("pointerEvidence.read")(function* (key: ItemPointer
 
   const args = `{id:${quotePointerData(item.id)}}`;
 
-  return {
+  const evidence = {
     state: "available",
     id: item.id,
     title: item.doc.title,
     status: item.doc.status,
     absDir,
-    ...(Option.isSome(composition) && { composition: composition.value }),
+    ...(Option.isSome(composition) && { composition: composition.value.detail }),
     ...(Option.isSome(plan) && { plan: plan.value }),
     ...selection,
     ...(notes.length > 0 && { notes }),
     read: [...(Option.isSome(composition) ? [`compose(${args})`] : []), `get_item(${args})`],
   } satisfies PointerEvidence;
+
+  return { evidence, film: Option.map(composition, (entry) => entry.film) };
 });
+
+const readIdentity = Effect.fn("pointerEvidence.identity")(
+  function* (id: string) {
+    const ws = yield* Workspace;
+    const dir = yield* requireItemDir(id);
+    yield* ws.regularFile(`${dir}/${ITEM_FILE}`);
+    const item = yield* getItem(id);
+
+    const details = yield* Effect.cached(
+      readSource(item, yield* ws.abs(dir)).pipe(Effect.provideService(Workspace, ws)),
+    );
+
+    return { state: "available" as const, created: item.doc.created, details };
+  },
+  Effect.catchTag("NotFound", () => Effect.succeed({ state: "missing" as const })),
+  Effect.orElseSucceed(() => ({ state: "unavailable" as const })),
+);
 
 /** Share reads within one result, never titles observed on different messages. */
 export const pointerBatch = Effect.gen(function* () {
-  const sources = yield* Cache.make({ lookup: readSource, capacity: Infinity });
+  const ws = yield* Workspace;
+  const sources = yield* Cache.make({ lookup: readIdentity, capacity: Infinity });
 
   return Effect.fn("pointerEvidence.resolve")(function* (
     ownerId: string,
@@ -244,18 +235,38 @@ export const pointerBatch = Effect.gen(function* () {
   ): Effect.fn.Return<ReadonlyArray<PointerEvidence>> {
     const parent = videoId(ownerId);
 
-    return yield* Effect.forEach(pointers, ({ item: { id, created } }) =>
+    return yield* Effect.forEach(pointers, (pointer, index) =>
       Effect.gen(function* () {
+        const {
+          item: { id, created },
+          part,
+        } = pointer;
+
+        const seen = Option.getOrUndefined(observationFor(pointer, observations[index]));
+
         const source =
           id === ownerId || id === parent
             ? { state: "unavailable" as const }
-            : yield* Cache.get(sources, { id, created });
+            : yield* Cache.get(sources, id);
 
-        if (source.state === "available") return source;
+        const { evidence, film } =
+          source.state === "available" && (created === undefined || source.created === created)
+            ? yield* source.details
+            : {
+                evidence: {
+                  state: source.state === "available" ? ("replaced" as const) : source.state,
+                  id,
+                  title: seen?.title ?? id,
+                },
+                film: Option.none<Composition>(),
+              };
 
-        const title = observations.find((seen) => seen.id === id)?.title ?? id;
+        if (part === undefined) return evidence;
 
-        return { state: source.state, id, title };
+        return {
+          ...evidence,
+          part: yield* partEvidence(ws, itemDir(ws, ownerId), part, seen, film),
+        };
       }),
     );
   });

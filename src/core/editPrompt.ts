@@ -24,6 +24,7 @@ import { mediaKind } from "./media.ts";
 import { planContext } from "./planning.ts";
 import { readPlanning } from "./planningStore.ts";
 import { pointerBatch, resolveItemPointers } from "./pointerEvidence.ts";
+import { observationFor, partFile } from "./pointerPartEvidence.ts";
 import { pointerLines } from "./pointerPrompt.ts";
 import { savedFilmLines } from "./productionPrompt.ts";
 import { REFERENCES } from "./references.ts";
@@ -70,8 +71,17 @@ export const editImages = Effect.fn("edits.editImages")(function* (item: Item, f
   ];
 
   const kept = yield* Effect.filter(pictures, (path) => ws.exists(`${item.dir}/${path}`));
+  const images = yield* Effect.forEach(kept, (path) => itemAbs(item, path));
 
-  return yield* Effect.forEach(kept, (path) => itemAbs(item, path));
+  for (const [index, pointer] of (f.pointers ?? []).entries()) {
+    if (pointer.part === undefined) continue;
+    const seen = Option.getOrUndefined(observationFor(pointer, f.pointerObservations?.[index]));
+    const frame = yield* partFile(ws, item.dir, pointer.part.key, seen?.evidence, "frame");
+
+    if (Option.isSome(frame)) images.push(frame.value);
+  }
+
+  return images;
 });
 
 const answerLines = (item: Item, f: Feedback) => {
