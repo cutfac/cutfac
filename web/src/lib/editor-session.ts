@@ -26,16 +26,22 @@ import {
 } from "./editor-snapshot.ts";
 import { Player } from "./player.ts";
 import { remainingPointers } from "./pointer-draft.ts";
+import type { FirstDraft } from "./pointer-handoff.ts";
 import { NO_RUN, type LiveRun } from "./run.ts";
 import { followTarget, rememberTarget } from "./selection-memory.ts";
 import * as story from "./story-machine.ts";
 import { NO_TARGET, type Target } from "./target.ts";
+
+type RestoredDraft = Pick<FirstDraft, "message" | "creative"> & {
+  readonly pick: Pick<FirstDraft, "agent" | "settings"> | undefined;
+};
 
 export class EditorSession {
   readonly player = new Player();
   item: ItemDetail | undefined;
   composition: LiveComposition | null | undefined;
 
+  #firstDraft: RestoredDraft | undefined;
   #saved: EditorSnapshot | undefined;
   #promptHistory: PromptDraft[] = [];
   waitingKeys = new Map<string, string>();
@@ -56,6 +62,35 @@ export class EditorSession {
   }
 
   waiting = () => !!this.#saved;
+
+  get firstDraft() {
+    return this.#firstDraft;
+  }
+
+  #setFirstDraft(value: RestoredDraft | undefined) {
+    if (this.#firstDraft === value) return;
+    this.#firstDraft = value;
+
+    for (const listener of this.#listeners) listener();
+  }
+
+  clearFirstDraft() {
+    this.#setFirstDraft(undefined);
+  }
+
+  clearFirstPick() {
+    const draft = this.#firstDraft;
+
+    if (draft?.pick) this.#setFirstDraft({ ...draft, pick: undefined });
+  }
+
+  restoreFirstDraft({ message, versions, creative, agent, settings }: FirstDraft) {
+    this.set("message", message);
+    this.set("versions", versions);
+
+    if (this.item?.doc.feedback.length === 0)
+      this.#setFirstDraft({ message, creative, pick: { agent, settings } });
+  }
 
   getRun = (): LiveRun => this.#run;
 
@@ -111,6 +146,10 @@ export class EditorSession {
   }
 
   rememberItem(value: ItemDetail) {
+    const first = this.#firstDraft;
+
+    if (value.doc.feedback.length > 0) this.#firstDraft = undefined;
+
     const replaced =
       this.#owner !== undefined &&
       (this.#owner.id !== value.id || this.#owner.created !== value.doc.created);
@@ -136,6 +175,7 @@ export class EditorSession {
       this.#selection = undefined;
       this.#previous = NO_TARGET;
       this.composition = undefined;
+      this.#firstDraft = undefined;
       this.setRun(NO_RUN);
       this.player.restore(0, false);
     }
@@ -153,7 +193,8 @@ export class EditorSession {
       this.#followSelection();
     }
 
-    if (saved || changed) for (const listener of this.#listeners) listener();
+    if (saved || changed || first !== this.#firstDraft)
+      for (const listener of this.#listeners) listener();
   }
   #followSelection(doc = this.composition) {
     const { target, media, previewId, caption, mergeFilm } = this.#fields;
@@ -337,6 +378,8 @@ export class EditorSession {
 
   /** A request went through: drop what it took from the draft, wherever that draft is now. */
   acknowledge(sent: AcceptedPrompt) {
+    this.clearFirstDraft();
+
     if (this.onAcceptPrompt) this.onAcceptPrompt(sent);
     else this.removePrompt(sent);
   }
@@ -383,6 +426,8 @@ export class EditorSession {
     const value = Predicate.isFunction(change) ? change(old) : change;
 
     if (Object.is(old, value)) return;
+
+    if (key === "message") this.#firstDraft = undefined;
 
     const previousMedia = this.#fields.media;
     this.#fields[key] = value;

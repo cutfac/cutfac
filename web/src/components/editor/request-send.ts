@@ -1,8 +1,9 @@
-import { Option } from "effect";
+import { Option, Struct } from "effect";
 import { toast } from "sonner";
 
 import { sendSlashFeedback } from "@/components/feedback-dialog";
 
+import { planningOnly } from "../../../../src/core/creative.ts";
 import {
   api,
   type AgentChoice,
@@ -22,6 +23,7 @@ import { feedbackCommand } from "../../lib/feedback.ts";
 import { errorText } from "../../lib/notify.ts";
 import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
 import { FRAME_WAIT_MS, frameToken, pinFrames, releaseFrame } from "../../lib/pointer-frames.ts";
+import { requestKeys } from "../../lib/pointer-handoff.ts";
 import { requestNumber } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { cutRef, type Target } from "../../lib/target.ts";
@@ -80,7 +82,12 @@ export function editInput(
  */
 export type SentTo = "item" | "team" | "kept";
 
-const requestKeys = new Map<string, string>();
+export function requestAttempt(itemId: string, input: EditInput) {
+  const fingerprint = requestFingerprint(itemId, input);
+  const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
+
+  return { fingerprint, requestKey };
+}
 
 /**
  * Ask for an edit, or pass a `/feedback` message on to the Cutfac team. The item comes back with
@@ -109,15 +116,9 @@ export async function sendRequest(
     const prepared = prepare && selected ? await prepare() : undefined;
     const ready: EditInput = prepared ? { ...input, ...prepared } : input;
 
-    // Keyed by what goes out, so a retry of a send that failed after its footage was prepared
-    // keeps the key it went with.
-    const fingerprint = requestFingerprint(item.id, ready);
-    const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
-    const request: EditInput = { ...ready, requestKey };
-    const receipt = await postRequest(item, request);
-    releaseRequestKey(requestKeys, fingerprint);
+    const receipt = await postRequest(item, ready);
     onItem(receipt.item, receipt.feedbackId);
-    onRun((run) => sentRun(run, receipt, request));
+    onRun((run) => sentRun(run, receipt, ready));
 
     return "item";
   } catch (cause) {
@@ -126,6 +127,24 @@ export async function sendRequest(
   } finally {
     unpin();
   }
+}
+
+function withFirstCreative(input: EditInput, first: EditorSession["firstDraft"]): EditInput {
+  if (!first?.creative || first.message !== input.body || input.shot !== undefined) return input;
+  const { creative } = first;
+
+  if (!planningOnly(creative)) return { ...input, creative };
+
+  if (
+    input.timecode !== undefined ||
+    input.end !== undefined ||
+    input.region !== undefined ||
+    input.revision !== undefined ||
+    (input.variants ?? 1) > 1
+  )
+    return input;
+
+  return { ...Struct.omit(input, ["media"]), creative };
 }
 
 /**
@@ -143,7 +162,12 @@ export async function sendWithDraftPointers(
 ): Promise<SentTo> {
   const taken = session.get("pointers");
   const sent = { id: item.id, created: item.doc.created, pointerTokens: pointerTokens(taken) };
-  const sentTo = await sendRequest(item, request(requestPointers(taken)), onItem, onRun, prepare);
+  const input = request(requestPointers(taken));
+
+  const ready = withFirstCreative(input, session.firstDraft);
+  const sentTo = await sendRequest(item, ready, onItem, onRun, prepare);
+
+  if (sentTo !== "kept") session.clearFirstDraft();
 
   if (sentTo === "item" && taken.length > 0) session.acknowledge(sent);
 
@@ -170,14 +194,21 @@ function withFrames(pointers: ReadonlyArray<ItemPointer>): Promise<ItemPointer[]
  * Put the request on the item for the agent, saying what it warned of; when it went to no agent,
  * its prompt is fetched and copied to paste into one, without holding up the send.
  */
-export async function postRequest(item: ItemDetail, input: EditInput): Promise<EditReceipt> {
+export async function postRequest(
+  item: ItemDetail,
+  input: EditInput,
+  { fingerprint, requestKey } = requestAttempt(item.id, input),
+): Promise<EditReceipt> {
   const { pointers } = input;
 
   const receipt = await api.requestEdit(item.id, {
     ...input,
+    requestKey,
     ...(pointers !== undefined && { pointers: await withFrames(pointers) }),
     locale: currentLocale(),
   });
+
+  releaseRequestKey(requestKeys, fingerprint);
 
   for (const pointer of pointers ?? []) if (pointer.part) releaseFrame(pointer.part.key);
 

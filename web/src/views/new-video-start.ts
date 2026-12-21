@@ -8,13 +8,13 @@ import {
   type ModelSettings,
   type Upload,
 } from "../api.ts";
-import { editInput, postRequest } from "../components/editor/request-send.ts";
+import { editInput, postRequest, requestAttempt } from "../components/editor/request-send.ts";
 import { href } from "../hooks.ts";
 import type { Messages } from "../i18n/index.ts";
 import { initialStage } from "../lib/creative.ts";
 import { sendFailed } from "../lib/notify.ts";
 import { pinFrames } from "../lib/pointer-frames.ts";
-import { handPointer } from "../lib/pointer-handoff.ts";
+import { handFirstDraft, type FirstDraft } from "../lib/pointer-handoff.ts";
 import { NO_TARGET } from "../lib/target.ts";
 
 export type StartMode = "auto" | "ideas" | "outline" | "board" | "direct";
@@ -79,8 +79,7 @@ export interface FirstVideo {
 
 /**
  * Make the video, put in what was held, send the first request, and open it in place of this page.
- * Once the video is made it opens whatever fails after, with the videos and parts the request took
- * waiting in its composer to send again.
+ * Once the video is made it opens whatever fails after, with the request ready to send again.
  */
 export async function startVideo(video: FirstVideo) {
   const unpin = pinFrames(video.pointers);
@@ -104,35 +103,49 @@ async function makeVideo({
   pointers,
 }: FirstVideo) {
   const made = await api.createItem({ title: Option.getOrElse(title, () => fallback) });
+  const count = planning ? 1 : versions;
+
+  const stage =
+    creative && Option.isNone(title) ? { ...creative, placeholder: fallback } : creative;
+
+  let attachments: readonly string[] = [];
+  let attempt: FirstDraft["attempt"];
 
   try {
     const item = footage === undefined ? made : await api.uploadMedia(made.id, footage);
 
-    const { added } =
-      uploads.length === 0 ? { added: [] } : await api.uploadReferences(item.id, uploads);
+    if (uploads.length > 0) attachments = (await api.uploadReferences(item.id, uploads)).added;
 
-    await postRequest(item, {
-      ...(creative && {
-        creative: Option.isNone(title) ? { ...creative, placeholder: fallback } : creative,
-      }),
+    const input = {
+      ...(stage && { creative: stage }),
       ...editInput(
         message,
         agent,
         settings,
         planning ? undefined : item.media[0],
         NO_TARGET,
-        planning ? 1 : versions,
-        added,
+        count,
+        attachments,
         "steer",
         undefined,
         pointers,
       ),
-      requestKey: crypto.randomUUID(),
-    });
+    };
+
+    attempt = requestAttempt(item.id, input);
+    await postRequest(item, input, attempt);
   } catch (cause) {
     sendFailed(cause);
-
-    for (const pointer of pointers) handPointer(made.id, pointer);
+    handFirstDraft(made.id, {
+      message,
+      agent,
+      settings,
+      versions: count,
+      attachments,
+      pointers,
+      creative: stage,
+      attempt,
+    });
   }
 
   location.replace(href("item", made.id));

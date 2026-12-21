@@ -43,7 +43,8 @@ import {
   removeDraftPointer,
   requestPointers,
 } from "../../lib/pointer-draft.ts";
-import { takeHandedPointers } from "../../lib/pointer-handoff.ts";
+import { releaseParts } from "../../lib/pointer-frames.ts";
+import { alreadyPosted, takeHandedPointers, type FirstDraft } from "../../lib/pointer-handoff.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
@@ -134,7 +135,7 @@ export function Composer({
   target,
   statuses,
   agent,
-  picks,
+  picks: defaults,
   onPick,
   running,
   steering,
@@ -162,6 +163,8 @@ export function Composer({
   const body = activeSelection?.text ?? draft;
   const [picked, setPicked] = useState<PickedIdea>();
   const session = useEditorSession();
+  const restored = useSyncExternalStore(session.subscribe, () => session.firstDraft?.pick);
+  const picks = restored?.agent === agent ? { ...defaults, [agent]: restored.settings } : defaults;
   const [sending, setSending] = useSessionField("sending");
   const [versions, setVersions] = useSessionField("versions");
   const [pointers, setPointers] = useSessionField("pointers");
@@ -235,7 +238,19 @@ export function Composer({
     () => session.item?.id === item.id && session.item.doc.created === item.doc.created,
   );
 
-  const receive = useEffectEvent((incoming: ReadonlyArray<ItemPointer>) => {
+  const receive = useEffectEvent((incoming: ReadonlyArray<ItemPointer>, first?: FirstDraft) => {
+    if (first) {
+      if (alreadyPosted(item, first)) return releaseParts(incoming);
+
+      if (session.get("message") === "") {
+        session.restoreFirstDraft(first);
+        // Picking just the agent saves only this chat's choice, not the global model defaults.
+        onPick(first.agent);
+
+        for (const path of first.attachments) files.attach(path);
+      }
+    }
+
     for (const pointer of incoming)
       attachPointer(
         { ...pointerInput, pointers: requestPointers(session.get("pointers")) },
@@ -248,7 +263,7 @@ export function Composer({
   });
 
   useEffect(() => {
-    if (hydrated) return takeHandedPointers(item.id, (incoming) => receive(incoming));
+    if (hydrated) return takeHandedPointers(item.id, (incoming, first) => receive(incoming, first));
   }, [hydrated, item.id]);
 
   function grip(): SelectionGrip | undefined {
@@ -439,7 +454,10 @@ export function Composer({
       statuses={statuses}
       agent={agent}
       picks={picks}
-      onPick={onPick}
+      onPick={(next, choice) => {
+        session.clearFirstPick();
+        onPick(next, choice);
+      }}
       inputRef={inputRef}
     />
   );
