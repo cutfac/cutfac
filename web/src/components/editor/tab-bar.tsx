@@ -72,7 +72,7 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
   const t = useMessages();
   const tabs = useSyncExternalStore(sessions.subscribe, sessions.tabs);
   const live = usePointerItems();
-  const drag = usePointerDrag();
+  const drag = usePointerDrag("tab");
   const items = live.data;
   const loaded = LiveState.$is("Loaded")(live.state) ? live.state.data : undefined;
   const active = videoId(route);
@@ -230,6 +230,7 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
           return (
             <VideoPointerTarget
               key={id}
+              tab
               item={item}
               radius="rounded-2xl"
               data-tab={id}

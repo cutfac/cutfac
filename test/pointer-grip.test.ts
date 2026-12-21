@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
 
 import { Option } from "effect";
-import { act, createElement, createRef, Fragment, useEffect, useRef } from "react";
+import { act, createElement, Fragment, useEffect, useRef } from "react";
 import { toast } from "sonner";
 
 import { sceneId } from "../src/core/sceneSchema.ts";
@@ -13,8 +13,15 @@ import { EditorContext } from "../web/src/lib/editor-context.ts";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import { LiveState } from "../web/src/lib/live.ts";
-import { handPointer, takeHandedPointers } from "../web/src/lib/pointer-handoff.ts";
+import { handPointer } from "../web/src/lib/pointer-handoff.ts";
 import { request } from "./boardRequests.ts";
+import {
+  composerNode,
+  nativeDrag,
+  restoreEditorDragHost,
+  setupEditorDragHost,
+  take,
+} from "./editorDragSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
 import {
   Host,
@@ -23,61 +30,14 @@ import {
   mount,
   noop,
   pointer,
-  restorePointerDragHost,
-  setupPointerDragHost,
   transfer,
   video,
 } from "./itemPointerDragSupport.ts";
 import "./renderEnglish.ts";
 
-class EditorNode extends Host {
-  hasAttribute(name: string) {
-    return this.attrs.has(name);
-  }
+beforeAll(setupEditorDragHost);
 
-  focus() {
-    Object.assign(document, { activeElement: this });
-  }
-
-  getRootNode() {
-    return this.ownerDocument;
-  }
-
-  insertBefore(child: Host, before: Host) {
-    child.parentNode?.removeChild(child);
-    child.parentNode = this;
-    this.children.splice(this.children.indexOf(before), 0, child);
-  }
-}
-
-const saved = new Map<string, PropertyDescriptor | undefined>();
-
-beforeAll(async () => {
-  await setupPointerDragHost();
-
-  for (const key of ["HTMLElement", "requestAnimationFrame"])
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-
-  const animation = {
-    requestAnimationFrame: (frame: FrameRequestCallback) =>
-      setTimeout(() => frame(performance.now()), 0),
-    cancelAnimationFrame: clearTimeout,
-  };
-
-  Object.assign(globalThis, { HTMLElement: Host, ...animation });
-  Object.assign(window, { Element: Host, HTMLElement: Host, ...animation });
-  Object.assign(ResizeObserver.prototype, { disconnect: noop });
-  Object.assign(document, { createElement: (name: string) => new EditorNode(name.toUpperCase()) });
-});
-
-afterAll(() => {
-  for (const [key, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else Reflect.deleteProperty(globalThis, key);
-  }
-
-  restorePointerDragHost();
-});
+afterAll(restoreEditorDragHost);
 
 const film = { output: "clip.mp4", editing: false, preview: false, planning: false };
 
@@ -85,15 +45,7 @@ const item = episode("opening");
 
 const region = { at: 4, x: 0.1, y: 0.2, w: 0.3, h: 0.4 };
 
-function take(id: string) {
-  const taken: ItemPointer[] = [];
-  takeHandedPointers(id, (incoming) => taken.push(...incoming))();
-
-  return taken;
-}
-
 async function editor() {
-  const { Composer } = await import("../web/src/components/editor/composer.tsx");
   const { ItemPointerProvider } = await import("../web/src/components/item-pointer-provider.tsx");
   const hooks = await import("../web/src/hooks.ts");
   const data = [video, { ...video, id: item.id }];
@@ -104,27 +56,11 @@ async function editor() {
   const board = await mount();
 
   async function show(props: Partial<ComposerProps> = {}) {
-    const composer = createElement(Composer, {
+    const composer = await composerNode({
       item,
       selectionFilm: film,
       revision: "saved",
-      media: undefined,
-      hasContent: true,
       target: { start: 3, end: 5 },
-      statuses: undefined,
-      agent: "queue",
-      picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
-      onPick: noop,
-      running: false,
-      steering: false,
-      prompt: { answering: false, suggestion: Option.none() },
-      files: { paths: [], uploading: 0, add: noop, attach: noop, detach: noop, clear: noop },
-      onItem: noop,
-      onRun: noop,
-      onClearTarget: noop,
-      onStop: noop,
-      inputRef: createRef<HTMLTextAreaElement>(),
-      reuse: createRef<(text: string) => void>(),
       ...props,
     });
 
@@ -353,7 +289,7 @@ test("a part in the draft still leaves the whole video available in the attachme
   expect(view.session.get("pointers").map((entry) => entry.pointer)).toEqual([selection, pointer]);
 });
 
-async function navigation() {
+async function navigation(withComposer = false) {
   const { EditorTabs } = await import("../web/src/components/editor/tab-bar.tsx");
   const { AppSidebar } = await import("../web/src/components/app-sidebar.tsx");
   const { ItemPointerProvider } = await import("../web/src/components/item-pointer-provider.tsx");
@@ -397,29 +333,33 @@ async function navigation() {
   });
 
   location.hash = "#/item/intro";
-  const scope = { children: [tabs, rows] };
+  const session = new EditorSession();
+  session.rememberItem(item);
+
+  const context = { key: "composer", value: session };
+  const composer = createElement(EditorContext, context, await composerNode({ item, target: {} }));
+
+  const scope = { children: [tabs, rows, withComposer && composer] };
   await board.show(createElement(ItemPointerProvider, scope));
   const { host } = board;
-  const source = host.querySelector('[data-tab="intro"]')!.querySelector('[draggable="true"]')!;
+  const tabLink = host.querySelector('[data-tab="intro"]')!.querySelector('[draggable="true"]')!;
 
   const row = (id: string) =>
     host.querySelector(`[data-sidebar="menu-button"][href="#/item/${id}"]`)!;
 
-  async function fire(type: string, target: Host, dataTransfer: ReturnType<typeof transfer>) {
-    const event = new Event(type, { bubbles: true, cancelable: true });
-    Object.assign(event, { dataTransfer });
-    Object.defineProperty(event, "target", { value: target });
-    await act(() => {
-      document.dispatchEvent(event);
-    });
+  let source = row(video.id);
 
-    return type === "dragover" ? event : host.dispatch(event, target);
-  }
+  const fire = nativeDrag(host);
 
   return {
     row,
+    fire,
+    host,
+    tabLink,
+    session,
     tab: (id: string) => host.querySelector(`[data-tab="${id}"]`)!,
-    async drag(part?: ItemPointer["part"]) {
+    async drag(part?: ItemPointer["part"], from: "row" | "tab" = "row") {
+      source = from === "tab" ? tabLink : row(video.id);
       const drag = transfer();
       await host.fire("dragstart", source, drag);
 
@@ -449,6 +389,69 @@ async function navigation() {
 
 const part = { key: "selection", revision: "shown", timecode: 3, end: 5 };
 
+test("dragging a tab sideways does not attach or navigate, but a sidebar video can land on that tab", async () => {
+  await using nav = await navigation();
+  const target = nav.tab("destination");
+  const drag = await nav.drag(undefined, "tab");
+  await nav.over(target, drag);
+  expect(target.getAttribute("data-pointer-target")).toBeNull();
+  expect(target.getAttribute("data-drag")).toBeNull();
+  await nav.fire("dragleave", target, drag);
+  await nav.over(nav.row(video.id), drag);
+  expect(nav.row(video.id).closest("[data-pointer-target]")!.getAttribute("data-drag")).toBeNull();
+  await nav.over(target, drag);
+  expect(target.getAttribute("data-pointer-target")).toBeNull();
+  const outline = target.getAttribute("data-drag");
+  await nav.drop(target, drag);
+  expect(target.getAttribute("data-pointer-target")).not.toBeNull();
+  expect({ outline, route: location.hash, attached: take("destination") }).toEqual({
+    outline: null,
+    route: "#/item/intro",
+    attached: [],
+  });
+  await nav.drop(target, await nav.drag());
+  expect(location.hash).toBe("#/item/destination");
+  expect(take("destination")).toEqual([pointer]);
+});
+
+test("a tab reaches the composer and restores tab targets on drop without dragend", async () => {
+  await using nav = await navigation(true);
+  const drag = await nav.drag(undefined, "tab");
+  const composer = nav.host.querySelector('[data-slot="dropzone"]')!;
+  await nav.over(composer, drag);
+  await nav.fire("drop", composer, drag);
+  expect(nav.session.get("pointers").map((entry) => entry.pointer)).toEqual([pointer]);
+  expect(nav.tab("destination").getAttribute("data-pointer-target")).not.toBeNull();
+});
+
+test("a tab drag survives blur but a prevented start or resumed pointer movement leaves tabs ready", async () => {
+  await using nav = await navigation();
+  const target = nav.tab("destination");
+  const event = new Event("dragstart", { bubbles: true, cancelable: true });
+  event.preventDefault();
+  await nav.host.dispatch(event, nav.tabLink, { dataTransfer: transfer() });
+  expect(target.getAttribute("data-pointer-target")).not.toBeNull();
+  const drag = await nav.drag(undefined, "tab");
+  await nav.over(nav.row("destination"), drag);
+  await act(() => void window.dispatchEvent(new Event("blur")));
+  await nav.over(nav.row("destination"), drag);
+  expect(drag.dropEffect).toBe("copy");
+  await act(() => void document.dispatchEvent(new Event("pointermove")));
+  expect(target.getAttribute("data-pointer-target")).not.toBeNull();
+});
+
+test("a pointer from another window offers no copy or outline on tabs and rows", async () => {
+  await using nav = await navigation();
+  const drag = transfer();
+  drag.setData(mime, JSON.stringify({ version: 1, session: "other", pointer }));
+
+  for (const target of [nav.tab("destination"), nav.row("destination")]) {
+    await nav.over(target, drag);
+    expect(drag.dropEffect).toBe("none");
+    expect(nav.host.querySelector("[data-drag]")).toBeNull();
+  }
+});
+
 for (const destination of ["tab", "row"] as const) {
   test(`${destination} drops navigate to the video itself with the reference and ignore files`, async () => {
     await using nav = await navigation();
@@ -458,7 +461,7 @@ for (const destination of ["tab", "row"] as const) {
     files.dropEffect = "copy";
     expect((await nav.drop(target, files)).defaultPrevented).toBe(false);
     const selection = destination === "tab" ? part : undefined;
-    await nav.drop(target, await nav.drag(selection));
+    await nav.drop(target, await nav.drag(selection, destination === "tab" ? "row" : "tab"));
     expect(location.hash).toBe("#/item/destination");
     expect(take("destination")).toEqual([selection ? { ...pointer, part } : pointer]);
   });

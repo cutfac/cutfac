@@ -23,11 +23,12 @@ import {
 import { useSessionField } from "../../lib/editor-session.ts";
 import { usePlayer, type Player } from "../../lib/player.ts";
 import { readStored, writeStored } from "../../lib/storage.ts";
-import { clampUnit, percent, type Target } from "../../lib/target.ts";
+import { clampUnit, percent, type CutTarget, type Target } from "../../lib/target.ts";
 import type { TimelineWindow } from "../../lib/timeline-window.ts";
 import { FilmRowButton } from "./film-row-button.tsx";
 import { PlanningEntryButton } from "./planning-entry.tsx";
 import { StoryDrawing } from "./story-shot.tsx";
+import { useStripDrag } from "./story-strip-drag.ts";
 import { stripSegmentLabel } from "./story-strip-labels.ts";
 import { StripCompareButton } from "./strip-compare-button.tsx";
 import { useOpenCutOnCanvas } from "./use-open-cut.ts";
@@ -50,6 +51,7 @@ export interface CompareCut {
 interface StoryStripProps {
   item: ItemDetail;
   live: LiveFilm | undefined;
+  filmError: string | undefined;
   player: Player;
   target: Target;
   retarget: (next: Target) => void;
@@ -63,6 +65,7 @@ interface StoryStripProps {
 export function StoryStrip({
   item,
   live,
+  filmError,
   player,
   target,
   retarget,
@@ -88,6 +91,7 @@ export function StoryStrip({
     <StoryStripView
       item={item}
       live={live}
+      filmError={filmError}
       editing={editing}
       merging={merging}
       previewing={previewing}
@@ -124,6 +128,7 @@ function activeSpan(segments: readonly CutMapSegment[], time: number) {
 function StoryStripView({
   item,
   live,
+  filmError,
   editing,
   merging,
   previewing,
@@ -138,6 +143,7 @@ function StoryStripView({
 }: {
   item: ItemDetail;
   live: LiveFilm;
+  filmError: string | undefined;
   editing: boolean;
   merging: boolean;
   previewing: boolean;
@@ -151,6 +157,14 @@ function StoryStripView({
   onCompare: (cut: CompareCut) => void;
 }) {
   const t = useMessages().strip;
+
+  const drag = useStripDrag(item, player, live.revision, {
+    output: filmError ? undefined : film.output,
+    editing: editing || !!live.editing,
+    preview: previewing || merging,
+    planning: false,
+  });
+
   const [shown, setShown] = useState(() => readStored(STORAGE_KEY) !== "off");
   const map = useMemo(() => cutMap(film, plan), [film, plan]);
   const segments = map.segments;
@@ -212,9 +226,7 @@ function StoryStripView({
     writeStored(STORAGE_KEY, next ? "on" : "off");
   }
 
-  function selectSegment(segment: CutMapSegment, index: number, extend: boolean) {
-    if (segment.kind === "extra" || segment.shot.id === undefined) return;
-
+  function selectSegment(tile: CutTarget, index: number, extend: boolean) {
     if (extend) {
       const from = anchor ?? anchorOf(segments, target, production);
       const range = extendRange(segments, from, index, target);
@@ -240,26 +252,12 @@ function StoryStripView({
 
     setAnchor({
       production,
-      shot: segment.shot.id,
-      from: segment.from,
-      until: segment.until,
+      shot: tile.shot,
+      from: tile.start,
+      until: tile.end,
     });
 
-    const piece = pieceOf(segments, index);
-
-    const cut = {
-      production,
-      shot: segment.shot.id,
-      number: segment.number,
-      start: segment.from,
-      end: segment.until,
-    };
-
-    retarget({
-      start: segment.from,
-      end: segment.until,
-      cut: piece === undefined ? cut : { ...cut, piece },
-    });
+    retarget({ start: tile.start, end: tile.end, cut: tile });
   }
 
   function compareSegment(segment: CutMapSegment) {
@@ -376,7 +374,18 @@ function StoryStripView({
 
                 const label = stripSegmentLabel(segments, index, t);
 
-                if (label === undefined) return null;
+                if (label === undefined || segment.shot.id === undefined) return null;
+
+                const piece = pieceOf(segments, index);
+
+                const tile = {
+                  production,
+                  shot: segment.shot.id,
+                  number: segment.number,
+                  start: segment.from,
+                  end: segment.until,
+                  ...(piece && { piece }),
+                };
 
                 const isActive = active?.from === segment.from && active.until === segment.until;
                 const isSelected = isSelectedAt(index, segment);
@@ -388,10 +397,11 @@ function StoryStripView({
                     title={label.title}
                     aria-label={label.ariaLabel}
                     style={position}
-                    onClick={(event) => selectSegment(segment, index, event.shiftKey)}
+                    {...drag(isSelected && target.cut?.rest ? target.cut : tile)}
+                    onClick={(event) => selectSegment(tile, index, event.shiftKey)}
                     onDoubleClick={(event) => {
                       event.preventDefault();
-                      selectSegment(segment, index, false);
+                      selectSegment(tile, index, false);
                       compareSegment(segment);
                     }}
                     className={cn(
@@ -405,7 +415,7 @@ function StoryStripView({
                   >
                     {segment.kind === "cut" ? (
                       <>
-                        <span className="flex size-5 shrink-0 items-center justify-evenly overflow-hidden rounded-md bg-muted text-xs leading-none">
+                        <span className="pointer-events-none flex size-5 shrink-0 items-center justify-evenly overflow-hidden rounded-md bg-muted text-xs leading-none">
                           <StoryDrawing shot={segment.shot} />
                         </span>
                         <span className="shrink-0 font-medium tabular-nums">{segment.number}</span>

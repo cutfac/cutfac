@@ -284,6 +284,7 @@ export function EditorStage({
               <StoryStrip
                 item={item}
                 live={live}
+                filmError={filmError}
                 player={player}
                 target={target}
                 retarget={retarget}

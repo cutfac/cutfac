@@ -1,4 +1,4 @@
-import { Option, Struct } from "effect";
+import { Option } from "effect";
 import {
   createContext,
   useContext,
@@ -14,7 +14,6 @@ import { attachPointer } from "@/components/item-pointer-provider";
 import { useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 
 import { videoId } from "../../../../src/core/sceneSchema.ts";
-import { liveTakes } from "../../../../src/core/variantTakes.ts";
 import {
   api,
   type AgentChoice,
@@ -37,12 +36,13 @@ import { pointerOf, type PointerInput } from "../../lib/item-pointer.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { partGate, type SelectionFilm } from "../../lib/part-gate.ts";
 import { addDraftPointer, removeDraftPointer, requestPointers } from "../../lib/pointer-draft.ts";
 import { takeHandedPointers } from "../../lib/pointer-handoff.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
-import { isEmptyTarget, type Target } from "../../lib/target.ts";
+import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
@@ -86,12 +86,7 @@ export interface ComposerProps {
   item: ItemDetail;
   media: Media | undefined;
   revision?: string | undefined;
-  selectionFilm?: {
-    output: string | undefined;
-    editing: boolean;
-    preview: boolean;
-    planning: boolean;
-  };
+  selectionFilm?: SelectionFilm;
   prepare?: PrepareFootage | undefined;
   hasContent: boolean;
   target: Target;
@@ -255,32 +250,24 @@ export function Composer({
 
     const off = t.pointers.gripOff;
 
-    if (selectionFilm?.preview) return { reason: off.preview };
+    const gate = partGate({ item, film: selectionFilm, revision, off });
 
-    if (!selectionFilm?.output || selectionFilm.planning || isEmptyTarget(target) || target.lost)
-      return { reason: off.noFilm };
+    if ("reason" in gate) return gate;
 
-    if (!revision || selectionFilm.editing) return { reason: off.unsaved };
-
-    const source = {
-      ...item,
-      media: item.media.map((file) => Struct.omit(file, ["aspect"])),
-      docs: Object.keys(item.docs),
-    };
-
-    if (liveTakes(source, selectionFilm.output).has(selectionFilm.output))
-      return { reason: off.variants };
+    if (isEmptyTarget(target) || target.lost) return { reason: off.noFilm };
 
     return {
       capture() {
         const key = crypto.randomUUID();
         const { start: timecode, end, region } = target;
+        const shot = cutRef(target);
 
         const pointer = {
           ...pointerOf({ id: item.id, created: item.doc.created }),
           part: {
             key,
-            revision,
+            revision: gate.revision,
+            ...(!region && Option.isSome(shot) && { shot: shot.value }),
             ...(timecode !== undefined && { timecode }),
             ...(end !== undefined && { end }),
             ...(region && { region }),

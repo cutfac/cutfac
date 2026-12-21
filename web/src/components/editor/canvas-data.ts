@@ -231,10 +231,18 @@ function pointerIdentity({ item, part }: ItemPointer) {
   const video = [item.id, item.created ?? null];
 
   if (part === undefined) return video;
-  const { key, revision, timecode, end, region } = part;
+  const { key, revision, timecode, end, region, shot } = part;
   const box = region && [region.x, region.y, region.w, region.h, region.at];
 
-  return [...video, [key, revision, timecode ?? null, end ?? null, box ?? null]];
+  const cut = shot && [
+    shot.production,
+    shot.shot,
+    shot.number,
+    shot.rest?.map((entry) => [entry.shot, entry.number]) ?? null,
+    shot.piece ? [shot.piece.index, shot.piece.count] : null,
+  ];
+
+  return [...video, [key, revision, timecode ?? null, end ?? null, box ?? null, cut ?? null]];
 }
 
 export function requestFingerprint(itemId: string, input: EditInput): string {

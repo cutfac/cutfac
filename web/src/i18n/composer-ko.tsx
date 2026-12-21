@@ -204,6 +204,10 @@ export const composerKo: ComposerMessages = {
     menu: "다른 영상 요청에 첨부…",
     drop: (title) => `‘${title}’ 요청에 첨부`,
     selfSelection: "이 영상의 선택은 그대로 요청에 쓸 수 있어요",
+    selfVersion: "이 영상의 버전은 버전 기록에서 바로 볼 수 있어요",
+    version: "저장한 버전",
+    hoverVersion: "보낼 때 이 버전 전체를 요청에 남겨요",
+    hoverNoFrame: "보낼 때의 장면을 이 요청에 남겨요",
     hover: "보낼 때의 장면과 프레임을 이 요청에 남겨요",
   },
   attachments: {

@@ -1,6 +1,7 @@
 import { ChevronDownIcon, EyeIcon, HistoryIcon, InfoIcon, XIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
+import { usePointerDrag } from "@/components/item-pointer-provider";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,10 +14,12 @@ import {
 } from "@/components/ui/empty";
 import { cn } from "@/lib/utils";
 
+import { videoId } from "../../../../src/core/sceneSchema.ts";
 import { fileUrl, type ItemDetail, type Media, type MediaVersion } from "../../api.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { isHeld, quote, stillOf, versionDays } from "../../lib/history.ts";
+import { pointerOf } from "../../lib/item-pointer.ts";
 import type { Player } from "../../lib/player.ts";
 import { inOrder } from "../../lib/requests.ts";
 import { dayLabel } from "../../lib/time.ts";
@@ -281,6 +284,8 @@ function VersionRow({
   aside,
 }: VersionRowProps & RowLook) {
   const t = useMessages();
+  const drag = usePointerDrag();
+  const revision = item.id === videoId(item.id) ? version.revision : undefined;
 
   return (
     <li className="relative">
@@ -289,6 +294,14 @@ function VersionRow({
           type="button"
           aria-pressed={previewing}
           aria-current={held ? "true" : undefined}
+          draggable={!!revision}
+          onDragStart={(event) => {
+            if (!revision) return event.preventDefault();
+            drag(event, {
+              ...pointerOf({ id: item.id, created: item.doc.created }),
+              part: { key: crypto.randomUUID(), revision },
+            });
+          }}
           className="flex min-w-0 flex-1 items-center gap-3 px-2 py-1.5 text-left outline-none select-none"
           onClick={onClick}
         >

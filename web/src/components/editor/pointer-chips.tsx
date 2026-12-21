@@ -9,7 +9,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 
 import type { ItemPointer, PointerObservation } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { partLabel, pointerKey, pointerName } from "../../lib/item-pointer.ts";
+import { partLabel, pointerKey, pointerName, wholeVersion } from "../../lib/item-pointer.ts";
 import { frameUrl, releaseFrame, watchFrames } from "../../lib/pointer-frames.ts";
 
 const chipLook = { variant: "secondary", pill: true, className: "h-6 max-w-64" } as const;
@@ -49,8 +49,8 @@ export function PointerChips({
         const warning = state === "missing" || state === "replaced" ? t.pointers[state] : undefined;
         const value = Option.getOrUndefined(status);
         const badge = value === "done" || value === "archived" ? t.status[value] : undefined;
-        const part = pointer.part && partLabel(pointer.part, t.target.boxAt);
-        const name = pointerName(pointer, title, t.target.boxAt);
+        const { part } = pointer;
+        const name = pointerName(pointer, title, t);
 
         const chip = (
           <>
@@ -98,7 +98,7 @@ export function PointerChips({
               <Tooltip>
                 <TooltipTrigger render={<Badge {...chipLook} />}>{chip}</TooltipTrigger>
                 <TooltipContent className="max-w-sm">
-                  <FrameCard frameKey={key} title={title} part={part} />
+                  <FrameCard title={title} part={part} />
                 </TooltipContent>
               </Tooltip>
             )}
@@ -110,10 +110,16 @@ export function PointerChips({
 }
 
 /** A part about to be sent: the frame captured when it was taken, and what goes with it. */
-function FrameCard({ frameKey, title, part }: { frameKey: string; title: string; part: string }) {
+function FrameCard({ title, part }: { title: string; part: NonNullable<ItemPointer["part"]> }) {
   const t = useMessages();
-  const url = () => Option.getOrUndefined(frameUrl(frameKey));
+  const url = () => Option.getOrUndefined(frameUrl(part.key));
   const frame = useSyncExternalStore(watchFrames, url, url);
+
+  const hint = wholeVersion(part)
+    ? t.pointers.hoverVersion
+    : frame === undefined
+      ? t.pointers.hoverNoFrame
+      : t.pointers.hover;
 
   return (
     <span className="flex items-start gap-3 py-1">
@@ -122,8 +128,8 @@ function FrameCard({ frameKey, title, part }: { frameKey: string; title: string;
       )}
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="truncate font-medium">{title}</span>
-        <span className="tabular-nums">{part}</span>
-        <span className="opacity-70">{t.pointers.hover}</span>
+        <span className="tabular-nums">{partLabel(part, t)}</span>
+        <span className="opacity-70">{hint}</span>
       </span>
     </span>
   );

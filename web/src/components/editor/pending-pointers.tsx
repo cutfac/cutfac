@@ -17,9 +17,7 @@ export function PendingPointers() {
   return (
     <p className="truncate px-3.5 pt-2 text-xs text-muted-foreground">
       <VideoIcon className="mr-1 inline size-3" />
-      {draft
-        .map(({ pointer }) => pointerName(pointer, label(pointer).title, t.target.boxAt))
-        .join(", ")}
+      {draft.map(({ pointer }) => pointerName(pointer, label(pointer).title, t)).join(", ")}
     </p>
   );
 }

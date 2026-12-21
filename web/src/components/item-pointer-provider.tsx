@@ -3,12 +3,12 @@ import {
   createContext,
   useContext,
   useEffect,
+  useEffectEvent,
   useId,
   useMemo,
-  useRef,
   useState,
   type ComponentProps,
-  type DragEvent,
+  type DragEvent as ReactDragEvent,
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
@@ -20,7 +20,7 @@ import { api, MAX_ITEM_POINTERS, type ItemPointer, type ItemSummary, type Status
 import { href, useLive, type Live } from "../hooks.ts";
 import { messages, useMessages } from "../i18n/index.ts";
 import { pointerTarget, trackPointerDrag } from "../lib/drop-guard.ts";
-import { pointerKey, type PointerInput } from "../lib/item-pointer.ts";
+import { pointerKey, wholeVersion, type PointerInput } from "../lib/item-pointer.ts";
 import { LiveState } from "../lib/live.ts";
 import { clearHeldPointers } from "../lib/newVideo.ts";
 import { carriesPointer, readPointerDrag, writePointerDrag } from "../lib/pointer-drag.ts";
@@ -35,34 +35,51 @@ interface Catalog {
 
 const Items = createContext<Catalog | null>(null);
 
-interface PointerHover {
-  target: string;
-  source: string | null;
+interface DragOrigin {
+  source: string;
+  tab: boolean;
 }
 
-const Session = createContext<{ id: string; start: (source: string) => void } | null>(null);
+const Session = createContext<{ id: string; start: (origin: DragOrigin) => void } | null>(null);
 
-const Hover = createContext<PointerHover | null>(null);
+const Origin = createContext<DragOrigin | null>(null);
+
+const Hover = createContext<string | null>(null);
 
 function DragTracker({ children }: { children: ReactNode }) {
-  const [hover, setHover] = useState<PointerHover | null>(null);
-  const source = useRef<string>(null);
+  const [hover, setHover] = useState<string | null>(null);
+  const [origin, setOrigin] = useState<DragOrigin | null>(null);
+  const [session] = useState(() => ({ id: crypto.randomUUID(), start: setOrigin }));
 
-  const [session] = useState(() => ({
-    id: crypto.randomUUID(),
-    start(id: string) {
-      source.current = id;
-    },
-  }));
+  const rejectForeign = useEffectEvent((event: DragEvent) => {
+    if (!origin && event.dataTransfer && carriesPointer(event.dataTransfer))
+      event.dataTransfer.dropEffect = "none";
+  });
 
-  useEffect(
-    () =>
-      trackPointerDrag((target) => {
-        if (target === null) source.current = null;
-        setHover(target === null ? null : { target, source: source.current });
-      }),
-    [],
-  );
+  useEffect(() => {
+    const stop = trackPointerDrag(setHover);
+    document.addEventListener("dragenter", rejectForeign, true);
+    document.addEventListener("dragover", rejectForeign, true);
+
+    return () => {
+      stop();
+      document.removeEventListener("dragenter", rejectForeign, true);
+      document.removeEventListener("dragover", rejectForeign, true);
+    };
+  }, []);
+
+  // Leaving the window clears only the hover: the same drag can return.
+  useEffect(() => {
+    if (!origin) return;
+    const controller = new AbortController();
+    const options = { capture: true, signal: controller.signal };
+    const finish = () => setOrigin(null);
+    document.addEventListener("dragend", finish, options);
+    document.addEventListener("drop", finish, options);
+    document.addEventListener("pointermove", finish, options);
+
+    return () => controller.abort();
+  }, [origin]);
 
   useEffect(
     () => () => {
@@ -75,7 +92,9 @@ function DragTracker({ children }: { children: ReactNode }) {
 
   return (
     <Session value={session}>
-      <Hover value={hover}>{children}</Hover>
+      <Origin value={origin}>
+        <Hover value={origin && hover}>{children}</Hover>
+      </Origin>
     </Session>
   );
 }
@@ -101,14 +120,16 @@ export function usePointerItems() {
   return catalog.live;
 }
 
-export function usePointerDrag() {
+export function usePointerDrag(origin?: "tab") {
   const session = useContext(Session);
 
-  return (event: DragEvent, pointer: ItemPointer) => {
+  return (event: ReactDragEvent, pointer: ItemPointer) => {
     if (session === null) event.preventDefault();
     else {
       writePointerDrag(event.dataTransfer, session.id, pointer);
-      session.start(videoId(pointer.item.id));
+
+      if (!event.defaultPrevented)
+        session.start({ source: videoId(pointer.item.id), tab: origin === "tab" });
     }
   };
 }
@@ -142,7 +163,7 @@ export function usePointerDrop(onDrop: ((pointer: ItemPointer) => void) | undefi
   const id = useId();
   const enabled = session !== null && onDrop !== undefined;
 
-  function capture(event: DragEvent) {
+  function capture(event: ReactDragEvent) {
     if (!carriesPointer(event.dataTransfer)) return;
 
     const target = pointerTarget(event.nativeEvent);
@@ -161,7 +182,7 @@ export function usePointerDrop(onDrop: ((pointer: ItemPointer) => void) | undefi
 
   return {
     props: { "data-pointer-target": enabled ? id : undefined, onDropCapture: capture },
-    drag: enabled && hover !== null ? (hover.target === id ? "over" : "near") : undefined,
+    drag: enabled && hover !== null ? (hover === id ? "over" : "near") : undefined,
   } as const;
 }
 
@@ -172,7 +193,10 @@ function refuse(pointer: ItemPointer, message: string) {
 
 function refuseSelf(pointer: ItemPointer) {
   const t = messages().pointers;
-  refuse(pointer, pointer.part ? t.selfSelection : t.self);
+  refuse(
+    pointer,
+    !pointer.part ? t.self : wholeVersion(pointer.part) ? t.selfVersion : t.selfSelection,
+  );
 }
 
 export function attachPointer(input: PointerInput, pointer: ItemPointer) {
@@ -207,6 +231,7 @@ export function attachAndOpen(id: string, pointer: ItemPointer) {
 
 export function VideoPointerTarget({
   item,
+  tab,
   radius,
   onNavigate,
   children,
@@ -214,20 +239,22 @@ export function VideoPointerTarget({
   ...props
 }: ComponentProps<"div"> & {
   item: ItemSummary | undefined;
+  tab?: boolean;
   radius: "rounded-xl" | "rounded-2xl";
   onNavigate?: () => void;
 }) {
   const t = useMessages();
-  const source = useContext(Hover)?.source;
+  const origin = useContext(Origin);
 
   const target = usePointerDrop(
-    item &&
-      ((pointer) => {
-        if (attachAndOpen(item.id, pointer)) onNavigate?.();
-      }),
+    !item || (tab && origin?.tab)
+      ? undefined
+      : (pointer) => {
+          if (attachAndOpen(item.id, pointer)) onNavigate?.();
+        },
   );
 
-  const drag = item && source !== videoId(item.id) ? target.drag : undefined;
+  const drag = item && origin && origin.source !== videoId(item.id) ? target.drag : undefined;
 
   return (
     <div

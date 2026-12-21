@@ -217,6 +217,10 @@ export const composerEn = {
     menu: "Attach to another video's request…",
     drop: (title: string) => `Attach to ${title}'s request`,
     selfSelection: "This video's selection already goes with its own requests",
+    selfVersion: "You can open this video's versions in its history",
+    version: "saved version",
+    hoverVersion: "Keeps this whole version with the request",
+    hoverNoFrame: "Keeps the scenes as sent with this request",
     hover: "Keeps the scenes and the frame as sent with this request",
   },
   /** Files the user drops, pastes or picks: kept with the item, and attached to a request. */
