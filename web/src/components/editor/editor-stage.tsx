@@ -5,6 +5,7 @@ import { startTransition, useEffect, useMemo, useState } from "react";
 import type { DroppedFile } from "@/components/ui/dropzone";
 
 import type { LiveComposition } from "../../../../src/core/composition.ts";
+import { itemNotFoundMessage } from "../../../../src/core/errors.ts";
 import type { Feedback, ItemDetail, Media, MediaVersion } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { LiveFilm } from "../../lib/composition-clip.ts";
@@ -204,7 +205,7 @@ export function EditorStage({
         locked={merging || preview !== undefined}
         past={preview !== undefined}
         clips={clips}
-        error={filmError}
+        error={filmError === itemNotFoundMessage(item.id) ? undefined : filmError}
         onFilm={onFilm}
         player={player}
         onSelect={(from, to) => {
