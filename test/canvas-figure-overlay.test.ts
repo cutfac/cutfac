@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 
 import { act, createElement, useEffect } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 
 import { isFigure } from "../src/core/canvasFigure.ts";
 import type { FigureGeom } from "../src/core/figureModel.ts";
@@ -14,6 +14,8 @@ const { window, document } = globalThis;
 
 const { languages } = navigator;
 
+const roots: Root[] = [];
+
 beforeAll(async () => {
   await import("sonner");
   Object.assign(globalThis, {
@@ -25,6 +27,10 @@ beforeAll(async () => {
 });
 
 afterAll(() => {
+  // A mounted root stays subscribed to the module-level figure stores after the globals go.
+  act(() => {
+    for (const root of roots.splice(0)) root.unmount();
+  });
   Object.assign(globalThis, { window, document });
   Object.assign(navigator, { languages });
   Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
@@ -67,6 +73,7 @@ async function figureLayer(canvas: ReturnType<typeof board>) {
 
   // SAFETY: The layer renders no DOM nodes; only React's root event setup needs a container.
   const root = createRoot(container as Document);
+  roots.push(root);
 
   return (id: string) => {
     const stored = canvas.view().items.filter(isFigure).map(canvasGeom);
