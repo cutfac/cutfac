@@ -215,26 +215,31 @@ test("an old split cannot install its film on a replacement item with the same i
   expect(ui.session.composition?.revision).toBe("replacement");
 });
 
-for (const structured of [false, true]) {
-  test(`a ${structured ? "film stale" : "legacy 409"} split refreshes and warns without replay`, async () => {
-    await using ui = await editor(`stale-split-${structured}`);
-    const before = toast.getHistory().length;
-    await ui.split();
-    ui.server.film = { ...live, revision: "agent" };
-    await ui.reply(
-      Response.json(
-        {
-          error: "Changed",
-          ...(structured && { stale: { part: "film", current: "agent" } }),
-        },
-        { status: 409 },
-      ),
-    );
-    expect(ui.writes).toHaveLength(1);
-    expect(ui.view().live?.revision).toBe("agent");
-    expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.render.stale }]);
-  });
-}
+test("a film stale split refreshes and warns without replay", async () => {
+  await using ui = await editor("stale-split-film");
+  const before = toast.getHistory().length;
+  await ui.split();
+  ui.server.film = { ...live, revision: "agent" };
+  await ui.reply(
+    Response.json({ error: "Changed", stale: { part: "film", current: "agent" } }, { status: 409 }),
+  );
+  expect(ui.writes).toHaveLength(1);
+  expect(ui.view().live?.revision).toBe("agent");
+  expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.render.stale }]);
+});
+
+test("a plain 409 split surfaces its message and still reloads both stores", async () => {
+  await using ui = await editor("stale-split-legacy");
+  const before = toast.getHistory().length;
+  await ui.split();
+  ui.server.item = { ...ui.original, doc: { ...ui.original.doc, title: "Renamed" } };
+  ui.server.film = { ...live, revision: "agent" };
+  await ui.reply(Response.json({ error: "Changed" }, { status: 409 }));
+  expect(ui.writes).toHaveLength(1);
+  expect(ui.view().data?.doc.title).toBe("Renamed");
+  expect(ui.view().live?.revision).toBe("agent");
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: "Changed" }]);
+});
 
 test("returning to a tab while a split saves cannot issue another split", async () => {
   await using ui = await editor("remount-split");

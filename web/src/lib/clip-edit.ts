@@ -86,15 +86,17 @@ async function save(
 
     if (!items.current(owner)) return;
 
-    if (
-      response.status === 409 &&
-      (!(error instanceof StaleRevisionError) || error.part === "film")
-    ) {
+    if (error instanceof StaleRevisionError && error.part === "film") {
       items.reload();
       await store.refresh();
 
       if (!items.current(owner)) return;
       throw new StaleWrite();
+    }
+
+    if (response.status === 409) {
+      items.reload();
+      store.reload();
     }
 
     throw error;

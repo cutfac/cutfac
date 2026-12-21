@@ -83,3 +83,58 @@ test("a delayed first frame choice cannot replace the second representative fram
     await unmount();
   }
 });
+
+test("a frame choice sends the check, film and owner revisions it was chosen from", async () => {
+  const { CutCompare } = await import("../web/src/components/editor/cut-compare.tsx");
+  const item = episode("poster-frame");
+  const { session, render, unmount } = await board(item);
+  const bodies: unknown[] = [];
+
+  const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/item?")) return Response.json(item);
+
+    if (init?.method !== "POST") return Response.json(check(0));
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+
+    return Response.json(check(body.frame));
+  };
+
+  const network = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(respond, { preconnect: fetch.preconnect }),
+  );
+
+  try {
+    await render(
+      createElement(CutCompare, {
+        item,
+        player: session.player,
+        film: live.film,
+        revision: live.revision,
+        production: "made",
+        shot: shotOf("door", 1),
+        number: 1,
+        onClose: noop,
+      }),
+    );
+    await act(async () => {});
+    const host = main.document.body.children.at(-1)!;
+    const button = fields(host).find((node) => node.textContent === en.strip.setRepresentative)!;
+    await act(async () => {
+      const event = new Event("click", { bubbles: true });
+      Object.defineProperty(event, "target", { value: button });
+      host.dispatchEvent(event);
+    });
+    expect(bodies).toEqual([
+      {
+        production: "made",
+        shot: "door",
+        frame: 0,
+        ifMatch: { owner: item.doc.created, style: "style-0", film: live.revision },
+      },
+    ]);
+  } finally {
+    network.mockRestore();
+    await unmount();
+  }
+});

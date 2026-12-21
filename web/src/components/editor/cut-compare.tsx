@@ -286,8 +286,12 @@ export function CutCompare({
     setSavingFrame(frame);
 
     try {
-      // TODO(S2): send ifMatch { owner, style: view.revision, film: revision } with this choice.
-      const next = await chooseStyleFrame(item.id, { production, shot: shot.id, frame });
+      const ifMatch =
+        view === null || view === undefined
+          ? undefined
+          : { owner: item.doc.created ?? "", style: view.revision, film: revision };
+
+      const next = await chooseStyleFrame(item.id, { production, shot: shot.id, frame }, ifMatch);
       itemStore(item.id, item).reload();
 
       if (requested === latest.current) setView(next);
