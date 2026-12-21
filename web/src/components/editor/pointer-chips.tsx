@@ -1,13 +1,29 @@
 import { Option } from "effect";
-import { TriangleAlertIcon, VideoIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { TriangleAlertIcon, VideoIcon, XIcon } from "lucide-react";
+import { useSyncExternalStore, type ReactNode } from "react";
 
 import { usePointerLabels } from "@/components/item-pointer-provider";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 import type { ItemPointer, PointerObservation } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { FileChip } from "./attachments.tsx";
+import { partLabel, pointerKey, pointerName } from "../../lib/item-pointer.ts";
+import { frameUrl, releaseFrame, watchFrames } from "../../lib/pointer-frames.ts";
+
+const chipLook = { variant: "secondary", pill: true, className: "h-6 max-w-64" } as const;
+
+/** The title a sent request saw for its `index`th attachment, if it still names that video. */
+const seenTitle = (
+  seen: ReadonlyArray<PointerObservation> | undefined,
+  index: number,
+  pointer: ItemPointer,
+): Option.Option<string> =>
+  Option.fromUndefinedOr(seen?.[index]).pipe(
+    Option.filter((entry) => entry.id === pointer.item.id),
+    Option.map((entry) => entry.title),
+  );
 
 export function PointerChips({
   pointers,
@@ -15,8 +31,9 @@ export function PointerChips({
   onRemove,
 }: {
   pointers: ReadonlyArray<ItemPointer>;
+  /** What a sent request saw, in the order of `pointers`. */
   seen?: ReadonlyArray<PointerObservation>;
-  onRemove?: (id: string) => void;
+  onRemove?: (key: string) => void;
 }): ReactNode {
   const t = useMessages();
   const label = usePointerLabels();
@@ -25,42 +42,89 @@ export function PointerChips({
 
   return (
     <ul className="flex min-w-0 flex-wrap gap-1.5">
-      {pointers.map((pointer) => {
-        const { id } = pointer.item;
-
-        const { title, status, state } = label(
-          pointer,
-          seen?.find((entry) => entry.id === id)?.title,
-        );
-
+      {pointers.map((pointer, index) => {
+        const key = pointerKey(pointer);
+        const sentTitle = Option.getOrUndefined(seenTitle(seen, index, pointer));
+        const { title, status, state } = label(pointer, sentTitle);
         const warning = state === "missing" || state === "replaced" ? t.pointers[state] : undefined;
         const value = Option.getOrUndefined(status);
         const badge = value === "done" || value === "archived" ? t.status[value] : undefined;
+        const part = pointer.part && partLabel(pointer.part, t.target.boxAt);
+        const name = pointerName(pointer, title, t.target.boxAt);
+
+        const chip = (
+          <>
+            <VideoIcon />
+            {warning ? (
+              <Badge variant="destructive" pill>
+                <TriangleAlertIcon />
+                {warning}
+              </Badge>
+            ) : badge ? (
+              <Badge variant="outline" pill>
+                {badge}
+              </Badge>
+            ) : null}
+            <span className="truncate">{name}</span>
+            {onRemove === undefined ? null : (
+              <Button
+                variant="ghost"
+                pill
+                size="icon-xs"
+                className="size-5"
+                data-icon="inline-end"
+                aria-label={t.attachments.detach(name)}
+                onClick={() => {
+                  onRemove(key);
+                  releaseFrame(key);
+                }}
+              >
+                <XIcon />
+              </Button>
+            )}
+          </>
+        );
 
         return (
-          <FileChip
-            key={id}
-            icon={
-              <>
-                <VideoIcon />
-                {warning ? (
-                  <Badge variant="destructive" pill>
-                    <TriangleAlertIcon />
-                    {warning}
-                  </Badge>
-                ) : badge ? (
-                  <Badge variant="outline" pill>
-                    {badge}
-                  </Badge>
-                ) : null}
-              </>
-            }
-            label={title}
-            title={[title, id, warning ?? badge].filter(Boolean).join(" · ")}
-            onDetach={onRemove && (() => onRemove(id))}
-          />
+          <li key={key} className="min-w-0">
+            {onRemove === undefined || part === undefined ? (
+              <Badge
+                {...chipLook}
+                title={[name, pointer.item.id, warning ?? badge].filter(Boolean).join(" · ")}
+              >
+                {chip}
+              </Badge>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger render={<Badge {...chipLook} />}>{chip}</TooltipTrigger>
+                <TooltipContent className="max-w-sm">
+                  <FrameCard frameKey={key} title={title} part={part} />
+                </TooltipContent>
+              </Tooltip>
+            )}
+          </li>
         );
       })}
     </ul>
+  );
+}
+
+/** A part about to be sent: the frame captured when it was taken, and what goes with it. */
+function FrameCard({ frameKey, title, part }: { frameKey: string; title: string; part: string }) {
+  const t = useMessages();
+  const url = () => Option.getOrUndefined(frameUrl(frameKey));
+  const frame = useSyncExternalStore(watchFrames, url, url);
+
+  return (
+    <span className="flex items-start gap-3 py-1">
+      {frame === undefined ? null : (
+        <img src={frame} alt="" className="max-h-24 max-w-24 shrink-0 rounded-lg object-contain" />
+      )}
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="truncate font-medium">{title}</span>
+        <span className="tabular-nums">{part}</span>
+        <span className="opacity-70">{t.pointers.hover}</span>
+      </span>
+    </span>
   );
 }

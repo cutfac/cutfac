@@ -9,6 +9,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { AdoptDialogHost } from "./adopt-flow.tsx";
 import { CanvasDetachContext, CanvasHost, useDetachedCanvas } from "./canvas-window.tsx";
+import { PinPlanningChat } from "./composer.tsx";
 import { EditorDock, type EditorDockProps } from "./dock.tsx";
 import { PlanningProvider, type PlanningProps } from "./planning-controller.tsx";
 import { StoryProvider } from "./story-interaction.tsx";
@@ -169,7 +170,7 @@ function PlanningDock({
                   {strips.references}
                 </div>
               )}
-              {chat}
+              <PinPlanningChat value={setPinned}>{chat}</PinPlanningChat>
             </section>
           </div>
         </StoryProvider>

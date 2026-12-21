@@ -3,6 +3,7 @@ import { Array, Option, Schema } from "effect";
 import type { ItemPointer } from "../../../src/core/schema.ts";
 import { linksIn } from "../../../src/core/videoLinks.ts";
 import { addPointers } from "./pointer-draft.ts";
+import { releaseParts } from "./pointer-frames.ts";
 
 /** Longest title taken from what the user wrote, before it is cut at a word. */
 const MAX_TITLE = 40;
@@ -40,7 +41,10 @@ const draftListeners = new Set<(draft: NewVideoDraft) => void>();
 
 let held: NewVideoDraft = {};
 
-/** Leave `draft` in the new video's composer, as a `cutfac://new` link does, for the user to send. */
+/**
+ * Leave `draft` in the new video's composer, as a `cutfac://new` link does, for the user to send.
+ * Parts it can't take, or that a new link replaces, let go of their frames.
+ */
 export function holdDraft(draft: string | NewVideoDraft): void {
   const incoming = Schema.is(Schema.String)(draft) ? { body: draft } : draft;
   const previous: NewVideoDraft = incoming.body === undefined ? held : {};
@@ -53,11 +57,14 @@ export function holdDraft(draft: string | NewVideoDraft): void {
       }
     : incoming;
 
+  releaseParts([...(held.pointers ?? []), ...(incoming.pointers ?? [])], update.pointers);
+
   if (draftListeners.size === 0) held = update;
   else for (const listener of draftListeners) listener(update);
 }
 
 export function clearHeldPointers() {
+  releaseParts(held.pointers ?? []);
   held = held.body === undefined ? {} : { body: held.body };
 }
 

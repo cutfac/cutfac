@@ -8,6 +8,7 @@ import type { EditReceipt, ItemPointer } from "../web/src/api.ts";
 import type { BoardPage, CreativePage } from "../web/src/components/editor/creative-page.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
+import { removeDraftPointer } from "../web/src/lib/pointer-draft.ts";
 import { shotOf } from "./adoptionFixtures.ts";
 import { mountBoard, stubBrowser } from "./canvasReloadSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
@@ -31,6 +32,10 @@ Object.assign(navigator, { languages: ["en"] });
 const { api } = await import("../web/src/api.ts");
 
 const { planningRequests } = await import("../web/src/components/editor/planning-request.ts");
+
+const frameUploads = await import("../web/src/api/pointer-frames.ts");
+
+const { frameUrl, holdFrame, releaseFrame } = await import("../web/src/lib/pointer-frames.ts");
 
 afterAll(() => {
   for (const [key, descriptor] of globals) {
@@ -70,9 +75,33 @@ const teaser: ItemPointer = { kind: "item", item: { id: "teaser", created: "2026
 
 const recap: ItemPointer = { kind: "item", item: { id: "recap" } };
 
+const staged = "f".repeat(32);
+
+/** A part of the teaser whose frame is held, as a drag leaves it. */
+function heldPart(key: string): ItemPointer {
+  holdFrame(key, Promise.resolve(Option.some(new Blob(["jpeg"]))));
+
+  return { ...teaser, part: { key, revision: "saved", timecode: 3, end: 5 } };
+}
+
+const withFrame = (pointer: ItemPointer): ItemPointer => ({
+  ...pointer,
+  part: { ...pointer.part!, frame: staged },
+});
+
+/** What taking a chip off does. */
+function takeOff(session: EditorSession, pointer: ItemPointer) {
+  session.set("pointers", (current) => removeDraftPointer(current, pointer.part!.key));
+  releaseFrame(pointer.part!.key);
+}
+
 const receipt: EditReceipt = { item, sent: "claude", feedbackId: "new", warnings: [] };
 
-function planning(session: EditorSession, board: CreativePage = page) {
+function planning(
+  session: EditorSession,
+  board: CreativePage = page,
+  writer = { flush: async () => {} },
+) {
   return planningRequests({
     page: board,
     item,
@@ -84,7 +113,7 @@ function planning(session: EditorSession, board: CreativePage = page) {
     settings: {},
     attachments: [],
     disabled: false,
-    writer: { flush: async () => {} },
+    writer,
     settledOps: async () => true,
     lost: "lost",
     onItem: () => {},
@@ -128,8 +157,9 @@ for (const [kind, send] of sends) {
 }
 
 for (const action of ["make", "adopt"] as const) {
-  test(`${action} sends only the videos attached at the click and keeps additions during row placement`, async () => {
-    const session = attached(teaser, "attached");
+  test(`${action} sends what was attached at the click, frames too, whatever changes during row placement`, async () => {
+    const part = heldPart(`${action}-part`);
+    const session = attached(part, "attached");
     const later = { token: "later", pointer: recap };
 
     const version: PlanVersion = {
@@ -156,6 +186,7 @@ for (const action of ["make", "adopt"] as const) {
     });
 
     using post = spyOn(api, "requestEdit").mockResolvedValue(receipt);
+    using upload = spyOn(frameUploads, "uploadPointerFrame").mockResolvedValue(staged);
     const restore = await stubBrowser();
 
     try {
@@ -169,11 +200,13 @@ for (const action of ["make", "adopt"] as const) {
           action === "make" ? controller.make() : controller.adopt(["door"], "revision");
 
         await placing.promise;
+        takeOff(session, part);
         session.set("pointers", (current) => [...current, later]);
         release.resolve();
         expect(await making).toBeTrue();
       });
-      expect(post.mock.calls[0]?.[1].pointers).toEqual([teaser]);
+      expect(post.mock.calls[0]?.[1].pointers).toEqual([withFrame(part)]);
+      expect(upload).toHaveBeenCalledTimes(1);
       expect(session.get("pointers")).toEqual([later]);
     } finally {
       restore();
@@ -239,4 +272,46 @@ test("only a retry of a waiting planning request goes with its own videos instea
     resends.map(([, , , sent]) => sent),
   );
   expect(left).toEqual([[{ token: "since", pointer: teaser }], [], []]);
+});
+
+test("a part taken off while a planning request waits for the board to save still goes with its frame", async () => {
+  const part = heldPart("flushed");
+  const session = attached(part, "attached");
+  const saving = Promise.withResolvers<void>();
+  using post = spyOn(api, "requestEdit").mockResolvedValue(receipt);
+  using upload = spyOn(frameUploads, "uploadPointerFrame").mockResolvedValue(staged);
+
+  const sending = planning(session, page, { flush: () => saving.promise }).chat("Like this part");
+  takeOff(session, part);
+  saving.resolve();
+
+  expect(await sending).toBeTrue();
+  expect([post.mock.calls[0]?.[1].pointers, upload.mock.calls.length]).toEqual([
+    [withFrame(part)],
+    1,
+  ]);
+});
+
+test("a planning request whose session listener throws lets go of its frames and of sending", async () => {
+  const part = heldPart("listener");
+  const session = attached(part, "attached");
+  using post = spyOn(api, "requestEdit").mockResolvedValue(receipt);
+
+  // The frame shows once the canvas painted it.
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const stop = session.subscribe(() => {
+    if (session.get("sending")) throw new Error("Listener");
+  });
+
+  await expect(planning(session).chat("Like this part")).rejects.toThrow("Listener");
+  stop();
+  expect(Option.isSome(frameUrl("listener"))).toBe(true);
+  takeOff(session, part);
+
+  expect([
+    session.get("sending"),
+    Option.isNone(frameUrl("listener")),
+    post.mock.calls.length,
+  ]).toEqual([false, true, 0]);
 });

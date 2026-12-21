@@ -417,6 +417,13 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                   item={item}
                   media={preview ? rendered : media}
                   revision={preview || merging ? undefined : live?.revision}
+                  selectionFilm={{
+                    output: filmError ? undefined : live?.film.output,
+                    editing: editing || !!live?.editing,
+                    preview: !!preview || merging,
+                    planning: !!page,
+                  }}
+                  onReveal={versionView.close}
                   prepare={clips.prepare}
                   hasContent={media !== undefined}
                   target={page ? NO_TARGET : target}

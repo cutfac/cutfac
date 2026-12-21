@@ -12,7 +12,7 @@ import {
   type CanvasOp,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
-import type { EditInput, Feedback } from "../../api/items.ts";
+import type { EditInput, Feedback, ItemPointer } from "../../api/items.ts";
 import type { Concept, StoryPick, StoryTarget, StoryboardEdit } from "../../lib/storyboard.ts";
 import type { RowPlace } from "./canvas-board.ts";
 
@@ -226,6 +226,17 @@ export function filterCanvasIds(
   return selected.filter((id) => ids.has(id));
 }
 
+/** What tells one attachment from another: a part's staged frame changes nothing. */
+function pointerIdentity({ item, part }: ItemPointer) {
+  const video = [item.id, item.created ?? null];
+
+  if (part === undefined) return video;
+  const { key, revision, timecode, end, region } = part;
+  const box = region && [region.x, region.y, region.w, region.h, region.at];
+
+  return [...video, [key, revision, timecode ?? null, end ?? null, box ?? null]];
+}
+
 export function requestFingerprint(itemId: string, input: EditInput): string {
   return JSON.stringify([
     itemId,
@@ -246,9 +257,7 @@ export function requestFingerprint(itemId: string, input: EditInput): string {
     input.storyboard,
     input.creative,
     input.canvas,
-    ...(input.pointers?.length
-      ? [input.pointers.map(({ item }) => [item.id, item.created ?? null])]
-      : []),
+    ...(input.pointers?.length ? [input.pointers.map(pointerIdentity)] : []),
   ]);
 }
 

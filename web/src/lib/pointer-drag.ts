@@ -1,7 +1,7 @@
 import { Option, Schema } from "effect";
 
 import { ItemPointer } from "../../../src/core/schema.ts";
-import { ITEM_POINTER_MIME, pointerOf } from "./item-pointer.ts";
+import { ITEM_POINTER_MIME } from "./item-pointer.ts";
 
 const payload = Schema.fromJsonString(
   Schema.Struct({
@@ -19,10 +19,7 @@ export function writePointerDrag(transfer: DataTransfer, session: string, pointe
   // An anchor starts with its URL and text already on the drag.
   transfer.clearData();
   transfer.effectAllowed = "copy";
-  transfer.setData(
-    ITEM_POINTER_MIME,
-    encode({ version: 1, session, pointer: pointerOf(pointer.item) }),
-  );
+  transfer.setData(ITEM_POINTER_MIME, encode({ version: 1, session, pointer }));
 }
 
 export function carriesPointer(transfer: DataTransfer): boolean {

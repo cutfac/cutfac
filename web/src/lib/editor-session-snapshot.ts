@@ -8,6 +8,7 @@ import {
   type PromptDraft,
 } from "./editor-prompt-snapshot.ts";
 import type { EditorSnapshot } from "./editor-snapshot.ts";
+import { storedDraft } from "./pointer-draft.ts";
 
 /** The session's fields as its snapshot keeps them. */
 export function savedFields(
@@ -80,7 +81,7 @@ export function restoredFields(saved: EditorSnapshot, item: ItemDetail) {
         history && item.history.versions.some((v) => v.id === previewId) ? previewId : undefined,
       attachments: attachments.filter((path) => references.has(path)),
       boxAttachments: boxAttachments.filter((path) => references.has(path)),
-      pointers: saved.pointers ?? [],
+      pointers: storedDraft(saved.pointers ?? []),
     },
   };
 }

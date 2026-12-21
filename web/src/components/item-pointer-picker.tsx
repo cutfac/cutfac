@@ -24,7 +24,7 @@ import { composing } from "@/lib/utils";
 
 import type { ItemSummary } from "../api.ts";
 import { useMessages } from "../i18n/index.ts";
-import { pointerOf, type PointerInput } from "../lib/item-pointer.ts";
+import { pointerKey, pointerOf, type PointerInput } from "../lib/item-pointer.ts";
 import { LiveState } from "../lib/live.ts";
 import { Thumbnail } from "../views/Thumbnail.tsx";
 
@@ -93,10 +93,10 @@ function Choices({
 }: Pick<PointerInput, "ownerId" | "pointers" | "onAdd">) {
   const t = useMessages();
   const { state, data } = usePointerItems();
-  const excluded = new Set(pointers.map((pointer) => pointer.item.id));
+  const attached = new Set(pointers.map(pointerKey));
 
   const videos = (data ?? [])
-    .filter((item) => item.id !== ownerId && !excluded.has(item.id))
+    .filter((item) => item.id !== ownerId && !attached.has(pointerKey(pointerOf(item))))
     .toSorted((a, b) => b.updatedAt - a.updatedAt);
 
   const groups = [

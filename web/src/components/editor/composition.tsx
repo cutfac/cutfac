@@ -13,6 +13,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { CompositionPreview, type LiveFilm } from "../../lib/composition-preview.ts";
 import { EditorContext } from "../../lib/editor-context.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { registerFrameCanvas } from "../../lib/frame-capture.ts";
 import { LiveState } from "../../lib/live.ts";
 import { markAgent } from "../../lib/paint-timing.ts";
 import type { Player } from "../../lib/player.ts";
@@ -97,8 +98,10 @@ export function CompositionCanvas({ doc, player, budget }: CanvasProps) {
     if (!ref.current) return;
     const renderer = new CompositionPreview(ref.current, player, setFailed, budget, previews);
     engine.current = renderer;
+    const unregister = registerFrameCanvas(player, ref.current);
 
     return () => {
+      unregister();
       renderer.dispose();
       engine.current = undefined;
     };

@@ -1,11 +1,11 @@
 import { Option } from "effect";
-import { ArrowUpIcon, ListPlusIcon, PanelsTopLeftIcon, SquareIcon, XIcon } from "lucide-react";
+import { ArrowUpIcon, ListPlusIcon, SquareIcon } from "lucide-react";
 import { useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { toast } from "sonner";
 
 import { SlashFeedbackHint } from "@/components/feedback-dialog";
 import { FirstIdeaChips, type PickedIdea } from "@/components/first-ideas";
 import { AttachMenu, ItemPointerPicker } from "@/components/item-pointer-picker";
+import { attachPointer } from "@/components/item-pointer-provider";
 import { OutdatedAgentNote } from "@/components/outdated-agent";
 import { Button } from "@/components/ui/button";
 import { Dropzone, type DroppedFile } from "@/components/ui/dropzone";
@@ -20,24 +20,19 @@ import { TrustNote } from "@/components/workspace-trust";
 import { alternateDelivery, blurOnEscape, composing, sendEditOnEnter } from "@/lib/utils";
 
 import { videoId } from "../../../../src/core/sceneSchema.ts";
-import {
-  MAX_ITEM_POINTERS,
-  type AgentChoice,
-  type AgentStatus,
-  type Delivery,
-  type ItemPointer,
-} from "../../api.ts";
+import type { AgentChoice, AgentStatus, Delivery, ItemPointer } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { typingFeedbackCommand } from "../../lib/feedback.ts";
 import type { PointerInput } from "../../lib/item-pointer.ts";
 import { statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
 import type { PromptSuggestion } from "../../lib/requests.ts";
-import { cutRef, describeTarget, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
+import { hasRange, type Target } from "../../lib/target.ts";
 import { SendTarget, VersionsPicker } from "./composer-pickers.tsx";
 import { useDictation } from "./dictation.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { PointerChips } from "./pointer-chips.tsx";
+import { SelectionPill, type SelectionGrip } from "./selection-pill.tsx";
 
 /** What the request points at, which picks the starting points and the placeholder. */
 export type Scope = "new" | "box" | "range" | "whole";
@@ -56,6 +51,7 @@ export interface ComposerBoxProps {
   scope: Scope;
   planning?: boolean;
   selectionLabel?: string | undefined;
+  grip?: SelectionGrip | undefined;
   /** Starting points to fill the box from, for a first request or one about a marked part. */
   ideas: boolean;
   target: Target;
@@ -95,6 +91,7 @@ export function ComposerBox({
   scope,
   planning = false,
   selectionLabel,
+  grip,
   ideas,
   target,
   onClearTarget,
@@ -154,23 +151,7 @@ export function ComposerBox({
   const sendLabel = live ? `${t.composer.delivery[primary]} (Enter)` : t.composer.send;
 
   function add(pointer: ItemPointer) {
-    if (!pointerInput) return;
-
-    if (pointer.item.id === ownerId) {
-      toast(t.pointers.self, { duration: 1800 });
-
-      return;
-    }
-
-    if (pointerInput.pointers.some((entry) => entry.item.id === pointer.item.id)) return;
-
-    if (pointerInput.pointers.length >= MAX_ITEM_POINTERS) {
-      toast(t.pointers.limit(MAX_ITEM_POINTERS));
-
-      return;
-    }
-
-    pointerInput.onAdd(pointer);
+    if (pointerInput) attachPointer(pointerInput, pointer);
   }
 
   function accept() {
@@ -256,35 +237,14 @@ export function ComposerBox({
             )}
           </div>
         )}
-        {isEmptyTarget(target) && !selectionLabel ? null : (
-          <div className="flex w-fit flex-wrap items-center gap-1">
-            <span className="flex w-fit items-center gap-1 rounded-full bg-selection py-0.5 pr-0.5 pl-2.5 text-xs font-medium text-selection-foreground tabular-nums">
-              {selectionLabel ??
-                describeTarget(target, t.target.boxAt, (cut) => t.strip.cutsLabel(cut))}
-              <Button
-                variant="ghost"
-                pill
-                size="icon-xs"
-                aria-label={t.composer.clear}
-                onClick={onClearTarget}
-              >
-                <XIcon />
-              </Button>
-            </span>
-            {onOpenCut && Option.isSome(cutRef(target)) ? (
-              <Button
-                variant="soft"
-                pill
-                size="xs"
-                title={t.strip.openOnCanvasTip}
-                onClick={onOpenCut}
-              >
-                <PanelsTopLeftIcon />
-                {t.strip.openOnCanvas}
-              </Button>
-            ) : null}
-          </div>
-        )}
+        <SelectionPill
+          target={target}
+          selectionLabel={selectionLabel}
+          grip={grip}
+          inputRef={inputRef}
+          onClearTarget={onClearTarget}
+          onOpenCut={onOpenCut}
+        />
         {/* The text on top and the + and send in a row under it, as in Aside and the Codex app. */}
         <InputGroup variant="floating">
           {/* Files sent with the request sit in the box, as in Claude and ChatGPT. */}

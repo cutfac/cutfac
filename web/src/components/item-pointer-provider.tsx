@@ -5,17 +5,27 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
+  type ComponentProps,
   type DragEvent,
   type ReactNode,
 } from "react";
+import { toast } from "sonner";
 
-import { api, type ItemPointer, type ItemSummary, type Status } from "../api.ts";
-import { useLive, type Live } from "../hooks.ts";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+
+import { videoId } from "../../../src/core/sceneSchema.ts";
+import { api, MAX_ITEM_POINTERS, type ItemPointer, type ItemSummary, type Status } from "../api.ts";
+import { href, useLive, type Live } from "../hooks.ts";
+import { messages, useMessages } from "../i18n/index.ts";
 import { pointerTarget, trackPointerDrag } from "../lib/drop-guard.ts";
+import { pointerKey, type PointerInput } from "../lib/item-pointer.ts";
 import { LiveState } from "../lib/live.ts";
 import { clearHeldPointers } from "../lib/newVideo.ts";
 import { carriesPointer, readPointerDrag, writePointerDrag } from "../lib/pointer-drag.ts";
+import { releaseFrame } from "../lib/pointer-frames.ts";
+import { clearHandedPointers, handPointer } from "../lib/pointer-handoff.ts";
 import { cn } from "../lib/utils.ts";
 
 interface Catalog {
@@ -25,31 +35,60 @@ interface Catalog {
 
 const Items = createContext<Catalog | null>(null);
 
-const Session = createContext<string | null>(null);
+interface PointerHover {
+  target: string;
+  source: string | null;
+}
 
-const Hover = createContext<string | null>(null);
+const Session = createContext<{ id: string; start: (source: string) => void } | null>(null);
+
+const Hover = createContext<PointerHover | null>(null);
 
 function DragTracker({ children }: { children: ReactNode }) {
-  const [hover, setHover] = useState<string | null>(null);
+  const [hover, setHover] = useState<PointerHover | null>(null);
+  const source = useRef<string>(null);
 
-  useEffect(() => trackPointerDrag(setHover), []);
-  useEffect(() => clearHeldPointers, []);
+  const [session] = useState(() => ({
+    id: crypto.randomUUID(),
+    start(id: string) {
+      source.current = id;
+    },
+  }));
 
-  return <Hover value={hover}>{children}</Hover>;
+  useEffect(
+    () =>
+      trackPointerDrag((target) => {
+        if (target === null) source.current = null;
+        setHover(target === null ? null : { target, source: source.current });
+      }),
+    [],
+  );
+
+  useEffect(
+    () => () => {
+      clearHeldPointers();
+
+      for (const pointer of clearHandedPointers()) if (pointer.part) releaseFrame(pointer.part.key);
+    },
+    [],
+  );
+
+  return (
+    <Session value={session}>
+      <Hover value={hover}>{children}</Hover>
+    </Session>
+  );
 }
 
 export function ItemPointerProvider(props: { children: ReactNode }): ReactNode {
   const live = useLive("items", api.items);
-  const [session] = useState(() => crypto.randomUUID());
   const { data } = live;
 
   const byId = useMemo(() => new Map(data?.map((item) => [item.id, item])), [data]);
 
   return (
     <Items value={{ live, byId }}>
-      <Session value={session}>
-        <DragTracker>{props.children}</DragTracker>
-      </Session>
+      <DragTracker>{props.children}</DragTracker>
     </Items>
   );
 }
@@ -67,7 +106,10 @@ export function usePointerDrag() {
 
   return (event: DragEvent, pointer: ItemPointer) => {
     if (session === null) event.preventDefault();
-    else writePointerDrag(event.dataTransfer, session, pointer);
+    else {
+      writePointerDrag(event.dataTransfer, session.id, pointer);
+      session.start(videoId(pointer.item.id));
+    }
   };
 }
 
@@ -111,7 +153,7 @@ export function usePointerDrop(onDrop: ((pointer: ItemPointer) => void) | undefi
     event.stopPropagation();
 
     if (enabled && target === id) {
-      const pointer = readPointerDrag(event.dataTransfer, session);
+      const pointer = readPointerDrag(event.dataTransfer, session.id);
 
       if (Option.isSome(pointer)) onDrop(pointer.value);
     }
@@ -119,8 +161,102 @@ export function usePointerDrop(onDrop: ((pointer: ItemPointer) => void) | undefi
 
   return {
     props: { "data-pointer-target": enabled ? id : undefined, onDropCapture: capture },
-    drag: enabled && hover !== null ? (hover === id ? "over" : "near") : undefined,
+    drag: enabled && hover !== null ? (hover.target === id ? "over" : "near") : undefined,
   } as const;
+}
+
+function refuse(pointer: ItemPointer, message: string) {
+  if (pointer.part) releaseFrame(pointer.part.key);
+  toast(message, { duration: 1800 });
+}
+
+function refuseSelf(pointer: ItemPointer) {
+  const t = messages().pointers;
+  refuse(pointer, pointer.part ? t.selfSelection : t.self);
+}
+
+export function attachPointer(input: PointerInput, pointer: ItemPointer) {
+  const t = messages().pointers;
+  const key = pointerKey(pointer);
+
+  if (input.ownerId !== undefined && videoId(input.ownerId) === videoId(pointer.item.id))
+    return refuseSelf(pointer);
+
+  if (input.pointers.some((entry) => pointerKey(entry) === key)) return;
+
+  if (input.pointers.length >= MAX_ITEM_POINTERS)
+    return refuse(pointer, t.limit(MAX_ITEM_POINTERS));
+
+  input.onAdd(pointer);
+}
+
+export function attachAndOpen(id: string, pointer: ItemPointer) {
+  const destination = videoId(id);
+
+  if (videoId(pointer.item.id) === destination) {
+    refuseSelf(pointer);
+
+    return false;
+  }
+
+  handPointer(destination, pointer);
+  location.hash = href("item", destination);
+
+  return true;
+}
+
+export function VideoPointerTarget({
+  item,
+  radius,
+  onNavigate,
+  children,
+  className,
+  ...props
+}: ComponentProps<"div"> & {
+  item: ItemSummary | undefined;
+  radius: "rounded-xl" | "rounded-2xl";
+  onNavigate?: () => void;
+}) {
+  const t = useMessages();
+  const source = useContext(Hover)?.source;
+
+  const target = usePointerDrop(
+    item &&
+      ((pointer) => {
+        if (attachAndOpen(item.id, pointer)) onNavigate?.();
+      }),
+  );
+
+  const drag = item && source !== videoId(item.id) ? target.drag : undefined;
+
+  return (
+    <div
+      {...props}
+      {...target.props}
+      className={cn("relative", radius, className)}
+      data-drag={drag}
+    >
+      {children}
+      {drag && item && (
+        <div
+          className={cn(
+            "pointer-events-none absolute inset-0 border-2",
+            radius,
+            drag === "over" ? "border-primary bg-primary/15" : "border-dashed border-primary/50",
+          )}
+        >
+          {drag === "over" && (
+            <Tooltip open disableHoverablePopup>
+              <TooltipTrigger render={<div className="absolute inset-0" />} />
+              <TooltipContent side="bottom" align="start">
+                {t.pointers.drop(item.title)}
+              </TooltipContent>
+            </Tooltip>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function DropOutline({

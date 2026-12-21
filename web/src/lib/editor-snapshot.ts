@@ -17,7 +17,12 @@ import {
   type PromptDraft,
 } from "./editor-prompt-snapshot.ts";
 import { tabRouteFits } from "./editor-tabs.ts";
-import { DraftPointer, remainingPointers, type PointerDraft } from "./pointer-draft.ts";
+import {
+  DraftPointer,
+  remainingPointers,
+  storedDraft,
+  type PointerDraft,
+} from "./pointer-draft.ts";
 import { SavedSelection, selected } from "./selection-memory.ts";
 import { MAX_PROMPT_CHARACTERS, restoredDraftKey } from "./story-machine.ts";
 import type { Target } from "./target.ts";
@@ -303,13 +308,18 @@ function trimPromptsToFit(items: EditorSnapshot[], excess: number) {
   }
 }
 
+/** `item` as it is written, its attachments as storage keeps them. */
+const stored = (item: EditorSnapshot): EditorSnapshot =>
+  item.pointers ? withPointers(item, storedDraft(item.pointers)) : item;
+
 export function writeSessions(
   workspace: string,
-  items: EditorSnapshot[],
+  snapshots: EditorSnapshot[],
   tabs: ReadonlyArray<string> = [],
   routes: ReadonlyArray<readonly [string, string]> = [],
 ) {
   const open = new Set(tabs);
+  const items = snapshots.map(stored);
   const dropped = promptOverflow(items);
   const kept: EditorSnapshot[] = [];
 

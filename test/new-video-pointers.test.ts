@@ -1,16 +1,21 @@
 import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 
+import { Option } from "effect";
 import { act, createElement } from "react";
 
-import type { ItemDetail } from "../web/src/api.ts";
+import type { ItemDetail, ItemPointer } from "../web/src/api.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { ko } from "../web/src/i18n/ko.tsx";
-import { heldDraft, holdDraft } from "../web/src/lib/newVideo.ts";
+import { clearHeldPointers, heldDraft, holdDraft } from "../web/src/lib/newVideo.ts";
 import {
   api,
   applyPointerRequestEnv,
+  captured,
   fixedPointers,
+  frameUploads,
+  frameUrl,
   hashChange,
+  holdFrame,
   i18n,
   made,
   NewVideo,
@@ -24,7 +29,10 @@ import {
   Routed,
   settle,
   show,
+  staged,
+  takeHandedPointers,
   teaser,
+  teaserPart,
 } from "./pointerRequestSupport.ts";
 
 beforeAll(applyPointerRequestEnv);
@@ -106,6 +114,22 @@ test("a video attached to a New video made straight from footage keeps it direct
   });
 });
 
+test("New video holds a video and two parts of it side by side and takes off only the one asked", async () => {
+  using words = spyOn(i18n, "useMessages");
+  const range = teaserPart("range");
+  const frame = teaserPart("frame", { timecode: 4 });
+
+  words.mockReturnValue(en);
+  await using page = await show(createElement(NewVideo, { defaultAgent: "claude" }));
+
+  for (const pointer of [teaser("2026-11-01"), range, frame, range])
+    await act(() => page.box().pointerInput?.onAdd(pointer));
+
+  expect(page.box().pointerInput?.pointers).toEqual([teaser("2026-11-01"), range, frame]);
+  await act(() => page.box().pointerInput?.onRemove("range"));
+  expect(page.box().pointerInput?.pointers).toEqual([teaser("2026-11-01"), frame]);
+});
+
 for (const outcome of ["opened", "asked for again before it opened", "not made"] as const) {
   test(`videos attached while a new video is being made wait for the next one: ${outcome}`, async () => {
     using words = spyOn(i18n, "useMessages");
@@ -167,3 +191,89 @@ for (const outcome of ["opened", "asked for again before it opened", "not made"]
     expect(post).toHaveBeenCalledTimes(1);
   });
 }
+
+test("when a made video's first request fails, its parts wait in that video's composer, frames kept", async () => {
+  using words = spyOn(i18n, "useMessages");
+  using create = spyOn(api, "createItem").mockResolvedValue(made);
+  using post = spyOn(api, "requestEdit").mockRejectedValue(new Error("Offline"));
+  using upload = spyOn(frameUploads, "uploadPointerFrame").mockResolvedValue(staged);
+  const part = teaserPart("first-take");
+  const handed: ItemPointer[] = [];
+
+  words.mockReturnValue(en);
+  holdFrame("first-take", captured());
+  const page = await show(createElement(NewVideo, { defaultAgent: "claude" }));
+
+  await act(() => page.box().pointerInput?.onAdd(part));
+  await act(() => page.box().onSend("steer"));
+  await settle();
+  // The video opening in its place takes the page away.
+  await page[Symbol.asyncDispose]();
+  await settle();
+  takeHandedPointers(made.id, (incoming) => handed.push(...incoming))();
+
+  expect([create.mock.calls.length, post.mock.calls.length, upload.mock.calls.length]).toEqual([
+    1, 1, 1,
+  ]);
+  expect([opened, handed]).toEqual([["#/item/new-video"], [part]]);
+  expect(Option.isSome(frameUrl("first-take"))).toBe(true);
+});
+
+test("a part past the limit, and the parts of a New video left unsent, let go of their frames", async () => {
+  using words = spyOn(i18n, "useMessages");
+  const keys = ["one", "two", "three", "four", "five", "six"];
+  const held = () => keys.map((key) => Option.isSome(frameUrl(key)));
+
+  words.mockReturnValue(en);
+
+  for (const key of keys) holdFrame(key, captured());
+
+  const page = await show(createElement(NewVideo, { defaultAgent: "claude" }));
+
+  for (const key of keys) await act(() => page.box().pointerInput?.onAdd(teaserPart(key)));
+  await settle();
+  expect(held()).toEqual([true, true, true, true, true, false]);
+
+  await page[Symbol.asyncDispose]();
+  await settle();
+  expect(held()).toEqual(keys.map(() => false));
+});
+
+test("a New video left while its video is being made lets go of its parts' frames once making it fails", async () => {
+  using words = spyOn(i18n, "useMessages");
+  const making = Promise.withResolvers<ItemDetail>();
+  using create = spyOn(api, "createItem").mockImplementation(() => making.promise);
+
+  words.mockReturnValue(en);
+  holdFrame("left", captured());
+
+  const page = await show(createElement(NewVideo, { defaultAgent: "claude" }));
+
+  await act(() => page.box().pointerInput?.onAdd(teaserPart("left")));
+  await act(() => void page.box().onSend("steer"));
+  await page[Symbol.asyncDispose]();
+  await settle();
+  expect(Option.isSome(frameUrl("left"))).toBe(true);
+
+  making.reject(new Error("Offline"));
+  await settle();
+  expect([create.mock.calls.length, Option.isSome(frameUrl("left"))]).toEqual([1, false]);
+});
+
+test("parts handed to a New video past what it takes, replaced by a link or cleared, let go of their frames", async () => {
+  const keys = ["one", "two", "three", "four", "five", "six", "seven"];
+  const held = () => keys.map((key) => Option.isSome(frameUrl(key)));
+
+  for (const key of keys) holdFrame(key, captured());
+
+  await settle();
+  holdDraft({ pointers: [...keys.slice(0, 6), "one"].map((key) => teaserPart(key)) });
+  expect(held()).toEqual([true, true, true, true, true, false, true]);
+
+  holdDraft("A link of its own");
+  expect(held()).toEqual([false, false, false, false, false, false, true]);
+
+  holdDraft({ pointers: [teaserPart("seven")] });
+  clearHeldPointers();
+  expect([held(), heldDraft()]).toEqual([keys.map(() => false), { body: "A link of its own" }]);
+});

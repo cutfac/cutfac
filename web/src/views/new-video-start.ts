@@ -13,6 +13,8 @@ import { href } from "../hooks.ts";
 import type { Messages } from "../i18n/index.ts";
 import { initialStage } from "../lib/creative.ts";
 import { sendFailed } from "../lib/notify.ts";
+import { pinFrames } from "../lib/pointer-frames.ts";
+import { handPointer } from "../lib/pointer-handoff.ts";
 import { NO_TARGET } from "../lib/target.ts";
 
 export type StartMode = "auto" | "ideas" | "outline" | "board" | "direct";
@@ -77,9 +79,20 @@ export interface FirstVideo {
 
 /**
  * Make the video, put in what was held, send the first request, and open it in place of this page.
- * Once the video is made it opens whatever fails after, with the request to send again there.
+ * Once the video is made it opens whatever fails after, with the videos and parts the request took
+ * waiting in its composer to send again.
  */
-export async function startVideo({
+export async function startVideo(video: FirstVideo) {
+  const unpin = pinFrames(video.pointers);
+
+  try {
+    await makeVideo(video);
+  } finally {
+    unpin();
+  }
+}
+
+async function makeVideo({
   plan: { message, creative, planning },
   title,
   fallback,
@@ -118,6 +131,8 @@ export async function startVideo({
     });
   } catch (cause) {
     sendFailed(cause);
+
+    for (const pointer of pointers) handPointer(made.id, pointer);
   }
 
   location.replace(href("item", made.id));

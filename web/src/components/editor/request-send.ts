@@ -21,6 +21,7 @@ import type { EditorSession } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { errorText } from "../../lib/notify.ts";
 import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
+import { FRAME_WAIT_MS, frameToken, pinFrames, releaseFrame } from "../../lib/pointer-frames.ts";
 import { requestNumber } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { cutRef, type Target } from "../../lib/target.ts";
@@ -100,19 +101,19 @@ export async function sendRequest(
     return (await sendSlashFeedback(feedback.value, input.agent)) ? "team" : "kept";
   }
 
-  const fingerprint = requestFingerprint(item.id, input);
-  const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
-
-  onRun((run) => sendingRun(run, item, { ...input, requestKey }));
+  const unpin = pinFrames(input.pointers ?? []);
 
   try {
+    onRun((run) => sendingRun(run, item, input));
     const selected = input.timecode !== undefined || input.region !== undefined;
     const prepared = prepare && selected ? await prepare() : undefined;
+    const ready: EditInput = prepared ? { ...input, ...prepared } : input;
 
-    const request: EditInput = prepared
-      ? { ...input, ...prepared, requestKey }
-      : { ...input, requestKey };
-
+    // Keyed by what goes out, so a retry of a send that failed after its footage was prepared
+    // keeps the key it went with.
+    const fingerprint = requestFingerprint(item.id, ready);
+    const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
+    const request: EditInput = { ...ready, requestKey };
     const receipt = await postRequest(item, request);
     releaseRequestKey(requestKeys, fingerprint);
     onItem(receipt.item, receipt.feedbackId);
@@ -122,6 +123,8 @@ export async function sendRequest(
   } catch (cause) {
     onRun(settledRun);
     throw cause;
+  } finally {
+    unpin();
   }
 }
 
@@ -147,12 +150,36 @@ export async function sendWithDraftPointers(
   return sentTo;
 }
 
+/** `pointers` with each part's frame, for the parts whose frame is staged in time. */
+function withFrames(pointers: ReadonlyArray<ItemPointer>): Promise<ItemPointer[]> {
+  return Promise.all(
+    pointers.map(async (pointer) => {
+      const { part } = pointer;
+
+      if (part === undefined || part.frame !== undefined) return pointer;
+
+      return Option.match(await frameToken(part.key, FRAME_WAIT_MS), {
+        onNone: () => pointer,
+        onSome: (frame) => ({ ...pointer, part: { ...part, frame } }),
+      });
+    }),
+  );
+}
+
 /**
  * Put the request on the item for the agent, saying what it warned of; when it went to no agent,
  * its prompt is fetched and copied to paste into one, without holding up the send.
  */
 export async function postRequest(item: ItemDetail, input: EditInput): Promise<EditReceipt> {
-  const receipt = await api.requestEdit(item.id, { ...input, locale: currentLocale() });
+  const { pointers } = input;
+
+  const receipt = await api.requestEdit(item.id, {
+    ...input,
+    ...(pointers !== undefined && { pointers: await withFrames(pointers) }),
+    locale: currentLocale(),
+  });
+
+  for (const pointer of pointers ?? []) if (pointer.part) releaseFrame(pointer.part.key);
 
   for (const warning of receipt.warnings) toast.warning(warning);
 

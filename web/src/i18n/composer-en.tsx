@@ -207,6 +207,17 @@ export const composerEn = {
     wait: "This request will wait for the current run to finish.",
     missing: "Video not found",
     replaced: "Video replaced",
+    grip: "Drag into another video's request",
+    gripOff: {
+      unsaved: "Save the edit to drag it",
+      preview: "Go back to the current version to drag it",
+      variants: "Pick a version first",
+      noFilm: "Only an editable video can be pointed at in part",
+    },
+    menu: "Attach to another video's request…",
+    drop: (title: string) => `Attach to ${title}'s request`,
+    selfSelection: "This video's selection already goes with its own requests",
+    hover: "Keeps the scenes and the frame as sent with this request",
   },
   /** Files the user drops, pastes or picks: kept with the item, and attached to a request. */
   attachments: {

@@ -194,6 +194,17 @@ export const composerKo: ComposerMessages = {
     wait: "지금 작업이 끝나면 이 요청을 시작해요.",
     missing: "영상을 찾을 수 없어요",
     replaced: "다른 영상으로 바뀌었어요",
+    grip: "다른 영상의 요청으로 끌어 놓으세요",
+    gripOff: {
+      unsaved: "저장한 뒤에 끌 수 있어요",
+      preview: "지금 버전으로 돌아오면 끌 수 있어요",
+      variants: "버전을 고른 뒤에 끌 수 있어요",
+      noFilm: "편집할 수 있는 영상만 일부를 가리킬 수 있어요",
+    },
+    menu: "다른 영상 요청에 첨부…",
+    drop: (title) => `‘${title}’ 요청에 첨부`,
+    selfSelection: "이 영상의 선택은 그대로 요청에 쓸 수 있어요",
+    hover: "보낼 때의 장면과 프레임을 이 요청에 남겨요",
   },
   attachments: {
     drop: {

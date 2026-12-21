@@ -24,6 +24,7 @@ import {
   PointerDropTarget,
   usePointerDrag,
   usePointerItems,
+  VideoPointerTarget,
 } from "@/components/item-pointer-provider";
 import { PlanCard } from "@/components/plan-card";
 import { RenameField, useRenaming } from "@/components/rename-field";
@@ -48,7 +49,7 @@ import { TabMarkIcon, workText } from "@/components/work-state";
 import { WorkspaceMenu } from "@/components/workspace-menu";
 
 import { videoId } from "../../../src/core/sceneSchema.ts";
-import type { ItemPointer, ItemSummary, Plan, WorkspaceInfo } from "../api.ts";
+import type { ItemSummary, Plan, WorkspaceInfo } from "../api.ts";
 import { desktop, insetTitleBar } from "../desktop.ts";
 import { href, type Live } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
@@ -74,7 +75,7 @@ export const MAIN_NAV: ReadonlyArray<MainNavItem> = [
 ];
 
 interface LinkRowProps {
-  pointer?: ItemPointer;
+  video?: ItemSummary;
   to: string;
   active: boolean;
   tooltip?: ReactNode;
@@ -94,7 +95,7 @@ interface LinkRowProps {
 
 /** One sidebar row that navigates; the narrow-screen sheet closes behind it. */
 function LinkRow({
-  pointer,
+  video,
   to,
   active,
   tooltip,
@@ -130,8 +131,8 @@ function LinkRow({
           // oxlint-disable-next-line jsx-a11y/control-has-associated-label -- the label is the button's children
           <a
             href={to}
-            draggable={!!pointer}
-            onDragStart={pointer && ((event) => drag(event, pointer))}
+            draggable={!!video}
+            onDragStart={video && ((event) => drag(event, pointerOf(video)))}
             title={title}
             aria-current={active ? "page" : undefined}
             onClick={open}
@@ -156,12 +157,20 @@ function LinkRow({
     </>
   );
 
-  if (menu === undefined) return <SidebarMenuItem>{row}</SidebarMenuItem>;
+  const content = video ? (
+    <VideoPointerTarget item={video} radius="rounded-xl" onNavigate={() => setOpenMobile(false)}>
+      {row}
+    </VideoPointerTarget>
+  ) : (
+    row
+  );
+
+  if (menu === undefined) return <SidebarMenuItem>{content}</SidebarMenuItem>;
 
   return (
     <ContextMenu>
       {/* The menu button lights while the row's menu is open, as on hover. */}
-      <ContextMenuTrigger render={<SidebarMenuItem />}>{row}</ContextMenuTrigger>
+      <ContextMenuTrigger render={<SidebarMenuItem />}>{content}</ContextMenuTrigger>
       {menu}
     </ContextMenu>
   );
@@ -288,7 +297,7 @@ export function AppSidebar({
                   return (
                     <VideoRow key={video.id} item={video}>
                       <LinkRow
-                        pointer={pointerOf(video)}
+                        video={video}
                         to={href("item", video.id)}
                         active={video.id === editing}
                         title={rowTitle(

@@ -2,7 +2,11 @@ import { Option } from "effect";
 import { ArrowLeftIcon, ChevronDownIcon, XIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useLayoutEffect, useSyncExternalStore, useState } from "react";
 
-import { usePointerDrag, usePointerItems } from "@/components/item-pointer-provider";
+import {
+  usePointerDrag,
+  usePointerItems,
+  VideoPointerTarget,
+} from "@/components/item-pointer-provider";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -224,12 +228,14 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
           );
 
           return (
-            <div
+            <VideoPointerTarget
               key={id}
+              item={item}
+              radius="rounded-2xl"
               data-tab={id}
               {...(isActive ? { "data-active": "" } : {})}
               className={cn(
-                "group relative flex h-7 min-w-24 shrink grow-0 basis-42 rounded-2xl border border-border bg-muted/35 text-muted-foreground transition-colors focus-within:bg-muted/65 focus-within:text-foreground hover:bg-muted/65 hover:text-foreground [&>span]:flex [&>span]:min-w-0 [&>span]:flex-1",
+                "group relative flex h-7 min-w-24 shrink grow-0 basis-42 border border-border bg-muted/35 text-muted-foreground transition-colors focus-within:bg-muted/65 focus-within:text-foreground hover:bg-muted/65 hover:text-foreground [&>span]:flex [&>span]:min-w-0 [&>span]:flex-1",
                 isActive &&
                   "border-foreground/15 bg-muted text-foreground shadow-sm focus-within:bg-muted focus-within:text-foreground hover:bg-muted hover:text-foreground",
                 separator &&
@@ -266,7 +272,7 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
               >
                 <XIcon className="size-3" />
               </button>
-            </div>
+            </VideoPointerTarget>
           );
         })}
       </nav>

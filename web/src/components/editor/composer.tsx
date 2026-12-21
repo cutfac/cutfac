@@ -1,9 +1,20 @@
-import { Option } from "effect";
-import { useState, type RefObject } from "react";
+import { Option, Struct } from "effect";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
 
 import type { PickedIdea } from "@/components/first-ideas";
+import { attachPointer } from "@/components/item-pointer-provider";
 import { useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 
+import { videoId } from "../../../../src/core/sceneSchema.ts";
+import { liveTakes } from "../../../../src/core/variantTakes.ts";
 import {
   api,
   type AgentChoice,
@@ -21,11 +32,13 @@ import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
-import type { PointerInput } from "../../lib/item-pointer.ts";
+import { captureFrame } from "../../lib/frame-capture.ts";
+import { pointerOf, type PointerInput } from "../../lib/item-pointer.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { addDraftPointer, removeDraftPointer, requestPointers } from "../../lib/pointer-draft.ts";
+import { takeHandedPointers } from "../../lib/pointer-handoff.ts";
 import type { ChatPrompt } from "../../lib/requests.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
@@ -35,10 +48,13 @@ import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts
 import { ComposerBox, scopeOf } from "./composer-box.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { editInput, sendRequest, sendWithDraftPointers } from "./request-send.ts";
+import type { SelectionGrip } from "./selection-pill.tsx";
 import { useSelectedCanvas } from "./story-selection.ts";
 import { useOpenCutOnCanvas } from "./use-open-cut.ts";
 
 export { editInput, postRequest, sendRequest, type SentTo } from "./request-send.ts";
+
+export const PinPlanningChat = createContext<((pinned: boolean) => void) | undefined>(undefined);
 
 /** The agent to send to: the workspace default if it is installed, else one that is. */
 export function preferredAgent(
@@ -70,6 +86,12 @@ export interface ComposerProps {
   item: ItemDetail;
   media: Media | undefined;
   revision?: string | undefined;
+  selectionFilm?: {
+    output: string | undefined;
+    editing: boolean;
+    preview: boolean;
+    planning: boolean;
+  };
   prepare?: PrepareFootage | undefined;
   hasContent: boolean;
   target: Target;
@@ -91,6 +113,7 @@ export interface ComposerProps {
   onRun: OnRun;
   onClearTarget: () => void;
   onStop: () => void;
+  onReveal?: () => void;
   /** A request went out, so whatever the panel shows, the chat with its run should show. */
   onSent?: () => void;
 }
@@ -104,6 +127,7 @@ export function Composer({
   item,
   media,
   revision,
+  selectionFilm,
   prepare,
   hasContent,
   target,
@@ -121,6 +145,7 @@ export function Composer({
   onRun,
   onClearTarget,
   onStop,
+  onReveal,
   onSent,
 }: ComposerProps) {
   const [draft, setBody] = useMessageDraft(reuse, inputRef);
@@ -202,6 +227,71 @@ export function Composer({
     onRemove: (id) => setPointers((attached) => removeDraftPointer(attached, id)),
   };
 
+  const pinChat = useContext(PinPlanningChat);
+
+  const hydrated = useSyncExternalStore(
+    session.subscribe,
+    () => session.item?.id === item.id && session.item.doc.created === item.doc.created,
+  );
+
+  const receive = useEffectEvent((incoming: ReadonlyArray<ItemPointer>) => {
+    for (const pointer of incoming)
+      attachPointer(
+        { ...pointerInput, pointers: requestPointers(session.get("pointers")) },
+        pointer,
+      );
+
+    session.set("tab", "chat");
+    onReveal?.();
+    pinChat?.(true);
+  });
+
+  useEffect(() => {
+    if (hydrated) return takeHandedPointers(item.id, (incoming) => receive(incoming));
+  }, [hydrated, item.id]);
+
+  function grip(): SelectionGrip | undefined {
+    if (item.id !== videoId(item.id)) return;
+
+    const off = t.pointers.gripOff;
+
+    if (selectionFilm?.preview) return { reason: off.preview };
+
+    if (!selectionFilm?.output || selectionFilm.planning || isEmptyTarget(target) || target.lost)
+      return { reason: off.noFilm };
+
+    if (!revision || selectionFilm.editing) return { reason: off.unsaved };
+
+    const source = {
+      ...item,
+      media: item.media.map((file) => Struct.omit(file, ["aspect"])),
+      docs: Object.keys(item.docs),
+    };
+
+    if (liveTakes(source, selectionFilm.output).has(selectionFilm.output))
+      return { reason: off.variants };
+
+    return {
+      capture() {
+        const key = crypto.randomUUID();
+        const { start: timecode, end, region } = target;
+
+        const pointer = {
+          ...pointerOf({ id: item.id, created: item.doc.created }),
+          part: {
+            key,
+            revision,
+            ...(timecode !== undefined && { timecode }),
+            ...(end !== undefined && { end }),
+            ...(region && { region }),
+          },
+        };
+
+        return { key, pointer, frame: captureFrame(session.player) };
+      },
+    };
+  }
+
   async function send(delivery: Delivery) {
     if (!ready) return;
 
@@ -276,6 +366,7 @@ export function Composer({
       // requests, they only crowd it.
       ideas={!answering && !(isEmptyTarget(target) && item.doc.feedback.length > 0)}
       target={target}
+      grip={grip()}
       selectionLabel={
         activeSelection && activeSelection.items.length > 0 && controller?.page.kind === "board"
           ? selectionChip(

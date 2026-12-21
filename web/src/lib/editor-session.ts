@@ -115,12 +115,20 @@ export class EditorSession {
       this.#owner !== undefined &&
       (this.#owner.id !== value.id || this.#owner.created !== value.doc.created);
 
+    const changed = !this.item || replaced;
     this.item = value;
     this.#owner = { id: value.id, created: value.doc.created };
     const saved = this.#saved;
     this.#saved = undefined;
 
     if (replaced) {
+      const abandoned = this.#fields.pointers;
+
+      if (abandoned.some(({ pointer }) => pointer.part))
+        void import("./pointer-frames.ts").then(({ releaseFrame }) => {
+          for (const { pointer } of abandoned) if (pointer.part) releaseFrame(pointer.part.key);
+        });
+
       this.#fields = initialFields();
       this.#promptHistory = [];
       this.waitingKeys.clear();
@@ -145,7 +153,7 @@ export class EditorSession {
       this.#followSelection();
     }
 
-    if (saved || replaced) for (const listener of this.#listeners) listener();
+    if (saved || changed) for (const listener of this.#listeners) listener();
   }
   #followSelection(doc = this.composition) {
     const { target, media, previewId, caption, mergeFilm } = this.#fields;
@@ -196,8 +204,12 @@ export class EditorSession {
     if (changed) for (const listener of this.#listeners) listener();
   }
   clearView() {
+    if (this.item === undefined && this.composition === undefined) return;
+
     this.item = undefined;
     this.composition = undefined;
+
+    for (const listener of this.#listeners) listener();
   }
 
   get boxDraft() {

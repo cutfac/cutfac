@@ -78,6 +78,21 @@ export const { api } = await import("../web/src/api.ts");
 
 export const i18n = await import("../web/src/i18n/index.ts");
 
+export const frameUploads = await import("../web/src/api/pointer-frames.ts");
+
+export const { MAX_FRAMES, frameUrl, holdFrame, pinFrames, releaseFrame } =
+  await import("../web/src/lib/pointer-frames.ts");
+
+export const { takeHandedPointers } = await import("../web/src/lib/pointer-handoff.ts");
+
+/** What capturing a frame gives once the canvas painted it. */
+export const captured = () => Promise.resolve(Option.some(new Blob(["jpeg"])));
+
+export const staged = "f".repeat(32);
+
+export const { PendingPointers } =
+  await import("../web/src/components/editor/pending-pointers.tsx");
+
 const boxes = await import("../web/src/components/editor/composer-box.tsx");
 
 const firstIdeas = await import("../web/src/components/first-ideas.tsx");
@@ -127,6 +142,12 @@ export const teaser = (created?: string): ItemPointer => ({
   item: created === undefined ? { id: "teaser" } : { id: "teaser", created },
 });
 
+/** A part of the teaser, 3–5 s unless `at` says otherwise. */
+export const teaserPart = (
+  key: string,
+  at: Omit<NonNullable<ItemPointer["part"]>, "key" | "revision"> = { timecode: 3, end: 5 },
+): ItemPointer => ({ ...teaser("2026-11-01"), part: { key, revision: "rev-b", ...at } });
+
 export const recap: ItemPointer = { kind: "item", item: { id: "recap", created: "2026-11-03" } };
 
 export const outro: ItemPointer = { kind: "item", item: { id: "outro" } };
@@ -134,6 +155,12 @@ export const outro: ItemPointer = { kind: "item", item: { id: "outro" } };
 export const receipt: EditReceipt = { item, sent: "claude", feedbackId: "new", warnings: [] };
 
 export const settle = () => act(() => new Promise<void>((resolve) => setImmediate(resolve)));
+
+/** Text nodes come from `fakeDocument.createTextNode`, which gives them a `nodeValue`. */
+const textOf = (node: FakeNode & { nodeValue?: string }): string =>
+  node.nodeType === 3
+    ? (node.nodeValue ?? "")
+    : node.textContent + node.childNodes.map(textOf).join("");
 
 /** Render `view` with the composer box and file area replaced by probes that hand out their props. */
 export async function show(view: ReactNode) {
@@ -156,16 +183,19 @@ export async function show(view: ReactNode) {
   });
   chips.mockImplementation(() => createElement(Fragment));
 
-  const container: Pick<HTMLElement, "nodeType" | "tagName"> = new FakeNode("div");
+  const container = new FakeNode("div");
+  const host: Pick<HTMLElement, "nodeType" | "tagName"> = container;
 
   // SAFETY: A host with only the DOM operations these views use, not a browser document.
-  const root = createRoot(container as HTMLElement);
+  const root = createRoot(host as HTMLElement);
 
   const update = (next: ReactNode) => act(() => root.render(next));
 
   await update(view);
 
   return {
+    /** The words on screen, in order. */
+    text: () => textOf(container),
     box: () => props!,
     drop: (dropped: DroppedFile[]) => act(() => zone!.onFiles(dropped)),
     update,

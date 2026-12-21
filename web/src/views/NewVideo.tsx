@@ -29,7 +29,7 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 
-import { api, type AgentChoice, type ItemPointer } from "../api.ts";
+import { api, type AgentChoice } from "../api.ts";
 import { ComposerBox } from "../components/editor/composer-box.tsx";
 import { preferredAgent } from "../components/editor/composer.tsx";
 import { HeldChips, useHeldFiles } from "../components/editor/held-files.tsx";
@@ -42,9 +42,9 @@ import { feedbackCommand } from "../lib/feedback.ts";
 import type { PointerInput } from "../lib/item-pointer.ts";
 import { draftTitle, heldDraft, takeDrafts, type NewVideoDraft } from "../lib/newVideo.ts";
 import { sendFailed } from "../lib/notify.ts";
-import { addPointers } from "../lib/pointer-draft.ts";
 import { routeOf } from "../lib/route.ts";
 import { NO_TARGET } from "../lib/target.ts";
+import { useNewVideoPointers } from "./new-video-pointers.ts";
 import { firstAsk, startVideo, type StartMode } from "./new-video-start.ts";
 
 /**
@@ -94,15 +94,11 @@ function NewVideoDraft({
   const { chosen, picks, pick } = useModelPicks(statuses);
   const agent = chosen ?? preferredAgent(defaultAgent, statuses);
   const [body, setBody] = useState(() => heldDraft().body ?? "");
-
-  const [pointers, setPointers] = useState<ReadonlyArray<ItemPointer>>(
-    () => heldDraft().pointers ?? [],
-  );
-
   const [picked, setPicked] = useState<PickedIdea>();
   const [versions, setVersions] = useState(1);
   const [footage, setFootage] = useState<File>();
   const [sending, setSending] = useState(false);
+  const { pointers, attach, remove, sendPointers } = useNewVideoPointers();
   const files = useHeldFiles();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const text = body.trim();
@@ -112,13 +108,10 @@ function NewVideoDraft({
   const noAgent = desktop && statuses && !statuses.some((s) => s.installed);
   const attached = files.uploads.length > 0 || !!footage || pointers.length > 0;
 
-  const attach = (added: ReadonlyArray<ItemPointer>) =>
-    setPointers((current) => addPointers(current, added));
-
   const pointerInput: PointerInput = {
     pointers,
     onAdd: (pointer) => attach([pointer]),
-    onRemove: (id) => setPointers((current) => current.filter(({ item }) => item.id !== id)),
+    onRemove: remove,
   };
 
   const heldFiles = files.entries.length === 0 ? null : <HeldChips files={files} />;
@@ -178,13 +171,13 @@ function NewVideoDraft({
     const take = ({ body: held, pointers: added }: NewVideoDraft) => {
       if (held !== undefined) setBody(held);
 
-      if (added) setPointers((current) => addPointers(current, added));
+      if (added) attach(added);
     };
 
     take(heldDraft());
 
     return takeDrafts(take);
-  }, [sending]);
+  }, [sending, attach]);
 
   async function send(inspire = false) {
     const plan = firstAsk({ text, mode, versions, inspire, attached }, c);
@@ -200,17 +193,19 @@ function NewVideoDraft({
       if (Option.isSome(feedback)) {
         if (await sendSlashFeedback(feedback.value, agent)) setBody("");
       } else {
-        await startVideo({
-          plan: plan.value,
-          title: picked?.prompt === text ? Option.some(picked.title) : draftTitle(text),
-          fallback: plan.value.planning ? t.story.title : t.newItem.untitled,
-          agent,
-          settings: picks[agent],
-          versions,
-          footage,
-          uploads: files.uploads,
-          pointers,
-        });
+        await sendPointers((taken) =>
+          startVideo({
+            plan: plan.value,
+            title: picked?.prompt === text ? Option.some(picked.title) : draftTitle(text),
+            fallback: plan.value.planning ? t.story.title : t.newItem.untitled,
+            agent,
+            settings: picks[agent],
+            versions,
+            footage,
+            uploads: files.uploads,
+            pointers: taken,
+          }),
+        );
 
         // The video opens in place of this page, which takes nothing more until it goes.
         onMade();

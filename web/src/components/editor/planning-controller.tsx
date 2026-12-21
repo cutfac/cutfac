@@ -19,7 +19,8 @@ import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
 import { noteCanvasEdit, notePlanningBook } from "../../lib/planning-timing.ts";
-import type { PointerDraft } from "../../lib/pointer-draft.ts";
+import { requestPointers, type PointerDraft } from "../../lib/pointer-draft.ts";
+import { pinFrames } from "../../lib/pointer-frames.ts";
 import type { OnRun } from "../../lib/run.ts";
 import type { Concept } from "../../lib/storyboard.ts";
 import { BoardRowAdopt, noAdoptRow, noRowChanges } from "./adopt-flow.tsx";
@@ -370,6 +371,7 @@ export function usePlanningController({
   const make = async (instruction?: string) => {
     if (makingRef.current || session.get("sending")) return false;
     const pointers = session.get("pointers");
+    const unpin = pinFrames(requestPointers(pointers));
     makingRef.current = true;
     setMaking(true);
 
@@ -384,6 +386,7 @@ export function usePlanningController({
         { ...placed, pointers },
       );
     } finally {
+      unpin();
       makingRef.current = false;
       setMaking(false);
     }
@@ -392,6 +395,7 @@ export function usePlanningController({
   const adopt = async (shots: readonly string[], revision: string) => {
     if (makingRef.current || session.get("sending")) return false;
     const pointers = session.get("pointers");
+    const unpin = pinFrames(requestPointers(pointers));
     makingRef.current = true;
     setMaking(true);
 
@@ -413,6 +417,7 @@ export function usePlanningController({
         pointers,
       });
     } finally {
+      unpin();
       makingRef.current = false;
       setMaking(false);
     }

@@ -11,6 +11,7 @@ import {
   startPlanningSend,
 } from "../../lib/planning-timing.ts";
 import { pointerTokens, requestPointers, type PointerDraft } from "../../lib/pointer-draft.ts";
+import { pinFrames } from "../../lib/pointer-frames.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { selectionDraftKey, type StorySelection } from "../../lib/story-machine.ts";
 import {
@@ -139,21 +140,22 @@ export function planningRequests({
     const owner = { id: item.id, created: item.doc.created };
     const retained = new Set(attachments);
     const attached = snapshot ?? session.get("pointers");
-
-    const stop =
-      attachments.length &&
-      session.watchAttachments((paths) => {
-        for (const path of retained) if (!paths.includes(path)) retained.delete(path);
-      });
-
-    const back = page.version
-      ? { id: page.version.feedbackId, index: page.version.index, version: page.version.id }
-      : { id: page.feedback.id, index: 0 };
-
-    session.set("sending", true);
-    const started = startPlanningSend();
+    const unpin = pinFrames(requestPointers(attached));
+    let stop: (() => void) | undefined;
 
     try {
+      if (attachments.length)
+        stop = session.watchAttachments((paths) => {
+          for (const path of retained) if (!paths.includes(path)) retained.delete(path);
+        });
+
+      const back = page.version
+        ? { id: page.version.feedbackId, index: page.version.index, version: page.version.id }
+        : { id: page.feedback.id, index: 0 };
+
+      session.set("sending", true);
+      const started = startPlanningSend();
+
       if ((await before?.()) === false) return false;
       await writer.flush();
       notePlanningFlushed(started);
@@ -231,7 +233,8 @@ export function planningRequests({
 
       return sent === "item";
     } finally {
-      if (stop) stop();
+      unpin();
+      stop?.();
       session.set("sending", false);
     }
   }

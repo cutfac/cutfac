@@ -11,7 +11,9 @@ import { playbackUrl } from "../api/client.ts";
 import { Clip, sourceUrl, type LiveFilm } from "./composition-clip.ts";
 import { CompositionImages, loadBitmap, PREVIEW_BYTES } from "./composition-images.ts";
 import { drawLayer, plan, type PreparedShot } from "./composition-paint.ts";
+import { posterKey } from "./composition-poster.ts";
 import type { EditorPreviews } from "./editor-previews.ts";
+import { clearFramePainted, noteFramePainted } from "./frame-paint.ts";
 import { FrameSeeker } from "./frame-seeker.ts";
 import { notePainted, notePlan, timingEnabled } from "./paint-timing.ts";
 import { ExactPlayback } from "./playback-exact.ts";
@@ -146,6 +148,7 @@ export class CompositionPreview {
     const before = this.#doc?.film;
     const attaching = this.#doc === undefined || this.#poster >= 0;
     clearTimeout(this.#prepare);
+    clearFramePainted(this.player, this.canvas);
     this.#poster = -1;
     this.#resize(doc, true);
     this.#frame = -1;
@@ -157,12 +160,13 @@ export class CompositionPreview {
 
     if (attaching && this.previews && this.player.getState().paused) {
       const frame = Math.min(frameAt(fps, this.player.getState().time), totalFrames(doc.film) - 1);
-      const still = this.previews.posters.get(this.#posterKey(doc, frame));
+      const still = this.previews.posters.get(posterKey(doc, this.#shots, frame));
 
       if (still) {
         this.canvas.width = still.width;
         this.canvas.height = still.height;
         this.canvas.getContext("2d", { alpha: false })?.drawImage(still, 0, 0);
+        noteFramePainted(this.player, this.canvas, frame, fps);
 
         if (this.budget === PREVIEW_BYTES && !this.onPoster) notePainted("poster");
         this.#poster = frame;
@@ -180,14 +184,6 @@ export class CompositionPreview {
       before ? { before, after: doc.film } : undefined,
     );
     this.#paint();
-  }
-
-  #posterKey(doc: LiveFilm, index: number) {
-    const edits = doc.editing
-      ? JSON.stringify(this.#shots.find((s) => s.until > index)?.scene.layers)
-      : "";
-
-    return `${doc.dir}:${doc.revision}:${index}:${edits}`;
   }
 
   #prefetch(time: number) {
@@ -450,6 +446,7 @@ export class CompositionPreview {
     this.#frame = temporary || (playing && exactShot !== undefined && !exactReady) ? -1 : index;
     this.#exactDrawn = exactReady ? index : -1;
     this.#pausedAt = playing || temporary ? -1 : index;
+    noteFramePainted(this.player, this.canvas, index, fps);
     this.onPoster?.();
 
     if (paused && !dragging && scene.video && !temporary)
@@ -469,8 +466,9 @@ export class CompositionPreview {
 
   dispose() {
     if (this.previews && this.#doc && this.#frame >= 0 && !this.#warning && !this.player.scrubbing)
-      this.previews.posters.remember(this.#posterKey(this.#doc, this.#frame), this.canvas);
+      this.previews.posters.remember(posterKey(this.#doc, this.#shots, this.#frame), this.canvas);
     this.#doc = undefined;
+    clearFramePainted(this.player, this.canvas);
     this.#observer.disconnect();
     clearTimeout(this.#prepare);
     cancelAnimationFrame(this.#scheduled);

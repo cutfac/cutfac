@@ -4,6 +4,7 @@ import type { ItemPointer } from "../web/src/api.ts";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
 import { readSessions } from "../web/src/lib/editor-snapshot.ts";
+import { requestPointers } from "../web/src/lib/pointer-draft.ts";
 import { editor, episode, saving, snapshot } from "./editorTabsSupport.ts";
 
 const teaser: ItemPointer = { kind: "item", item: { id: "teaser", created: "2026-11-01" } };
@@ -80,3 +81,64 @@ for (const scenario of ["reopened", "reopened, still loading", "closed"] as cons
     if (reopened) expect(reopened.get("pointers")).toEqual(kept);
   });
 }
+
+const part = (key: string): ItemPointer => ({
+  ...teaser,
+  part: { key, revision: "saved", timecode: 3, end: 5 },
+});
+
+/** `pointer` as a send left it, its part's frame staged. */
+const staged = (pointer: ItemPointer): ItemPointer => ({
+  ...pointer,
+  part: { ...pointer.part!, frame: "f".repeat(32) },
+});
+
+test("a draft read back from storage holds each attachment once, five at most, and no staged frame", () => {
+  const saved = [staged(part("a")), part("a"), teaser, staged(part("b")), recap, teaser, outro];
+  const extra: ItemPointer = { kind: "item", item: { id: "extra" } };
+
+  const session = new EditorSession(
+    undefined,
+    snapshot("v1", {
+      created: episode("v1").doc.created,
+      pointers: [...saved, extra].map((pointer, index) => ({ token: `t${index}`, pointer })),
+    }),
+  );
+
+  session.rememberItem(episode("v1"));
+  expect(requestPointers(session.get("pointers"))).toEqual([
+    part("a"),
+    teaser,
+    part("b"),
+    recap,
+    outro,
+  ]);
+});
+
+test("no staged frame is written, for a video open now or one not opened since the restart", async () => {
+  const restored = JSON.stringify({
+    version: 1,
+    workspace: "/work",
+    items: [snapshot("old", { pointers: [{ token: "t0", pointer: staged(part("a")) }] })],
+    tabs: [],
+  });
+
+  const written = { json: "" };
+
+  const sessions = new EditorSessions("/work", restored, (json) => {
+    written.json = json;
+  });
+
+  editor(sessions, "v1").set("pointers", [{ token: "t1", pointer: staged(part("b")) }]);
+  await Promise.resolve();
+
+  expect(
+    readSessions("/work", written.json).map((view) => [
+      view.id,
+      requestPointers(view.pointers ?? []),
+    ]),
+  ).toEqual([
+    ["old", [part("a")]],
+    ["v1", [part("b")]],
+  ]);
+});

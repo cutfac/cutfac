@@ -1,18 +1,21 @@
 import { Schema } from "effect";
 
-import { ItemPointer, MAX_ITEM_POINTERS } from "../../../src/core/schema.ts";
+import { ItemPointer, MAX_ITEM_POINTERS, pointerKey } from "../../../src/core/schema.ts";
 
 export const DraftPointer = Schema.Struct({ token: Schema.String, pointer: ItemPointer });
 
-/** A video attached to the next request, with a token telling this attachment from a re-attach. */
+/**
+ * A video, or a part of one, attached to the next request, with a token telling this attachment
+ * from a re-attach.
+ */
 export type DraftPointer = typeof DraftPointer.Type;
 
 export type PointerDraft = ReadonlyArray<DraftPointer>;
 
 function admits(pointers: ReadonlyArray<ItemPointer>, pointer: ItemPointer) {
-  return (
-    pointers.length < MAX_ITEM_POINTERS && !pointers.some((p) => p.item.id === pointer.item.id)
-  );
+  const key = pointerKey(pointer);
+
+  return pointers.length < MAX_ITEM_POINTERS && !pointers.some((p) => pointerKey(p) === key);
 }
 
 export function addDraftPointer(
@@ -23,7 +26,7 @@ export function addDraftPointer(
   return admits(requestPointers(draft), pointer) ? [...draft, { token, pointer }] : draft;
 }
 
-/** `current` with the new videos in `added` after it, up to the limit a request takes. */
+/** `current` with the new attachments in `added` after it, up to the limit a request takes. */
 export function addPointers(
   current: ReadonlyArray<ItemPointer>,
   added: ReadonlyArray<ItemPointer>,
@@ -35,9 +38,29 @@ export function addPointers(
   return next.length === current.length ? current : next;
 }
 
-export function removeDraftPointer(draft: PointerDraft, id: string): PointerDraft {
-  return draft.some((entry) => entry.pointer.item.id === id)
-    ? draft.filter((entry) => entry.pointer.item.id !== id)
+function withoutFrame(pointer: ItemPointer): ItemPointer {
+  if (pointer.part?.frame === undefined) return pointer;
+
+  const { frame: _, ...part } = pointer.part;
+
+  return { ...pointer, part };
+}
+
+/**
+ * A draft as storage keeps it, written or read back: each attachment once, up to the limit, and no
+ * frame staged for a send, which the server lets go of.
+ */
+export function storedDraft(saved: PointerDraft): PointerDraft {
+  return saved.reduce<PointerDraft>(
+    (draft, { token, pointer }) => addDraftPointer(draft, withoutFrame(pointer), token),
+    [],
+  );
+}
+
+/** `draft` without the attachment whose `pointerKey` is `key`. */
+export function removeDraftPointer(draft: PointerDraft, key: string): PointerDraft {
+  return draft.some((entry) => pointerKey(entry.pointer) === key)
+    ? draft.filter((entry) => pointerKey(entry.pointer) !== key)
     : draft;
 }
 
