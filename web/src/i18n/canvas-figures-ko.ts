@@ -35,6 +35,11 @@ export const canvasFiguresKo: typeof canvasFiguresEn = {
   editText: "텍스트 편집",
   figureLabel: (kind) => tools[kind],
   cutLocked: "스토리보드가 잠겨 있어 지금은 컷 안에 그릴 수 없어요.",
+  drawLocked: {
+    previewing: "미리보기 중에는 그릴 수 없어요",
+    comparing: "비교하는 동안에는 그릴 수 없어요",
+    editing: "컷을 편집하는 동안에는 그릴 수 없어요",
+  },
   undoSkipped: "다른 곳에서 바뀌어 되돌리지 않았어요.",
   textChanged: "다른 곳에서 바뀌어 저장하지 않았어요.",
   canvasFull: "캔버스에는 항목을 400개까지 놓을 수 있어요.",

@@ -39,6 +39,7 @@ import type { Beat } from "../../lib/storyboard.ts";
 import { useFigureActions } from "./canvas-palette.tsx";
 import { CanvasShortcutHelp } from "./canvas-shortcut-help.tsx";
 import { requestTitleEdit } from "./canvas-title-edit.ts";
+import { drawLock } from "./figures/draw-lock.ts";
 import { figureTools, useFigureTools, type DrawTool } from "./figures/figure-tools.ts";
 import { StylePanel } from "./figures/style-panel.tsx";
 import { useDeriveFilmRow } from "./film-row-button.tsx";
@@ -68,21 +69,23 @@ function Tool({
   command,
   pressed,
   label = true,
+  reason,
 }: {
   command: CanvasCommand;
   pressed?: boolean;
   label?: boolean;
+  reason?: string | undefined;
 }) {
   const Icon = command.icon;
 
-  return (
+  const button = (
     <Button
       size="icon-sm"
       className={label ? "@7xl/tools:w-auto" : undefined}
       variant={pressed ? "secondary" : "ghost"}
       aria-pressed={pressed}
       aria-label={command.label}
-      title={`${command.label} (${command.keys})`}
+      title={reason === undefined ? `${command.label} (${command.keys})` : undefined}
       disabled={command.disabled}
       onClick={(event) => {
         if (event.detail) focusCanvasPane(event.currentTarget.ownerDocument);
@@ -94,6 +97,15 @@ function Tool({
         {label && <span className="@max-7xl/tools:sr-only">{command.label}</span>}
       </span>
     </Button>
+  );
+
+  // A disabled button gets no pointer events, so the wrapper carries the reason.
+  return reason === undefined ? (
+    button
+  ) : (
+    <span className="inline-flex" title={reason}>
+      {button}
+    </span>
   );
 }
 
@@ -124,6 +136,8 @@ export function CanvasTools({
   const zoom = useCanvasZoom(bounds, previewing);
   const edit = useFigureCommands(locked, layoutLocked);
   const disabled = submitting || previewing || gesture;
+  const comparing = state.matches({ ready: "comparing" });
+  const lock = drawLock({ previewing, comparing, layoutLocked, pan });
 
   const actions = useFigureActions(
     edit,
@@ -330,7 +344,12 @@ export function CanvasTools({
         <Tool command={hand} pressed={pan} />
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
         {Object.values(drawTools).map((command) => (
-          <Tool key={command.id} command={command} pressed={!pan && tool === command.id} />
+          <Tool
+            key={command.id}
+            command={command}
+            pressed={!pan && tool === command.id}
+            reason={command.disabled && lock !== undefined ? f.drawLocked[lock] : undefined}
+          />
         ))}
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
         <Tool command={note} />

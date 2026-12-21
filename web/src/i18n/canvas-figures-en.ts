@@ -35,6 +35,11 @@ export const canvasFiguresEn = {
   editText: "Edit text",
   figureLabel: (kind: FigureKind) => tools[kind],
   cutLocked: "You can’t draw in this cut while the storyboard is locked.",
+  drawLocked: {
+    previewing: "You can’t draw while previewing",
+    comparing: "You can’t draw while comparing",
+    editing: "You can’t draw while editing a cut",
+  },
   undoSkipped: "This changed elsewhere, so it wasn’t undone.",
   textChanged: "Changed elsewhere, so your text wasn’t saved.",
   canvasFull: "The canvas can hold up to 400 items.",
