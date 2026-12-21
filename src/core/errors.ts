@@ -10,6 +10,8 @@ export class NotFound extends Schema.TaggedError<NotFound>()("NotFound", {
   message: Schema.String,
 }) {}
 
+export const itemNotFoundMessage = (id: string) => `Item not found: ${id}`;
+
 /** Input that is well-formed but not acceptable: an empty body, a missing file, a bad id. */
 export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()("InvalidRequest", {
   message: Schema.String,

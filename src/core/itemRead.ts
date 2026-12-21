@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect";
 
-import { InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
+import { InvalidRequest, itemNotFoundMessage, NotFound, type WorkspaceError } from "./errors.ts";
 import { MAX_FILE_NAME_BYTES, byteLength } from "./fileName.ts";
 import { type MediaFile, toMediaFiles } from "./media.ts";
 import { ItemDoc, StoredItemStatus } from "./schema.ts";
@@ -97,7 +97,7 @@ export const requireItemDir = Effect.fn("items.requireItemDir")(function* (id: s
   const dir = itemDir(ws, id);
 
   if (!(yield* ws.exists(`${dir}/${ITEM_FILE}`))) {
-    return yield* new NotFound({ message: `Item not found: ${id}` });
+    return yield* new NotFound({ message: itemNotFoundMessage(id) });
   }
 
   return dir;

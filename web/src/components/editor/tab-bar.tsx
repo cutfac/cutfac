@@ -1,6 +1,14 @@
 import { Option } from "effect";
 import { ArrowLeftIcon, ChevronDownIcon, XIcon } from "lucide-react";
-import { useEffect, useEffectEvent, useLayoutEffect, useSyncExternalStore, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+  useState,
+} from "react";
 
 import {
   usePointerDrag,
@@ -17,8 +25,9 @@ import {
 import { TabMarkIcon, workText } from "@/components/work-state";
 import { cn } from "@/lib/utils";
 
+import { itemNotFoundMessage } from "../../../../src/core/errors.ts";
 import { videoId } from "../../../../src/core/sceneSchema.ts";
-import type { ItemSummary } from "../../api.ts";
+import { api, type ItemSummary } from "../../api.ts";
 import { href } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
 import type { EditorSessions } from "../../lib/editor-sessions.ts";
@@ -26,6 +35,7 @@ import { nthTab, stepTab, tabMark, tabRoute, type OpenTabs } from "../../lib/edi
 import { pointerOf } from "../../lib/item-pointer.ts";
 import { LiveState } from "../../lib/live.ts";
 import { failureSeen } from "../../lib/render-seen.ts";
+import { routeOf } from "../../lib/route.ts";
 import { itemWork } from "../../lib/work.ts";
 import { Hint } from "./hint.tsx";
 
@@ -81,6 +91,70 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
   const [overflowing, setOverflowing] = useState(false);
   const byId = new Map(items?.map((item) => [item.id, item] as const));
 
+  const close = (id: string) => {
+    const next = sessions.closeTab(id);
+
+    if (id !== active) return;
+
+    go(
+      Option.match(next, {
+        onNone: () => href("board"),
+        onSome: (to) => href("item", to),
+      }),
+    );
+  };
+
+  const closeActive = useEffectEvent(() => close(active));
+  const absence = useRef<{ id: string; controller: AbortController; retry: boolean } | null>(null);
+
+  const resetCheck = useCallback(() => {
+    absence.current?.controller.abort();
+    absence.current = null;
+  }, []);
+
+  useEffect(() => resetCheck, [resetCheck]);
+
+  useEffect(() => {
+    if (absence.current && absence.current.id !== active) resetCheck();
+
+    if (loaded === undefined) return;
+
+    const exists = new Set(loaded.map((item) => item.id));
+
+    sessions.keepOnly((id) => exists.has(id) || id === active);
+
+    const normalized = active.normalize();
+
+    if (exists.has(active) || loaded.some(({ id }) => id.normalize() === normalized)) {
+      resetCheck();
+
+      return;
+    }
+
+    const previous = absence.current;
+
+    if (previous && !previous.retry) return;
+
+    const check = { id: active, controller: new AbortController(), retry: false };
+    absence.current = check;
+    const { signal } = check.controller;
+
+    void api.item(active, signal).catch((error) => {
+      if (signal.aborted || !sessions.tabs().ids.includes(active)) return;
+
+      // api.item preserves the server's message, not the HTTP status.
+      if (!(error instanceof Error) || error.message !== itemNotFoundMessage(active)) {
+        check.retry = previous === null;
+
+        return;
+      }
+
+      const [view, id] = routeOf(location.hash);
+
+      if (view === "item" && id !== undefined && videoId(id) === active) closeActive();
+    });
+  }, [sessions, loaded, active, resetCheck]);
+
   useEffect(() => {
     if (loaded === undefined) return;
 
@@ -92,14 +166,6 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
 
     sessions.markBusy(busy);
   }, [sessions, loaded]);
-
-  useEffect(() => {
-    if (loaded === undefined) return;
-
-    const exists = new Set(loaded.map((item) => item.id));
-
-    sessions.keepOnly((id) => exists.has(id) || id === active);
-  }, [sessions, loaded, active]);
 
   useLayoutEffect(() => {
     if (strip === null) return;
@@ -158,19 +224,6 @@ export function EditorTabs({ sessions, route }: { sessions: EditorSessions; rout
 
     return () => removeEventListener("keydown", listener);
   }, []);
-
-  const close = (id: string) => {
-    const next = sessions.closeTab(id);
-
-    if (id !== active) return;
-
-    go(
-      Option.match(next, {
-        onNone: () => href("board"),
-        onSome: (to) => href("item", to),
-      }),
-    );
-  };
 
   const inScene = active !== route;
 
