@@ -11,10 +11,9 @@ installFakeWindow();
 
 const video = { name: live.film.output, kind: "video" as const, size: 1, mtime: 1 };
 
-const film = { ...live, id: item.id, dir: item.dir };
-
 const shown: ItemDetail = {
   ...item,
+  id: "editor-controls",
   media: [video],
   history: {
     cursor: 1,
@@ -31,6 +30,8 @@ const shown: ItemDetail = {
     heads: {},
   },
 };
+
+const film = { ...live, id: shown.id, dir: shown.dir };
 
 function controls(root: FakeElement): FakeElement[] {
   return root.children.flatMap((node) => [node, ...controls(node)]);

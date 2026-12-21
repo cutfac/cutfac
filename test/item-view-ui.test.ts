@@ -32,7 +32,7 @@ async function editor(item?: ItemDetail) {
   const { EditorSession } = await import("../web/src/lib/editor-session.ts");
   const view = React.createElement(ItemView, { id, workspace });
   const session = new EditorSession();
-  const hooks = await import("../web/src/hooks.ts");
+  const { filmStore } = await import("../web/src/lib/film-store.ts");
   const stores = await import("../web/src/lib/item-store.ts");
 
   if (item) session.rememberItem(item);
@@ -40,7 +40,8 @@ async function editor(item?: ItemDetail) {
   return (error: string) => {
     using store = spyOn(React, "useSyncExternalStore");
     store.mockImplementation((_, snapshot) => snapshot());
-    using live = spyOn(hooks, "useLive");
+    using film = spyOn(filmStore(id), "getSnapshot");
+    film.mockReturnValue(LiveState.Failed({ error, last: Option.none() }));
     using loadItem = spyOn(stores, "useItemStore");
     loadItem.mockReturnValue({
       data: item,
@@ -48,11 +49,6 @@ async function editor(item?: ItemDetail) {
       reload: noop,
       legacyAccept: noop,
       dirty: false,
-    });
-    live.mockImplementation((_, _load, data) => {
-      const state = LiveState.Failed({ error, last: Option.fromUndefinedOr(data) });
-
-      return { state, data, reload: noop, setData: noop };
     });
 
     return renderEnglish(React.createElement(EditorContext, { value: session }, view));

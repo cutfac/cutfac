@@ -1,0 +1,353 @@
+import { expect, spyOn, test } from "bun:test";
+
+import { act, createElement, useLayoutEffect } from "react";
+import { toast } from "sonner";
+
+import type { LiveComposition } from "../src/core/composition.ts";
+import type { ItemDetail, MediaVersion } from "../web/src/api.ts";
+import { en } from "../web/src/i18n/en.tsx";
+import { board, installFakeWindow } from "./canvasWindowDom.ts";
+import { live, noop } from "./canvasWindowFilmRow.ts";
+import { savedAt } from "./canvasWindowPlanning.ts";
+import { episode } from "./editorTabsSupport.ts";
+
+installFakeWindow();
+
+interface Server {
+  item: ItemDetail;
+  film: LiveComposition;
+  held?: Promise<Response>;
+}
+
+const earlier: MediaVersion = {
+  id: "first",
+  at: "2026-12-01",
+  file: "history/first.mp4",
+  media: live.film.output,
+  size: 1,
+  revision: "old",
+};
+
+function video(id: string): ItemDetail {
+  const item = episode(id);
+
+  return {
+    ...item,
+    planning: savedAt(2),
+    revisions: { ...item.revisions, history: "h1" },
+    history: {
+      cursor: 1,
+      heads: {},
+      versions: [earlier],
+      entries: [
+        {
+          id: "rename",
+          at: earlier.at,
+          kind: "details",
+          before: { title: "Before" },
+          after: { title: id },
+        },
+      ],
+    },
+  };
+}
+
+async function editor(id: string) {
+  const { useEditorPlayback } = await import("../web/src/components/editor/use-editor-playback.ts");
+  const { useItemHistory } = await import("../web/src/components/editor/use-item-history.ts");
+  const { useComposition } = await import("../web/src/components/editor/composition.tsx");
+  const { useItemStore, itemStore } = await import("../web/src/lib/item-store.ts");
+  const original = video(id);
+  const opened = await board(original);
+  const { session } = opened;
+  const { EventSource } = globalThis;
+
+  class Feed extends EventTarget {
+    static active: Feed;
+
+    constructor() {
+      super();
+      Feed.active = this;
+    }
+    close() {}
+  }
+
+  Object.assign(globalThis, { EventSource: Feed });
+
+  const writes: Request[] = [];
+  const answer = Promise.withResolvers<Response>();
+
+  const server: Server = { item: original, film: live };
+
+  const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://board");
+
+    if (init?.method === "POST") {
+      writes.push(new Request(url, init));
+
+      return answer.promise;
+    }
+
+    if (url.pathname === "/api/item") return Response.json(server.item);
+
+    if (url.pathname === "/api/item/composition") {
+      if (url.searchParams.has("revision")) return Response.json({ ...live, revision: "old" });
+
+      return server.held ?? Response.json(server.film);
+    }
+
+    return new Response(null, { status: 404 });
+  };
+
+  const network = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(respond, { preconnect: fetch.preconnect }),
+  );
+
+  function useView() {
+    const { data, reload } = useItemStore(id, session);
+
+    const playback = useEditorPlayback(
+      id,
+      data,
+      session.player,
+      session.getRun(),
+      session.get("target"),
+      reload,
+    );
+
+    const current = playback.live;
+
+    const history = useItemHistory(
+      reload,
+      data,
+      current && { revision: current.revision, output: current.film.output },
+      playback.showComposition,
+      playback.reloadComposition,
+    );
+
+    const canvas = useComposition(id);
+
+    return { ...playback, history, canvas, data };
+  }
+
+  let view: ReturnType<typeof useView>;
+
+  function Editor() {
+    const state = useView();
+    useLayoutEffect(() => {
+      view = state;
+    });
+
+    return null;
+  }
+
+  const show = (key: string) => opened.render(createElement(Editor, { key }));
+  await show("first");
+
+  return {
+    original,
+    server,
+    session,
+    writes,
+    show,
+    view: () => view,
+    store: itemStore(id),
+    split: () => act(async () => view.clips.apply(() => ({ kind: "split", at: 15 }))),
+    event: (film: LiveComposition) =>
+      act(async () => {
+        Feed.active.dispatchEvent(new MessageEvent("composition", { data: JSON.stringify(film) }));
+      }),
+    reply: (result: Response) => act(async () => answer.resolve(result)),
+    async [Symbol.asyncDispose]() {
+      await opened.unmount();
+      network.mockRestore();
+      Object.assign(globalThis, { EventSource });
+    },
+  };
+}
+
+test("a late split answer after an agent edit waits for a fresh read without reverting the film", async () => {
+  await using ui = await editor("late-split");
+  await ui.split();
+  expect(await ui.writes[0]!.json()).toMatchObject({ revision: "r1" });
+  ui.server.film = { ...live, revision: "agent" };
+  await ui.event(ui.server.film);
+  expect(ui.view().live?.revision).toBe("agent");
+  const fresh = Promise.withResolvers<Response>();
+  ui.server.held = fresh.promise;
+  await ui.reply(Response.json({ ...live, revision: "split" }));
+  const waiting = ui.view().clips.pending;
+  const shown = ui.view().live?.revision;
+  await act(async () => fresh.resolve(Response.json({ ...live, revision: "latest" })));
+  expect({ waiting, shown, now: ui.view().live?.revision }).toEqual({
+    waiting: true,
+    shown: "agent",
+    now: "latest",
+  });
+  expect(ui.session.composition?.revision).toBe("latest");
+});
+
+test("a delayed composition event cannot replace a saved split in the editor or the canvas", async () => {
+  await using ui = await editor("late-event");
+  await ui.split();
+  ui.server.film = { ...live, revision: "split" };
+  await ui.reply(Response.json(ui.server.film));
+  const before = ui.view().canvas.data?.revision;
+  ui.server.film = { ...ui.server.film, published: true };
+  await ui.event(live);
+  expect([before, ui.view().live?.revision, ui.view().canvas.data?.revision]).toEqual([
+    "split",
+    "split",
+    "split",
+  ]);
+  expect(ui.session.composition?.revision).toBe("split");
+  expect(ui.view().live?.published).toBe(true);
+});
+
+test("an old split cannot install its film on a replacement item with the same id", async () => {
+  await using ui = await editor("replaced-split");
+  await ui.split();
+  ui.server.item = episode(ui.original.id, "2026-12-22");
+  ui.server.film = { ...live, revision: "replacement" };
+  await act(() => ui.store.refresh());
+  await ui.reply(Response.json({ ...live, revision: "split" }));
+  expect(ui.view().live?.revision).toBe("replacement");
+  expect(ui.session.composition?.revision).toBe("replacement");
+});
+
+for (const structured of [false, true]) {
+  test(`a ${structured ? "film stale" : "legacy 409"} split refreshes and warns without replay`, async () => {
+    await using ui = await editor(`stale-split-${structured}`);
+    const before = toast.getHistory().length;
+    await ui.split();
+    ui.server.film = { ...live, revision: "agent" };
+    await ui.reply(
+      Response.json(
+        {
+          error: "Changed",
+          ...(structured && { stale: { part: "film", current: "agent" } }),
+        },
+        { status: 409 },
+      ),
+    );
+    expect(ui.writes).toHaveLength(1);
+    expect(ui.view().live?.revision).toBe("agent");
+    expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.render.stale }]);
+  });
+}
+
+test("returning to a tab while a split saves cannot issue another split", async () => {
+  await using ui = await editor("remount-split");
+  await ui.split();
+  await ui.show("second");
+  const canEdit = ui.view().clips.canEdit;
+  await ui.split();
+  ui.server.film = { ...live, revision: "split" };
+  await ui.reply(Response.json(ui.server.film));
+  expect({ canEdit, writes: ui.writes.length, now: ui.view().clips.canEdit }).toEqual({
+    canEdit: false,
+    writes: 1,
+    now: true,
+  });
+});
+
+test("a synchronous pause failure during footage preparation releases the edit hold", async () => {
+  const { useClipEditing } = await import("../web/src/components/editor/use-clip-editing.ts");
+  const item = episode("prepare-failed");
+  const { session, render, unmount } = await board(item);
+  const file = { id: item.id, dir: item.dir, stamp: "1", name: "raw.mp4" };
+  session.set("target", { start: 0 });
+  const network = spyOn(globalThis, "fetch").mockResolvedValue(Response.json(live));
+
+  const pause = spyOn(session.player, "pause").mockImplementation(() => {
+    throw new Error("pause failed");
+  });
+
+  const seen: ReturnType<typeof useClipEditing>[] = [];
+
+  function Editor() {
+    seen.push(useClipEditing(item, undefined, file, false, noop));
+
+    return null;
+  }
+
+  try {
+    await render(createElement(Editor));
+    await act(async () => {
+      await expect(seen.at(-1)!.prepare!()).rejects.toThrow("pause failed");
+    });
+    expect(seen.at(-1)!.canEdit).toBe(true);
+  } finally {
+    pause.mockRestore();
+    network.mockRestore();
+    await unmount();
+  }
+});
+
+test("double Undo sends the seen entry once; a stale answer refreshes both stores and only notifies", async () => {
+  await using ui = await editor("stale-undo");
+  const before = toast.getHistory().length;
+  await act(async () => {
+    ui.view().history.step("undo", ui.original.id);
+    ui.view().history.step("undo", ui.original.id);
+  });
+  ui.server.item = {
+    ...ui.original,
+    revisions: { ...ui.original.revisions, history: "h2" },
+  };
+  ui.server.film = { ...live, revision: "newer" };
+  await ui.reply(
+    Response.json({ error: "Changed", stale: { part: "history", current: "h2" } }, { status: 409 }),
+  );
+  expect(await Promise.all(ui.writes.map((request) => request.json()))).toEqual([
+    { ifMatch: { owner: ui.original.doc.created, history: "h1", film: "r1" }, entry: "rename" },
+  ]);
+  expect(ui.view().data?.revisions.history).toBe("h2");
+  expect(ui.view().live?.revision).toBe("newer");
+  expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.item.staleWrite }]);
+});
+
+test("a delayed video Undo moves history but leaves a newer canvas save in the editor and session", async () => {
+  await using ui = await editor("late-undo");
+  await act(async () => ui.view().history.step("undo", ui.original.id));
+  expect(ui.writes).toHaveLength(1);
+  await act(async () => {
+    await ui.store.acceptPlanning(ui.store.ticket(), { planning: savedAt(3), revision: "p3" });
+  });
+
+  const undone = {
+    ...ui.original,
+    history: { ...ui.original.history, cursor: 0 },
+    doc: { ...ui.original.doc, title: "Before" },
+  };
+
+  ui.server.film = { ...live, revision: "undone" };
+  await ui.reply(Response.json(undone));
+
+  for (const item of [ui.view().data, ui.session.item]) {
+    expect(item?.planning?.revision).toBe(3);
+    expect(item?.history.cursor).toBe(0);
+    expect(item?.doc.title).toBe("Before");
+  }
+
+  expect(ui.view().live?.revision).toBe("undone");
+});
+
+test("restoring a preview guards the live revision, not the earlier one on screen", async () => {
+  await using ui = await editor("guard-restore");
+  await act(async () => ui.session.set("previewId", earlier.id));
+  expect(ui.view().live?.revision).toBe("old");
+  let restored: Promise<boolean>;
+  await act(async () => {
+    restored = ui.view().history.restore(ui.original.id, earlier);
+  });
+  ui.server.film = { ...live, revision: "restored" };
+  await ui.reply(Response.json(ui.original));
+  expect(await restored!).toBe(true);
+  expect(await ui.writes[0]!.json()).toEqual({
+    versionId: earlier.id,
+    ifMatch: { owner: ui.original.doc.created, history: "h1", film: "r1" },
+  });
+  expect(ui.view().live?.revision).toBe("old");
+  expect(ui.view().canvas.data?.revision).toBe("restored");
+});

@@ -1,4 +1,4 @@
-import { Result } from "effect";
+import { Result, Schema } from "effect";
 
 import {
   applyClipCommand,
@@ -13,8 +13,10 @@ import {
   type Composition,
   type FrameRange,
 } from "../../../src/core/composition.ts";
-import { q, request, send } from "../api/client.ts";
+import { apiUrl, failure, q, request, StaleRevisionError } from "../api/client.ts";
 import type { LiveFilm } from "./composition-preview.ts";
+import { filmStore } from "./film-store.ts";
+import { itemStore, StaleWrite } from "./item-store.ts";
 import { noteLocalRevision, trackLocalSave } from "./paint-timing.ts";
 import type { Target } from "./target.ts";
 
@@ -62,32 +64,61 @@ export function previewCommand(doc: LiveFilm, command: ClipCommand) {
 
 export type PrepareFootage = () => Promise<{ media: string; revision: string }>;
 
-function trackedSave(work: Promise<LiveComposition>): Promise<LiveComposition> {
-  return trackLocalSave(
-    work.then((saved) => {
-      noteLocalRevision(saved.revision);
+async function save(
+  base: LiveFilm,
+  change: { film: Composition } | { command: ClipCommand },
+  source?: string,
+) {
+  const items = itemStore(base.id);
+  const owner = items.ticket();
+  const store = filmStore(base.id);
+  const ticket = store.ticket();
+  const route = "command" in change ? "/command" : "";
 
-      return saved;
-    }),
-  );
+  const response = await fetch(apiUrl("/api/item/composition" + route + q(base.id)), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ revision: base.revision, source, ...change }),
+  });
+
+  if (!response.ok) {
+    const error = await failure(response);
+
+    if (!items.current(owner)) return;
+
+    if (
+      response.status === 409 &&
+      (!(error instanceof StaleRevisionError) || error.part === "film")
+    ) {
+      items.reload();
+      await store.refresh();
+
+      if (!items.current(owner)) return;
+      throw new StaleWrite();
+    }
+
+    throw error;
+  }
+
+  const saved = await Schema.decodeUnknownPromise(LiveComposition)(await response.json());
+
+  if (!items.current(owner)) return;
+
+  noteLocalRevision(saved.revision);
+  items.reload();
+  const current = await store.accept(ticket, saved);
+
+  if (!items.current(owner)) return;
+
+  if (current?.revision !== saved.revision) throw new StaleWrite();
+
+  return current;
 }
 
 export function startFilm(base: LiveFilm, source: string) {
-  return trackedSave(
-    send(LiveComposition, "POST", "/api/item/composition" + q(base.id), {
-      revision: base.revision,
-      source,
-      film: base.film,
-    }),
-  );
+  return trackLocalSave(save(base, { film: base.film }, source));
 }
 
 export function saveCommand(doc: LiveFilm, command: ClipCommand, source?: string) {
-  return trackedSave(
-    send(LiveComposition, "POST", "/api/item/composition/command" + q(doc.id), {
-      revision: doc.revision,
-      source,
-      command,
-    }),
-  );
+  return trackLocalSave(save(doc, { command }, source));
 }

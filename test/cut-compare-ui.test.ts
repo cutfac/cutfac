@@ -1,0 +1,85 @@
+import { expect, spyOn, test } from "bun:test";
+
+import { act, createElement } from "react";
+
+import { en } from "../web/src/i18n/en.tsx";
+import { shotOf } from "./adoptionFixtures.ts";
+import { board, type FakeElement, installFakeWindow, main } from "./canvasWindowDom.ts";
+import { live, noop } from "./canvasWindowFilmRow.ts";
+import { episode } from "./editorTabsSupport.ts";
+
+installFakeWindow();
+
+function fields(root: FakeElement): FakeElement[] {
+  return root.children.flatMap((node) => [node, ...fields(node)]);
+}
+
+const check = (frame: number) => ({
+  revision: `style-${frame}`,
+  current: [{ shot: "door", number: 1, by: "user", frame, state: "matches", layers: [] }],
+  saved: null,
+});
+
+test("a delayed first frame choice cannot replace the second representative frame", async () => {
+  const { CutCompare } = await import("../web/src/components/editor/cut-compare.tsx");
+  const item = episode("poster-frame");
+  const { session, render, unmount } = await board(item);
+  const first = Promise.withResolvers<Response>();
+  const choices: number[] = [];
+
+  const respond = async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/item?")) return Response.json(item);
+
+    if (init?.method !== "POST") return Response.json(check(0));
+    const { frame } = JSON.parse(String(init.body));
+    choices.push(frame);
+
+    return choices.length === 1 ? first.promise : Response.json(check(frame));
+  };
+
+  const network = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(respond, { preconnect: fetch.preconnect }),
+  );
+
+  try {
+    await render(
+      createElement(CutCompare, {
+        item,
+        player: session.player,
+        film: live.film,
+        revision: live.revision,
+        production: "made",
+        shot: shotOf("door", 1),
+        number: 1,
+        onClose: noop,
+      }),
+    );
+    const host = main.document.body.children.at(-1)!;
+    const slider = fields(host).find((node) => node.localName === "input")!;
+    const button = fields(host).find((node) => node.textContent === en.strip.setRepresentative)!;
+    Object.assign(slider, { type: "range", attachEvent: noop, detachEvent: noop });
+
+    const dispatch = (target: FakeElement, name: string) =>
+      act(async () => {
+        const event = new Event(name, { bubbles: true });
+        Object.defineProperty(event, "target", { value: target });
+        host.dispatchEvent(event);
+      });
+
+    for (const value of ["5", "20"]) {
+      await dispatch(slider, "focusin");
+      Object.assign(slider, { value });
+      await dispatch(slider, "keydown");
+      await dispatch(slider, "focusout");
+      await dispatch(button, "click");
+    }
+
+    await act(async () => first.resolve(Response.json(check(5))));
+    expect(choices).toEqual([5, 20]);
+    expect(host.textContent).toContain(en.strip.byUser);
+    expect(host.textContent).not.toContain(en.strip.preview);
+  } finally {
+    network.mockRestore();
+    await unmount();
+  }
+});

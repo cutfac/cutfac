@@ -9,9 +9,12 @@ import type { Shot } from "../../../../src/core/storyboard.ts";
 import type { StyleCheckView } from "../../../../src/core/styleCheckSchema.ts";
 import { shotFrameRanges } from "../../../../src/core/styleFrameCheck.ts";
 import type { ItemDetail } from "../../api.ts";
+import { StaleRevisionError } from "../../api/client.ts";
 import { chooseStyleFrame, getStyleCheck } from "../../api/styleCheck.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { frameTime } from "../../lib/cut-map.ts";
+import { filmStore } from "../../lib/film-store.ts";
+import { itemStore, StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { usePlayer, type Player } from "../../lib/player.ts";
 import { isOnCheckedFrame, layerOutlines, type OutlineBox } from "../../lib/style-check-outline.ts";
@@ -132,7 +135,10 @@ export function CutCompare({
   const shotId = shot.id ?? "";
   const [view, setView] = useState<StyleCheckView | null | undefined>(undefined);
   const [frame, setFrame] = useState<number | undefined>(undefined);
-  const [saving, setSaving] = useState(false);
+  const [savingFrame, setSavingFrame] = useState<number>();
+  const saving = frame !== undefined && savingFrame === frame;
+  const [reload, setReload] = useState(0);
+  const latest = useRef<{ revision: string } | undefined>(undefined);
   const started = useRef(false);
   const runs = useMemo(() => presentFrames(film, shotId), [film, shotId]);
   const total = runLength(runs);
@@ -167,28 +173,25 @@ export function CutCompare({
   });
 
   useEffect(() => {
-    let cancelled = false;
     const initial = !started.current;
-    const requested = revision;
+    const requested = { revision, reload };
+    latest.current = requested;
 
     started.current = true;
-    getStyleCheck(item.id, production).then(
-      (next) => {
-        if (cancelled || requested !== revision) return;
-        setView(next);
-        openAt(next, initial);
-      },
-      () => {
-        if (cancelled || requested !== revision) return;
-        setView(null);
-        openAt(null, initial);
-      },
-    );
+
+    const show = (next: StyleCheckView | null) => {
+      if (requested !== latest.current) return;
+      setSavingFrame(undefined);
+      setView(next);
+      openAt(next, initial);
+    };
+
+    getStyleCheck(item.id, production).then(show, () => show(null));
 
     return () => {
-      cancelled = true;
+      latest.current = undefined;
     };
-  }, [item.id, production, revision]);
+  }, [item.id, production, revision, reload]);
 
   const onEscape = useEffectEvent((event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
@@ -278,15 +281,27 @@ export function CutCompare({
 
   async function save() {
     if (frame === undefined || shot.id === undefined || saving) return;
-    setSaving(true);
+    const requested = { revision, frame };
+    latest.current = requested;
+    setSavingFrame(frame);
 
     try {
+      // TODO(S2): send ifMatch { owner, style: view.revision, film: revision } with this choice.
       const next = await chooseStyleFrame(item.id, { production, shot: shot.id, frame });
-      setView(next);
+      itemStore(item.id, item).reload();
+
+      if (requested === latest.current) setView(next);
     } catch (cause) {
-      sendFailed(cause);
+      if (requested !== latest.current) return;
+
+      if (cause instanceof StaleRevisionError) {
+        itemStore(item.id, item).reload();
+        filmStore(item.id).reload();
+        setReload((value) => value + 1);
+        sendFailed(new StaleWrite());
+      } else sendFailed(cause);
     } finally {
-      setSaving(false);
+      if (requested === latest.current) setSavingFrame(undefined);
     }
   }
 

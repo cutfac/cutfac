@@ -20,8 +20,10 @@ import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useDownload } from "../../lib/download.ts";
 import { EDIT_KEYS, type EditCommand } from "../../lib/edit-commands.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
+import { filmStore } from "../../lib/film-store.ts";
 import { redoable, undoable } from "../../lib/history.ts";
 import { saveDetails } from "../../lib/item-details.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import { agentTitle } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { LiveRun } from "../../lib/run.ts";
@@ -80,6 +82,11 @@ export function Toolbar({
   const source = live ? { doc: live } : media ? { path: media } : undefined;
 
   function afterSave(path: string) {
+    if (live) {
+      itemStore(item.id, item).reload();
+      filmStore(item.id).reload();
+    }
+
     api.verify(item.id).then((reports) => {
       const failed = reports
         .find((report) => path === report.file || path.endsWith(`/${report.file}`))

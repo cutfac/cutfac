@@ -2,9 +2,13 @@ import { Option } from "effect";
 import { useEffect, useRef } from "react";
 
 import { LiveComposition } from "../../../../src/core/composition.ts";
+import { NO_REVISION } from "../../../../src/core/itemRevision.ts";
 import { api, q, request as requestJson, type ItemDetail, type MediaVersion } from "../../api.ts";
 import type { EditCommand } from "../../lib/edit-commands.ts";
+import { filmStore } from "../../lib/film-store.ts";
 import { historyTarget, type HistoryPosition } from "../../lib/history-preview.ts";
+import { redoable, undoable } from "../../lib/history.ts";
+import { itemStore, StaleWrite, writeItem } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
   cancelCause,
@@ -17,15 +21,16 @@ const PREVIEW_LIMIT = 4;
 
 const previewKey = (id: string, revision: string) => `${id}:${revision}`;
 
-/**
- * Undo, redo, and versions put back. Each shows in the media and the history themselves, as in
- * other editors, so none needs a toast.
- */
+type Action = { command: EditCommand; entry: string } | { versionId: string };
+
+const entryAt = (item: ItemDetail, command: EditCommand) =>
+  Option.getOrUndefined(command === "undo" ? undoable(item.history) : redoable(item.history))?.id;
+
 export function useItemHistory(
-  onItem: (item: ItemDetail) => void,
+  _onItem: (item: ItemDetail) => void,
   item: ItemDetail | undefined,
   current: HistoryPosition | undefined,
-  showComposition: (doc: LiveComposition) => LiveComposition | undefined,
+  showComposition: (doc: LiveComposition) => void,
   reloadComposition: () => void,
 ) {
   // Presses while a step is on its way would undo from a state the server has moved past.
@@ -82,69 +87,81 @@ export function useItemHistory(
     return () => abort.abort();
   }, [itemId, history, output, revision]);
 
-  /** Resolves to whether the change went through. */
-  function send(work: () => Promise<ItemDetail>): Promise<boolean> {
-    if (pending.current) return Promise.resolve(false);
+  async function send(id: string, action: Action): Promise<boolean> {
+    if (pending.current || !item || item.id !== id) return false;
+    const store = itemStore(id, item);
+    const films = filmStore(id);
+
+    const film =
+      ("command" in action ? revision : undefined) ?? films.data?.revision ?? NO_REVISION;
 
     pending.current = true;
 
-    const sent = work().then(onItem);
+    try {
+      await Promise.all([store.settled(), films.settled()]);
+      const { item: fresh, ifMatch } = store.snapshot(["history"]);
 
-    sent.catch(sendFailed);
+      if (fresh.doc.created !== item.doc.created) return false;
 
-    return sent
-      .then(
-        () => true,
-        () => false,
+      if (
+        fresh.revisions.history !== item.revisions.history ||
+        (films.data?.revision ?? NO_REVISION) !== film ||
+        ("command" in action && entryAt(fresh, action.command) !== action.entry)
       )
-      .finally(() => {
-        pending.current = false;
+        throw new StaleWrite();
+
+      const match = { ...ifMatch, film };
+
+      const result = await writeItem(id, {
+        owns: ["item", "history", "files"],
+        send: () =>
+          trackLocalSave(
+            "command" in action
+              ? api[action.command](id, match, action.entry)
+              : api.restoreVersion(id, action.versionId, match),
+          ),
       });
+
+      films.reload();
+
+      return result !== undefined;
+    } catch (error) {
+      if (error instanceof StaleWrite) films.reload();
+      sendFailed(error);
+
+      return false;
+    } finally {
+      pending.current = false;
+    }
   }
 
   return {
     step: (command: EditCommand, id: string) => {
+      if (pending.current || !item || item.id !== id) return;
+      const entry = entryAt(item, command);
+
+      if (entry === undefined) return;
       markCause("history");
 
       const target =
-        history !== undefined && current !== undefined && itemId === id
-          ? Option.getOrUndefined(historyTarget(history, command, current))
-          : undefined;
+        current && Option.getOrUndefined(historyTarget(item.history, command, current));
 
-      if (!pending.current && target !== undefined) noteLocalRevision(target);
+      const cached = target !== undefined && previews.current.get(previewKey(id, target));
 
-      const cached =
-        !pending.current && target !== undefined
-          ? previews.current.get(previewKey(id, target))
-          : undefined;
+      if (target !== undefined) noteLocalRevision(target);
 
-      let previous: LiveComposition | undefined;
-
-      if (cached !== undefined && target !== undefined) {
+      if (cached) {
         if (cached.revision !== target) noteLocalRevision(cached.revision);
-
-        previous = showComposition(cached);
+        showComposition(cached);
       }
 
-      const shown = cached !== undefined;
+      void send(id, { command, entry }).then((ok) => {
+        if (ok) return;
+        cancelCause("history");
 
-      const work = () => {
-        const sent = command === "undo" ? api.undo(id) : api.redo(id);
-
-        return trackLocalSave(sent);
-      };
-
-      void send(work).then((ok) => {
-        if (!ok) {
-          cancelCause("history");
-
-          if (previous !== undefined) showComposition(previous);
-
-          if (shown) reloadComposition();
-        } else if (shown) reloadComposition();
+        if (cached) reloadComposition();
       });
     },
-    restore: (id: string, version: MediaVersion) =>
-      send(() => trackLocalSave(api.restoreVersion(id, version.id))),
+    restore: (id: string, version: MediaVersion) => send(id, { versionId: version.id }),
   };
 }

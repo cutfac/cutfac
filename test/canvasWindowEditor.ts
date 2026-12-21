@@ -76,7 +76,7 @@ export async function savedCanvas(shown: ItemDetail, answer: Planning) {
 /**
  * A server reached through `fetch`, as the API client reaches it, that keeps `shown`'s planning
  * book. A canvas save makes it `saved`; Undo and a version put back answer with the book as it is.
- * Reads find nothing.
+ * The video has no composition.
  */
 function planningServer(shown: ItemDetail, saved: Planning) {
   let book = shown.planning ?? page.book;
@@ -84,6 +84,8 @@ function planningServer(shown: ItemDetail, saved: Planning) {
 
   async function respond(input: RequestInfo | URL, init?: RequestInit) {
     const url = new URL(String(input), "http://board");
+
+    if (url.pathname === "/api/item/composition") return Response.json(null);
 
     if ((init?.method ?? "GET") === "GET")
       return url.pathname === "/api/items"

@@ -27,6 +27,7 @@ import {
 import { openFootage, saveCommand, type Footage } from "../../lib/clip-edit.ts";
 import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { Player } from "../../lib/player.ts";
 import { formatEdge } from "../../lib/time.ts";
@@ -159,11 +160,16 @@ export function CaptionEditor({
     try {
       const saved = await saveCommand(base, captionCommand(edit), edit.source);
 
+      if (!saved) return;
+
       onFilm(saved);
       setEdit(undefined);
     } catch (error) {
-      setEdit(edit);
-      sendFailed(error);
+      if (error instanceof StaleWrite) setEdit({ ...edit, conflict: true });
+      else {
+        setEdit(edit);
+        sendFailed(error);
+      }
     }
   }
 

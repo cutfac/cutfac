@@ -1,5 +1,5 @@
 import { Option, Result } from "effect";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import type { ClipCommand } from "../../../../src/core/clipCommands.ts";
@@ -22,7 +22,8 @@ import {
   type PrepareFootage,
 } from "../../lib/clip-edit.ts";
 import type { LiveFilm } from "../../lib/composition-preview.ts";
-import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { type EditorSession, useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { cancelCause, markCause } from "../../lib/paint-timing.ts";
 import { NO_TARGET, projectTarget, type Target } from "../../lib/target.ts";
@@ -35,6 +36,37 @@ export interface LayerPick {
   revision: string;
 }
 
+class ClipLock {
+  readonly #listeners = new Set<() => void>();
+  #held = false;
+
+  pending = () => this.#held;
+
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+
+    return () => this.#listeners.delete(listener);
+  };
+
+  set(held: boolean) {
+    this.#held = held;
+
+    for (const listener of this.#listeners) listener();
+  }
+}
+
+const locks = new WeakMap<EditorSession, ClipLock>();
+
+function lockFor(session: EditorSession) {
+  const existing = locks.get(session);
+
+  if (existing) return existing;
+  const lock = new ClipLock();
+  locks.set(session, lock);
+
+  return lock;
+}
+
 export function useClipEditing(
   item: ItemDetail | undefined,
   doc: LiveFilm | undefined,
@@ -45,8 +77,8 @@ export function useClipEditing(
   const { render: t } = useMessages();
   const session = useEditorSession();
   const { player } = session;
-  const lock = useRef(false);
-  const [pending, setPending] = useState(false);
+  const lock = lockFor(session);
+  const pending = useSyncExternalStore(lock.subscribe, lock.pending, lock.pending);
 
   const [preview, setPreview] = useState<{
     doc: LiveFilm;
@@ -87,18 +119,19 @@ export function useClipEditing(
     !item?.doc.format &&
     (selection.start !== undefined || selection.region)
       ? async () => {
-          if (lock.current) throw new Error(t.stale);
-          lock.current = true;
-          setPending(true);
-          player.pause();
-          const media = session.get("media");
+          if (lock.pending()) throw new Error(t.stale);
 
           try {
+            lock.set(true);
+            player.pause();
+            const media = session.get("media");
             const base = await open(file);
 
             if (session.get("media") !== media || session.get("target") !== selection)
               throw new Error(t.stale);
             const saved = await startFilm(base, file.name);
+
+            if (!saved) throw new Error(t.stale);
 
             if (session.get("media") === media) session.set("media", saved.film.output);
             commit(saved);
@@ -106,25 +139,25 @@ export function useClipEditing(
             return { media: saved.film.output, revision: saved.revision };
           } catch (error) {
             ready.current = undefined;
+
+            if (error instanceof StaleWrite) throw new Error(t.stale, { cause: error });
             throw error;
           } finally {
-            lock.current = false;
-            setPending(false);
+            lock.set(false);
           }
         }
       : undefined;
 
   async function run(make: (film: Composition) => ClipCommand) {
-    if (!canEdit || lock.current || (!doc && !file)) return;
+    if (!canEdit || lock.pending() || (!doc && !file)) return;
     markCause("edit");
     const target = session.get("target");
-    player.pause();
     const time = player.position;
     const media = session.get("media");
-    lock.current = true;
-    setPending(true);
 
     try {
+      lock.set(true);
+      player.pause();
       const base = doc ?? (await open(file!));
 
       if (session.get("media") !== media || session.get("target") !== target) {
@@ -156,15 +189,7 @@ export function useClipEditing(
       });
       const saved = await saveCommand(base, command, file?.name);
 
-      if (
-        session.composition &&
-        session.composition.revision !== base.revision &&
-        session.composition.revision !== saved.revision
-      ) {
-        toast.warning(t.stale);
-
-        return;
-      }
+      if (!saved) return;
 
       const current = session.get("target");
 
@@ -195,11 +220,11 @@ export function useClipEditing(
         player.seekOnLoad(time);
       }
 
-      sendFailed(error);
+      if (error instanceof StaleWrite) toast.warning(t.stale);
+      else sendFailed(error);
     } finally {
+      lock.set(false);
       setPreview(undefined);
-      setPending(false);
-      lock.current = false;
     }
   }
 

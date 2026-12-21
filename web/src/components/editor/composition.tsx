@@ -1,21 +1,25 @@
-import { Option, Schema } from "effect";
+import { Option } from "effect";
 import { PlayIcon, CircleAlertIcon } from "lucide-react";
-import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import {
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { SelectionArea } from "@/components/selection-area";
 import { Button } from "@/components/ui/button";
 
-import { LiveComposition, secondsAt } from "../../../../src/core/composition.ts";
-import { q, request } from "../../api/client.ts";
-import { onItemEvent } from "../../api/events.ts";
-import { useLive } from "../../hooks.ts";
+import { type LiveComposition, secondsAt } from "../../../../src/core/composition.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { CompositionPreview, type LiveFilm } from "../../lib/composition-preview.ts";
 import { EditorContext } from "../../lib/editor-context.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { FilmStore, filmStore } from "../../lib/film-store.ts";
 import { registerFrameCanvas } from "../../lib/frame-capture.ts";
-import { LiveState } from "../../lib/live.ts";
-import { markAgent } from "../../lib/paint-timing.ts";
+import { LiveState, shownOf } from "../../lib/live.ts";
 import type { Player } from "../../lib/player.ts";
 import { formatEdge } from "../../lib/time.ts";
 import { reviewRanges } from "../../lib/timeline-window.ts";
@@ -24,61 +28,30 @@ import { RangeActions, SplitButton } from "./clip-actions.tsx";
 import { LayerMenu } from "./clip-layers.tsx";
 import type { ClipEditing } from "./use-clip-editing.ts";
 
-const FilmResponse = Schema.NullOr(LiveComposition);
-
-const decodeFilm = Schema.decodeUnknownOption(Schema.fromJsonString(FilmResponse));
-
 export function useComposition(id: string, revision?: string) {
   const session = useContext(EditorContext);
-  const pending = useRef<AbortController | undefined>(undefined);
+  const live = filmStore(id, session?.item?.id === id ? session.composition : undefined);
 
-  const { state, data, reload, setData } = useLive(
-    `composition:${id}:${revision ?? ""}`,
-    () => {
-      pending.current?.abort();
-      const next = new AbortController();
-      pending.current = next;
+  const shown = useMemo(
+    () => (revision === undefined ? live : new FilmStore(id, revision)),
+    [id, live, revision],
+  );
 
-      return request(
-        FilmResponse,
-        "/api/item/composition" +
-          q(id) +
-          (revision ? `&revision=${encodeURIComponent(revision)}` : ""),
-        { signal: next.signal },
-      );
+  const state = useSyncExternalStore(shown.subscribe, shown.getSnapshot, shown.getSnapshot);
+  const [preview, setPreview] = useState<{ base: typeof state; data: LiveComposition | null }>();
+
+  useLayoutEffect(() => session && live.mirror(session), [live, session]);
+
+  return {
+    data: preview?.base === state ? preview.data : Option.getOrUndefined(shownOf(state)),
+    error: LiveState.$is("Failed")(state) ? state.error : undefined,
+    reload: () => {
+      setPreview(undefined);
+      shown.reload();
     },
-    revision === undefined ? session?.composition : undefined,
-    id,
-  );
-
-  useLayoutEffect(() => {
-    if (session && revision === undefined && LiveState.$is("Loaded")(state))
-      session.rememberComposition(state.data);
-  }, [session, revision, state]);
-
-  useEffect(() => () => pending.current?.abort(), []);
-
-  const refresh = useEffectEvent((payload: string) => {
-    if (revision !== undefined) return;
-    const film = decodeFilm(payload);
-
-    if (Option.isNone(film)) return reload();
-    pending.current?.abort();
-
-    if (film.value !== null && film.value.revision !== data?.revision)
-      markAgent(film.value.revision);
-    setData(film.value);
-  });
-
-  useEffect(
-    () =>
-      onItemEvent(id, (event) => {
-        if (event.type === "composition") refresh(event.data);
-      }),
-    [id],
-  );
-
-  return { data, error: LiveState.$is("Failed")(state) ? state.error : undefined, reload, setData };
+    // A speculative history step belongs to this player, never to the live store.
+    setData: (data: LiveComposition | null) => setPreview({ base: state, data }),
+  };
 }
 
 interface CanvasProps {
@@ -158,7 +131,7 @@ export function CompositionBar({
   const [target, setTarget] = useSessionField("target");
 
   const caption =
-    edit && (past || (doc && !locked && !error)) ? (
+    edit && (past || ((doc || edit.conflict) && !locked && !error)) ? (
       <CaptionEditor doc={doc} edit={edit} past={past} onFilm={onFilm} />
     ) : null;
 

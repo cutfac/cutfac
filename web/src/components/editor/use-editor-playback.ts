@@ -6,6 +6,7 @@ import { mediaStamp } from "../../../../src/core/videoPreviewSchema.ts";
 import type { ItemDetail, Media } from "../../api.ts";
 import { playbackUrl } from "../../api/client.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { filmStore } from "../../lib/film-store.ts";
 import type { Player } from "../../lib/player.ts";
 import { renderedName, shellRender } from "../../lib/render.ts";
 import type { LiveRun } from "../../lib/run.ts";
@@ -53,7 +54,7 @@ export function useEditorPlayback(
   // A render that finishes shows what it wrote and plays it from where the request pointed.
   const renderView = useItemRender(id, shellRender(run.steps, run.status === "running"), (done) => {
     if (done.revision) {
-      composition.reload();
+      filmStore(id).reload();
       reload();
 
       return;
@@ -83,22 +84,13 @@ export function useEditorPlayback(
 
   function onFilm(saved: LiveComposition) {
     if (session.editing()) setMediaName(saved.film.output);
-    composition.setData(saved);
-    reload();
   }
 
-  /**
-   * Shows `doc` right away, keeping the held composition's publication state, and returns what was
-   * held so a failed step can put it back.
-   */
-  function showComposition(doc: LiveComposition): LiveComposition | undefined {
-    const held = composition.data ?? undefined;
+  /** Preview a history step with the current film's publication state. */
+  function showComposition(doc: LiveComposition) {
+    const held = composition.data;
 
-    if (held === undefined) {
-      composition.setData(doc);
-
-      return undefined;
-    }
+    if (!held) return composition.setData(doc);
 
     const { published, changes, sinceExport } = held;
 
@@ -107,8 +99,6 @@ export function useEditorPlayback(
         ? { ...doc, published, changes }
         : { ...doc, published, changes, sinceExport },
     );
-
-    return held;
   }
 
   const file =

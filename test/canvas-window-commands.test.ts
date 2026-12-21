@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 
 import { act, createElement } from "react";
 
+import type { ItemDetail } from "../web/src/api.ts";
 import type { CanvasDetach } from "../web/src/components/editor/canvas-window.tsx";
 import type { CreativePage } from "../web/src/components/editor/creative-page.ts";
 import type { usePlanningController } from "../web/src/components/editor/planning-controller.tsx";
@@ -271,7 +272,26 @@ test("with the canvas in its own window, the editor offers no planning canvas bu
 test("in its own window the canvas saves, and an agent's result arrives, in the editor too, where video Undo and Restore still work", async () => {
   const added = { ...note("added"), rev: 3 };
   const agent = { ...note("agent"), rev: 4 };
-  const planned = { ...itemWith([page.feedback], savedAt(2)), id: "shared video" };
+
+  const planned: ItemDetail = {
+    ...itemWith([page.feedback], savedAt(2)),
+    id: "shared video",
+    history: {
+      cursor: 1,
+      entries: [
+        {
+          id: "rename",
+          at: page.feedback.at,
+          kind: "details",
+          before: { title: "Earlier" },
+          after: { title: "video" },
+        },
+      ],
+      versions: [],
+      heads: {},
+    },
+  };
+
   const video = await videoBesideCanvasWindow(planned, savedAt(3, [added]));
   const shown = () => video.latest().shown?.planning?.revision;
   const onCanvas = (id: string) => video.canvas().canvas.items.some((entry) => entry.id === id);

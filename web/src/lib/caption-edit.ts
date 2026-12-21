@@ -31,11 +31,14 @@ export interface CaptionEdit {
   readonly scope?: FrameRange;
   readonly caption: Caption;
   readonly pending?: boolean;
+  readonly conflict?: boolean;
   readonly awaitingRevision?: string;
 }
 
 export function matchesCaptionBase(edit: CaptionEdit, doc: LiveFilm) {
-  return edit.awaitingRevision === undefined && edit.base.revision === doc.revision;
+  return (
+    !edit.conflict && edit.awaitingRevision === undefined && edit.base.revision === doc.revision
+  );
 }
 
 export function captionsAt(film: Composition, time: number) {
