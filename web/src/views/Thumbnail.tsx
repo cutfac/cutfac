@@ -1,5 +1,5 @@
 import { ClapperboardIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 
 import { usePointerDrag } from "@/components/item-pointer-provider";
 
@@ -33,7 +33,8 @@ export function Thumbnail({
 }) {
   const [preview, setPreview] = useState<{ key: string; doc: LiveComposition }>();
   const drag = usePointerDrag();
-  const exportFile = useRef(false);
+  const exportFile = useRef<{ pointerId: number; x: number; y: number; path: string } | null>(null);
+  const exported = useRef(false);
   const card = useRef<HTMLDivElement>(null);
   const key = item.id + ":" + item.updatedAt;
   const { id, hasComposition } = item;
@@ -105,6 +106,10 @@ export function Thumbnail({
 
   if ((!pointer && !(desktop && path)) || overlay) return picture;
 
+  function endDrag(event: PointerEvent) {
+    if (exportFile.current?.pointerId === event.pointerId) exportFile.current = null;
+  }
+
   return (
     // Above the card's link, so an ⌥-drag here can take the file. The card's link is the one to
     // focus and read out.
@@ -115,18 +120,47 @@ export function Thumbnail({
       draggable={!!pointer}
       className="relative z-10 block shrink-0"
       onPointerDown={(event) => {
-        exportFile.current = !!desktop && !!path && event.altKey;
-        event.currentTarget.draggable = !!pointer || exportFile.current;
+        if (event.button !== 0) return;
+        // A native file drag on macOS can swallow the previous pointerup.
+        exportFile.current = null;
+        exported.current = false;
 
-        if (exportFile.current) event.stopPropagation();
+        if (!desktop || !path || !event.altKey) return;
+
+        // Blink selects text instead of firing dragstart on Option-drag over a link.
+        event.stopPropagation();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        exportFile.current = {
+          pointerId: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          path,
+        };
+      }}
+      onMouseDown={(event) => {
+        if (exportFile.current) event.preventDefault();
+      }}
+      onPointerMove={(event) => {
+        const start = exportFile.current;
+
+        if (!start || start.pointerId !== event.pointerId || exported.current) return;
+
+        if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 3) return;
+        exported.current = true;
+        desktop?.startDrag(start.path);
+      }}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
+      onClick={(event) => {
+        if (!exported.current) return;
+        exported.current = false;
+        event.preventDefault();
+        event.stopPropagation();
       }}
       onDragStart={(event) => {
-        if (pointer && !exportFile.current) return drag(event, pointer);
-
-        // The page's own drag gives way to one that carries the file.
-        event.preventDefault();
-
-        if (path) desktop?.startDrag(path);
+        if (pointer && !exportFile.current) drag(event, pointer);
+        else event.preventDefault();
       }}
     >
       {picture}
