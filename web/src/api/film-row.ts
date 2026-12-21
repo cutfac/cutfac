@@ -11,7 +11,7 @@ export class FilmRowConflict extends Schema.TaggedError<FilmRowConflict>()("Film
 
 export async function deriveFilmRow(
   id: string,
-  request: FilmRowRequest & { ifMatch?: IfMatch },
+  request: FilmRowRequest & { ifMatch: IfMatch },
 ): Promise<PlanningResult> {
   const res = await fetch(apiUrl(`/api/item/film-row${q(id)}`), {
     method: "POST",

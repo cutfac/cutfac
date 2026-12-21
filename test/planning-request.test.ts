@@ -1,7 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 
-import { Option } from "effect";
-
 import type { BoardPage } from "../web/src/components/editor/creative-page.ts";
 import type { PlanningRequestDeps } from "../web/src/components/editor/planning-request.ts";
 import { en } from "../web/src/i18n/en.tsx";
@@ -9,7 +7,7 @@ import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { shotOf } from "./adoptionFixtures.ts";
 import { episode } from "./editorTabsSupport.ts";
 
-const item = episode("video");
+const item = episode("planning request");
 
 const plan = { title: "Door", why: "Open", shots: [shotOf("door", 1)] };
 
@@ -65,8 +63,6 @@ async function requests(overrides: Partial<PlanningRequestDeps>) {
   const { revise, chat } = planningRequests({
     page,
     item,
-    acknowledgedCanvas: () => ({ items: [] }),
-    latestPlan: () => Option.none(),
     settledOps: async () => true,
     session,
     story: en.story,
@@ -75,8 +71,6 @@ async function requests(overrides: Partial<PlanningRequestDeps>) {
     attachments: [],
     disabled: false,
     writer: { flush: async () => {} },
-    lost: "lost",
-    onItem: () => {},
     onRun: session.setRun,
     ...overrides,
   });
@@ -84,19 +78,29 @@ async function requests(overrides: Partial<PlanningRequestDeps>) {
   return { post: spyOn(api, "requestEdit").mockResolvedValue(receipt), revise, chat, session };
 }
 
+async function saveBoard(value: BoardPage["plan"]) {
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
+  const store = itemStore(item.id, item);
+  await store.acceptPlanning(store.ticket(), {
+    planning: {
+      ...page.book,
+      drafts: [{ base: page.key, token: "saved", value: { kind: "board", plan: value } }],
+    },
+    revision: "saved",
+  });
+}
+
 test("a cut request sent right after drawing carries the figure the flush saved", async () => {
   const figure = { id: "f1", kind: "rect", x: 0.1, y: 0.1, w: 0.3, h: 0.3 } as const;
   const drawn = { ...plan, shots: [{ ...shotOf("door", 1), figures: [figure] }] };
-  let flushed = false;
 
   const { post, revise } = await requests({
     writer: {
       flush: async () => {
         await Promise.resolve();
-        flushed = true;
+        await saveBoard(drawn);
       },
     },
-    latestPlan: () => (flushed ? Option.some(drawn) : Option.none()),
   });
 
   try {
@@ -131,15 +135,13 @@ test("a request stops and keeps its draft when a canvas write it waited for was 
 
 test("a board chat carries the plan as it is once the canvas writes before it landed", async () => {
   const typed = { ...plan, title: "Door, opened" };
-  let settled = false;
 
   const { post, chat } = await requests({
     settledOps: async () => {
-      settled = true;
+      await saveBoard(typed);
 
       return true;
     },
-    latestPlan: () => (settled ? Option.some(typed) : Option.none()),
   });
 
   try {

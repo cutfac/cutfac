@@ -4,7 +4,11 @@ import { toast } from "sonner";
 
 import { canvasLookup } from "../../../../src/core/canvasLayout.ts";
 import type { DraftValue, Planning } from "../../../../src/core/planning.ts";
-import { canvasOf, type CanvasOp } from "../../../../src/core/planningCanvas.ts";
+import {
+  canvasOf,
+  type CanvasOp,
+  type PlanningCanvas,
+} from "../../../../src/core/planningCanvas.ts";
 import type { ItemDetail } from "../../api.ts";
 import { messages } from "../../i18n/index.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
@@ -16,7 +20,7 @@ import { useCanvasOps } from "./canvas-ops.ts";
 import type { CanvasTransactions } from "./canvas-transactions.ts";
 import { canvasUndo } from "./canvas-undo.ts";
 import type { CreativePage } from "./creative-page.ts";
-import type { CanvasCommit, CanvasHistory, ShotFiguresUpdate } from "./figures/figure-contract.ts";
+import type { CanvasHistory, ShotFiguresUpdate } from "./figures/figure-contract.ts";
 import { shotFigures } from "./shot-figures.ts";
 
 export interface PlanningCanvasDeps {
@@ -24,9 +28,6 @@ export interface PlanningCanvasDeps {
   readonly page: CreativePage;
   readonly session: EditorSession;
   readonly disabled: boolean;
-  readonly saved: (book: Planning) => void;
-  /** Reloads the item from the server, rejecting if it didn't load or `signal` aborted it. */
-  readonly reload: (signal: AbortSignal) => Promise<void>;
   /** The latest planning book the server acknowledged. */
   readonly book: () => Planning;
   readonly plan: () => Option.Option<Concept>;
@@ -49,13 +50,7 @@ export function usePlanningCanvas(deps: PlanningCanvasDeps) {
   const itemKey = `${item.id}\n${item.doc.created ?? ""}`;
   const acknowledged = () => canvasOf(deps.book());
 
-  const { pending, transactions } = useCanvasOps(
-    item,
-    itemKey,
-    deps.saved,
-    deps.reload,
-    acknowledged,
-  );
+  const { pending, transactions } = useCanvasOps(item, itemKey, acknowledged);
 
   const [board] = useState(() => {
     let bound: Bound = { deps, cutLock: false, transactions };
@@ -122,8 +117,12 @@ export function usePlanningCanvas(deps: PlanningCanvasDeps) {
     setCutLocked(locked);
   }
 
-  const commitCanvas: CanvasCommit = board.undo.commit;
-  const sendOps = (ops: readonly CanvasOp[]) => board.undo.commit(ops);
+  const commitCanvas = (
+    ops: readonly CanvasOp[],
+    options?: { record?: boolean; before?: PlanningCanvas },
+  ) => board.undo.commit(ops, { before: canvas, ...options });
+
+  const sendOps = (ops: readonly CanvasOp[], before = canvas) => board.undo.commit(ops, { before });
   const updateShot: ShotFiguresUpdate = board.cuts.update;
 
   return {

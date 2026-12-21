@@ -71,7 +71,7 @@ function hungServer() {
   };
 }
 
-test("six writes that time out on a hung server leave one reload running, and a seventh still sends", async () => {
+test("six writes that time out on a hung server release every connection, and a seventh still sends", async () => {
   const { toast } = await import("sonner");
 
   spyOn(toast, "error").mockImplementation(() => "");
@@ -88,7 +88,7 @@ test("six writes that time out on a hung server leave one reload running, and a 
   const reloads = server.reloads();
 
   expect(reloads).toHaveLength(6);
-  expect(reloads.filter((reload) => !reload.signal?.aborted)).toHaveLength(1);
+  expect(reloads.filter((reload) => !reload.signal?.aborted)).toHaveLength(0);
   await addNote(planning, CANVAS_WRITE_TIMEOUT_MS);
 
   expect(server.posts()).toBe(7);

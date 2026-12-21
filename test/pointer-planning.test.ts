@@ -47,7 +47,16 @@ afterAll(() => {
   else Reflect.deleteProperty(navigator, "languages");
 });
 
-const item = episode("video");
+const item = {
+  ...episode("pointer planning"),
+  planning: {
+    version: 1 as const,
+    created: "1",
+    versions: [],
+    drafts: [],
+    canvas: { items: [{ kind: "note" as const, id: "note", text: "Red", x: 0, y: 0 }] },
+  },
+};
 
 const plan = { title: "Door", why: "Open", shots: [shotOf("door", 1)] };
 
@@ -105,8 +114,6 @@ function planning(
   return planningRequests({
     page: board,
     item,
-    acknowledgedCanvas: () => ({ items: [{ kind: "note", id: "note", text: "Red", x: 0, y: 0 }] }),
-    latestPlan: () => Option.none(),
     session,
     story: en.story,
     agent: "claude",
@@ -115,8 +122,6 @@ function planning(
     disabled: false,
     writer,
     settledOps: async () => true,
-    lost: "lost",
-    onItem: () => {},
     onRun: session.setRun,
   });
 }

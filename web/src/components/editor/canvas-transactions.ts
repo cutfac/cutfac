@@ -1,14 +1,15 @@
 import { Option, Schema } from "effect";
 
-import type { Planning } from "../../../../src/core/planning.ts";
+import type { CanvasItem, CanvasOp, PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import {
-  canvasOf,
-  type CanvasItem,
-  type CanvasOp,
-  type PlanningCanvas,
-} from "../../../../src/core/planningCanvas.ts";
-import { firstOps, guardOps, type PendingWrite, type Project } from "./canvas-guards.ts";
-import { sameContent } from "./canvas-history.ts";
+  firstOps,
+  guardOps,
+  reGuard,
+  sameContent,
+  sameTouched,
+  type PendingWrite,
+  type Project,
+} from "./canvas-guards.ts";
 
 /** What a transaction sent, the canvas its guards were taken from, and the server's answer. */
 export interface CanvasAck {
@@ -51,14 +52,11 @@ export interface CanvasTransactionDeps {
   readonly send: (
     ops: readonly [CanvasOp, ...CanvasOp[]],
     signal: AbortSignal,
-  ) => Promise<Planning>;
+    before: PlanningCanvas,
+  ) => Promise<CanvasAck | undefined>;
   readonly acknowledged: () => PlanningCanvas;
-  readonly saved: (book: Planning) => void;
-  /**
-   * Reports a refused transaction and reloads, rejecting if the reload fails, or with
-   * `CanvasReloadSuperseded` if a newer reload replaced it; its commit resolves false once this
-   * settles.
-   */
+  readonly settled?: () => Promise<void>;
+  /** Reports a refused transaction and reloads, rejecting if the reload fails. */
   readonly refused: (error: Error) => Promise<void>;
   /**
    * The reload after a refusal failed or hadn't finished when the timeout passed, so the board may
@@ -72,12 +70,6 @@ export type CanvasTimer = (ms: number, fire: () => void) => () => void;
 
 /** How long a write or the reload after a refusal may take before the queue moves on. */
 export const CANVAS_WRITE_TIMEOUT_MS = 15_000;
-
-/** A newer reload of the item replaced this one, so how it ended says nothing about the board. */
-export class CanvasReloadSuperseded extends Schema.TaggedError<CanvasReloadSuperseded>()(
-  "CanvasReloadSuperseded",
-  {},
-) {}
 
 /** The server didn't answer a canvas write in time, so the client gave it up. */
 export class CanvasWriteTimedOut extends Schema.TaggedError<CanvasWriteTimedOut>()(
@@ -152,13 +144,16 @@ type ShownRevs = ReturnType<typeof shownRevs>;
 
 /** For each item, the rev the board showed for this client's latest landed write and the rev it got. */
 function landedRevs() {
-  const landed = new Map<string, { readonly shown: number; readonly rev: number }>();
+  const landed = new Map<string, { readonly shown: number; readonly item: CanvasItem }>();
 
   return {
-    resolve: (id: string, rev: number) => {
+    resolve: (canvas: PlanningCanvas) => (id: string, rev: number) => {
       const entry = landed.get(id);
+      const current = canvas.items.find((item) => item.id === id);
 
-      return entry?.shown === rev ? Option.some(entry.rev) : Option.none<number>();
+      return entry?.shown === rev && current && sameContent(entry.item, current)
+        ? Option.some(current.rev ?? 0)
+        : Option.none<number>();
     },
     record: (shown: (item: CanvasItem) => Option.Option<number>, { sent, after }: CanvasAck) => {
       for (const id of firstOps(sent).keys()) {
@@ -166,7 +161,7 @@ function landedRevs() {
         const rev = now === undefined ? Option.none<number>() : shown(now);
 
         if (now === undefined || Option.isNone(rev)) landed.delete(id);
-        else landed.set(id, { shown: rev.value, rev: now.rev ?? 0 });
+        else landed.set(id, { shown: rev.value, item: now });
       }
     },
     forget: (ops: readonly CanvasOp[]) => {
@@ -214,10 +209,7 @@ export function canvasTransactions(initial: CanvasTransactionDeps, timer = realT
     landed.forget(ops);
     const reload = deps.refused(error);
 
-    const report = await bounded(timer, () => reload).then(
-      Option.isNone,
-      (cause) => !(cause instanceof CanvasReloadSuperseded),
-    );
+    const report = await bounded(timer, () => reload).then(Option.isNone, () => true);
 
     if (!report) return false;
     const caughtUp = deps.reloadFailed();
@@ -227,23 +219,33 @@ export function canvasTransactions(initial: CanvasTransactionDeps, timer = realT
     return false;
   }
 
-  async function sendOne({ ops, prepare, acknowledged, revs }: Queued) {
+  async function sendOne({ ops, prepare, acknowledged, revs, before: drawn }: Queued) {
+    if (prepare && deps.settled) {
+      try {
+        await deps.settled();
+      } catch (error) {
+        return refuse(ops, error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+
     const before = deps.acknowledged();
     const built = prepare?.(before) ?? ops;
 
     if (built.length === 0) return true;
-    const guarded = guardOps(built, before, landed.resolve);
+    const guarded = guardOps(built, before, landed.resolve(before));
     const touched = [...ops, ...built];
 
-    if (Option.isNone(guarded)) return refuse(touched, new Error(changedOnBoard));
+    if (Option.isNone(guarded) || (!prepare && drawn && !sameTouched(built, drawn, before)))
+      return refuse(touched, new Error(changedOnBoard));
     const [first, ...rest] = guarded.value;
 
     if (first === undefined) return true;
     const sent: [CanvasOp, ...CanvasOp[]] = [first, ...rest];
-    let answer: Option.Option<Planning>;
+    let answer: Option.Option<CanvasAck | undefined>;
 
     try {
-      answer = await bounded(timer, (signal) => deps.send(sent, signal));
+      const validated = !prepare && drawn ? reGuard(sent, drawn, before) : sent;
+      answer = await bounded(timer, (signal) => deps.send(validated, signal, before));
     } catch (error) {
       return refuse(touched, error instanceof Error ? error : new Error(String(error)));
     }
@@ -251,9 +253,14 @@ export function canvasTransactions(initial: CanvasTransactionDeps, timer = realT
     if (Option.isNone(answer))
       return refuse(touched, new CanvasWriteTimedOut({ message: "The canvas write timed out." }));
 
-    const book = answer.value;
-    deps.saved(book);
-    const ack = { sent, before, after: canvasOf(book) };
+    const ack = answer.value;
+
+    if (!ack) {
+      landed.forget(touched);
+
+      return true;
+    }
+
     landed.record(revs.landed(firstOps(ops)), ack);
     acknowledged?.(ack);
 

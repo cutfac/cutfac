@@ -39,6 +39,7 @@ const never = () => new Promise<ItemDetail>(() => {});
 async function setup(id: string) {
   const { toast } = await import("sonner");
   const { api } = await import("../web/src/api.ts");
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
   const errors = spyOn(toast, "error").mockImplementation(() => "");
   const dismissed = spyOn(toast, "dismiss").mockImplementation(() => "");
   const writes: Array<(signal: AbortSignal | undefined) => Promise<Planning>> = [];
@@ -53,10 +54,14 @@ async function setup(id: string) {
   spyOn(api, "item").mockImplementation((_id, signal) => {
     reloadSignals.push(signal);
 
-    return (reloads.shift() ?? never)();
+    const aborted = new Promise<never>((_, reject) =>
+      signal?.addEventListener("abort", () => reject(new Error("aborted"))),
+    );
+
+    return Promise.race([(reloads.shift() ?? never)(), aborted]);
   });
 
-  const { item, planning, published } = await mountBoard(id);
+  const { item, planning } = await mountBoard(id);
 
   const syncToasts = () =>
     errors.mock.calls.filter(([, options]) => String(options?.id).startsWith("canvas-sync"));
@@ -67,7 +72,7 @@ async function setup(id: string) {
   return {
     item,
     planning,
-    published,
+    store: itemStore(id),
     writes,
     reloads,
     reloadSignals,
@@ -115,6 +120,24 @@ test("a refused write whose reload fails at once shows the couldn't-load toast o
   ]);
 });
 
+test("a timed-out canvas response cannot hold the planning lane or land over the next save", async () => {
+  const board = await setup("stuck-lane");
+  const first = Promise.withResolvers<Planning>();
+  const initial = board.item.planning;
+  const saved = { ...initial, revision: 2 };
+  board.writes.push(
+    () => first.promise,
+    async () => saved,
+  );
+  board.reloads.push(async () => board.item);
+  const { landed } = await addNote(board.planning, CANVAS_WRITE_TIMEOUT_MS);
+  expect(await landed).toBeFalse();
+  const next = await addNote(board.planning, CANVAS_WRITE_TIMEOUT_MS, CANVAS_WRITE_TIMEOUT_MS);
+  await settle(() => first.resolve(initial));
+  expect(await next.landed).toBeTrue();
+  expect(board.store.data?.planning).toEqual(saved);
+});
+
 test("a reload that fails after it stalled leaves the couldn't-load toast up", async () => {
   const board = await setup("reload-fails");
   const reload = Promise.withResolvers<ItemDetail>();
@@ -134,16 +157,17 @@ test("a reload that fails after it stalled leaves the couldn't-load toast up", a
   expect(board.dismissals(shown?.[1]?.id)).toBe(0);
 });
 
-test("a reload that succeeds after it stalled closes the couldn't-load toast, once", async () => {
+test("a successful reload after a stalled read closes the couldn't-load toast, once", async () => {
   const board = await setup("reload-succeeds");
   const reload = Promise.withResolvers<ItemDetail>();
 
-  board.reloads.push(() => reload.promise);
   const { landed } = await addNote(board.planning, CANVAS_WRITE_TIMEOUT_MS);
 
   expect(await landed).toBe(false);
   const [shown] = board.syncToasts();
 
+  board.reloads.push(() => reload.promise);
+  await press(shown?.[1]);
   await settle(() => reload.resolve(board.item));
 
   expect(board.dismissals(shown?.[1]?.id)).toBe(1);
@@ -212,7 +236,7 @@ test("a Reload that fails after a newer toast replaced its own leaves the newer 
   expect(board.dismissals(newer?.[1]?.id)).toBe(0);
 });
 
-test("Reload keeps the couldn't-load toast open until a reload succeeds; a new press replaces the last", async () => {
+test("Reload keeps the couldn't-load toast open until a reload succeeds; a new press queues a fresh read", async () => {
   const board = await setup("press-reload");
 
   await addNote(board.planning, CANVAS_WRITE_TIMEOUT_MS);
@@ -223,14 +247,19 @@ test("Reload keeps the couldn't-load toast open until a reload succeeds; a new p
 
   expect(await press(shown?.[1])).toBe(true);
   expect(board.dismissals(id)).toBe(0);
-  board.reloads.push(never);
+  const first = Promise.withResolvers<ItemDetail>();
+  board.reloads.push(() => first.promise);
   await press(shown?.[1]);
   const slow = board.reloadSignals.at(-1);
 
   board.reloads.push(() => Promise.resolve(board.item));
   await press(shown?.[1]);
 
-  expect(slow?.aborted).toBe(true);
+  expect(slow?.aborted).toBe(false);
+  expect(board.reloadSignals.at(-1)).toBe(slow);
+  expect(board.dismissals(id)).toBe(0);
+  await settle(() => first.reject(new Error("offline")));
+  expect(board.reloadSignals.at(-1)).not.toBe(slow);
   expect(board.dismissals(id)).toBe(1);
   expect(board.syncToasts()).toHaveLength(1);
 });
@@ -265,18 +294,19 @@ test("a reload that a newer one replaced publishes nothing when its answer arriv
   await addNote(board.planning, CANVAS_WRITE_TIMEOUT_MS);
   const [shown] = board.syncToasts();
 
-  board.reloads.push(() => Promise.resolve(board.item));
+  const fresh = { ...board.item, updatedAt: 99 };
+  board.reloads.push(() => Promise.resolve(fresh));
   await press(shown?.[1]);
-  const published = board.published.length;
+  expect(board.store.data?.updatedAt).toBe(99);
 
   await settle(() => first.resolve(board.item));
 
-  expect(board.published).toHaveLength(published);
+  expect(board.store.data?.updatedAt).toBe(99);
 });
 
 /**
  * A refused write whose reload fails at once, then a second one whose automatic reload `automatic`
- * answers, replaced by Reload on the first one's warning, which succeeds.
+ * answers, followed by Reload on the first one's warning, which succeeds.
  */
 async function replacedByReload(id: string, automatic: () => Promise<ItemDetail>) {
   const board = await setup(id);
@@ -286,32 +316,44 @@ async function replacedByReload(id: string, automatic: () => Promise<ItemDetail>
   const [shown] = board.syncToasts();
 
   board.reloads.push(automatic);
-  const retry = await addNote(board.planning);
+  jest.useFakeTimers();
+  let landed = Promise.resolve(true);
+  await settle(() => {
+    landed = board.planning.sendOps([
+      { op: "add", item: { id: "n", kind: "note", text: "", x: 0, y: 0 } },
+    ]);
+  });
+  jest.advanceTimersByTime(1);
 
   board.reloads.push(() => Promise.resolve(board.item));
   await press(shown?.[1]);
 
-  return { board, retry, shown };
+  return { board, landed, shown };
 }
 
-test("an automatic reload that Reload replaced shows no warning when it fails afterwards", async () => {
+test("an automatic reload that fails with Reload queued shows no extra warning", async () => {
   const automatic = Promise.withResolvers<ItemDetail>();
 
-  const { board, retry, shown } = await replacedByReload(
+  const { board, landed, shown } = await replacedByReload(
     "superseded-fails",
     () => automatic.promise,
   );
 
-  expect(board.dismissals(shown?.[1]?.id)).toBe(1);
+  expect(board.dismissals(shown?.[1]?.id)).toBe(0);
   await settle(() => automatic.reject(new Error("aborted")));
+  jest.useRealTimers();
 
-  expect(await soon(retry.landed)).toBe(false);
+  expect(await soon(landed)).toBe(false);
+  expect(board.dismissals(shown?.[1]?.id)).toBe(1);
   expect(board.syncToasts()).toHaveLength(1);
 });
 
-test("an automatic reload that Reload replaced lets its write finish at once, though it never answers", async () => {
-  const { board, retry } = await replacedByReload("superseded-silent", never);
+test("an automatic reload that never answers releases its write and the queued Reload at the deadline", async () => {
+  const { board, landed, shown } = await replacedByReload("superseded-silent", never);
+  await settle(() => jest.advanceTimersByTime(CANVAS_WRITE_TIMEOUT_MS - 1));
+  jest.useRealTimers();
 
-  expect(await soon(retry.landed)).toBe(false);
+  expect(await soon(landed)).toBe(false);
+  expect(board.dismissals(shown?.[1]?.id)).toBe(1);
   expect(board.syncToasts()).toHaveLength(1);
 });

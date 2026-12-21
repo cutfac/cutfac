@@ -11,7 +11,6 @@ import {
 } from "../src/core/planningCanvas.ts";
 import {
   CANVAS_WRITE_TIMEOUT_MS,
-  CanvasReloadSuperseded,
   CanvasWriteTimedOut,
   canvasTransactions,
   type CanvasTimer,
@@ -116,17 +115,20 @@ function setup() {
 
   const transactions = canvasTransactions(
     {
-      send: (ops, signal) => {
+      send: (ops, signal, before) => {
         signals.push(signal);
 
-        if (brokenSends === 0) return serve(ops, signal);
+        if (brokenSends === 0)
+          return serve(ops, signal).then((saved) => {
+            signal.throwIfAborted();
+            acknowledged = saved.canvas ?? acknowledged;
+
+            return { sent: ops, before, after: acknowledged };
+          });
         brokenSends -= 1;
         throw new Error("The request couldn't start.");
       },
       acknowledged: () => acknowledged,
-      saved: (saved) => {
-        acknowledged = saved.canvas ?? acknowledged;
-      },
       refused: async (error) => {
         refusals.push(error);
 
@@ -252,14 +254,14 @@ test("a send that throws before returning a promise is refused and lets go of it
   expect(await soon(board.transactions.commit({ ops: move(20) }))).toBe(true);
 });
 
-test("a reload that a newer one replaced reports nothing, in time or after the timeout", async () => {
+test("a refusal waits for the serial reload barrier, retracting a warning if it settles after the timeout", async () => {
   const board = setup();
 
   board.silenceReload();
   const replaced = board.transactions.commit({ ops: staleMove });
 
   await board.clock.advance(0);
-  board.stalledReloads[0]?.reject(new CanvasReloadSuperseded());
+  board.stalledReloads[0]?.resolve();
 
   expect(await soon(replaced)).toBe(false);
   expect(board.notLoaded()).toBe(0);
@@ -269,11 +271,11 @@ test("a reload that a newer one replaced reports nothing, in time or after the t
   await board.clock.advance(CANVAS_WRITE_TIMEOUT_MS);
 
   expect(await soon(stalled)).toBe(false);
-  board.stalledReloads[1]?.reject(new CanvasReloadSuperseded());
+  board.stalledReloads[1]?.resolve();
   await board.clock.advance(0);
 
   expect(board.notLoaded()).toBe(1);
-  expect(board.caughtUp()).toBe(0);
+  expect(board.caughtUp()).toBe(1);
 });
 
 test("waiting for the canvas to settle ends false once a write times out", async () => {

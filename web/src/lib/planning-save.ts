@@ -1,11 +1,10 @@
 import { Schema } from "effect";
 
-import { DraftValue, type Planning, type PlanDraft } from "../../../src/core/planning.ts";
-import { api, type ItemDetail } from "../api.ts";
-import { newestPlanning } from "./creative.ts";
+import { DraftValue, type Planning } from "../../../src/core/planning.ts";
+import type { ItemDetail } from "../api.ts";
 import type { EditorSession } from "./editor-session.ts";
-import { itemStore, type Ticket } from "./item-store.ts";
-import { changePlanning } from "./legacy-planning.ts";
+import { itemStore, StaleWrite } from "./item-store.ts";
+import { changePlanning } from "./planning-lane.ts";
 
 type Status = "idle" | "saving" | "saved" | { error: unknown };
 
@@ -19,25 +18,34 @@ function omit<T>(map: ReadonlyMap<string, T>, key: string) {
   return next;
 }
 
-export function draftWriter(
-  session: EditorSession,
-  item: ItemDetail,
-  base: string,
-  notify: (item: ItemDetail, ticket?: Ticket) => void,
-) {
-  let pending: DraftValue | undefined;
+const writers = new Map<string, ReturnType<typeof createWriter>>();
+
+export function draftWriter(session: EditorSession, item: ItemDetail, base: string) {
+  const key = JSON.stringify([item.id, item.doc.created, base]);
+  const existing = writers.get(key);
+
+  if (existing?.current()) return existing;
+
+  for (const [id, writer] of writers) if (writer.idle()) writers.delete(id);
+  const writer = createWriter(key, session, item, base);
+  writers.set(key, writer);
+
+  return writer;
+}
+
+function createWriter(key: string, session: EditorSession, item: ItemDetail, base: string) {
+  const store = itemStore(item.id, item);
+  const owner = store.ticket();
+  let generation = 0;
+  let pending: { value: DraftValue; generation: number } | undefined;
   let inFlight: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let state: Status = "idle";
   const listeners = new Set<() => void>();
 
-  const current = () =>
-    session.item?.id === item.id && session.item.doc.created === item.doc.created
-      ? session.item
-      : item;
-
-  const remote = () => current().planning?.drafts.find((d) => d.base === base);
+  const remote = (book = store.data?.planning) => book?.drafts.find((d) => d.base === base);
   const tokens = () => session.get("draftTokens");
+  const current = (): boolean => store.current(owner) && writers.get(key)?.queue === queue;
 
   function status(value: Status) {
     state = value;
@@ -49,50 +57,46 @@ export function draftWriter(
     return tokens().has(base) ? tokens().get(base)! : (remote()?.token ?? null);
   }
 
-  function clear(sent?: DraftValue) {
+  function clear(sent: number) {
+    if (sent !== generation || !current()) return;
     clearTimeout(timer);
+    timer = undefined;
     pending = undefined;
-
-    if (sent?.kind === "board" && session.get("storyDrafts").get(base) !== sent.plan) return;
-
-    if (sent?.kind === "outline" && session.get("outlineDrafts").get(base) !== sent.outline) return;
-    const pick = session.get("storyPick");
-
-    if (sent?.kind === "ideas" && pick?.version === base && pick.selected !== sent.selected) return;
     session.set("storyDrafts", (m) => omit(m, base));
     session.set("outlineDrafts", (m) => omit(m, base));
     session.set("draftTokens", (m) => omit(m, base));
   }
 
-  function update(book: Planning) {
-    const latest = current();
-
-    if (session.item && session.item.doc.created !== item.doc.created) return;
-
-    if (newestPlanning(latest.planning, book) === book) notify({ ...latest, planning: book });
+  function matches(answer: Planning, reconciled: Planning) {
+    return remote(answer)?.token === remote(reconciled)?.token;
   }
 
   async function drain() {
-    while (pending) {
+    while (pending && current()) {
       const sent = pending;
       const old = remote();
 
       const book =
-        old && same(old.value, sent)
-          ? current().planning!
-          : await changePlanning(item, {
-              kind: "draft",
-              base,
-              expected: expected(),
-              value: sent,
-            });
+        old && same(old.value, sent.value)
+          ? store.data?.planning
+          : await changePlanning(
+              item,
+              {
+                kind: "draft",
+                base,
+                expected: expected(),
+                value: sent.value,
+              },
+              { matches },
+            );
 
-      const saved = book.drafts.find((d) => d.base === base);
-      update(book);
+      if (!current()) return;
 
-      if (sent === pending) {
-        clear(sent);
-      } else session.set("draftTokens", (m) => new Map(m).set(base, saved?.token ?? null));
+      if (!book) throw new StaleWrite();
+
+      if (generation === sent.generation) clear(sent.generation);
+      else if (pending)
+        session.set("draftTokens", (m) => new Map(m).set(base, remote(book)?.token ?? null));
     }
 
     status("saved");
@@ -100,6 +104,7 @@ export function draftWriter(
 
   function flush() {
     clearTimeout(timer);
+    timer = undefined;
 
     if (inFlight) return inFlight;
 
@@ -117,22 +122,26 @@ export function draftWriter(
     return inFlight;
   }
 
-  function queue(value: DraftValue) {
-    if (!tokens().has(base))
-      session.set("draftTokens", (map) => new Map(map).set(base, remote()?.token ?? null));
+  function queue(value: DraftValue, seen = remote()?.token ?? null) {
+    if (!current()) return;
+
+    if (!tokens().has(base)) session.set("draftTokens", (map) => new Map(map).set(base, seen));
 
     if (value.kind === "board")
       session.set("storyDrafts", (map) => new Map(map).set(base, value.plan));
 
     if (value.kind === "outline")
       session.set("outlineDrafts", (map) => new Map(map).set(base, value.outline));
-    pending = value;
+    pending = { value, generation: ++generation };
     status("saving");
     clearTimeout(timer);
     timer = setTimeout(() => void flush().catch(() => {}), 350);
   }
 
-  function resume(saved: PlanDraft | undefined) {
+  function resume(active: EditorSession) {
+    session = active;
+
+    if (pending) return;
     const plan = session.get("storyDrafts").get(base);
     const outline = session.get("outlineDrafts").get(base);
 
@@ -142,7 +151,7 @@ export function draftWriter(
 
     if (!plan && !outline) return;
 
-    if (!tokens().has(base) && saved)
+    if (!tokens().has(base) && remote())
       session.set("draftTokens", (map) => new Map(map).set(base, null));
 
     if (plan) queue({ kind: "board", plan });
@@ -150,20 +159,23 @@ export function draftWriter(
   }
 
   async function refresh() {
-    const ticket = itemStore(item.id, item).ticket();
-    const latest = await api.item(item.id);
-    clear();
-    notify(latest, ticket);
+    const started = generation;
+    await store.refresh();
+
+    if (!current() || generation !== started) return;
+    clear(started);
     status("idle");
   }
 
   return {
     queue,
+    current,
     flush,
     resume,
     refresh,
     clear,
-    update,
+    generation: () => generation,
+    idle: () => listeners.size === 0 && !inFlight && !timer,
     read: () => state,
     subscribe: (fn: () => void) => {
       listeners.add(fn);

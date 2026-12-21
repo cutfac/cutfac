@@ -171,7 +171,6 @@ test("settling waits for a write made from an earlier page of the same item", as
   const deps = {
     send: () => Promise.reject(new Error(conflict)),
     acknowledged: () => ({ items: [note("a")] }),
-    saved: () => {},
     refused: async (error: Error) => {
       refusals.push(error.message);
     },

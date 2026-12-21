@@ -194,10 +194,12 @@ test("Make and Apply beside the editor keep a page picked while their row is pla
   const { session, latest, unmount } = opened;
   const other = { id: "other", index: 0, version: "v9" };
 
-  const change = spyOn(api, "changePlanning").mockImplementation(async () => {
+  const change = spyOn(api, "changePlanning").mockImplementation(async (_, input) => {
     session.set("storyPick", other);
 
-    return { planning: rowless, revision: "rowless" };
+    if (input.kind !== "canvas" || input.ops[0].op !== "add") throw new Error("Expected a row");
+
+    return { planning: { ...rowless, canvas: { items: [input.ops[0].item] } }, revision: "placed" };
   });
 
   const post = spyOn(api, "requestEdit").mockResolvedValue(accepted("draft"));
@@ -227,7 +229,9 @@ test("Make and Apply on a docked canvas go to the editor even when renaming the 
   let renamed: StoryPick | null | undefined;
 
   // The first save is the row being placed; the rename lands while it is on its way.
-  const change = spyOn(api, "changePlanning").mockImplementation(async () => {
+  let saved: typeof page.book = temporary.book;
+
+  const change = spyOn(api, "changePlanning").mockImplementation(async (_, input) => {
     if (placing) {
       latest().change({ kind: "board", plan: { ...page.plan, title: "Doorway" } });
       renamed = session.get("storyPick");
@@ -235,7 +239,13 @@ test("Make and Apply on a docked canvas go to the editor even when renaming the 
 
     placing = false;
 
-    return { planning: rowless, revision: "rowless" };
+    if (input.kind === "canvas" && input.ops[0].op === "add")
+      saved = { ...rowless, canvas: { items: [input.ops[0].item] } };
+
+    if (input.kind === "draft")
+      saved = { ...saved, drafts: [{ base: input.base, token: "typed", value: input.value }] };
+
+    return { planning: saved, revision: "placed" };
   });
 
   const post = spyOn(api, "requestEdit").mockResolvedValue(accepted("draft"));

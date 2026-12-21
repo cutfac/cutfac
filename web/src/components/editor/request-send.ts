@@ -20,8 +20,9 @@ import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
-import { itemStore, writeItem } from "../../lib/item-store.ts";
+import { itemStore, writeItem, type Group } from "../../lib/item-store.ts";
 import { errorText } from "../../lib/notify.ts";
+import { inPlanningLane } from "../../lib/planning-lane.ts";
 import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
 import { FRAME_WAIT_MS, frameToken, pinFrames, releaseFrame } from "../../lib/pointer-frames.ts";
 import { requestKeys } from "../../lib/pointer-handoff.ts";
@@ -29,6 +30,7 @@ import { requestNumber } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { cutRef, type Target } from "../../lib/target.ts";
 import { releaseRequestKey, requestFingerprint, requestKeyFor } from "./canvas-data.ts";
+import { planningSelection, selectionChanged } from "./planning-selection.ts";
 
 /**
  * The request as the server takes it, with only the parts of the target that are set. One that
@@ -221,10 +223,9 @@ export async function postRequest(
   const ticket = store.ticket();
   const planned = input.creative || input.storyboard || input.canvas;
   const base = input.storyboard?.base ?? input.creative?.base;
-  const target = store.data ?? item;
+  const target = planned ? item : (store.data ?? item);
 
   if (target.doc.created !== item.doc.created) return undefined;
-  const checkpoint = base && target.planning?.drafts.some((draft) => draft.base === base);
 
   const body = {
     ...input,
@@ -235,40 +236,83 @@ export async function postRequest(
 
   if (!store.current(ticket)) return undefined;
 
-  const receipt = await writeItem(item.id, {
-    owns: checkpoint ? ["item", "run", "planning"] : ["item", "run"],
-    send: () =>
-      api.requestEdit(item.id, {
-        ...body,
-        ifMatch: {
-          owner: item.doc.created ?? "",
-          ...(planned && { planning: target.revisions.planning }),
-        },
-      }),
-    accept: (result) => result.item,
-    onStale: (fresh, error) => {
-      if (
-        error.part === "film" ||
-        (planned && fresh.revisions.planning !== target.revisions.planning)
-      )
-        return "notify";
-      const media = item.media.find((file) => file.name === input.media);
-      const current = fresh.media.find((file) => file.name === input.media);
+  const write = async () => {
+    if (planned && store.dirty) await store.settled();
 
-      if (media?.size !== current?.size || media?.mtime !== current?.mtime) return "notify";
+    if (!store.current(ticket) || (planned && store.data?.doc.created !== item.doc.created)) return;
+    const owns: Group[] = ["item", "run"];
 
-      for (const path of input.attachments ?? []) {
-        const seen = item.references.find((reference) => reference.path === path);
-        const file = fresh.references.find((reference) => reference.path === path);
+    const prepare = (latest: ItemDetail) => {
+      const draft = latest.planning?.drafts.find((entry) => entry.base === base);
 
-        if (!seen || file?.size !== seen.size || file.mtime !== seen.mtime) return "notify";
-      }
+      if (draft && draft.value.kind !== "ideas") owns[2] = "planning";
+      else owns.length = 2;
 
-      return "retry";
-    },
-  });
+      return planned ? planningSelection(body, target, latest) : body;
+    };
+
+    const initial = prepare(store.data ?? target);
+
+    if (!initial) {
+      selectionChanged();
+
+      return;
+    }
+
+    let ready = initial;
+
+    return writeItem(item.id, {
+      owns,
+      send: (match) =>
+        api.requestEdit(item.id, {
+          ...ready,
+          ifMatch: {
+            owner: item.doc.created ?? "",
+            ...(planned && { planning: match.planning }),
+          },
+        }),
+      accept: (result) => result.item,
+      onStale: (fresh, error) => {
+        if (error.part === "film") return "notify";
+
+        if (planned) {
+          const retry = prepare(fresh);
+
+          if (!retry) {
+            selectionChanged();
+
+            return "drop";
+          }
+
+          ready = retry;
+        }
+
+        const media = item.media.find((file) => file.name === input.media);
+        const current = fresh.media.find((file) => file.name === input.media);
+
+        if (media?.size !== current?.size || media?.mtime !== current?.mtime) return "notify";
+
+        for (const path of input.attachments ?? []) {
+          const seen = item.references.find((reference) => reference.path === path);
+          const file = fresh.references.find((reference) => reference.path === path);
+
+          if (!seen || file?.size !== seen.size || file.mtime !== seen.mtime) return "notify";
+        }
+
+        return "retry";
+      },
+    });
+  };
+
+  const receipt = base ? await inPlanningLane(item.id, write) : await write();
 
   if (!receipt || !store.current(ticket)) return undefined;
+
+  if (planned) {
+    await store.settled();
+
+    if (!store.current(ticket)) return undefined;
+  }
 
   releaseRequestKey(requestKeys, fingerprint);
 

@@ -28,6 +28,7 @@ export const creativeKo: typeof creativeEn = {
   previousVersion: "이전 버전",
   nextVersion: "다음 버전",
   lost: "선택한 컷이 사라졌어요. 다른 컷을 고르면 작성하던 요청을 이어 쓸 수 있어요.",
+  selectionChanged: "선택한 내용이 바뀌었어요. 확인하고 다시 보내 주세요.",
   answer: "채팅에서 에이전트의 질문에 답해 주세요.",
   changesOnly: "바뀐 컷만",
   allShots: "모든 컷",

@@ -75,11 +75,15 @@ export function canvasUndo(deps: CanvasUndoDeps) {
   }
 
   /** A step holds its place from submission; the server's answer fills it or takes it away. */
-  function commit(ops: readonly CanvasOp[], options?: { readonly record?: boolean }) {
+  function commit(
+    ops: readonly CanvasOp[],
+    options?: { readonly record?: boolean; readonly before?: PlanningCanvas },
+  ) {
     const generation = owned();
+    const before = options?.before ?? deps.shown();
 
     if (options?.record === false || ops.length === 0 || Option.isNone(generation))
-      return deps.commit({ ops });
+      return deps.commit({ ops, before });
 
     const slot = store.slot();
     const at = deps.now();
@@ -89,7 +93,7 @@ export function canvasUndo(deps: CanvasUndoDeps) {
       .commit({
         ops,
         tag: slot,
-        before: deps.shown(),
+        before,
         acknowledged: (ack) =>
           within(generation.value, (state) =>
             fillStep(state, "undo", slot, canvasEntry(ack, at, slot), {

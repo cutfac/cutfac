@@ -1,8 +1,7 @@
 /** A planning book, its requests and probes for the canvas window's request tests. */
 import { spyOn } from "bun:test";
 
-import { Option } from "effect";
-import { act, createElement, useLayoutEffect, type ReactNode } from "react";
+import { act, createElement, type ReactNode } from "react";
 
 import type { CreativeRequest } from "../src/core/creative.ts";
 import type { Planning, PlanVersion } from "../src/core/planning.ts";
@@ -112,7 +111,15 @@ export const page: BoardPage = {
   kind: "board",
   key: "v1",
   feedback: { ...request, status: "resolved" },
-  book: book("v1", [version("v1")]),
+  book: {
+    ...book("v1", [version("v1")]),
+    canvas: {
+      items: [
+        { id: "main", kind: "row", x: 0, y: 0, version: "v1" },
+        { id: "note", kind: "note", x: 0, y: 0, text: "Warmer" },
+      ],
+    },
+  },
   parent: undefined,
   saved: undefined,
   version: version("v1"),
@@ -151,25 +158,29 @@ export type Receipt = ReturnType<typeof accepted>;
 
 interface RequestDeps {
   readonly isDetached?: () => boolean;
-  readonly onItem?: (item: ItemDetail) => void;
 }
 
 export async function requests(
   session: EditorSession,
-  { isDetached = () => false, onItem = noop }: RequestDeps = {},
+  { isDetached = () => false }: RequestDeps = {},
 ) {
   const { planningRequests } = await import("../web/src/components/editor/planning-request.ts");
   const { api } = await import("../web/src/api.ts");
   const { en } = await import("../web/src/i18n/en.tsx");
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
+  const item = itemWith([page.feedback], page.book);
+  const store = itemStore(item.id, item);
+
+  if (!store.active)
+    await store.acceptPlanning(store.ticket(), {
+      planning: page.book,
+      revision: item.revisions.planning,
+    });
   const post = spyOn(api, "requestEdit");
 
   const { submit, chat, revise } = planningRequests({
     page,
-    item: itemWith([page.feedback], page.book),
-    acknowledgedCanvas: () => ({
-      items: [{ id: "note", kind: "note", x: 0, y: 0, text: "Warmer" }],
-    }),
-    latestPlan: () => Option.none(),
+    item,
     session,
     story: en.story,
     agent: "claude",
@@ -178,8 +189,6 @@ export async function requests(
     disabled: false,
     writer: { flush: async () => {} },
     settledOps: async () => true,
-    lost: "lost",
-    onItem,
     onRun: session.setRun,
     isDetached,
   });
@@ -243,8 +252,8 @@ interface FakeServer {
 export const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
 
 /**
- * The editor open on `item`'s session, wired as ItemView wires it: `useLive` reads its item
- * from the server, which `serve` changes and `hold` keeps waiting, and its controls get `setData`.
+ * The editor open on `item`'s session, wired as ItemView wires it: `useItemStore` reads its item
+ * from the server, which `serve` changes and `hold` keeps waiting.
  * `open` opens another editor on the session, as coming back to its tab does; `away` closes it.
  */
 export async function editors(
@@ -254,14 +263,13 @@ export async function editors(
   const { useItemCanvas } = await import("../web/src/components/editor/item-canvas.ts");
   const { CanvasDetachContext } = await import("../web/src/components/editor/canvas-window.tsx");
   const { useEditorSession } = await import("../web/src/lib/editor-session.ts");
-  const { useLive } = await import("../web/src/hooks.ts");
-  const { LiveState } = await import("../web/src/lib/live.ts");
+  const { itemStore, useItemStore } = await import("../web/src/lib/item-store.ts");
   const { api } = await import("../web/src/api.ts");
 
   type Seen = ReturnType<typeof useItemCanvas> & {
     readonly shown: ItemDetail | undefined;
-    readonly setData: SetItem;
-    readonly reload: () => void;
+    readonly setData: (item: ItemDetail) => Promise<ItemDetail | undefined>;
+    readonly reload: () => Promise<void>;
     readonly onSent: () => void;
   };
 
@@ -276,12 +284,12 @@ export async function editors(
 
   function Editor() {
     const session = useEditorSession();
-    const live = useLive(`item:${item.id}`, () => api.item(item.id), session.item, item.id);
+    const live = useItemStore(item.id, session);
     const shown = live.data;
+    const store = itemStore(item.id);
+    const ticket = store.ticket();
 
-    useLayoutEffect(() => {
-      if (LiveState.$is("Loaded")(live.state)) session.rememberItem(live.state.data);
-    }, [session, live.state]);
+    const setData = (next: ItemDetail) => store.accept(ticket, next, ["item", "history", "files"]);
 
     const canvas = useItemCanvas(shown, session.getRun(), noLocks, live.reload);
 
@@ -290,15 +298,18 @@ export async function editors(
       if (!canvas.mainPage && !canvas.detach.isDetached()) session.set("storyPick", undefined);
     };
 
-    seen.push({ ...canvas, shown, setData: live.setData, reload: live.reload, onSent });
+    seen.push({ ...canvas, shown, setData, reload: store.refresh, onSent });
 
-    const content = shown === undefined ? null : inside?.(shown, live.setData);
+    const content = shown === undefined ? null : inside?.(shown, setData);
 
     return createElement(CanvasDetachContext, { value: canvas.detach }, content);
   }
 
   const open = async (editor = "first") => {
-    await opened.render(createElement(Editor, { key: editor }));
+    if (!opened.session.item) itemStore(item.id).expire();
+    await act(async () => {
+      await opened.render(createElement(Editor, { key: editor }));
+    });
     await settle();
   };
 
@@ -347,6 +358,12 @@ export async function controller(
     await import("../web/src/components/editor/planning-controller.tsx");
 
   const { CanvasDetachContext } = await import("../web/src/components/editor/canvas-window.tsx");
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
+  const store = itemStore(item.id, item);
+  await store.acceptPlanning(store.ticket(), {
+    planning: shownPage.book,
+    revision: item.revisions.planning,
+  });
   const opened = await board(item);
   const seen: Array<ReturnType<typeof usePlanningController>> = [];
 

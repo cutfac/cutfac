@@ -21,10 +21,9 @@ import {
   type CanvasChangeSeenStore,
   type PillSnapshot,
 } from "../../lib/canvas-change.ts";
-import { changePlanning } from "../../lib/legacy-planning.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import type { CanvasBox } from "./canvas-board.ts";
-import { canvasUserOps, subscribeCanvasUserOps } from "./canvas-ops.ts";
+import { canvasUserOps, subscribeCanvasUserOps, undoAgentCanvas } from "./canvas-ops.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { usePlanning } from "./planning-context.ts";
 
@@ -104,7 +103,7 @@ function timersFor(key: string) {
 
 export function CanvasAgentChange({ items }: { items: readonly CanvasBox[] }) {
   const t = useMessages().canvasChange;
-  const { page, item, writer } = usePlanning()!;
+  const { page, item } = usePlanning()!;
   const view = useCanvasWindow();
   const container = useOptionsStore((state) => state.domNode);
   const changes = page.book.canvasChanges;
@@ -277,9 +276,7 @@ export function CanvasAgentChange({ items }: { items: readonly CanvasBox[] }) {
     setUndoing(true);
 
     try {
-      const result = await changePlanning(item, { kind: "canvas-undo", feedback });
-
-      writer.update(result);
+      await undoAgentCanvas(item, feedback);
     } catch (error) {
       sendFailed(error);
     } finally {

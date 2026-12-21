@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 
-import { Option } from "effect";
 import { act, createElement, createRef, useImperativeHandle, type ContextType } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -23,14 +22,12 @@ const cut = { selected: [1] as const, shotIds: ["door"] };
 
 const color = { ...cut, styleFrames: true } as const;
 
-const logo = "references/logo.png";
-
-const later = "references/later.png";
+const [logo, later] = ["references/logo.png", "references/later.png"] as const;
 
 const shot = (id: string) => shotOf(id, 1);
 
 const item = {
-  ...episode("video"),
+  ...episode("story prompts"),
   references: [logo, later].map((path) => ({ path, name: path, dir: false, size: 1, mtime: 1 })),
 };
 
@@ -165,7 +162,7 @@ for (const target of [cut, undefined]) {
   });
 }
 
-async function requests(session: EditorSession, onItem: () => void, shots = plan.shots) {
+async function requests(session: EditorSession, shots = plan.shots) {
   await import("sonner");
   Object.assign(globalThis, {
     location: { search: "?api=http://cutfac.test" },
@@ -179,9 +176,7 @@ async function requests(session: EditorSession, onItem: () => void, shots = plan
 
   const { revise } = planningRequests({
     page: { ...page, plan: { ...plan, shots } },
-    item,
-    acknowledgedCanvas: () => canvas,
-    latestPlan: () => Option.none(),
+    item: { ...item, planning: { ...page.book, canvas } },
     settledOps: async () => true,
     session,
     story: en.story,
@@ -190,8 +185,6 @@ async function requests(session: EditorSession, onItem: () => void, shots = plan
     attachments: session.get("attachments"),
     disabled: false,
     writer: { flush: async () => {} },
-    lost: "lost",
-    onItem,
     onRun: session.setRun,
   });
 
@@ -203,7 +196,14 @@ const receipt = { item, sent: "claude", feedbackId: "new", warnings: [] } as con
 test("a failed send keeps the draft; acceptance replacing the page clears only the sent prompt", async () => {
   const board = await openBoard();
   const { session } = board;
-  const { post, revise } = await requests(session, () => flushSync(() => board.show("new")));
+  const { post, revise } = await requests(session);
+
+  const stop = session.subscribe(() => {
+    if (session.get("storyPick")?.id !== "new") return;
+    stop();
+    flushSync(() => board.show("new"));
+  });
+
   post.mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce(receipt);
 
   try {
@@ -228,6 +228,7 @@ test("a failed send keeps the draft; acceptance replacing the page clears only t
     await board.send({ type: "select", target: color });
     expect(board.context().text).toBe("keep");
   } finally {
+    stop();
     post.mockRestore();
     await board.close();
   }
@@ -237,7 +238,7 @@ for (const scenario of ["newer cut text", "sent cut", "sent note"]) {
   test(`an acknowledgement after remount respects the current draft: ${scenario}`, async () => {
     const board = await openBoard();
     const { session } = board;
-    const { post, revise } = await requests(session, () => {});
+    const { post, revise } = await requests(session);
     const pending = Promise.withResolvers<typeof receipt>();
     const selected = scenario === "sent note" ? { items: ["note"] } : { target: cut };
     post.mockImplementationOnce(() => pending.promise);
@@ -343,7 +344,7 @@ for (const scenario of [
     const first = editor(sessions, item.id);
     const board = await openBoard(first);
     first.set("attachments", [logo]);
-    const { post, revise } = await requests(first, () => {});
+    const { post, revise } = await requests(first);
     const pending = Promise.withResolvers<typeof receipt>();
     post.mockImplementationOnce(() => pending.promise);
 
@@ -438,7 +439,7 @@ test("reordered cuts share one restored prompt, but send in the current board or
   const [restored] = readSessions("/work", writeSessions("/work", [old]));
   const session = new EditorSession(undefined, restored);
   const board = await openBoard(session);
-  const { post, revise } = await requests(session, () => {}, [shotOf("B", 1), shotOf("A", 1)]);
+  const { post, revise } = await requests(session, [shotOf("B", 1), shotOf("A", 1)]);
   post.mockResolvedValueOnce(receipt);
 
   try {
@@ -465,7 +466,7 @@ test("accepting a restored numeric request leaves no draft at its old position",
 
   const session = new EditorSession(undefined, old);
   const board = await openBoard(session);
-  const { post, revise } = await requests(session, () => {});
+  const { post, revise } = await requests(session);
   post.mockResolvedValueOnce(receipt);
 
   try {

@@ -1,13 +1,13 @@
 import { Option, Schema } from "effect";
 
 import { CutFigures, type CutFigure } from "../../../../src/core/cutFigure.ts";
-import {
+import type {
   CanvasItem,
-  type CanvasOp,
-  type Expected,
-  type PlanningCanvas,
+  CanvasOp,
+  Expected,
+  PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
-import { firstOps, guards } from "./canvas-guards.ts";
+import { firstOps, guards, sameItem, sameContent } from "./canvas-guards.ts";
 import type { CanvasAck } from "./canvas-transactions.ts";
 
 export interface Placed {
@@ -78,12 +78,9 @@ export const COALESCE_MS = 1500;
 
 export const emptyHistory: HistoryState = { undo: [], redo: [], taken: [] };
 
-export const sameItem = Schema.toEquivalence(CanvasItem);
+export { sameItem, sameContent };
 
 export const sameFigures = Schema.toEquivalence(CutFigures);
-
-export const sameContent = (left: CanvasItem, right: CanvasItem) =>
-  sameItem({ ...left, rev: 0 }, { ...right, rev: 0 });
 
 export function placedIn(canvas: PlanningCanvas, id: string): Option.Option<Placed> {
   const index = canvas.items.findIndex((item) => item.id === id);

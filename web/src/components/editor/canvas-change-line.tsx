@@ -6,23 +6,19 @@ import { Spinner } from "@/components/ui/spinner";
 import type { Feedback, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { canvasChangeCounts, skippedCounts } from "../../lib/canvas-change.ts";
-import { newestPlanning } from "../../lib/creative.ts";
-import { changePlanning } from "../../lib/legacy-planning.ts";
 import { sendFailed } from "../../lib/notify.ts";
-import { usePlanning } from "./planning-context.ts";
+import { undoAgentCanvas } from "./canvas-ops.ts";
 
 /** What the agent changed on the canvas for this request, with a one-step undo. */
 export function CanvasChangeLine({
   item,
   feedback,
-  onItem,
 }: {
   item: ItemDetail;
   feedback: Feedback;
-  onItem: (item: ItemDetail) => void;
+  onItem?: (item: ItemDetail) => void;
 }) {
   const t = useMessages().canvasChange;
-  const planning = usePlanning();
   const [undoing, setUndoing] = useState(false);
   const record = item.planning?.canvasChanges?.findLast((entry) => entry.feedback === feedback.id);
 
@@ -40,13 +36,7 @@ export function CanvasChangeLine({
     setUndoing(true);
 
     try {
-      const result = await changePlanning(item, {
-        kind: "canvas-undo",
-        feedback: feedback.id,
-      });
-
-      if (planning !== undefined) planning.writer.update(result);
-      else onItem({ ...item, planning: newestPlanning(item.planning, result) });
+      await undoAgentCanvas(item, feedback.id);
     } catch (error) {
       sendFailed(error);
     } finally {

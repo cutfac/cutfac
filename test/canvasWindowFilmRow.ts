@@ -1,9 +1,11 @@
 /** A video with a production behind it, and probes for New row from the video, for tests. */
 import { spyOn } from "bun:test";
 
+import { Schema } from "effect";
 import { act, createElement } from "react";
 
 import { defineVideo, type LiveComposition } from "../src/core/composition.ts";
+import { FilmRowRequest } from "../src/core/filmRowSchema.ts";
 import type { Planning, PlanVersion } from "../src/core/planning.ts";
 import type { Feedback, ItemDetail } from "../web/src/api.ts";
 import type { CanvasDetach } from "../web/src/components/editor/canvas-window.tsx";
@@ -101,9 +103,7 @@ export async function filmRow(detach: CanvasDetach) {
 }
 
 /** The planning book once New row from the video saved its row, as version "film". */
-export const rowBook = book(version("v1", "plan"), version("film", "made"));
-
-const filmRowSaved = () => Response.json({ planning: rowBook, revision: "row" });
+const decodeRow = Schema.decodeUnknownSync(Schema.fromJsonString(FilmRowRequest));
 
 export const beside = (reveal: () => void): CanvasDetach => ({
   detached: true,
@@ -148,7 +148,7 @@ export async function heldFilmRow<O extends FilmRowOpened>(
   const opened = await open(() => (reveals += 1));
 
   /** Runs New row, doing `meanwhile` once its save is on the way. */
-  async function derive(meanwhile?: () => PromiseLike<void> | void) {
+  async function derive(meanwhile?: (row: Planning) => PromiseLike<void> | void) {
     saved = Promise.withResolvers<Response>();
     let done = Promise.resolve();
 
@@ -158,8 +158,16 @@ export async function heldFilmRow<O extends FilmRowOpened>(
 
     while (!rowSaved(fetched.mock.calls)) await act(() => Promise.resolve());
 
-    await meanwhile?.();
-    saved.resolve(filmRowSaved());
+    const post = fetched.mock.calls.find(([input]) => asksFor(input, "film-row"));
+    const { row } = decodeRow(post?.[1]?.body);
+
+    const planning: Planning = {
+      ...book(version("v1", "plan"), version("film", "made")),
+      canvas: { items: [{ ...row, kind: "row", version: "film" }] },
+    };
+
+    await meanwhile?.(planning);
+    saved.resolve(Response.json({ planning, revision: "row" }));
     await act(() => done);
     fetched.mockClear();
   }

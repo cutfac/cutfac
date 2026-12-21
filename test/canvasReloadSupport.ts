@@ -3,7 +3,6 @@ import { jest } from "bun:test";
 import { act, createElement, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
-import type { ItemDetail } from "../web/src/api.ts";
 import type { BoardPage } from "../web/src/components/editor/creative-page.ts";
 import type { usePlanningController } from "../web/src/components/editor/planning-controller.tsx";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
@@ -65,7 +64,7 @@ export async function flush() {
 
 type Planning = ReturnType<typeof usePlanningController>;
 
-/** Mounts the planning board of a new item without a DOM; returns its controller and what it published. */
+/** Mounts the planning board of a new item without a DOM. */
 export async function mountBoard(
   id: string,
   options: { page?: BoardPage; session?: EditorSession } = {},
@@ -74,10 +73,9 @@ export async function mountBoard(
     await import("../web/src/components/editor/planning-controller.tsx");
 
   const { EditorContext } = await import("../web/src/lib/editor-context.ts");
-  const item = episode(id);
+  const item = { ...episode(id), planning: (options.page ?? page).book };
   const session = options.session ?? new EditorSession();
   const mounted: Planning[] = [];
-  const published: ItemDetail[] = [];
 
   session.rememberItem(item);
 
@@ -85,9 +83,6 @@ export async function mountBoard(
     const planning = usePlanningController({
       page: options.page ?? page,
       item,
-      onItem: (next) => {
-        published.push(next);
-      },
       onRun: () => {},
       agent: "claude",
       settings: {},
@@ -116,7 +111,7 @@ export async function mountBoard(
 
   if (planning === undefined) throw new Error("The board didn't mount.");
 
-  return { item, planning, published };
+  return { item, planning };
 }
 
 /**

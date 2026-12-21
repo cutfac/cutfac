@@ -1,14 +1,17 @@
+import { Schema } from "effect";
 import { useLayoutEffect, useSyncExternalStore } from "react";
 import { toast, type ExternalToast } from "sonner";
 
+import { CanvasChangeRecord } from "../../../../src/core/canvasChange.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
-import type { PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
-import type { ItemDetail } from "../../api.ts";
+import { canvasOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
+import { api, type ItemDetail } from "../../api.ts";
 import { messages } from "../../i18n/index.ts";
-import { changePlanning } from "../../lib/legacy-planning.ts";
+import { itemStore, StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { bookOf, writePlanning } from "../../lib/planning-lane.ts";
+import { reGuard, sameCanvasItems, sameTouched } from "./canvas-guards.ts";
 import {
-  CanvasReloadSuperseded,
   CanvasWriteTimedOut,
   itemTransactions,
   type CanvasTransactionDeps,
@@ -54,6 +57,9 @@ function closeNotLoaded(itemKey: string) {
 /** Says the item's latest canvas didn't load, until a reload of it succeeds. */
 function showNotLoaded(itemKey: string, reload: () => Promise<void>): () => void {
   const t = messages().canvasChange;
+  const existing = notLoadedToasts.get(itemKey);
+
+  if (existing !== undefined && currentSyncToast(existing)) return () => closeNotLoaded(itemKey);
 
   const generation = showSyncToast(t.notLoaded, (shown) => ({
     duration: Number.POSITIVE_INFINITY,
@@ -71,32 +77,6 @@ function showNotLoaded(itemKey: string, reload: () => Promise<void>): () => void
   notLoadedToasts.set(itemKey, generation);
 
   return () => closeNotLoaded(itemKey);
-}
-
-const reloading = new Map<string, AbortController>();
-
-/**
- * Reloads the item's canvas, aborting a reload of it still running, so a server that stops
- * answering holds at most one of these requests. A reload that a newer one replaced ends then
- * with `CanvasReloadSuperseded`, whatever it answers later; one that succeeds closes the item's
- * couldn't-load toast.
- */
-function reloadLatest(itemKey: string, reload: (signal: AbortSignal) => Promise<void>) {
-  reloading.get(itemKey)?.abort();
-  const controller = new AbortController();
-  const { signal } = controller;
-
-  reloading.set(itemKey, controller);
-
-  const superseded = new Promise<never>((_, reject) => {
-    signal.addEventListener("abort", () => reject(new CanvasReloadSuperseded()), { once: true });
-  });
-
-  return Promise.race([reload(signal), superseded])
-    .then(() => closeNotLoaded(itemKey))
-    .finally(() => {
-      if (reloading.get(itemKey) === controller) reloading.delete(itemKey);
-    });
 }
 
 const userOps = new Map<string, number>();
@@ -123,6 +103,34 @@ function recordCanvasOp(itemId: string) {
 
 const transactionsFor = itemTransactions();
 
+const sameRecord = Schema.toEquivalence(CanvasChangeRecord);
+
+export async function undoAgentCanvas(item: ItemDetail, feedback: string) {
+  const record = (book: Planning) =>
+    book.canvasChanges?.findLast((entry) => entry.feedback === feedback);
+
+  const original = bookOf(item);
+  const seen = record(original);
+  await itemStore(item.id, item).settled();
+  await writePlanning(item, (book, ifMatch) => {
+    const current = record(book);
+
+    if (
+      !seen ||
+      !current ||
+      !sameRecord(seen, current) ||
+      !sameCanvasItems(
+        seen.entries.map(({ id }) => id),
+        canvasOf(original),
+        canvasOf(book),
+      )
+    )
+      throw new StaleWrite();
+
+    return api.changePlanning(item.id, { kind: "canvas-undo", feedback }, undefined, ifMatch);
+  });
+}
+
 /**
  * The item's canvas transactions, sent to the server one at a time in the order they were made.
  * Every page shown for the item shares them; the newest mount gives them its dependencies.
@@ -130,26 +138,46 @@ const transactionsFor = itemTransactions();
 export function useCanvasOps(
   item: ItemDetail,
   itemKey: string,
-  onSaved: (book: Planning) => void,
-  onFailed: (signal: AbortSignal) => Promise<void>,
   acknowledged: () => PlanningCanvas,
 ) {
   const itemId = item.id;
-  const reload = () => reloadLatest(itemKey, onFailed);
+  const store = itemStore(itemId, item);
+  const reload = () => store.refresh().then(() => closeNotLoaded(itemKey));
 
   const depsFor = (): CanvasTransactionDeps => ({
-    send: (ops, signal) => changePlanning(item, { kind: "canvas", ops }, signal),
-    acknowledged,
-    saved: (book) => {
-      onSaved(book);
+    send: async (ops, signal, seen) => {
+      let before = seen;
+      let sent = ops;
+
+      const book = await writePlanning(
+        item,
+        (current, ifMatch) => {
+          before = canvasOf(current);
+
+          if (!sameTouched(ops, seen, before)) throw new StaleWrite();
+          sent = reGuard(ops, seen, before);
+
+          return api.changePlanning(itemId, { kind: "canvas", ops: sent }, signal, ifMatch);
+        },
+        {
+          signal,
+          matches: (answer, current) => sameTouched(ops, canvasOf(answer), canvasOf(current)),
+        },
+      );
+
+      if (!book) return;
       recordCanvasOp(itemId);
+
+      return { sent, before, after: canvasOf(book) };
     },
+    acknowledged,
+    settled: store.settled,
     refused: async (error) => {
       if (error instanceof CanvasWriteTimedOut)
         showSyncToast(messages().canvasChange.writeTimedOut, () => ({}));
       else sendFailed(error);
 
-      await reload();
+      if (!(error instanceof StaleWrite)) await reload();
     },
     reloadFailed: () => showNotLoaded(itemKey, reload),
   });

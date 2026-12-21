@@ -2,18 +2,18 @@ import { Option } from "effect";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import type { Adoption } from "../../../../src/core/adoptionSchema.ts";
-import type { DraftValue, Planning } from "../../../../src/core/planning.ts";
-import { canvasOf, rowsOf, type CanvasRow } from "../../../../src/core/planningCanvas.ts";
-import { api, type AgentChoice, type ItemDetail, type ModelSettings } from "../../api.ts";
+import type { DraftValue } from "../../../../src/core/planning.ts";
+import { rowsOf, type CanvasRow } from "../../../../src/core/planningCanvas.ts";
+import type { AgentChoice, ItemDetail, ModelSettings } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { adoptBody } from "../../lib/adopt.ts";
-import { actionFor, newestPlanning, type CreativeRequest } from "../../lib/creative.ts";
+import { actionFor, type CreativeRequest } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
-import { itemStore, type Ticket } from "../../lib/item-store.ts";
-import { changePlanning } from "../../lib/legacy-planning.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { changePlanning, planningBook } from "../../lib/planning-lane.ts";
 import { draftWriter } from "../../lib/planning-save.ts";
-import { noteCanvasEdit, notePlanningBook } from "../../lib/planning-timing.ts";
+import { noteCanvasEdit } from "../../lib/planning-timing.ts";
 import { requestPointers, type PointerDraft } from "../../lib/pointer-draft.ts";
 import { pinFrames } from "../../lib/pointer-frames.ts";
 import type { OnRun } from "../../lib/run.ts";
@@ -41,22 +41,14 @@ interface Making {
 export interface PlanningProps {
   page: CreativePage;
   item: ItemDetail;
-  onItem: (item: ItemDetail, ticket?: Ticket) => void;
+  onItem?: (item: ItemDetail) => void;
   onRun: OnRun;
   agent: AgentChoice;
   settings: ModelSettings;
   busy: boolean;
 }
 
-export function usePlanningController({
-  page,
-  item,
-  onItem: publish,
-  onRun,
-  agent,
-  settings,
-  busy,
-}: PlanningProps) {
+export function usePlanningController({ page, item, onRun, agent, settings, busy }: PlanningProps) {
   const { creative: c, story, adopt: adoptText } = useMessages();
   const session = useEditorSession();
   const [, pick] = useSessionField("storyPick");
@@ -65,33 +57,13 @@ export function usePlanningController({
   const [uploading] = useSessionField("uploading");
   const attachments = attachedReferences(item, paths).map((ref) => ref.path);
   const detach = useCanvasDetach();
-  const [writer] = useState(() => draftWriter(session, item, page.key, onItem));
+  const store = itemStore(item.id, item);
+  const writer = draftWriter(session, item, page.key);
   const save = useSyncExternalStore(writer.subscribe, writer.read);
   const { show, select } = planningVersions({ page, item, session, writer });
   const disabled = busy || sending || page.pending || uploading > 0;
-  const [initial] = useState(page.saved);
-  const latestBookRef = useRef(page.book);
-
-  function onItem(next: ItemDetail, ticket?: Ticket) {
-    if (next.planning) notePlanningBook(next.id, next.planning);
-    publish(next, ticket);
-  }
-
-  function updateBook(next: Planning) {
-    const merged = newestPlanning(latestBookRef.current, next);
-
-    latestBookRef.current = merged;
-    writer.update(merged);
-
-    return merged;
-  }
 
   const pageRef = useRef(page);
-
-  const latestPlanRef = useRef<{ key: string; plan: Concept | undefined }>({
-    key: page.key,
-    plan: page.kind === "board" ? page.plan : undefined,
-  });
 
   function latestPlan(): Option.Option<Concept> {
     const current = pageRef.current;
@@ -99,10 +71,9 @@ export function usePlanningController({
     if (current.kind !== "board") return Option.none();
     const local = session.get("storyDrafts").get(current.key);
 
-    const changed =
-      latestPlanRef.current.key === current.key ? latestPlanRef.current.plan : undefined;
+    const saved = rowPlan(planningBook(item), current.key);
 
-    return Option.some(local ?? changed ?? current.plan);
+    return Option.fromUndefinedOr(local ?? saved ?? (current.version ? undefined : current.plan));
   }
 
   const board = usePlanningCanvas({
@@ -110,12 +81,7 @@ export function usePlanningController({
     page,
     session,
     disabled,
-    saved: updateBook,
-    reload: async (signal) => {
-      if ((await reloadFromServer(signal)) === undefined)
-        throw new Error("The canvas didn't reload.");
-    },
-    book: () => latestBookRef.current,
+    book: () => planningBook(item),
     plan: latestPlan,
     change,
   });
@@ -154,36 +120,18 @@ export function usePlanningController({
     session,
     writer,
     story,
-    lost: c.lost,
     settledOps: board.settledOps,
-    acknowledgedCanvas: () => canvasOf(latestBookRef.current),
-    latestPlan,
-    onItem,
     onRun,
     ...(detach && { isDetached: detach.isDetached }),
   });
 
-  async function reloadFromServer(signal?: AbortSignal) {
+  async function reloadFromServer() {
+    const ticket = store.ticket();
+
     try {
-      const ticket = itemStore(item.id, item).ticket();
-      const latest = await api.item(item.id, signal);
+      await store.refresh();
 
-      signal?.throwIfAborted();
-
-      const book =
-        latest.planning === undefined
-          ? undefined
-          : newestPlanning(
-              latestBookRef.current,
-              newestPlanning(session.item?.planning, latest.planning),
-            );
-
-      const merged = book === undefined ? latest : { ...latest, planning: book };
-
-      if (book !== undefined) latestBookRef.current = book;
-      onItem(merged, ticket);
-
-      return merged;
+      return store.current(ticket) ? store.data : undefined;
     } catch {
       return undefined;
     }
@@ -192,8 +140,9 @@ export function usePlanningController({
   async function settledBook() {
     await waitForOps();
     await writer.flush();
+    await store.settled();
 
-    return latestBookRef.current;
+    return planningBook(item);
   }
 
   async function forkRow(row: CanvasRow, place: RowPlace): Promise<RowPlace | undefined> {
@@ -206,22 +155,14 @@ export function usePlanningController({
     if (retryId === undefined) retryForks.current.set(row.id, place.id);
 
     try {
-      await waitForOps();
-      await writer.flush();
+      const book = await settledBook();
 
-      if (retryId !== undefined && rowPlaceIn(latestBookRef.current, retryId) !== undefined) {
+      if (retryId !== undefined && rowPlaceIn(book, retryId) !== undefined) {
         retryForks.current.set(row.id, place.id);
         effective = place;
       }
 
-      const currentPage = pageRef.current;
-
-      const sourcePlan =
-        currentPage.kind === "board" &&
-        row.version === currentPage.key &&
-        latestPlanRef.current.key === currentPage.key
-          ? (latestPlanRef.current.plan ?? currentPage.plan)
-          : rowPlan(latestBookRef.current, row.version);
+      const sourcePlan = rowPlan(book, row.version);
 
       if (sourcePlan === undefined) {
         retryForks.current.delete(row.id);
@@ -236,11 +177,13 @@ export function usePlanningController({
         row: effective,
       });
 
-      const merged = updateBook(copy);
+      if (!copy) return;
+      const placed = rowPlaceIn(copy, effective.id);
       retryForks.current.delete(row.id);
-      markRecent(effective.id);
 
-      return rowPlaceIn(merged, effective.id) ?? effective;
+      if (placed) markRecent(effective.id);
+
+      return placed;
     } catch (error) {
       sendFailed(error);
       const latest = await reloadFromServer();
@@ -266,16 +209,10 @@ export function usePlanningController({
 
   useLayoutEffect(() => {
     pageRef.current = page;
-
-    if (page.kind === "board") latestPlanRef.current = { key: page.key, plan: page.plan };
   }, [page]);
 
   useEffect(() => {
-    latestBookRef.current = page.book;
-  }, [page.book]);
-
-  useEffect(() => {
-    writer.resume(initial);
+    writer.resume(session);
 
     const saveNow = () => {
       void writer.flush().catch(() => {});
@@ -287,15 +224,12 @@ export function usePlanningController({
       window.removeEventListener("pagehide", saveNow);
       saveNow();
     };
-  }, [writer, initial]);
+  }, [writer, session]);
 
   function change(value: DraftValue) {
     if (value.kind === "board") noteCanvasEdit();
 
-    if (value.kind === "board" && page.kind === "board")
-      latestPlanRef.current = { key: page.key, plan: value.plan };
-
-    writer.queue(value);
+    writer.queue(value, page.saved?.token ?? null);
 
     if (value.kind === "ideas")
       pick({ id: page.feedback.id, index: 0, version: page.key, selected: value.selected });
@@ -316,12 +250,7 @@ export function usePlanningController({
     const base = actionFor(current.creative, kind, avoid);
 
     const planned =
-      kind === "produce" &&
-      current.kind === "board" &&
-      latestPlanRef.current.key === current.key &&
-      latestPlanRef.current.plan !== undefined
-        ? { ...base, plan: latestPlanRef.current.plan }
-        : base;
+      kind === "produce" && current.kind === "board" ? { ...base, plan: current.plan } : base;
 
     const withRow = kind === "produce" && row !== undefined ? { ...planned, row } : planned;
 
@@ -349,10 +278,10 @@ export function usePlanningController({
       };
 
       if (!(await commitCanvas([{ op: "add", item: placed }], { record: false }))) return false;
-    } else if (row !== undefined && rowPlaceIn(latestBookRef.current, row) === undefined) {
-      await waitForOps();
+    } else if (row !== undefined && rowPlaceIn(planningBook(item), row) === undefined) {
+      const book = await settledBook();
 
-      if (rowPlaceIn(latestBookRef.current, row) === undefined) return false;
+      if (rowPlaceIn(book, row) === undefined) return false;
     }
 
     return row === undefined ? {} : { row };

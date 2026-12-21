@@ -1,11 +1,13 @@
 import { Option } from "effect";
 
-import type { PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
+import type { Planning } from "../../../../src/core/planning.ts";
+import { canvasOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import type { AgentChoice, ItemDetail, ModelSettings } from "../../api.ts";
 import type { Messages } from "../../i18n/index.ts";
 import { chatAction } from "../../lib/creative.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { itemStore } from "../../lib/item-store.ts";
+import { bookOf } from "../../lib/planning-lane.ts";
 import {
   notePlanningAccepted,
   notePlanningFlushed,
@@ -22,7 +24,7 @@ import {
   type StoryTarget,
   type StoryboardEdit,
 } from "../../lib/storyboard.ts";
-import { filterCanvasIds, type Payload } from "./canvas-data.ts";
+import { filterCanvasIds, rowPlan, type Payload } from "./canvas-data.ts";
 import type { BoardPage, CreativePage } from "./creative-page.ts";
 import { editorOn, landResult } from "./open-editor.ts";
 import {
@@ -33,6 +35,7 @@ import {
   versionPick,
   type Navigation,
 } from "./pick-identity.ts";
+import { selectionChanged } from "./planning-selection.ts";
 import { sendRequest } from "./request-send.ts";
 
 export interface PlanningRequestDeps {
@@ -45,12 +48,8 @@ export interface PlanningRequestDeps {
   readonly session: EditorSession;
   readonly writer: { flush: () => Promise<void> };
   readonly story: Messages["story"];
-  readonly lost: string;
   /** Waits for queued canvas writes; true when none of them was refused. */
   readonly settledOps: () => Promise<boolean>;
-  readonly acknowledgedCanvas: () => PlanningCanvas;
-  readonly latestPlan: () => Option.Option<Concept>;
-  readonly onItem: (item: ItemDetail) => void;
   readonly onRun: OnRun;
   /** Whether the canvas has its own window now, which a production leaves open beside the editor. */
   readonly isDetached?: () => boolean;
@@ -86,9 +85,11 @@ function storyboardFor(
   plan: Concept,
   target: StoryTarget,
 ): StoryboardEdit | undefined {
-  const matched = followShots(plan.shots, target);
+  const seen = target.shotIds ? Option.some(target) : followShots(board.plan.shots, target);
+  const matched = Option.flatMap(seen, (selection) => followShots(plan.shots, selection));
 
-  if (Option.isNone(matched)) return undefined;
+  if (Option.isNone(matched) || matched.value.figures?.length !== target.figures?.length)
+    return undefined;
 
   const { selected, shotIds, styleFrames, figures, region, subjects } = matched.value;
 
@@ -115,7 +116,8 @@ function selectionPayload(
   const ids = filterCanvasIds(canvas.items, items);
   const storyboard = target === undefined ? undefined : storyboardFor(board, plan, target);
 
-  if (target !== undefined && storyboard === undefined) return { kind: "lost" };
+  if (ids.length !== items.length || (target !== undefined && storyboard === undefined))
+    return { kind: "lost" };
 
   if (ids.length === 0)
     return storyboard === undefined
@@ -128,6 +130,10 @@ function selectionPayload(
   };
 }
 
+function currentPlan(board: BoardPage, book: Planning) {
+  return rowPlan(book, board.key) ?? (board.version === undefined ? board.plan : undefined);
+}
+
 export function planningRequests({
   page,
   item,
@@ -138,31 +144,72 @@ export function planningRequests({
   session,
   writer,
   story,
-  lost,
   settledOps,
-  acknowledgedCanvas,
-  latestPlan,
-  onItem,
   onRun,
   isDetached = () => false,
 }: PlanningRequestDeps) {
-  function show() {
-    const latest = itemStore(item.id).data;
-
-    if (latest) onItem(latest);
-  }
+  const store = itemStore(item.id, item);
 
   function submit(body: string, payload: Payload, options: SubmitOptions = {}) {
-    return send(body, () => Option.some(payload), options);
+    return send(
+      body,
+      (book) => {
+        if (!("creative" in payload) || page.kind === "waiting") return Option.some(payload);
+        const { creative } = payload;
+
+        if (
+          creative.row &&
+          !canvasOf(book).items.some((entry) => entry.kind === "row" && entry.id === creative.row)
+        )
+          return Option.none();
+
+        if (page.kind === "board" && creative.plan) {
+          const plan = currentPlan(page, book);
+
+          if (
+            !plan ||
+            creative.adopt?.shots.some((id) => !plan.shots.some((shot) => shot.id === id))
+          )
+            return Option.none();
+
+          return Option.some({ ...payload, creative: { ...creative, plan } });
+        }
+
+        const draft = book.drafts.find((entry) => entry.base === page.key)?.value;
+        const source = book.versions.find((entry) => entry.id === page.key)?.value;
+
+        if (page.kind === "outline" && creative.outline) {
+          const value = draft ?? source;
+
+          if (value?.kind !== "outline") return Option.none();
+
+          return Option.some({ ...payload, creative: { ...creative, outline: value.outline } });
+        }
+
+        if (page.kind === "ideas" && creative.ideas) {
+          if (source?.kind !== "ideas") return Option.none();
+          const selected = draft?.kind === "ideas" ? draft.selected : [];
+          const ideas = source.ideas.filter((_, index) => selected.includes(index));
+
+          if (ideas.length !== creative.ideas.length) return Option.none();
+
+          return Option.some({ ...payload, creative: { ...creative, ideas } });
+        }
+
+        return Option.some(payload);
+      },
+      options,
+    );
   }
 
   /** `request` builds the payload once queued writes and the draft are saved; none sends nothing. */
   async function send(
     body: string,
-    request: () => Option.Option<Payload>,
+    request: (book: Planning) => Option.Option<Payload>,
     options: SubmitOptions = {},
   ) {
     if (disabled || session.get("sending")) return false;
+    const ticket = store.ticket();
     const { before, selection, pointers: snapshot } = options;
     const asked = options.asked ?? navigation(session);
     const key = selection && selectionDraftKey(selection.target, selection.items);
@@ -185,12 +232,22 @@ export function planningRequests({
       session.set("sending", true);
       const started = startPlanningSend();
 
-      if ((await before?.()) === false) return false;
+      if (!(await settledOps()) || (before && (await before()) === false)) return false;
       await writer.flush();
-      notePlanningFlushed(started);
-      const built = request();
+      await store.settled();
+      const current = store.data;
 
-      if (Option.isNone(built)) return false;
+      if (!store.current(ticket) || !current || current.doc.created !== item.doc.created)
+        return false;
+      notePlanningFlushed(started);
+      const built = request(bookOf(current));
+
+      if (Option.isNone(built)) {
+        selectionChanged();
+
+        return false;
+      }
+
       const payload = built.value;
 
       // A retry sends a waiting page's own request again, as it was; it keeps the videos it went with.
@@ -230,7 +287,7 @@ export function planningRequests({
       let requestKey: string | undefined;
 
       const sent = await sendRequest(
-        item,
+        current,
         {
           body,
           agent,
@@ -250,20 +307,25 @@ export function planningRequests({
             pointerTokens: pointerTokens(taken),
           });
 
-          landResult(session, begun, show, () => {
-            if (!stillAt(session, asked)) return undefined;
-            const pick = resultPick(next, id);
+          landResult(
+            session,
+            begun,
+            () => {},
+            () => {
+              if (!stillAt(session, asked)) return undefined;
+              const pick = resultPick(next, id);
 
-            return {
-              needs: pick ?? undefined,
-              go: () => {
-                if (!stillAt(session, asked)) return;
+              return {
+                needs: pick ?? undefined,
+                go: () => {
+                  if (!stillAt(session, asked)) return;
 
-                if (pick !== undefined) session.set("storyPick", pick);
-                session.set("tab", "chat");
-              },
-            };
-          });
+                  if (pick !== undefined) session.set("storyPick", pick);
+                  session.set("tab", "chat");
+                },
+              };
+            },
+          );
         },
         onRun,
       );
@@ -278,7 +340,8 @@ export function planningRequests({
     } finally {
       unpin();
       stop?.();
-      session.set("sending", false);
+
+      if (store.current(ticket)) session.set("sending", false);
     }
   }
 
@@ -288,17 +351,16 @@ export function planningRequests({
 
     if (!board || (target === undefined && items.length === 0)) return Promise.resolve(false);
 
-    const request = () => {
-      const plan = Option.getOrElse(latestPlan(), () => board.plan);
-      const built = selectionPayload(board, plan, acknowledgedCanvas(), selection);
+    const request = (book: Planning) => {
+      const plan = currentPlan(board, book);
 
-      if (built.kind === "lost") throw new Error(lost);
+      if (!plan && target) return Option.none();
+      const built = selectionPayload(board, plan ?? board.plan, canvasOf(book), selection);
 
       return built.kind === "ready" ? Option.some(built.payload) : Option.none();
     };
 
     return send(target !== undefined ? body.trim() || story.colorBody : body.trim(), request, {
-      before: settledOps,
       selection,
     });
   }
@@ -312,8 +374,10 @@ export function planningRequests({
     if (page.kind !== "board") return submit(body, { creative: chatAction(page.creative, body) });
     const board = page;
 
-    const request = () => {
-      const plan = Option.getOrElse(latestPlan(), () => board.plan);
+    const request = (book: Planning) => {
+      const plan = currentPlan(board, book);
+
+      if (!plan) return Option.none();
       const creative = chatAction({ ...board.creative, plan }, body);
 
       return Option.some<Payload>(
@@ -321,7 +385,7 @@ export function planningRequests({
       );
     };
 
-    return send(body, request, { before: settledOps });
+    return send(body, request);
   }
 
   return { submit, ask, revise, chat };

@@ -26,6 +26,7 @@ export const creativeEn = {
   previousVersion: "Previous version",
   nextVersion: "Next version",
   lost: "A selected shot was removed. Pick another shot to continue your request.",
+  selectionChanged: "Your selection changed. Check it and send your request again.",
   answer: "Answer the agent’s question in chat.",
   changesOnly: "Changed shots only",
   allShots: "All shots",

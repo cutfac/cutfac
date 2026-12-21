@@ -1,12 +1,17 @@
-import { Option, Result } from "effect";
+import { Option, Result, Schema } from "effect";
 
 import {
   applyCanvasOps,
-  type CanvasItem,
+  CanvasItem,
   type CanvasOp,
   type Expected,
   type PlanningCanvas,
 } from "../../../../src/core/planningCanvas.ts";
+
+export const sameItem = Schema.toEquivalence(CanvasItem);
+
+export const sameContent = (left: CanvasItem, right: CanvasItem) =>
+  sameItem({ ...left, rev: 0 }, { ...right, rev: 0 });
 
 type Targeted = Exclude<CanvasOp, { op: "add" | "show" }>;
 
@@ -38,6 +43,55 @@ export function firstOps(ops: readonly CanvasOp[]): ReadonlyMap<string, CanvasOp
   for (const op of ops) if (!first.has(opId(op))) first.set(opId(op), op);
 
   return first;
+}
+
+export function sameTouched(
+  ops: readonly CanvasOp[],
+  seen: PlanningCanvas,
+  current: PlanningCanvas,
+) {
+  return sameCanvasItems(firstOps(ops).keys(), seen, current);
+}
+
+export function sameCanvasItems(
+  ids: Iterable<string>,
+  seen: PlanningCanvas,
+  current: PlanningCanvas,
+) {
+  const before = new Map(seen.items.map((item) => [item.id, item]));
+  const after = new Map(current.items.map((item) => [item.id, item]));
+
+  for (const id of ids) {
+    const old = before.get(id);
+    const fresh = after.get(id);
+
+    if (old && fresh ? !sameContent(old, fresh) : old !== fresh) return false;
+  }
+
+  return true;
+}
+
+/** Only after proving every touched item is unchanged. Keep absence and row-version guards. */
+export function reGuard(
+  ops: readonly [CanvasOp, ...CanvasOp[]],
+  seen: PlanningCanvas,
+  current: PlanningCanvas,
+) {
+  const original = new Map(seen.items.map((item) => [item.id, item.rev ?? 0]));
+  const revs = new Map(current.items.map((item) => [item.id, item.rev ?? 0]));
+
+  const fresh = (op: CanvasOp) => {
+    if (op.op === "add" || op.op === "show" || !op.expected || "absent" in op.expected) return op;
+    const rev = revs.get(opId(op));
+
+    return rev === undefined || original.get(opId(op)) !== op.expected.rev
+      ? op
+      : withExpected(op, { rev });
+  };
+
+  const [first, ...rest] = ops;
+
+  return [fresh(first), ...rest.map(fresh)] as const;
 }
 
 /** The guard on each item a sent transaction changed. */

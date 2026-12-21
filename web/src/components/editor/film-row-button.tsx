@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 
 import type { LiveComposition } from "../../../../src/core/composition.ts";
-import type { FilmRowRequest } from "../../../../src/core/filmRowSchema.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
 import {
   canvasOf,
@@ -19,12 +18,12 @@ import type { ItemDetail } from "../../api.ts";
 import { FilmRowConflict, deriveFilmRow } from "../../api/film-row.ts";
 import { getStyleCheck } from "../../api/styleCheck.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { newestPlanning } from "../../lib/creative.ts";
 import { productionFor, type Production } from "../../lib/cut-lineage.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { filmRowShots } from "../../lib/film-row.ts";
 import { itemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { writePlanning } from "../../lib/planning-lane.ts";
 import {
   duplicatePlace,
   itemSize,
@@ -43,11 +42,6 @@ import { navigation, stillAt } from "./pick-identity.ts";
 import { usePlanning } from "./planning-context.ts";
 import { focusRowOnOpen } from "./story-viewport.ts";
 
-interface ActiveRow {
-  readonly key: string;
-  readonly count: number;
-}
-
 interface FilmRowOptions {
   readonly live?: LiveComposition | undefined;
   readonly editing?: boolean | undefined;
@@ -56,29 +50,19 @@ interface FilmRowOptions {
   readonly setItem?: ((item: ItemDetail) => void) | undefined;
 }
 
-function sizedItems(
-  book: Planning | undefined,
-  canvas: PlanningCanvas,
-  active: ActiveRow | undefined,
-): SizedItem[] {
+function sizedItems(book: Planning, canvas: PlanningCanvas): SizedItem[] {
   return canvas.items.map((item) => {
     if (item.kind !== "row") return { id: item.id, x: item.x, y: item.y, ...itemSize(item) };
 
-    const count =
-      active !== undefined && item.version === active.key
-        ? active.count
-        : book === undefined
-          ? 0
-          : (rowPlan(book, item.version)?.shots.length ?? 0);
+    const count = rowPlan(book, item.version)?.shots.length ?? 0;
 
     return { id: item.id, x: item.x, y: item.y, ...rowSize(count) };
   });
 }
 
 function placeRow(
-  book: Planning | undefined,
+  book: Planning,
   canvas: PlanningCanvas,
-  active: ActiveRow | undefined,
   production: Production,
 ): DuplicatePlacement {
   const creative = production.feedback.creative;
@@ -86,20 +70,15 @@ function placeRow(
   const row =
     creative === undefined
       ? undefined
-      : Option.getOrUndefined(rowOf(canvas, book?.versions ?? [], creative));
+      : Option.getOrUndefined(rowOf(canvas, book.versions, creative));
 
   if (row === undefined) return { place: temporaryRowPlace(canvas.items), moves: [] };
 
-  const count =
-    active !== undefined && row.version === active.key
-      ? active.count
-      : book === undefined
-        ? production.plan.shots.length
-        : (rowPlan(book, row.version)?.shots.length ?? production.plan.shots.length);
+  const count = rowPlan(book, row.version)?.shots.length ?? production.plan.shots.length;
 
   const source: SizedItem = { id: row.id, x: row.x, y: row.y, ...rowSize(count) };
 
-  return duplicatePlace(sizedItems(book, canvas, active), source);
+  return duplicatePlace(sizedItems(book, canvas), source);
 }
 
 export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {}) {
@@ -113,7 +92,7 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
   const running = useRef(false);
   const retryRows = useRef(new Map<string, string>());
   const detach = useCanvasDetach();
-  const { live, editing, merging, previewing, setItem } = options;
+  const { live, editing, merging, previewing } = options;
 
   const source =
     live !== undefined && live.revision !== conflict
@@ -176,86 +155,56 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
       const check = await getStyleCheck(item.id, content.feedback.id).catch(() => null);
       const shots = filmRowShots(film, content, check, labels.sceneName);
 
-      let placement: DuplicatePlacement;
-
-      if (planning !== undefined) {
-        const book = await planning.settledBook();
-
-        const active: ActiveRow | undefined =
-          planning.page.kind === "board"
-            ? { key: planning.page.key, count: planning.page.plan.shots.length }
-            : undefined;
-
-        placement = placeRow(book, canvasOf(book), active, content);
-      } else {
-        const book = item.planning;
-
-        placement = placeRow(book, canvasOf(book ?? { versions: [] }), undefined, content);
-      }
-
-      const { place, moves } = placement;
-
-      const request: FilmRowRequest = {
-        production: content.feedback.id,
-        revision,
-        row: { id: rowId, x: place.x, y: place.y },
-        ...(moves.length > 0 && {
-          moves: moves.map((move) => ({ id: move.id, x: move.x, y: move.y })),
-        }),
-        title: labels.filmRowName,
-        why: labels.filmRowWhyText,
-        shots,
-      };
-
       const store = itemStore(item.id, item);
-      const { ticket, ifMatch } = store.snapshot(["planning"]);
 
-      if (ifMatch.owner !== (item.doc.created ?? "")) return;
-      const result = await deriveFilmRow(item.id, { ...request, ifMatch });
-      const saved = (await store.acceptPlanning(ticket, result))?.planning;
+      if (planning) await planning.settledBook();
+      else await store.settled();
+
+      const saved = await writePlanning(item, (book, ifMatch) => {
+        const { place, moves } = placeRow(book, canvasOf(book), content);
+
+        return deriveFilmRow(item.id, {
+          production: content.feedback.id,
+          revision,
+          ifMatch,
+          row: { id: rowId, x: place.x, y: place.y },
+          ...(moves.length > 0 && { moves: moves.map(({ id, x, y }) => ({ id, x, y })) }),
+          title: labels.filmRowName,
+          why: labels.filmRowWhyText,
+          shots,
+        });
+      });
 
       if (!saved) return;
 
       retryRows.current.delete(key);
 
-      const version =
-        rowsOf(canvasOf(saved)).find((row) => row.id === rowId)?.version ??
-        saved.versions.at(-1)?.id;
+      const version = rowsOf(canvasOf(saved)).find((row) => row.id === rowId)?.version;
 
       const row =
         version === undefined ? undefined : { id: content.feedback.id, index: 0, version };
-
-      const show = () => {
-        if (planning !== undefined) planning.writer.update(saved);
-        else if (setItem !== undefined) {
-          const current =
-            session.item !== undefined &&
-            session.item.id === item.id &&
-            session.item.doc.created === item.doc.created
-              ? session.item
-              : item;
-
-          setItem({ ...current, planning: newestPlanning(current.planning, saved) });
-        }
-      };
 
       // With a canvas window, closing it or picking another page meanwhile keeps what the user
       // chose. A docked canvas always opens the new row.
       const kept = () => (begunApart || detach?.isDetached() === true) && !stillAt(session, asked);
 
-      landResult(session, begun, show, () =>
-        row === undefined || kept()
-          ? undefined
-          : {
-              needs: row,
-              go: () => {
-                if (kept()) return;
-                focusRowOnOpen(item.id, rowNodeId(rowId));
-                pick(row);
+      landResult(
+        session,
+        begun,
+        () => {},
+        () =>
+          row === undefined || kept()
+            ? undefined
+            : {
+                needs: row,
+                go: () => {
+                  if (kept()) return;
+                  focusRowOnOpen(item.id, rowNodeId(rowId));
+                  pick(row);
 
-                if (planning === undefined) detach?.reveal();
+                  if (planning === undefined) detach?.reveal();
+                },
               },
-            },
       );
     } catch (error) {
       if (error instanceof FilmRowConflict) {

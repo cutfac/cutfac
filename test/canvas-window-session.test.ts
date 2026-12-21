@@ -4,7 +4,7 @@ import { act, createElement } from "react";
 
 import type { ItemDetail } from "../web/src/api.ts";
 import { installFakeWindow } from "./canvasWindowDom.ts";
-import { heldFilmRow, live, replanned, rowBook } from "./canvasWindowFilmRow.ts";
+import { heldFilmRow, live, replanned } from "./canvasWindowFilmRow.ts";
 import {
   book,
   editors,
@@ -37,7 +37,6 @@ test("a planning request answered after a tab switch lands in the canvas window 
 
     const sent = await requests(session, {
       isDetached: first.detach.isDetached,
-      onItem: first.setData,
     });
 
     try {
@@ -73,7 +72,6 @@ test("a canvas request answered after a tab switch and a newer refresh shows the
 
   const sent = await requests(session, {
     isDetached: first.detach.isDetached,
-    onItem: first.setData,
   });
 
   try {
@@ -84,7 +82,7 @@ test("a canvas request answered after a tab switch and a newer refresh shows the
     serve(renamed);
     await act(() => latest().reload());
     await settle();
-    expect(latest().shown).toBe(renamed);
+    expect(latest().shown).toEqual(renamed);
 
     const receipt = receiptFor(sent.post, "chat");
     const { feedback } = receipt.item.doc;
@@ -157,7 +155,7 @@ test("New row answered after a tab switch shows its row in the canvas window ope
     await heldFilmRow(filmRowEditors);
 
   try {
-    await derive(async () => {
+    await derive(async (rowBook) => {
       await away();
       await open("again");
       await act(() => canvas().detach.open());

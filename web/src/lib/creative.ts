@@ -11,14 +11,6 @@ export type { CreativeRequest, Outline, Pitch };
 
 export const validOutline = Schema.is(Outline);
 
-export function newestPlanning(current: Planning | undefined, received: Planning) {
-  return current &&
-    current.created === received.created &&
-    (current.revision ?? 0) > (received.revision ?? 0)
-    ? current
-    : received;
-}
-
 export function previousWork(entries: readonly Feedback[], planning?: Planning) {
   return (planning ?? priorPlanning("", entries)).versions.map((v) => ({
     id: v.feedbackId,

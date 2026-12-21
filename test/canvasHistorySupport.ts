@@ -90,7 +90,7 @@ export function board(
   }
 
   const transactions = canvasTransactions({
-    send: async (ops) => {
+    send: async (ops, _signal, before) => {
       requests.push([...ops]);
       const held = holds.shift();
 
@@ -99,12 +99,11 @@ export function board(
 
       if (!held?.applied) apply(ops);
 
-      return bookOf(server, revision);
+      acknowledged = server;
+
+      return { sent: ops, before, after: acknowledged };
     },
     acknowledged: () => acknowledged,
-    saved: (book) => {
-      acknowledged = book.canvas ?? acknowledged;
-    },
     refused: async (error) => {
       refusals.push(error.message);
       acknowledged = server;

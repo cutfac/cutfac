@@ -1,15 +1,16 @@
-import type { Planning, PlanVersion } from "../../../../src/core/planning.ts";
+import type { PlanVersion } from "../../../../src/core/planning.ts";
 import type { ItemDetail } from "../../api.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
-import { changePlanning } from "../../lib/legacy-planning.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { changePlanning, planningBook } from "../../lib/planning-lane.ts";
 import type { CreativePage } from "./creative-page.ts";
 import { navigation, stillAt } from "./pick-identity.ts";
 
 interface VersionWriter {
   readonly flush: () => Promise<void>;
-  readonly update: (book: Planning) => void;
-  readonly clear: () => void;
+  readonly generation: () => number;
+  readonly clear: (generation: number) => void;
 }
 
 export type VersionAction = "select" | "checkpoint" | "discard" | "fork";
@@ -33,6 +34,9 @@ export function planningVersions({
   async function select(kind: VersionAction, target = page.key) {
     if (!page.version || session.get("sending")) return;
     const asked = navigation(session);
+    const store = itemStore(item.id, item);
+    const ticket = store.ticket();
+    const started = writer.generation();
     session.set("sending", true);
 
     try {
@@ -44,9 +48,17 @@ export function planningVersions({
             ? { kind: page.kind, plan: page.plan }
             : { kind: page.kind, outline: page.outline };
 
-        const copy = await changePlanning(item, { kind, base: page.key, value });
-        writer.update(copy);
-        writer.clear();
+        const copy = await changePlanning(
+          item,
+          { kind, base: page.key, value },
+          {
+            matches: (answer, current) =>
+              answer.versions.at(-1)?.id === current.versions.at(-1)?.id,
+          },
+        );
+
+        if (!copy) return;
+        writer.clear(started);
 
         if (stillAt(session, asked)) show(copy.versions.at(-1)!);
 
@@ -54,15 +66,26 @@ export function planningVersions({
       }
 
       await writer.flush();
+      await store.settled();
 
-      const latest = await changePlanning(item, {
-        kind,
-        base: target,
-        expected: kind === "select" ? (page.book.current ?? null) : (page.saved?.token ?? null),
-      });
+      if (!store.current(ticket) || writer.generation() !== started) return;
+      const book = planningBook(item);
+      const draft = book.drafts.find((d) => d.base === target);
 
-      writer.update(latest);
-      writer.clear();
+      const latest = await changePlanning(
+        item,
+        {
+          kind,
+          base: target,
+          expected: kind === "select" ? (book.current ?? null) : (draft?.token ?? null),
+        },
+        {
+          matches: (answer, current) => answer.current === current.current,
+        },
+      );
+
+      if (!latest) return;
+      writer.clear(started);
 
       if (!stillAt(session, asked)) return;
       const next = latest.versions.find((v) => v.id === latest.current);
@@ -71,7 +94,7 @@ export function planningVersions({
     } catch (error) {
       sendFailed(error);
     } finally {
-      session.set("sending", false);
+      if (store.current(ticket)) session.set("sending", false);
     }
   }
 

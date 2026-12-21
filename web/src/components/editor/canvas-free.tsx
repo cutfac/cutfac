@@ -1,12 +1,12 @@
 import { useViewportStore, type Node, type NodeProps } from "@xyflow/react";
 import { GripVerticalIcon, Trash2Icon } from "lucide-react";
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
-import type { CanvasOp } from "../../../../src/core/planningCanvas.ts";
+import type { CanvasOp, PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import { fileUrl, type Reference } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import {
@@ -34,7 +34,7 @@ export type FreeFlowNode = Node<
   "free"
 >;
 
-type SendOps = (ops: readonly CanvasOp[]) => Promise<boolean>;
+type SendOps = (ops: readonly CanvasOp[], before?: PlanningCanvas) => Promise<boolean>;
 
 function NoteBody({
   item,
@@ -49,13 +49,13 @@ function NoteBody({
 }) {
   const t = useMessages().canvas;
   const [value, setValue] = useState(item.text);
-  const latest = useRef({ id: item.id, sendOps, text: item.text });
-  const dirty = useRef(false);
+  const current = useRef(item);
+
+  const pending = useRef<{ before: CanvasNote; text: string; save: SendOps } | undefined>(
+    undefined,
+  );
+
   const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const attempts = useRef(0);
-  const sending = useRef<string | undefined>(undefined);
-  const mounted = useRef(true);
   const input = useRef<HTMLTextAreaElement>(null);
 
   const fontSize = useViewportStore((s) =>
@@ -75,86 +75,31 @@ function NoteBody({
   }, [focusNote, item.id, noteFocused]);
 
   useEffect(() => {
-    latest.current = { id: item.id, sendOps, text: value };
-  }, [item.id, sendOps, value]);
+    current.current = item;
 
-  useEffect(() => {
-    if (!dirty.current) setValue(item.text);
-  }, [item.text]);
+    if (!pending.current) setValue(item.text);
+  }, [item]);
 
-  function clearTimers() {
+  const flush = useCallback(() => {
     clearTimeout(debounce.current);
-    debounce.current = undefined;
-    clearTimeout(retry.current);
-    retry.current = undefined;
-  }
 
-  function send(text: string) {
-    clearTimers();
-    sending.current = text;
+    if (!pending.current) return;
+    const { before, text, save } = pending.current;
+    pending.current = undefined;
 
-    void sendOps([{ op: "write", id: latest.current.id, text }]).then((ok) => {
-      if (sending.current === text) sending.current = undefined;
-
-      if (ok) {
-        attempts.current = 0;
-
-        if (latest.current.text === text) dirty.current = false;
-
-        return;
-      }
-
-      if (!mounted.current || !dirty.current || latest.current.text !== text) return;
-
-      if (attempts.current >= 3) return;
-
-      const delay = 1000 * 2 ** attempts.current;
-
-      attempts.current += 1;
-      retry.current = setTimeout(() => {
-        retry.current = undefined;
-
-        if (mounted.current && dirty.current && latest.current.text === text) send(text);
-      }, delay);
+    void save([{ op: "write", id: before.id, text }], { items: [before] }).then((ok) => {
+      if (!ok && !pending.current) setValue(current.current.text);
     });
-  }
-
-  function flush() {
-    clearTimers();
-
-    if (dirty.current && sending.current !== latest.current.text) send(latest.current.text);
-  }
+  }, []);
 
   function edit(next: string) {
     setValue(next);
-    latest.current = { ...latest.current, text: next };
-    dirty.current = true;
-    attempts.current = 0;
-    clearTimers();
-    debounce.current = setTimeout(() => {
-      debounce.current = undefined;
-
-      if (mounted.current && dirty.current && sending.current !== latest.current.text)
-        send(latest.current.text);
-    }, 500);
+    pending.current = { before: pending.current?.before ?? item, text: next, save: sendOps };
+    clearTimeout(debounce.current);
+    debounce.current = setTimeout(flush, 500);
   }
 
-  useEffect(() => {
-    mounted.current = true;
-
-    return () => {
-      mounted.current = false;
-      clearTimeout(debounce.current);
-      clearTimeout(retry.current);
-      debounce.current = undefined;
-      retry.current = undefined;
-
-      if (dirty.current && sending.current !== latest.current.text)
-        void latest.current.sendOps([
-          { op: "write", id: latest.current.id, text: latest.current.text },
-        ]);
-    };
-  }, []);
+  useEffect(() => flush, [flush]);
 
   return (
     <div

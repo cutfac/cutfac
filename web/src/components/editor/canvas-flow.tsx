@@ -2,7 +2,7 @@ import { Background, ReactFlow, useReactFlow, type OnNodeDrag, type Rect } from 
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
-import { rowsOf } from "../../../../src/core/planningCanvas.ts";
+import { rowsOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import { api } from "../../api.ts";
 import { useLive } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -82,12 +82,13 @@ export function useCanvasDrag(
   selected: readonly string[],
 ) {
   const [drag, setDrag] = useState<CanvasDrag>();
-  const start = useRef<typeof board | undefined>(undefined);
+  const { canvas } = usePlanning()!;
+  const start = useRef<{ board: typeof board; canvas: PlanningCanvas } | undefined>(undefined);
   const offset = useSyncExternalStore(figureTools.subscribe, currentOffset);
   const { nodes, figures, targets } = board;
 
   const onNodeDragStart: OnNodeDrag<CanvasFlowNode> = () => {
-    start.current = board;
+    start.current = { board, canvas };
   };
 
   const onNodeDrag: OnNodeDrag<CanvasFlowNode> = (_, node) => {
@@ -105,7 +106,7 @@ export function useCanvasDrag(
 
   /** The board as it was when the drag began, whose revs the drop is guarded by. */
   function finish() {
-    const started = start.current ?? board;
+    const started = start.current ?? { board, canvas };
     start.current = undefined;
     setDrag(undefined);
 
@@ -244,7 +245,7 @@ function CanvasFlowScope({
     return session.get("storyDrafts").get(page.key) ?? planRef.current;
   }
 
-  async function finishLooseDrop(cut: CanvasCut, insertedId: string) {
+  async function finishLooseDrop(cut: CanvasCut, insertedId: string, before: PlanningCanvas) {
     function reconcile(items: typeof canvas.items | undefined) {
       const latest = currentPlan();
       const result = reconcileLooseDrop(latest.shots, insertedId, cut.id, items);
@@ -268,9 +269,10 @@ function CanvasFlowScope({
     const remove = () =>
       commitCanvas([...bindings, { op: "remove", id: cut.id, expected: { rev: cut.rev ?? 0 } }], {
         record: false,
+        before,
       });
 
-    if ((await remove()) || (await remove())) return;
+    if (await remove()) return;
 
     const latest = await reload();
 
@@ -286,7 +288,7 @@ function CanvasFlowScope({
   const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
 
   const onNodeDragStop: OnNodeDrag<CanvasFlowNode> = (event, node) => {
-    const started = scene.finish();
+    const { board: started, canvas: before } = scene.finish();
     const grabbed = started.nodes.find((entry) => entry.id === node.id);
     const position = { x: Math.round(node.position.x), y: Math.round(node.position.y) };
 
@@ -294,7 +296,10 @@ function CanvasFlowScope({
       const row = grabbed?.type === "row" ? grabbed.data.row : undefined;
 
       if (moves.layoutLocked || row === undefined) return;
-      void commitCanvas([{ op: "move", id: row.id, ...position, expected: { rev: row.rev ?? 0 } }]);
+      void commitCanvas(
+        [{ op: "move", id: row.id, ...position, expected: { rev: row.rev ?? 0 } }],
+        { before },
+      );
 
       return;
     }
@@ -306,7 +311,7 @@ function CanvasFlowScope({
       const ops = gripMoves(started, item, position, selected);
 
       if (item.kind !== "cut" || !moves.cut || ops.length > 1) {
-        void commitCanvas(ops);
+        void commitCanvas(ops, { before });
 
         return;
       }
@@ -317,7 +322,7 @@ function CanvasFlowScope({
       const count = base.shots.length;
 
       if (!insideRow(origin, count, pointer)) {
-        void commitCanvas(ops);
+        void commitCanvas(ops, { before });
 
         return;
       }
@@ -338,7 +343,7 @@ function CanvasFlowScope({
         cut.shot.id === insertedId ? cut.shot : { ...cut.shot, id: insertedId };
 
       change({ ...base, shots: insertShot(base.shots, at, insertedShot) });
-      void finishLooseDrop(cut, insertedId);
+      void finishLooseDrop(cut, insertedId, before);
 
       return;
     }
@@ -402,6 +407,7 @@ function CanvasFlowScope({
 
     void commitCanvas([{ op: "put", item: cut, expected: { absent: true } }, ...bindings], {
       record: false,
+      before,
     })
       .then((ok) => {
         if (!ok) {
