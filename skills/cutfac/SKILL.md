@@ -29,8 +29,9 @@ for structured fields; write media directly into folders.
   duration, hook rules, beats, checklist, skills/programs, inputs, optional `render` and
   `template/`.
 - **Item** (`items/<id>/item.yaml` + media): one publishable post, status
-  `drafting → review → done` (or `archived`). Never change its `sources`; add one to build on with
-  `update_item` (`sources` replaces the list). A folder without `item.yaml` is not on the board;
+  `drafting → review → done` (or `archived`). Before each `update_item`, call `get_item` and pass
+  its `revisions.item` as the required `revision`. When adding a source, keep all existing `sources`:
+  the list is replaced in full. A folder without `item.yaml` is not on the board;
   `create_item` with its `id` brings it in as is. Always make new videos with `create_item`, never
   by writing `item.yaml`: Cutfac counts one it didn't make when you start on it. The board's new
   video box titles from the request; retitle once you know the video.
@@ -84,8 +85,8 @@ short and factual; keep `<!-- learned:<id> -->`, delete `> Not read yet`.
    real assets appear, type/color match the brief, cuts land on sound beats, and the hook reads
    in the first 2 seconds. Fix the three largest defects, render and review again; stop when
    nothing fails or after three rounds, and say what is left.
-9. Put post copy, caption and CTA in `notes` with `update_item`, following `about.md` on voice and
-   call to action. Claims must be accurate.
+9. Call `get_item`, then `update_item` with `revisions.item` as `revision`. Put post copy, caption
+   and CTA in `notes`, following `about.md` on voice and call to action. Claims must be accurate.
 10. Set status to `review`.
 
 ## Editable films
