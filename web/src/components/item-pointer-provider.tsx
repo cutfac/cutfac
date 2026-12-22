@@ -3,7 +3,6 @@ import {
   createContext,
   useContext,
   useEffect,
-  useEffectEvent,
   useId,
   useMemo,
   useState,
@@ -42,8 +41,9 @@ interface DragOrigin {
 
 const Session = createContext<{
   id: string;
-  start: (origin: DragOrigin) => void;
+  start: (origin: DragOrigin, from: Document) => void;
   finish: () => void;
+  registerWindow: (view: Window) => () => void;
 } | null>(null);
 
 const Origin = createContext<DragOrigin | null>(null);
@@ -51,15 +51,28 @@ const Origin = createContext<DragOrigin | null>(null);
 const Hover = createContext<string | null>(null);
 
 function DragTracker({ children }: { children: ReactNode }) {
-  const [hover, setHover] = useState<string | null>(null);
+  const [hover, setHover] = useState<{ view: Window; target: string } | null>(null);
   const [origin, setOrigin] = useState<DragOrigin | null>(null);
 
   const [session] = useState(() => {
     let pending: ReturnType<typeof setTimeout> | undefined;
+    const views = new Set<Document>();
+    let active: AbortController | undefined;
+    let from: Document | undefined;
+
+    function trackEnd(doc: Document) {
+      if (!active) return;
+      const options = { capture: true, signal: active.signal };
+      doc.addEventListener("dragend", finish, options);
+      doc.addEventListener("pointermove", finish, options);
+    }
 
     function cancel() {
       clearTimeout(pending);
       pending = undefined;
+      active?.abort();
+      active = undefined;
+      from = undefined;
     }
 
     function finish() {
@@ -68,59 +81,76 @@ function DragTracker({ children }: { children: ReactNode }) {
       setOrigin(null);
     }
 
+    function dropping(event: DragEvent) {
+      if (!event.dataTransfer || !carriesPointer(event.dataTransfer)) return;
+
+      clearTimeout(pending);
+      pending = setTimeout(finish, 0);
+    }
+
+    function rejectForeign(event: DragEvent) {
+      if (!active && event.dataTransfer && carriesPointer(event.dataTransfer))
+        event.dataTransfer.dropEffect = "none";
+    }
+
     return {
       id: crypto.randomUUID(),
-      start(next: DragOrigin) {
+      start(next: DragOrigin, began: Document) {
         cancel();
+        active = new AbortController();
+        from = began;
+
+        for (const doc of views) trackEnd(doc);
         setHover(null);
         setOrigin(next);
       },
-      dropping(event: DragEvent) {
-        if (!event.dataTransfer || !carriesPointer(event.dataTransfer)) return;
+      registerWindow(view: Window) {
+        const doc = view.document ?? document;
+        views.add(doc);
+        // Keep drag-only targets mounted through React's drop handler.
+        doc.addEventListener("drop", dropping, true);
 
-        cancel();
-        pending = setTimeout(finish, 0);
-      },
-      hover(target: string | null) {
-        if (pending === undefined) setHover(target);
+        const stop = trackPointerDrag((target) => {
+          if (pending !== undefined || !active) return;
+          setHover((prev) => {
+            if (target === null) return prev?.view === view ? null : prev;
+
+            return prev?.view === view && prev.target === target ? prev : { view, target };
+          });
+        }, view);
+
+        doc.addEventListener("dragenter", rejectForeign, true);
+        doc.addEventListener("dragover", rejectForeign, true);
+        trackEnd(doc);
+
+        return () => {
+          views.delete(doc);
+          stop();
+          doc.removeEventListener("drop", dropping, true);
+          doc.removeEventListener("dragenter", rejectForeign, true);
+          doc.removeEventListener("dragover", rejectForeign, true);
+          doc.removeEventListener("dragend", finish, true);
+          doc.removeEventListener("pointermove", finish, true);
+
+          // The window a drag came from can go away mid-drag, as docking the canvas does, and
+          // then nothing is left to end it. A window that only receives takes its hover with it.
+          if (from === doc) finish();
+          else setHover((prev) => (prev?.view === view ? null : prev));
+        };
       },
       finish,
       cancel,
     };
   });
 
-  const rejectForeign = useEffectEvent((event: DragEvent) => {
-    if (!origin && event.dataTransfer && carriesPointer(event.dataTransfer))
-      event.dataTransfer.dropEffect = "none";
-  });
-
   useEffect(() => {
-    // Capture runs before the guard resets hover. Keep drag-only targets mounted through
-    // React's drop handler; the timer covers drops that never reach a target.
-    document.addEventListener("drop", session.dropping, true);
-    const stop = trackPointerDrag(session.hover);
-    document.addEventListener("dragenter", rejectForeign, true);
-    document.addEventListener("dragover", rejectForeign, true);
+    const stop = session.registerWindow(window);
 
     return () => {
       stop();
       session.cancel();
-      document.removeEventListener("drop", session.dropping, true);
-      document.removeEventListener("dragenter", rejectForeign, true);
-      document.removeEventListener("dragover", rejectForeign, true);
     };
   }, [session]);
-
-  // Leaving the window clears only the hover: the same drag can return.
-  useEffect(() => {
-    if (!origin) return;
-    const controller = new AbortController();
-    const options = { capture: true, signal: controller.signal };
-    document.addEventListener("dragend", session.finish, options);
-    document.addEventListener("pointermove", session.finish, options);
-
-    return () => controller.abort();
-  }, [origin, session]);
 
   useEffect(
     () => () => {
@@ -134,10 +164,17 @@ function DragTracker({ children }: { children: ReactNode }) {
   return (
     <Session value={session}>
       <Origin value={origin}>
-        <Hover value={origin && hover}>{children}</Hover>
+        <Hover value={hover?.target ?? null}>{children}</Hover>
       </Origin>
     </Session>
   );
+}
+
+export function usePointerDragWindow(view: Window | undefined) {
+  const session = useContext(Session);
+  useEffect(() => {
+    if (view && view !== window) return session?.registerWindow(view);
+  }, [view, session]);
 }
 
 export function ItemPointerProvider(props: { children: ReactNode }): ReactNode {
@@ -170,7 +207,10 @@ export function usePointerDrag(origin?: "tab") {
       writePointerDrag(event.dataTransfer, session.id, pointer);
 
       if (!event.defaultPrevented)
-        session.start({ source: videoId(pointer.item.id), tab: origin === "tab" });
+        session.start(
+          { source: videoId(pointer.item.id), tab: origin === "tab" },
+          event.currentTarget.ownerDocument,
+        );
     }
   };
 }
@@ -244,14 +284,37 @@ function refuseSelf(pointer: ItemPointer) {
   );
 }
 
+/**
+ * The same video, however its name is spelled: macOS hands the same Korean folder back composed
+ * (NFC) on one route and decomposed (NFD) on another. Letters still have to match, since a
+ * case-sensitive disk keeps `Intro` and `intro` apart.
+ */
+const sameVideo = (a: string, b: string) => a === b || a.normalize() === b.normalize();
+
+/**
+ * The same attachment twice. Parts carry their own key, so only whole videos are matched by name,
+ * and two videos known to have been made at different times stay two videos.
+ */
+function sameAttachment(a: ItemPointer, b: ItemPointer) {
+  if (pointerKey(a) === pointerKey(b)) return true;
+
+  if (a.part !== undefined || b.part !== undefined) return false;
+  const { created: first } = a.item;
+  const { created: second } = b.item;
+
+  return (
+    sameVideo(a.item.id, b.item.id) &&
+    (first === undefined || second === undefined || first === second)
+  );
+}
+
 export function attachPointer(input: PointerInput, pointer: ItemPointer) {
   const t = messages().pointers;
-  const key = pointerKey(pointer);
 
-  if (input.ownerId !== undefined && videoId(input.ownerId) === videoId(pointer.item.id))
+  if (input.ownerId !== undefined && sameVideo(videoId(input.ownerId), videoId(pointer.item.id)))
     return refuseSelf(pointer);
 
-  if (input.pointers.some((entry) => pointerKey(entry) === key)) return;
+  if (input.pointers.some((entry) => sameAttachment(entry, pointer))) return;
 
   if (input.pointers.length >= MAX_ITEM_POINTERS)
     return refuse(pointer, t.limit(MAX_ITEM_POINTERS));
@@ -262,7 +325,7 @@ export function attachPointer(input: PointerInput, pointer: ItemPointer) {
 export function attachAndOpen(id: string, pointer: ItemPointer) {
   const destination = videoId(id);
 
-  if (videoId(pointer.item.id) === destination) {
+  if (sameVideo(videoId(pointer.item.id), destination)) {
     refuseSelf(pointer);
 
     return false;
@@ -299,7 +362,8 @@ export function VideoPointerTarget({
         },
   );
 
-  const drag = item && origin && origin.source !== videoId(item.id) ? target.drag : undefined;
+  const drag =
+    item && origin && !sameVideo(origin.source, videoId(item.id)) ? target.drag : undefined;
 
   return (
     <div

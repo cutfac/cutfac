@@ -162,6 +162,12 @@ const textOf = (node: FakeNode & { nodeValue?: string }): string =>
     ? (node.nodeValue ?? "")
     : node.textContent + node.childNodes.map(textOf).join("");
 
+/** What each node names itself on hover, in order, for views built from one chip per entry. */
+const titlesOf = (node: FakeNode): string[] => [
+  ...(node.attributes.has("title") ? [node.attributes.get("title")!] : []),
+  ...node.childNodes.flatMap(titlesOf),
+];
+
 /** Render `view` with the composer box and file area replaced by probes that hand out their props. */
 export async function show(view: ReactNode) {
   let props: BoxProps | undefined;
@@ -196,6 +202,8 @@ export async function show(view: ReactNode) {
   return {
     /** The words on screen, in order. */
     text: () => textOf(container),
+    /** The name each chip on screen carries, in order. */
+    titles: () => titlesOf(container),
     box: () => props!,
     drop: (dropped: DroppedFile[]) => act(() => zone!.onFiles(dropped)),
     update,

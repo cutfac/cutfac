@@ -1,7 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 
 import { Option } from "effect";
-import { createElement, createRef, type ComponentProps, type KeyboardEvent } from "react";
+import { act, createElement, createRef, type ComponentProps, type KeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 
 import type { Delivery, ItemPointer, ItemSummary } from "../web/src/api.ts";
 import type { RequestActions } from "../web/src/components/editor/request-actions.ts";
@@ -9,6 +10,14 @@ import { en } from "../web/src/i18n/en.tsx";
 import { LiveState } from "../web/src/lib/live.ts";
 import { testApiUrl } from "./boardApiLocation.ts";
 import { itemWith, request } from "./boardRequests.ts";
+import {
+  Host,
+  mount,
+  pointer as dragged,
+  restorePointerDragHost,
+  setupPointerDragHost,
+  transfer,
+} from "./itemPointerDragSupport.ts";
 import { renderEnglish } from "./renderEnglish.ts";
 
 async function loadChat() {
@@ -49,10 +58,11 @@ test("native dragover allows a video only on a pointer target and leaves file dr
   );
 
   const page = new EventTarget();
-  const view = new EventTarget();
+  const view = Object.assign(new EventTarget(), { document: page });
   const hover: (string | null)[] = [];
 
   class Target {
+    nodeType = 1;
     dataset = { pointerTarget: "composer" };
     closest() {
       return this;
@@ -145,6 +155,177 @@ function renderComposer(props: Partial<ComponentProps<typeof composer.ComposerBo
     }),
   );
 }
+
+test("pointer targets in another window do not share the main Element prototype", async () => {
+  const { pointerTarget } = await import("../web/src/lib/drop-guard.ts");
+  const event = new Event("dragover");
+
+  const target = {
+    nodeType: 1,
+    closest: (selector: string) =>
+      selector === "[data-pointer-target]" ? { dataset: { pointerTarget: "child" } } : null,
+  };
+
+  Object.defineProperty(event, "target", { value: target });
+  await setupPointerDragHost();
+
+  try {
+    // SAFETY: pointerTarget only reads the event target.
+    expect(pointerTarget(event as DragEvent)).toBe("child");
+  } finally {
+    restorePointerDragHost();
+  }
+});
+
+test("a pointer drag can cross windows, drop or cancel in the child, and unregister", async () => {
+  await setupPointerDragHost();
+
+  try {
+    const { ItemPointerProvider, usePointerDragWindow, usePointerDrag, usePointerDrop } =
+      await import("../web/src/components/item-pointer-provider.tsx");
+
+    using live = spyOn(hooks, "useLive");
+    live.mockReturnValue({
+      state: LiveState.Loading(),
+      data: undefined,
+      reload: noop,
+      setData: noop,
+    });
+    await using board = await mount();
+    const child = Object.assign(new EventTarget(), { document: new EventTarget() });
+    const portal = new Host("div");
+    const container: Pick<Element, "nodeType"> = portal;
+    const drops: ItemPointer[] = [];
+
+    const view: EventTarget = child;
+
+    function Targets({ registered }: { registered: boolean }) {
+      // SAFETY: The fake window and its document implement native event registration.
+      usePointerDragWindow(registered ? (view as Window) : undefined);
+      const start = usePointerDrag();
+      const local = usePointerDrop(noop);
+      const remote = usePointerDrop((value) => drops.push(value));
+
+      return createElement(
+        "div",
+        {
+          ...local.props,
+          "data-drag": local.drag,
+          onDragStart: (e: React.DragEvent) => start(e, dragged),
+        },
+        createPortal(
+          createElement("div", { ...remote.props, "data-drag": remote.drag }),
+          // SAFETY: Host supports React's delegated events and portal children.
+          container as Element,
+        ),
+      );
+    }
+
+    const show = (registered: boolean) =>
+      board.show(createElement(ItemPointerProvider, null, createElement(Targets, { registered })));
+
+    await show(true);
+    const local = board.host.children[0]!;
+    const remote = portal.children[0]!;
+    const drag = transfer();
+    const start = () => board.host.fire("dragstart", local, drag);
+
+    const fire = (type: string, here = false) =>
+      act(() => {
+        const event = Object.assign(new Event(type, { cancelable: true }), {
+          dataTransfer: drag,
+          relatedTarget: null,
+        });
+
+        Object.defineProperty(event, "target", { value: here ? local : remote });
+        (here ? document : child.document).dispatchEvent(event);
+      });
+
+    await start();
+    await fire("dragover", true);
+    await fire("dragenter");
+    await act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(remote.getAttribute("data-drag")).toBe("over");
+    await fire("dragover");
+    expect(remote.getAttribute("data-drag")).toBe("over");
+    await fire("drop");
+    await portal.fire("drop", remote, drag);
+    expect(drops).toEqual([dragged]);
+
+    for (const end of ["dragend", "pointermove"]) {
+      await fire("dragover", true);
+      expect(local.getAttribute("data-drag")).toBeNull();
+      await start();
+      await fire("dragover", true);
+      expect(local.getAttribute("data-drag")).toBe("over");
+      await fire(end);
+      expect(local.getAttribute("data-drag")).toBeNull();
+    }
+
+    // A window that only receives can go away mid-drag; the drag where it began carries on.
+    await start();
+    await fire("dragover", true);
+    expect(local.getAttribute("data-drag")).toBe("over");
+    await show(false);
+    expect(local.getAttribute("data-drag")).toBe("over");
+
+    await start();
+    await fire("dragover");
+    expect(remote.getAttribute("data-drag")).toBeNull();
+  } finally {
+    restorePointerDragHost();
+  }
+});
+
+test("a Korean name spelled either way points at the one video it names", async () => {
+  const { attachPointer, attachAndOpen } =
+    await import("../web/src/components/item-pointer-provider.tsx");
+
+  // macOS hands the same folder back composed on one route and decomposed on another.
+  const composed = "겨울휴가";
+  const decomposed = composed.normalize("NFD");
+  const added: ItemPointer[] = [];
+
+  const none: ItemPointer[] = [];
+
+  const base = {
+    pointers: none,
+    onAdd: (value: ItemPointer) => {
+      added.push(value);
+    },
+    onRemove: noop,
+  };
+
+  expect(composed).not.toBe(decomposed);
+
+  attachPointer(
+    { ...base, ownerId: composed },
+    { kind: "item", item: { id: decomposed, created: "before" } },
+  );
+
+  expect(added).toEqual([]);
+  expect(attachAndOpen(composed, { kind: "item", item: { id: decomposed } })).toBe(false);
+
+  // Attached once already, spelled the other way, it doesn't come along twice.
+  const elsewhere = { ...base, ownerId: "owner", pointers: [attached(composed)] };
+
+  attachPointer(elsewhere, { kind: "item", item: { id: decomposed, created: "before" } });
+  expect(added).toEqual([]);
+
+  // Two videos known to have been made at different times stay two videos.
+  attachPointer(elsewhere, { kind: "item", item: { id: decomposed, created: "later" } });
+  expect(added).toEqual([{ kind: "item", item: { id: decomposed, created: "later" } }]);
+
+  // Letters still have to match, since a case-sensitive disk keeps `Intro` and `intro` apart.
+  attachPointer(
+    { ...base, ownerId: "owner", pointers: [attached("Intro")] },
+    { kind: "item", item: { id: "intro", created: "before" } },
+  );
+
+  expect(added.at(-1)).toEqual({ kind: "item", item: { id: "intro", created: "before" } });
+});
 
 test("the composer queues video references on both Enter shortcuts but not on IME confirmation", () => {
   using field = spyOn(input, "InputGroupTextarea");

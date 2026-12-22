@@ -165,7 +165,7 @@ test("the line of videos the next request takes names each part where it is in i
     createElement(EditorContext, { value: session }, createElement(PendingPointers)),
   );
 
-  expect(view.text()).toBe("teaser, teaser · 0:03.0–0:05.0, teaser · box at 0:04.0");
+  expect(view.titles()).toEqual(["teaser", "teaser · 0:03.0–0:05.0", "teaser · box at 0:04.0"]);
 });
 
 const framed = (key: string): ItemPointer => {

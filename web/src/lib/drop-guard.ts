@@ -1,29 +1,38 @@
+import { Predicate } from "effect";
+
 import { carriesPointer } from "./pointer-drag.ts";
 
 /** Files dragged in from the desktop, not text or a link dragged within the page. */
 const carriesFiles = (event: DragEvent) => event.dataTransfer?.types.includes("Files") === true;
 
+const elementOf = (target: EventTarget | null): Element | null => {
+  const candidate = target;
+
+  if (
+    !Predicate.isObject(candidate) ||
+    candidate.nodeType !== 1 ||
+    !Predicate.isFunction(candidate.closest)
+  )
+    return null;
+
+  // SAFETY: Element nodes with closest can belong to a popup's separate Element prototype.
+  return target as Element;
+};
+
 export function pointerTarget(event: DragEvent) {
-  return event.target instanceof Element
-    ? (event.target.closest<HTMLElement>("[data-pointer-target]")?.dataset.pointerTarget ?? "")
-    : "";
+  return (
+    elementOf(event.target)?.closest<HTMLElement>("[data-pointer-target]")?.dataset.pointerTarget ??
+    ""
+  );
 }
 
 /** Keep mixed transfers out of file handlers, including react-dropzone's document listeners. */
-export function trackPointerDrag(show: (target: string | null) => void) {
-  let current: string | null = null;
-
-  function update(target: string | null) {
-    if (current === target) return;
-
-    current = target;
-    show(target);
-  }
-
-  const reset = () => update(null);
+export function trackPointerDrag(show: (target: string | null) => void, view: Window = window) {
+  const doc = view.document ?? document;
+  const reset = () => show(null);
 
   const onBlur = (event: FocusEvent) => {
-    if (event.target === window) reset();
+    if (event.target === view) reset();
   };
 
   const guard = (event: DragEvent) => {
@@ -36,7 +45,7 @@ export function trackPointerDrag(show: (target: string | null) => void) {
     const target = pointerTarget(event);
 
     if (event.type !== "drop") {
-      update(target);
+      show(target);
       transfer.dropEffect = target ? "copy" : "none";
     }
 
@@ -50,14 +59,14 @@ export function trackPointerDrag(show: (target: string | null) => void) {
   const controller = new AbortController();
   const options = { capture: true, signal: controller.signal };
 
-  document.addEventListener("dragenter", guard, options);
-  document.addEventListener("dragover", guard, options);
-  document.addEventListener("dragleave", leave, options);
-  document.addEventListener("dragend", reset, options);
-  document.addEventListener("drop", guard, options);
+  doc.addEventListener("dragenter", guard, options);
+  doc.addEventListener("dragover", guard, options);
+  doc.addEventListener("dragleave", leave, options);
+  doc.addEventListener("dragend", reset, options);
+  doc.addEventListener("drop", guard, options);
   // A source removed during the drag won't deliver dragend. Native dragging suppresses pointermove.
-  document.addEventListener("pointermove", reset, options);
-  window.addEventListener("blur", onBlur, { signal: controller.signal });
+  doc.addEventListener("pointermove", reset, options);
+  view.addEventListener("blur", onBlur, { signal: controller.signal });
 
   return () => controller.abort();
 }
@@ -75,7 +84,7 @@ export function installDropGuard() {
 
     event.preventDefault();
 
-    if (!(event.target instanceof Element && event.target.closest(DROP_TARGET) !== null)) {
+    if (!elementOf(event.target)?.closest(DROP_TARGET)) {
       event.dataTransfer.dropEffect = "none";
     }
   });

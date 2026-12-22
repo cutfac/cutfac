@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { DropOutline } from "@/components/item-pointer-provider";
 import { InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { sendOnEnter } from "@/lib/utils";
@@ -31,7 +32,7 @@ import { figureSelection } from "./canvas-data.ts";
 import type { CanvasFlowNode } from "./canvas-nodes.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { figurePromptPlacement } from "./figure-prompt-place.ts";
-import { PendingPointers } from "./pending-pointers.tsx";
+import { PendingPointers, usePendingPointerDrop } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { SelectionBar } from "./selection-bar.tsx";
 
@@ -176,9 +177,10 @@ export function StoryPrompt({
   const t = useMessages();
   const view = useCanvasWindow();
   const input = useRef<HTMLTextAreaElement>(null);
-  const { page, canvas } = usePlanning()!;
+  const { page, canvas, item } = usePlanning()!;
   const { selection, items, text, error, ends, draftKey } = state.context;
   const sending = state.matches("submitting");
+  const target = usePendingPointerDrop(item.id, !blocked && !sending);
   const figures = figureSelection(canvas, selection, items);
 
   useEffect(() => {
@@ -232,7 +234,11 @@ export function StoryPrompt({
   const bar = <SelectionBar state={state} dispatch={dispatch} blocked={blocked} />;
 
   const form = (
-    <div className="rounded-5xl bg-popover shadow-md ring-1 ring-foreground/10">
+    <div
+      {...target.props}
+      data-drag={target.drag}
+      className="relative rounded-5xl bg-popover shadow-md ring-1 ring-foreground/10"
+    >
       <PendingPointers />
       {!!attachments.length && (
         <p className="truncate px-3.5 pt-0.5 text-xs text-muted-foreground first:pt-2">
@@ -295,6 +301,7 @@ export function StoryPrompt({
           {errorText(error)}
         </p>
       )}
+      <DropOutline drag={target.drag} label={t.pointers.attach} />
     </div>
   );
 

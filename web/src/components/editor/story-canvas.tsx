@@ -4,6 +4,7 @@ import { Option } from "effect";
 import { useEffect, useEffectEvent, useLayoutEffect, useState, type ComponentProps } from "react";
 import { toast } from "sonner";
 
+import { DropOutline } from "@/components/item-pointer-provider";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
@@ -31,6 +32,7 @@ import { compareView, shownPlan, type BoardPage } from "./creative-page.ts";
 import type { FigureGestureContext } from "./figures/figure-contract.ts";
 import { figureTools } from "./figures/figure-tools.ts";
 import { useFigureGestures } from "./figures/use-figure-gestures.ts";
+import { PendingPointers, usePendingPointerDrop } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
@@ -122,7 +124,7 @@ function Canvas({
   busy,
   attachments,
 }: Props) {
-  const { story: t, creative: c, canvasFigures } = useMessages();
+  const { story: t, creative: c, canvasFigures, pointers: labels } = useMessages();
 
   const { show, item, canvas, reload, commitCanvas, updateShot, setCutLock, cutEditing } =
     usePlanning()!;
@@ -169,6 +171,7 @@ function Canvas({
   const total = beats.at(-1)?.end ?? 0;
   const valid = validPlan(plan);
   const blocked = busy || page.pending || page.queued || submitting || comparing;
+  const stage = usePendingPointerDrop(item.id, !blocked && !previewing);
   const locked = blocked || previewing || !page.version;
   const cutLocked = locked || !cutEditing;
   const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
@@ -323,8 +326,10 @@ function Canvas({
         close={close}
       />
       <div
+        {...stage.props}
+        data-drag={stage.drag}
         className={cn(
-          "@container/stage relative isolate min-h-0 flex-1 overflow-hidden",
+          "@container/stage relative isolate min-h-0 flex-1 overflow-hidden [&:has([data-drag=over])>[data-slot=dropzone-overlay]]:hidden",
           previewing ? "bg-card" : "bg-muted/20",
         )}
       >
@@ -367,6 +372,9 @@ function Canvas({
           prompt
         )}
         <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex flex-col items-center gap-2 text-sm">
+          {!prompt && (
+            <PendingPointers className="pointer-events-auto max-w-full rounded-2xl bg-popover px-2 py-1.5 shadow" />
+          )}
           {page.pending && edit && (
             <output className="pointer-events-auto flex items-center gap-2 rounded-full bg-popover px-3 py-2 whitespace-nowrap shadow">
               <Spinner />
@@ -448,6 +456,7 @@ function Canvas({
           styleFrames={styleFrames}
           openLocal={openLocal}
         />
+        <DropOutline drag={stage.drag} label={labels.attach} />
       </div>
       <StoryScript
         beats={beats}

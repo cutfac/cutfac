@@ -1,5 +1,5 @@
 import { Option, Schema } from "effect";
-import { PanelsTopLeftIcon, XIcon } from "lucide-react";
+import { GripVerticalIcon, PanelsTopLeftIcon, VideoIcon, XIcon } from "lucide-react";
 import {
   createContext,
   use,
@@ -11,11 +11,16 @@ import {
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 
+import { usePointerDrag, usePointerDragWindow } from "@/components/item-pointer-provider";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
+import { videoId } from "../../../../src/core/sceneSchema.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { routeEditCommands } from "../../lib/edit-commands.ts";
+import { pointerOf } from "../../lib/item-pointer.ts";
 import { readStored, writeStored } from "../../lib/storage.ts";
+import { usePlanning } from "./planning-context.ts";
 
 export const CanvasSidebar = createContext<(open: boolean | undefined) => void>(() => {});
 
@@ -167,6 +172,52 @@ export function useDetachedCanvas(title: string, onClosed: () => void) {
   return { child, open, dock: () => setChild(undefined) };
 }
 
+/**
+ * The video the canvas window is open on, to drag into another video's request. The main window
+ * has the story strip for that, which the canvas window doesn't show.
+ */
+function CanvasVideoGrip({ labelClassName }: { labelClassName?: string }) {
+  const t = useMessages();
+  const item = usePlanning()?.item;
+  const drag = usePointerDrag();
+
+  if (item === undefined) return null;
+
+  const title = item.doc.title || item.id;
+  const whole = videoId(item.id) === item.id;
+  const label = `${title} · ${t.pointers.grip}`;
+
+  return (
+    <span
+      draggable={whole}
+      aria-disabled={whole ? undefined : true}
+      aria-label={label}
+      title={whole ? label : t.kept.wholeOnly}
+      onDragStart={(event) => {
+        if (!whole) {
+          event.preventDefault();
+
+          return;
+        }
+
+        drag(event, pointerOf({ id: item.id, created: item.doc.created }));
+
+        if (!event.defaultPrevented) event.dataTransfer.setDragImage?.(event.currentTarget, 14, 14);
+      }}
+      className={cn(
+        "flex min-w-0 shrink items-center gap-1 rounded-md py-1 pr-1.5 text-xs text-muted-foreground",
+        whole
+          ? "cursor-grab hover:bg-muted/60 hover:text-foreground active:cursor-grabbing"
+          : "opacity-50",
+      )}
+    >
+      <GripVerticalIcon className="size-3.5 shrink-0" />
+      <VideoIcon className="size-3.5 shrink-0" />
+      <span className={cn("truncate", labelClassName)}>{title}</span>
+    </span>
+  );
+}
+
 export function CanvasExit({
   close,
   labelClassName,
@@ -189,15 +240,18 @@ export function CanvasExit({
       <XIcon />
     </Button>
   ) : (
-    <Button
-      size="sm"
-      variant="ghost"
-      title={t.canvasBar.dock}
-      onClick={detach?.dock ?? (() => view.close())}
-    >
-      <PanelsTopLeftIcon />
-      <span className={labelClassName}>{t.canvasBar.dock}</span>
-    </Button>
+    <>
+      <CanvasVideoGrip {...(labelClassName !== undefined && { labelClassName })} />
+      <Button
+        size="sm"
+        variant="ghost"
+        title={t.canvasBar.dock}
+        onClick={detach?.dock ?? (() => view.close())}
+      >
+        <PanelsTopLeftIcon />
+        <span className={labelClassName}>{t.canvasBar.dock}</span>
+      </Button>
+    </>
   );
 }
 
@@ -208,6 +262,7 @@ export function CanvasHost({
   child: Window | undefined;
   children: ReactNode;
 }) {
+  usePointerDragWindow(child);
   const canvas = <CanvasWindow value={child}>{children}</CanvasWindow>;
 
   if (!child) return <div className="flex min-h-0 min-w-0 flex-1 flex-col">{canvas}</div>;
