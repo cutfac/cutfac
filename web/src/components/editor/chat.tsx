@@ -172,14 +172,15 @@ export function Chat({
     { part = "item", revision }: { part?: "item" | "history"; revision?: string } = {},
   ) {
     const films = filmStore(item.id);
+    const seen = films.data;
+    let next: ItemDetail | undefined;
 
     try {
-      const next = await writeItem(item.id, {
+      next = await writeItem(item.id, {
         owns: ["item", "history", "files"],
         send: async () => {
-          if (revision === undefined && (films.data === undefined || films.dirty))
-            await films.refresh();
-          const current = films.data;
+          if (revision === undefined && seen === undefined) await films.refresh();
+          const current = seen === undefined ? films.data : seen;
           const token = revision ?? (current === null ? NO_REVISION : current?.revision);
 
           if (token === undefined) throw new StoreUncertain();
@@ -187,14 +188,14 @@ export function Chat({
           return send({ ...ifMatchOf(item, [part]), film: token });
         },
       });
-
-      if (next) films.reload();
-
-      return next;
     } catch (cause) {
-      if (cause instanceof StaleWrite) films.reload();
+      if (cause instanceof StaleWrite) await films.refresh().catch(() => undefined);
       throw cause;
     }
+
+    if (next) await films.refresh().catch(() => undefined);
+
+    return next;
   }
 
   const actions: RequestActions = {
