@@ -18,7 +18,7 @@ import { useMessages } from "../../i18n/index.ts";
 import type { Box } from "../../lib/box.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
-import { PLAYING_CUT_OUTLINE, PLAYING_CUT_RING } from "../../lib/playing-cut.ts";
+import { playingCutOutline, playingCutRing } from "../../lib/playing-cut.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
@@ -164,8 +164,8 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
       className={cn(
         "group/shot pointer-events-auto relative flex size-full flex-col rounded-3xl border bg-card p-3 text-card-foreground shadow-sm transition-colors",
         active || editing ? "border-brand ring-2 ring-brand/40" : "hover:border-foreground/40",
-        playing && !active && !editing && PLAYING_CUT_RING,
-        playing && (active || editing) && PLAYING_CUT_OUTLINE,
+        playing && !active && !editing && playingCutRing(compact),
+        playing && (active || editing) && playingCutOutline(compact),
       )}
     >
       <header

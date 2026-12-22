@@ -6,14 +6,7 @@ import { rowsOf, type PlanningCanvas } from "../../../../src/core/planningCanvas
 import { api } from "../../api.ts";
 import { useLive } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
-import {
-  BOTTOM_TOOLBAR_CLEARANCE,
-  canvasOpening,
-  frameRow,
-  frameRowsWithCompanion,
-  INITIAL_FIT_MIN_ZOOM,
-  READABLE_ZOOM,
-} from "../../lib/canvas-viewport.ts";
+import { canvasOpening } from "../../lib/canvas-viewport.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { LiveState } from "../../lib/live.ts";
 import { planningEntry } from "../../lib/planning-entry.ts";
@@ -37,7 +30,6 @@ import { freeTypes } from "./canvas-free.tsx";
 import {
   dragPreview,
   gripMoves,
-  rowBoxOf,
   rowNodeId,
   TEMP_ROW_NODE_ID,
   type buildCanvasNodes,
@@ -54,17 +46,17 @@ import {
   clearFocusedRow,
   focusedCompanion,
   focusedRow,
-  overview,
-  overviewViewport,
+  openingViewport,
   rememberViewport,
   savedViewport,
+  useSyncRememberedViewport,
 } from "./story-viewport.ts";
+
+export { openingOverview } from "./story-viewport.ts";
 
 const nodeTypes = { ...shotTypes, ...rowTypes, ...freeTypes };
 
 const proOptions = { hideAttribution: true };
-
-const framePad = { x: overview.padding, top: overview.padding, bottom: BOTTOM_TOOLBAR_CLEARANCE };
 
 interface Props {
   itemId: string;
@@ -133,9 +125,6 @@ function pointerOf(event: MouseEvent | TouchEvent) {
 
   return touch !== undefined ? { x: touch.clientX, y: touch.clientY } : { x: 0, y: 0 };
 }
-
-export const openingOverview = (all: Rect, width: number, height: number) =>
-  overviewViewport(all, width, height, framePad);
 
 export function CanvasFlow(props: Props) {
   const workspace = useLive("workspace", api.workspace);
@@ -438,25 +427,9 @@ function CanvasFlowScope({
       .finally(release);
   };
 
-  const rowBox = opening.kind === "row" ? rowBoxOf(nodes, opening.node) : undefined;
+  const openViewport = openingViewport({ opening, pane, all, nodes, focus, companion });
 
-  const companionBox =
-    opening.kind === "row" && opening.node === focus && companion !== undefined
-      ? rowBoxOf(nodes, companion)
-      : undefined;
-
-  const historyJump = opening.kind === "row" && opening.node === TEMP_ROW_NODE_ID;
-
-  const openViewport =
-    opening.kind === "remembered"
-      ? opening.viewport
-      : !pane
-        ? undefined
-        : rowBox
-          ? companionBox
-            ? frameRowsWithCompanion([companionBox], [rowBox], pane, INITIAL_FIT_MIN_ZOOM)
-            : frameRow(rowBox, pane, historyJump ? READABLE_ZOOM : INITIAL_FIT_MIN_ZOOM)
-          : openingOverview(all, pane.width, pane.height);
+  useSyncRememberedViewport({ root, itemId, created }, openViewport);
 
   return (
     <div ref={holder} className="size-full">

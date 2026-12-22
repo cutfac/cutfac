@@ -47,11 +47,8 @@ import {
 
 const noop = () => undefined;
 
-/**
- * A video not made yet: the editor as it is before its first version, with the footage and files
- * the user adds held here. The first request makes the video, uploads what was held, and opens it,
- * so a video exists, counts, and shows in the sidebar from the moment work on it starts.
- */
+/** A video not made yet: holds added footage and files until the first request makes and opens it,
+ * so it exists, counts, and shows in the sidebar from the moment work on it starts. */
 export function NewVideo({ defaultAgent }: { defaultAgent: AgentChoice | undefined }) {
   const [draft, setDraft] = useState(0);
   const made = useRef(false);
@@ -281,9 +278,7 @@ function NewVideoDraft({
       >
         <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
           <div className="mx-auto my-auto flex w-full max-w-3xl flex-col gap-4 px-5 py-8">
-            {noAgent && desktop ? (
-              <AgentPrompt onboarding={desktop.onboarding} onAgent={pick} />
-            ) : null}
+            {noAgent && desktop && <AgentPrompt onboarding={desktop.onboarding} onAgent={pick} />}
             {footage ? (
               <div className="flex h-56 min-h-0">
                 <Footage
@@ -365,6 +360,10 @@ function NewVideoDraft({
                 <LightbulbIcon />
                 {c.inspire}
               </Button>
+              <Button variant="secondary" disabled={busy} onClick={() => void startBlank()}>
+                <PanelsTopLeftIcon />
+                {c.blankCanvas}
+              </Button>
               <Button
                 variant="outline"
                 aria-pressed={mode === "ideas"}
@@ -388,10 +387,6 @@ function NewVideoDraft({
               >
                 <FileTextIcon />
                 {c.fromScript}
-              </Button>
-              <Button variant="outline" disabled={busy} onClick={() => void startBlank()}>
-                <PanelsTopLeftIcon />
-                {c.blankCanvas}
               </Button>
               {!footage && (
                 <Button

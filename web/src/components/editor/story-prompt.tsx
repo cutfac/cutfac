@@ -13,10 +13,11 @@ import {
 import { DropOutline } from "@/components/item-pointer-provider";
 import { InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
-import { sendOnEnter } from "@/lib/utils";
+import { cn, sendOnEnter } from "@/lib/utils";
 
 import type { AgentChoice } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { BOTTOM_TOOLBAR_CLEARANCE } from "../../lib/canvas-viewport.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
@@ -32,6 +33,7 @@ import { figureSelection } from "./canvas-data.ts";
 import type { CanvasFlowNode } from "./canvas-nodes.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import {
+  clampPromptPlacement,
   figurePromptPlacement,
   panningPromptPlacement,
   type PromptRect,
@@ -39,15 +41,16 @@ import {
 import { PendingPointers, usePendingPointerDrop } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { SelectionBar } from "./selection-bar.tsx";
+import { useStoryInteraction } from "./story-interaction.tsx";
 
 const GAP = 8;
-
-const TOOL_SPACE = 64;
 
 function FloatingPrompt({
   bounds,
   selectionKey,
+  panKey,
   still,
+  onReveal,
   bar,
   boxes,
   items,
@@ -55,7 +58,9 @@ function FloatingPrompt({
 }: {
   bounds: Rect;
   selectionKey: string | undefined;
+  panKey?: number | undefined;
   still: boolean;
+  onReveal?: (() => void) | undefined;
   bar: ReactNode;
   boxes: readonly CanvasBox[];
   items: readonly string[];
@@ -188,7 +193,8 @@ function FloatingPrompt({
   const space = {
     selectionTop: y + bounds.y * zoom,
     selectionBottom: y + (bounds.y + bounds.height) * zoom,
-    paneHeight: height - TOOL_SPACE,
+    paneHeight: height,
+    bottomInset: BOTTOM_TOOLBAR_CLEARANCE,
     gap: GAP,
     barHeight: size.barHeight,
     promptHeight: size.promptHeight,
@@ -200,11 +206,16 @@ function FloatingPrompt({
   };
 
   const panning = still ? undefined : panningPromptPlacement(space);
-  const { barTop, promptTop } = panning ?? figurePromptPlacement(space);
+  const raw = panning ?? figurePromptPlacement(space);
+  const { barTop, promptTop, maxPromptHeight, compact } = clampPromptPlacement(raw, space);
   const panBy = panning?.panBy ?? 0;
+  const isCompact = height > 0 && compact;
 
   const reveal = useEffectEvent(() => {
+    onReveal?.();
+
     if (!panBy) return;
+
     const duration = view.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 200;
     void flow.setViewport({ x, y: y - panBy, zoom }, { duration });
   });
@@ -212,7 +223,7 @@ function FloatingPrompt({
   const measured = flow.viewportInitialized && height > 0 && bounds.height > 0 && size.barWidth > 0;
 
   useEffect(() => {
-    if (!measured || selectionKey === undefined || still) return;
+    if (!measured || selectionKey === undefined || still || panKey === undefined) return;
 
     // useStoryViewport may fit the selected cuts on the first frame.
     let frame = view.requestAnimationFrame(() => {
@@ -220,24 +231,45 @@ function FloatingPrompt({
     });
 
     return () => view.cancelAnimationFrame(frame);
-  }, [selectionKey, measured, still, view]);
+  }, [selectionKey, panKey, measured, still, view]);
 
   return (
     <div
-      className="pointer-events-none absolute inset-y-0 left-(--left) z-10 w-(--width)"
-      style={{ "--left": `${left}px`, "--width": `${promptWidth}px` }}
+      data-story-prompt=""
+      className={cn(
+        "pointer-events-none absolute left-(--left) z-10 w-(--width)",
+        isCompact ? "top-0 flex max-h-(--max-height) flex-col gap-2" : "inset-y-0",
+        isCompact && (maxPromptHeight > 0 ? "overflow-y-auto" : "overflow-hidden"),
+      )}
+      style={{
+        "--left": `${left}px`,
+        "--width": `${promptWidth}px`,
+        "--max-height": `${maxPromptHeight}px`,
+      }}
     >
       <div
         ref={barBox}
-        className="pointer-events-auto absolute top-(--top) w-fit max-w-full"
-        style={{ "--top": `${barTop}px` }}
+        className={cn(
+          "w-fit max-w-full",
+          isCompact ? "pointer-events-auto shrink-0" : "pointer-events-auto absolute top-(--top)",
+        )}
+        style={isCompact ? undefined : { "--top": `${barTop}px` }}
       >
         {bar}
       </div>
       <div
         ref={promptBox}
-        className="pointer-events-auto absolute top-(--top) w-full"
-        style={{ "--top": `${promptTop}px` }}
+        className={cn(
+          "pointer-events-auto w-full",
+          isCompact && "shrink-0",
+          !isCompact && "absolute top-(--top)",
+          !isCompact && height > 0 && "max-h-(--max-height) overflow-y-auto",
+        )}
+        style={
+          isCompact
+            ? undefined
+            : { "--top": `${promptTop}px`, "--max-height": `${maxPromptHeight}px` }
+        }
       >
         {children}
       </div>
@@ -268,10 +300,21 @@ export function StoryPrompt({
   const view = useCanvasWindow();
   const input = useRef<HTMLTextAreaElement>(null);
   const { page, canvas, item } = usePlanning()!;
+  const interaction = useStoryInteraction();
+  const navigation = interaction?.navigation;
+  const consumeNavigation = interaction?.consumeNavigation;
   const { selection, items, text, error, ends, draftKey } = state.context;
   const sending = state.matches("submitting");
   const target = usePendingPointerDrop(item.id, !blocked && !sending);
   const figures = figureSelection(canvas, selection, items);
+
+  const panNav =
+    !figures &&
+    navigation?.kind === "jump" &&
+    navigation.selection === selection &&
+    !navigation.panned
+      ? navigation
+      : undefined;
 
   useEffect(() => {
     if ((selection === undefined && items.length === 0) || sending) return;
@@ -408,7 +451,9 @@ export function StoryPrompt({
     <FloatingPrompt
       bounds={bounds}
       selectionKey={draftKey}
-      still={figures}
+      panKey={panNav?.id}
+      still={panNav === undefined}
+      onReveal={panNav ? () => consumeNavigation?.(panNav.id, "panned") : undefined}
       bar={bar}
       boxes={boxes}
       items={items}

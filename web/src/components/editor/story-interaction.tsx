@@ -9,7 +9,6 @@ import {
   useRef,
   useState,
   type ReactNode,
-  type RefObject,
 } from "react";
 
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
@@ -26,10 +25,22 @@ import { filterCanvasIds } from "./canvas-data.ts";
 import { followSelection } from "./figures/figure-targets.ts";
 import { usePlanning } from "./planning-context.ts";
 
+export interface SelectionNavigation {
+  readonly id: number;
+  readonly kind: "preserve" | "jump";
+  readonly selection: StoryTarget;
+  readonly framed: boolean;
+  readonly panned: boolean;
+}
+
+type SelectEvent = Extract<Parameters<StorySend>[0], { type: "select" }>;
+
 interface Interaction {
   state: StoryState;
   dispatch: StorySend;
-  framedSelection?: RefObject<StoryTarget | undefined>;
+  navigation?: SelectionNavigation | undefined;
+  consumeNavigation?: (id: number, step: "framed" | "panned") => void;
+  jumpSelect?: (event: SelectEvent) => void;
 }
 
 const StoryInteraction = createContext<Interaction | undefined>(undefined);
@@ -47,7 +58,8 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   });
 
   const [jump, setJump] = useSessionField("storyJump");
-  const framedSelection = useRef<StoryTarget | undefined>(undefined);
+  const [navigation, setNavigation] = useState<SelectionNavigation | undefined>(undefined);
+  const navId = useRef(0);
   const { selection, items, text } = state.context;
   const plan = page.kind === "board" ? page.plan : undefined;
   const asking = state.matches({ ready: "asking" });
@@ -70,6 +82,41 @@ export function StoryProvider({ children }: { children: ReactNode }) {
       send({ ...event, target: resolved.value });
     },
     [send, resolve],
+  );
+
+  const selectWithNavigation = useCallback(
+    (event: SelectEvent, kind?: "preserve" | "jump") => {
+      if (!event.target) {
+        setNavigation(undefined);
+        send(event);
+
+        return;
+      }
+
+      const resolved = resolve(event.target);
+
+      if (Option.isNone(resolved)) {
+        setNavigation(undefined);
+        send({ type: "lost", fromKey: event.fromKey });
+
+        return;
+      }
+
+      send({ ...event, target: resolved.value });
+
+      if (kind === undefined) setNavigation(undefined);
+      else {
+        navId.current += 1;
+        setNavigation({
+          id: navId.current,
+          kind,
+          selection: resolved.value,
+          framed: kind === "preserve",
+          panned: kind === "preserve",
+        });
+      }
+    },
+    [resolve, send],
   );
 
   const restore = useEffectEvent(() => {
@@ -132,12 +179,13 @@ export function StoryProvider({ children }: { children: ReactNode }) {
     setJump(undefined);
 
     if (page.kind === "board" && key === jump.version) {
-      dispatch({ type: "select", target: jump.target, items: [] });
-      framedSelection.current = jump.preserveFraming
-        ? actor.getSnapshot().context.selection
-        : undefined;
+      // oxlint-disable-next-line react/set-state-in-effect, react-compiler/set-state-in-effect -- the jump is an external session request that starts the selection
+      selectWithNavigation(
+        { type: "select", target: jump.target, items: [] },
+        jump.preserveFraming ? "preserve" : "jump",
+      );
     }
-  }, [jump, page.kind, key, setJump, dispatch, actor]);
+  }, [jump, page.kind, key, setJump, selectWithNavigation]);
 
   useLayoutEffect(() => {
     if (!asking || !selection) return;
@@ -150,8 +198,15 @@ export function StoryProvider({ children }: { children: ReactNode }) {
     }
 
     if (selection.figures && !adjusted.value.figures) send({ type: "cancel" });
-    else if (adjusted.value !== selection)
+    else if (adjusted.value !== selection) {
+      // oxlint-disable-next-line react/set-state-in-effect, react-compiler/set-state-in-effect -- keep the active navigation attached when selection normalization changes its target object
+      setNavigation((current) =>
+        current && current.selection === selection
+          ? { ...current, selection: adjusted.value }
+          : current,
+      );
       send({ type: "select", target: adjusted.value, ...(text && { text }) });
+    }
   }, [asking, resolve, selection, text, send]);
 
   useLayoutEffect(() => {
@@ -176,20 +231,38 @@ export function StoryProvider({ children }: { children: ReactNode }) {
     else dispatch({ type: "select", items: remaining, ...(text && { text }) });
   }, [canvas.items, items, selection, text, dispatch]);
 
+  const consumeNavigation = useCallback((id: number, step: "framed" | "panned") => {
+    setNavigation((current) =>
+      current && current.id === id ? { ...current, [step]: true } : current,
+    );
+  }, []);
+
   const interact = useCallback<StorySend>(
     (event) => {
-      if (event.type === "select" || event.type === "cancel") {
+      if (event.type === "select") {
         session.navigation.pick();
-        framedSelection.current = undefined;
-      }
-
-      dispatch(event);
+        selectWithNavigation(event);
+      } else if (event.type === "cancel") {
+        session.navigation.pick();
+        setNavigation(undefined);
+        send(event);
+      } else send(event);
     },
-    [dispatch, session],
+    [selectWithNavigation, session, send],
+  );
+
+  const jumpSelect = useCallback<NonNullable<Interaction["jumpSelect"]>>(
+    (event) => {
+      session.navigation.pick();
+      selectWithNavigation(event, "jump");
+    },
+    [selectWithNavigation, session],
   );
 
   return (
-    <StoryInteraction value={{ state, dispatch: interact, framedSelection }}>
+    <StoryInteraction
+      value={{ state, dispatch: interact, navigation, consumeNavigation, jumpSelect }}
+    >
       {children}
     </StoryInteraction>
   );

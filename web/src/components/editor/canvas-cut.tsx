@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 import { rowsOf } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
-import { PLAYING_CUT_RING } from "../../lib/playing-cut.ts";
+import { playingCutRing } from "../../lib/playing-cut.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
 import { rowNodeId } from "./canvas-nodes.ts";
@@ -23,6 +23,7 @@ export function ReadOnlyCut({
   plan,
   className,
   playing = false,
+  lowZoom = false,
 }: {
   shot: Shot;
   number?: number;
@@ -31,6 +32,7 @@ export function ReadOnlyCut({
   plan?: Concept | undefined;
   className?: string;
   playing?: boolean;
+  lowZoom?: boolean;
 }) {
   const s = useMessages().story;
   const planning = usePlanning();
@@ -60,7 +62,7 @@ export function ReadOnlyCut({
       data-playing-cut={playing ? "" : undefined}
       className={cn(
         "flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card p-3 text-card-foreground shadow-sm transition-colors",
-        playing && PLAYING_CUT_RING,
+        playing && playingCutRing(lowZoom),
         className,
       )}
     >

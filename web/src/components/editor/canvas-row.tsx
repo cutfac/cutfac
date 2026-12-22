@@ -21,6 +21,7 @@ import {
 } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { READABLE_ZOOM } from "../../lib/canvas-viewport.ts";
+import { PLAYING_CUT_LOW_ZOOM } from "../../lib/playing-cut.ts";
 import { carryEdits, missingEdits, rowOrigin, rowTitle, workingRow } from "../../lib/row-meta.ts";
 import { timeline, type Concept, type Shot } from "../../lib/storyboard.ts";
 import {
@@ -112,11 +113,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const focusTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latest = useRef({ canvas, page });
-
   useLayoutEffect(() => {
     latest.current = { canvas, page };
   }, [canvas, page]);
-
   useEffect(
     () => () => {
       clearTimeout(hoverTimer.current);
@@ -133,7 +132,6 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   function hoverOut() {
     clearTimeout(hoverTimer.current);
-
     hoverTimer.current = setTimeout(() => {
       hoverTimer.current = undefined;
       setHovered(false);
@@ -148,7 +146,6 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   function focusOut() {
     clearTimeout(focusTimer.current);
-
     focusTimer.current = setTimeout(() => {
       focusTimer.current = undefined;
       setFocused(false);
@@ -191,7 +188,6 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
       : undefined;
 
   const changed = versionId === undefined ? [] : rowChanges(versionId);
-
   const origin = rowOrigin(version, page.book);
 
   const parentIndex =
@@ -239,7 +235,6 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     tempVersion !== undefined
       ? () => {
           const at = temporaryRowPlace(canvas.items);
-
           void sendOps([
             {
               op: "add",
@@ -261,10 +256,8 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
     const before = new Set(canvas.items.map((item) => item.id));
     const source = { id: sourceId, x: row.x, y: row.y, ...size };
     const { place: target } = duplicatePlace(sizedCanvasItems(canvas, page), source);
-
     void forkRow(row, { id: crypto.randomUUID(), x: target.x, y: target.y }).then((placed) => {
       if (placed === undefined) return;
-
       const snapshot = latest.current;
       const items = sizedCanvasItems(snapshot.canvas, snapshot.page);
       const sourceBox = items.find((item) => item.id === sourceId) ?? source;
@@ -458,7 +451,15 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
               {beats.map(({ shot, number: n, start: s, end: e }) => (
                 <div key={shot.id ?? n} className="h-[312px] w-[266px] shrink-0">
-                  <Cut shot={shot} number={n} start={s} end={e} plan={plan} playing={plays(shot)} />
+                  <Cut
+                    shot={shot}
+                    number={n}
+                    start={s}
+                    end={e}
+                    plan={plan}
+                    playing={plays(shot)}
+                    lowZoom={zoom < PLAYING_CUT_LOW_ZOOM}
+                  />
                 </div>
               ))}
             </div>

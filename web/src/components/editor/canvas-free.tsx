@@ -16,7 +16,12 @@ import type { CanvasOp, PlanningCanvas } from "../../../../src/core/planningCanv
 import { fileUrl, type Reference } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { itemStore } from "../../lib/item-store.ts";
-import { PLAYING_CUT_RING, usePlayingCut } from "../../lib/playing-cut.ts";
+import {
+  PLAYING_CUT_LOW_ZOOM,
+  playingCutOutline,
+  playingCutRing,
+  usePlayingCut,
+} from "../../lib/playing-cut.ts";
 import {
   NOTE_FONT,
   NOTE_LABEL_FONT,
@@ -252,6 +257,8 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
   const playing =
     item.kind === "cut" && playingCutId !== undefined && item.shot.id === playingCutId;
 
+  const lowZoom = useViewportStore((s) => s.transform[2] < PLAYING_CUT_LOW_ZOOM);
+
   const labelFont = useViewportStore((s) =>
     readableFontSize(s.transform[2], NOTE_LABEL_FONT, NOTE_LABEL_MIN_SCREEN_FONT),
   );
@@ -294,7 +301,8 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
       className={cn(
         "group/free flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card text-card-foreground shadow-sm",
         selected && "border-brand ring-2 ring-brand/40",
-        playing && !selected && PLAYING_CUT_RING,
+        playing && !selected && playingCutRing(lowZoom),
+        playing && selected && playingCutOutline(lowZoom),
       )}
     >
       <header

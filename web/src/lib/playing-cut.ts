@@ -30,10 +30,25 @@ type StoredPlayingCut = typeof StoredPlayingCutSchema.Type;
 
 export const PLAYING_CUT_STORAGE_KEY = "cutfac.playingCut";
 
-export const PLAYING_CUT_RING =
-  "border-sky-500/60 ring-2 ring-sky-500/25 dark:border-sky-400/60 dark:ring-sky-400/25";
+export const PLAYING_CUT_LOW_ZOOM = 0.65;
 
-export const PLAYING_CUT_OUTLINE = "outline-2 outline-offset-2 outline-sky-500/40";
+export const PLAYING_CUT_RING =
+  "border-sky-500 ring-4 ring-sky-500/50 shadow-md shadow-sky-500/25 dark:border-sky-400 dark:ring-sky-400/55 dark:shadow-sky-400/30";
+
+export const PLAYING_CUT_LOW_ZOOM_RING =
+  "border-sky-500 ring-8 ring-sky-500/60 shadow-lg shadow-sky-500/35 dark:border-sky-400 dark:ring-sky-400/65 dark:shadow-sky-400/40";
+
+export const PLAYING_CUT_OUTLINE =
+  "outline-4 outline-offset-2 outline-sky-500/75 dark:outline-sky-400/80";
+
+export const PLAYING_CUT_LOW_ZOOM_OUTLINE =
+  "outline-[6px] outline-offset-4 outline-sky-500/85 dark:outline-sky-400/90";
+
+export const playingCutRing = (lowZoom = false) =>
+  lowZoom ? PLAYING_CUT_LOW_ZOOM_RING : PLAYING_CUT_RING;
+
+export const playingCutOutline = (lowZoom = false) =>
+  lowZoom ? PLAYING_CUT_LOW_ZOOM_OUTLINE : PLAYING_CUT_OUTLINE;
 
 const decodeStored = Schema.decodeUnknownOption(Schema.fromJsonString(StoredPlayingCutSchema));
 

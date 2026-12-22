@@ -7,11 +7,13 @@ import { canvasLookup } from "../src/core/canvasLayout.ts";
 import type { CutFigure } from "../src/core/cutFigure.ts";
 import type { PlanningCanvas } from "../src/core/planningCanvas.ts";
 import {
+  clampPromptPlacement,
   figurePromptPlacement,
   panningPromptPlacement,
   type PromptRect,
 } from "../web/src/components/editor/figure-prompt-place.ts";
 import type { usePlanning } from "../web/src/components/editor/planning-context.ts";
+import { BOTTOM_TOOLBAR_CLEARANCE } from "../web/src/lib/canvas-viewport.ts";
 import { storyMachine } from "../web/src/lib/story-machine.ts";
 import { followShots, type Concept, type StoryTarget } from "../web/src/lib/storyboard.ts";
 import { shotOf } from "./adoptionFixtures.ts";
@@ -121,6 +123,32 @@ test("a figure prompt stacks its bar below the selection when the way above is b
 
 test("a figure prompt with no room on either side pins inside the pane, keeping the bar in view", () => {
   expect(placePrompt(20, 580, [])).toEqual({ barTop: 510, promptTop: 552 });
+});
+
+test("a prompt near the bottom keeps clear of the bottom toolbar in every placement", () => {
+  const space = {
+    ...promptPane,
+    bottomInset: BOTTOM_TOOLBAR_CLEARANCE,
+    selectionTop: 560,
+    selectionBottom: 570,
+    occluders: [],
+  };
+
+  const usable = space.paneHeight - BOTTOM_TOOLBAR_CLEARANCE;
+
+  const fits = ({ barTop, promptTop }: { barTop: number; promptTop: number }) => {
+    expect(barTop + space.barHeight).toBeLessThanOrEqual(usable);
+    expect(promptTop + space.promptHeight).toBeLessThanOrEqual(usable);
+  };
+
+  fits(figurePromptPlacement(space));
+
+  const panning = panningPromptPlacement(space);
+  fits({ barTop: panning.barTop - panning.panBy, promptTop: panning.promptTop - panning.panBy });
+  fits(clampPromptPlacement(panning, space));
+
+  const tight = { ...space, selectionTop: 20, selectionBottom: 640 };
+  expect(panningPromptPlacement(tight)).toEqual({ barTop: 438, promptTop: 480, panBy: 0 });
 });
 
 test("a figure prompt with little room above stacks below instead of covering the selection", () => {

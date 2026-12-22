@@ -349,6 +349,11 @@ export function CanvasTools({
         <StylePanel
           edit={edit}
           space={state.context.selection?.figures === undefined ? "canvas" : "cut"}
+          shotNumber={
+            state.context.selection?.figures === undefined
+              ? undefined
+              : state.context.selection.selected[0]
+          }
         />
       )}
       <CanvasShortcutHelp open={help} onOpenChange={setHelp} tools={tools} />

@@ -14,11 +14,20 @@ export interface FigurePromptSpace extends PromptSpace {
   readonly barWidth?: number;
   readonly promptWidth?: number;
   readonly occluders?: readonly PromptRect[];
+  readonly bottomInset?: number;
 }
 
-export interface PanningPromptPlacement {
+export interface PromptPlacement {
   readonly barTop: number;
   readonly promptTop: number;
+}
+
+export interface ClampedPromptPlacement extends PromptPlacement {
+  readonly maxPromptHeight: number;
+  readonly compact: boolean;
+}
+
+export interface PanningPromptPlacement extends PromptPlacement {
   readonly panBy: number;
 }
 
@@ -28,6 +37,8 @@ interface Arrangement {
 }
 
 const CLEARANCE = 4;
+
+const MIN_PROMPT_HEIGHT = 48;
 
 function overlap(rect: PromptRect, occluders: readonly PromptRect[]): number {
   let area = 0;
@@ -47,6 +58,7 @@ function overlap(rect: PromptRect, occluders: readonly PromptRect[]): number {
 
 function place(space: FigurePromptSpace, panning: boolean): PanningPromptPlacement {
   const { selectionTop, selectionBottom, paneHeight, barHeight, promptHeight, gap } = space;
+  const usableHeight = Math.max(0, paneHeight - Math.max(0, space.bottomInset ?? 0));
   const aboveBlocked = space.aboveBlocked ?? false;
   const { left, barWidth, promptWidth, occluders } = space;
 
@@ -95,10 +107,10 @@ function place(space: FigurePromptSpace, panning: boolean): PanningPromptPlaceme
     promptTop: flippedPromptTop,
   };
 
-  const inPane = (candidate: Arrangement) => candidate.promptTop + promptHeight <= paneHeight;
+  const inPane = (candidate: Arrangement) => candidate.promptTop + promptHeight <= usableHeight;
 
   const panByFor = (promptTop: number) =>
-    Math.max(0, Math.min(selectionTop, promptTop + promptHeight - paneHeight));
+    Math.max(0, Math.min(selectionTop, promptTop + promptHeight - usableHeight));
 
   const afterPan = (candidate: Arrangement) => {
     const panBy = panByFor(candidate.promptTop);
@@ -107,7 +119,7 @@ function place(space: FigurePromptSpace, panning: boolean): PanningPromptPlaceme
     const bottom =
       Math.max(candidate.barTop + barHeight, candidate.promptTop + promptHeight) - panBy;
 
-    return { topVisible: top >= 0, visible: top >= 0 && bottom <= paneHeight };
+    return { topVisible: top >= 0, visible: top >= 0 && bottom <= usableHeight };
   };
 
   const hasRects = rects !== undefined;
@@ -184,18 +196,47 @@ function place(space: FigurePromptSpace, panning: boolean): PanningPromptPlaceme
     };
   }
 
-  const placement = promptPlacement(space);
-
-  const pinned = Math.max(
-    gap * 2 + barHeight,
-    Math.min(placement.promptTop, paneHeight - promptHeight),
-  );
+  const placement = promptPlacement({ ...space, paneHeight: usableHeight });
+  const maxPromptTop = Math.max(0, usableHeight - promptHeight);
+  const pinned = Math.min(maxPromptTop, Math.max(gap * 2 + barHeight, placement.promptTop));
+  const barTop = Math.max(0, Math.min(pinned - gap - barHeight, usableHeight - barHeight));
 
   return {
-    barTop: pinned - gap - barHeight,
+    barTop,
     promptTop: pinned,
     panBy: panning ? panByFor(pinned) : 0,
   };
+}
+
+/** Keeps a prompt placement inside the pane above the bottom inset, with its bar above it. */
+export function clampPromptPlacement(
+  placement: PromptPlacement,
+  space: Pick<
+    FigurePromptSpace,
+    "paneHeight" | "bottomInset" | "barHeight" | "promptHeight" | "gap"
+  >,
+): ClampedPromptPlacement {
+  const usableHeight = Math.max(0, space.paneHeight - Math.max(0, space.bottomInset ?? 0));
+  const reserved = space.barHeight + space.gap;
+  const minimum = reserved + Math.min(space.promptHeight, MIN_PROMPT_HEIGHT);
+
+  if (usableHeight < minimum)
+    return { barTop: 0, promptTop: 0, maxPromptHeight: usableHeight, compact: true };
+
+  const maxPromptHeight = usableHeight - reserved;
+  const effectivePromptHeight = Math.min(space.promptHeight, maxPromptHeight);
+
+  const promptTop = Math.max(
+    reserved,
+    Math.min(placement.promptTop, Math.max(reserved, usableHeight - effectivePromptHeight)),
+  );
+
+  const barTop = Math.max(
+    0,
+    Math.min(placement.barTop, Math.max(0, promptTop - space.gap - space.barHeight)),
+  );
+
+  return { barTop, promptTop, maxPromptHeight, compact: false };
 }
 
 /** Where the prompt goes when the board must not pan: clear of occluders and inside the pane. */

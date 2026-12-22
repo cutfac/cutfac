@@ -3,9 +3,11 @@ import { expect, mock, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
 import { createActor } from "xstate";
 
+import { CUT_HEIGHT, CUT_WIDTH, cutPosition, rowSize } from "../src/core/canvasLayout.ts";
 import { ROW_STEP, type CanvasOp, type CanvasRow } from "../src/core/planningCanvas.ts";
-import type { RowPlace } from "../web/src/components/editor/canvas-board.ts";
+import { DUPLICATE_GAP, type RowPlace } from "../web/src/components/editor/canvas-board.ts";
 import type { usePlanning } from "../web/src/components/editor/planning-context.ts";
+import { INITIAL_FIT_MIN_ZOOM, frameRowsWithCompanion } from "../web/src/lib/canvas-viewport.ts";
 import type { StoryTarget } from "../web/src/lib/storyboard.ts";
 import { board, type FakeElement, installFakeWindow, main } from "./canvasWindowDom.ts";
 import { page, version } from "./canvasWindowPlanning.ts";
@@ -62,42 +64,46 @@ test("forked cuts follow explicit IDs, then source IDs, then position without ca
   expect(map(source, { selected: [4] }, plan("a"))).toBeUndefined();
 });
 
-test("a fork opens below its source, shifts neighbors using their latest revision and jumps to the same cut", async () => {
+test("a fork opens below its source, shifts neighbors and jumps to the same cut on a 9-cut row", async () => {
   const { createAlternativeRowFromCuts } = await alternative();
   const { EditorSession } = await import("../web/src/lib/editor-session.ts");
   const { itemStore } = await import("../web/src/lib/item-store.ts");
 
-  const { focusedCompanion, focusedRow, forgetFocusedRow } =
+  const { focusedCompanion, focusedRow, forgetFocusedRow, storyViewportAction } =
     await import("../web/src/components/editor/story-viewport.ts");
 
+  const nine = plan("a", "b", "c", "d", "e", "f", "g", "h", "i");
+  const v1 = { ...version("v1"), value: { kind: "board" as const, plan: nine } };
+  const book = { ...page.book, versions: [v1] };
+  const page9 = { ...page, plan: nine, base: nine, version: v1, book };
   const session = new EditorSession();
-  const source: CanvasRow = { kind: "row", id: "main", version: page.key, x: 90, y: 40 };
+  const source: CanvasRow = { kind: "row", id: "main", version: page9.key, x: 90, y: 40 };
   const note = { kind: "note", id: "note", x: 90, y: 40 + ROW_STEP, text: "Wait", rev: 1 } as const;
   const canvas = { items: [source, note] };
-  const item = { ...episode("alternative"), planning: { ...page.book, canvas } };
+  const item = { ...episode("alternative"), planning: { ...page9.book, canvas } };
   const store = itemStore(item.id, item);
   const sent: CanvasOp[] = [];
 
   const fork = {
-    ...version("v2", page.key),
-    value: { kind: "board" as const, plan: plan("intro", "door") },
+    ...version("v2", page9.key),
+    value: { kind: "board" as const, plan: plan("a", "b", "c", "d", "e", "f", "g", "h", "door") },
   };
 
   try {
     const created = await createAlternativeRowFromCuts({
-      page,
+      page: page9,
       item,
       session,
       canvas,
-      selection,
+      selection: { selected: [9] },
       async forkRow(row, place) {
         expect(row).toEqual(source);
         expect(place).toMatchObject({ x: 90, y: 40 + ROW_STEP });
         const copy = { kind: "row" as const, ...place, version: fork.id };
 
         const planning = {
-          ...page.book,
-          versions: [...page.book.versions, fork],
+          ...page9.book,
+          versions: [...page9.book.versions, fork],
           canvas: { items: [source, { ...note, rev: 3 }, copy] },
         };
 
@@ -120,10 +126,46 @@ test("a fork opens below its source, shifts neighbors using their latest revisio
     expect(focusedCompanion(item.id)).toBe("row:main");
     expect(session.get("storyJump")).toEqual({
       version: "v2",
-      target: { selected: [2], shotIds: ["door"] },
+      target: { selected: [9], shotIds: ["door"] },
       preserveFraming: true,
     });
     expect(session.get("storyPick")).toEqual({ id: "plan", index: 0, version: "v2" });
+
+    const pane = { width: 960, height: 780 };
+    const sourceBox = { x: 90, y: 40, ...rowSize(9) };
+    const derivedBox = { x: 90, y: sourceBox.y + sourceBox.height + DUPLICATE_GAP, ...rowSize(9) };
+    const framed = frameRowsWithCompanion([sourceBox], [derivedBox], pane, INITIAL_FIT_MIN_ZOOM);
+
+    expect(framed.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+
+    for (const box of [sourceBox, derivedBox]) {
+      expect(framed.x + box.x * framed.zoom).toBeGreaterThanOrEqual(0);
+      expect(framed.x + (box.x + box.width) * framed.zoom).toBeLessThanOrEqual(pane.width + 0.5);
+      expect(framed.y + box.y * framed.zoom).toBeGreaterThanOrEqual(0);
+      expect(framed.y + (box.y + box.height) * framed.zoom).toBeLessThanOrEqual(pane.height + 0.5);
+    }
+
+    const offset = cutPosition(8);
+
+    const cut9 = {
+      x: derivedBox.x + offset.x,
+      y: derivedBox.y + offset.y,
+      width: CUT_WIDTH,
+      height: CUT_HEIGHT,
+    };
+
+    expect(
+      storyViewportAction({
+        mode: "asking",
+        rect: cut9,
+        viewport: { x: 0, y: 0, zoom: 0.61 },
+        pane,
+        room: 178,
+        framing: "preserve",
+        pickedCount: 1,
+        hasPrevious: false,
+      }),
+    ).toEqual({ kind: "keep" });
   } finally {
     forgetFocusedRow(item.id);
   }

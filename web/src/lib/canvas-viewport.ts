@@ -3,8 +3,11 @@ import { Option, Schema } from "effect";
 /** Cut descriptions hide below 65% zoom, so a row opens at least this readable. */
 export const READABLE_ZOOM = 0.66;
 
-/** Initial open may shrink to fit a whole row, staying at compact card text. */
-export const INITIAL_FIT_MIN_ZOOM = 0.43;
+/**
+ * Initial open may shrink to fit a whole row, staying at compact card text down to the zoom
+ * where story-shot hides details as tiny.
+ */
+export const INITIAL_FIT_MIN_ZOOM = 0.28;
 
 const MAX_FRAME_ZOOM = 1.1;
 

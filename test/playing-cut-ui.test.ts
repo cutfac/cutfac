@@ -21,6 +21,8 @@ const run = (action: () => void) => act(async () => action());
 
 const playingCut = () => import("../web/src/lib/playing-cut.ts");
 
+const ringWidth = (value: string) => Number(value.match(/\bring-(\d+)\b/)?.[1] ?? 0);
+
 test("playback only marks the matching cut and leaves canvas framing and selection unchanged", async () => {
   const { buildCanvasNodes } = await import("../web/src/components/editor/canvas-nodes.ts");
   const { timeline } = await import("../web/src/lib/storyboard.ts");
@@ -107,9 +109,7 @@ async function fakePlayer(time: number, paused = false) {
   player.subscribe = (listener) => {
     listeners.add(listener);
 
-    return () => {
-      listeners.delete(listener);
-    };
+    return () => listeners.delete(listener);
   };
 
   Object.defineProperty(player, "scrubbing", { get: () => false });
@@ -455,39 +455,45 @@ describe("playing cut sync", () => {
   });
 });
 
-test("a playing cut shows its marker and soft ring while a paused cut does not", async () => {
-  const planTime = await import("../web/src/lib/plan-time.ts");
-  using planFilm = spyOn(planTime, "usePlanFilm");
+test("playing cut sky highlight strengthens at low zoom", async () => {
+  using planFilm = spyOn(await import("../web/src/lib/plan-time.ts"), "usePlanFilm");
   planFilm.mockReturnValue(undefined);
   const { EditorContext } = await import("../web/src/lib/editor-context.ts");
   const { EditorSession } = await import("../web/src/lib/editor-session.ts");
   const { ReadOnlyCut } = await import("../web/src/components/editor/canvas-cut.tsx");
+  using playingHook = spyOn(await playingCut(), "usePlayingCut");
+  playingHook.mockReturnValue("a");
+  const { PLAYING_CUT_LOW_ZOOM, playingCutRing } = await playingCut();
   const session = new EditorSession();
   const cut = shot("a");
 
-  const render = (playing: boolean) =>
-    renderEnglish(
-      createElement(
-        EditorContext,
-        { value: session },
-        createElement(ReadOnlyCut, { shot: cut, playing }),
-      ),
-    );
+  const render = (playing: boolean, lowZoom = false) => {
+    const cutEl = createElement(ReadOnlyCut, { shot: cut, playing, lowZoom });
+    const html = renderEnglish(createElement(EditorContext, { value: session }, cutEl));
+    const tag = html.match(/<article\b[^>]*>/)?.[0] ?? "";
 
-  const playingHtml = render(true);
-  const playingTag = playingHtml.match(/<article\b[^>]*>/)?.[0] ?? "";
-  expect(playingTag).toContain('data-playing-cut=""');
-  expect(playingTag).toMatch(/\bborder-sky-500\/60\b/);
-  expect(playingTag).toMatch(/\bring-2\b/);
-  expect(playingTag).toMatch(/\bring-sky-500\/25\b/);
-  expect(playingTag).toMatch(/\bdark:border-sky-400\/60\b/);
-  expect(playingTag).toMatch(/\bdark:ring-sky-400\/25\b/);
-  const idleHtml = render(false);
-  const idleTag = idleHtml.match(/<article\b[^>]*>/)?.[0] ?? "";
-  expect(idleTag).not.toContain("data-playing-cut");
-  expect(idleTag).not.toMatch(/\bborder-sky-500\/60\b/);
-  expect(idleTag).not.toMatch(/\bring-2\b/);
-  expect(idleTag).not.toMatch(/\bring-sky-500\/25\b/);
-  expect(idleTag).not.toMatch(/\bdark:border-sky-400\/60\b/);
-  expect(idleTag).not.toMatch(/\bdark:ring-sky-400\/25\b/);
+    return { tag, classes: tag.match(/class="([^"]*)"/)?.[1] ?? "" };
+  };
+
+  const [normal, lowZoom, paused] = [render(true), render(true, true), render(false)];
+  expect(normal.tag).toContain('data-playing-cut=""');
+  expect(paused.tag).not.toMatch(/data-playing-cut|-sky-|\bring-\d/);
+  expect(normal.classes).toMatch(/\bborder-sky-500\b/);
+  expect(normal.classes).toMatch(/(?=.*\bring-sky-)(?=.*\bshadow-sky-)(?=.*\bdark:ring-sky-)/);
+  expect(ringWidth(lowZoom.classes)).toBeGreaterThan(ringWidth(normal.classes));
+  const width = (zoom: number) => ringWidth(playingCutRing(zoom < PLAYING_CUT_LOW_ZOOM));
+  expect([0.32, 0.5].every((zoom) => width(zoom) > width(1.0))).toBe(true);
+  const { ReactFlowProvider } = await import("@xyflow/react");
+  const { freeTypes } = await import("../web/src/components/editor/canvas-free.tsx");
+  const { PlanningContext } = await import("../web/src/components/editor/planning-context.ts");
+  // SAFETY: the free cut reads only its item from planning.
+  const planning = { item: episode("free") } as never;
+  // SAFETY: FreeNode reads only data; the other NodeProps are unused.
+  const face = { data: { item: { id: "cut", kind: "cut", shot: cut }, selected: true } } as never;
+  const node = createElement(ReactFlowProvider, null, createElement(freeTypes.free, face));
+  const flow = createElement(PlanningContext, { value: planning }, node);
+  const html = renderEnglish(createElement(EditorContext, { value: session }, flow));
+  const selected = html.match(/<article\b[^>]*>/)?.[0] ?? "";
+  expect(selected).toContain('data-playing-cut=""');
+  expect(selected).toMatch(/(?=.*\bborder-brand\b)(?=.*\bring-brand\/)(?=.*\boutline-sky-)/);
 });

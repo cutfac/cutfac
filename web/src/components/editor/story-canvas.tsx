@@ -31,12 +31,14 @@ import { CanvasTools } from "./canvas-tools.tsx";
 import { useCanvasWindow } from "./canvas-window.tsx";
 import { compareView, shownPlan, type BlankPage, type BoardPage } from "./creative-page.ts";
 import type { FigureGestureContext } from "./figures/figure-contract.ts";
+import { selectionTarget } from "./figures/figure-targets.ts";
 import { figureTools } from "./figures/figure-tools.ts";
 import { useFigureGestures } from "./figures/use-figure-gestures.ts";
 import { PendingPointers, usePendingPointerDrop } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
+import { useStoryInteraction } from "./story-interaction.tsx";
 import { StoryPlayer } from "./story-player.tsx";
 import { StoryPrompt } from "./story-prompt.tsx";
 import { StoryScript } from "./story-script.tsx";
@@ -135,6 +137,7 @@ function Canvas({
   const playingCutId = usePlayingCut(item.id);
   const flow = useReactFlow<CanvasFlowNode>();
   const { state, dispatch, width, height, panButtons } = useStoryControls();
+  const { jumpSelect } = useStoryInteraction();
   const [pointers] = useSessionField("pointers");
   const [, setRevision] = useState(0);
   const [palette, setPalette] = useState(false);
@@ -284,7 +287,8 @@ function Canvas({
       ? { selected: selection.selected }
       : (selection ?? { selected: [Math.max(0, next) + 1] as const });
 
-    dispatch({
+    const jump = jumpSelect ?? dispatch;
+    jump({
       type: "select",
       target: { ...target, styleFrames: true },
       items: [],
@@ -424,7 +428,7 @@ function Canvas({
                   size="xs"
                   variant="outline"
                   onClick={() =>
-                    dispatch({
+                    (jumpSelect ?? dispatch)({
                       type: "select",
                       target: {
                         selected: edit.selected,
@@ -476,7 +480,17 @@ function Canvas({
         <StoryScript
           beats={beats}
           why={shown.why}
-          choose={(number) => choose({ selected: [number] })}
+          choose={(number) =>
+            (jumpSelect ?? dispatch)({
+              type: "select",
+              target: selectionTarget(
+                plan ?? noCuts,
+                { target: { selected: [number] }, items: [] },
+                canvas,
+              ),
+              items: [],
+            })
+          }
         />
       )}
       <CanvasPalette open={palette} onOpenChange={setPalette} />

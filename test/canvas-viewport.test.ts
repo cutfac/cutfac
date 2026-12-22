@@ -110,6 +110,35 @@ test("a 14-cut row clamps at the initial fit floor and keeps its left edge in vi
   expect(left).toBeLessThan(view.width / 4);
 });
 
+test("a 9-cut row and a 10-cut row fit completely in a half-screen pane at the initial floor", () => {
+  const view = { width: 960, height: 780 };
+
+  for (const count of [9, 10]) {
+    const row = { x: 60, y: 80, ...rowSize(count) };
+    const viewport = frameRow(row, view, INITIAL_FIT_MIN_ZOOM);
+    const left = viewport.x + row.x * viewport.zoom;
+    const top = viewport.y + row.y * viewport.zoom;
+
+    expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width + 0.5);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+  }
+});
+
+test("a 14-cut row still clamps at the initial floor in a half-screen pane with its left edge in view", () => {
+  const view = { width: 960, height: 780 };
+  const row = { x: 60, y: 80, ...rowSize(14) };
+  const viewport = frameRow(row, view, INITIAL_FIT_MIN_ZOOM);
+  const left = viewport.x + row.x * viewport.zoom;
+
+  expect(viewport.zoom).toBeCloseTo(INITIAL_FIT_MIN_ZOOM);
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left).toBeLessThan(view.width / 4);
+  expect(left + row.width * viewport.zoom).toBeGreaterThan(view.width);
+});
+
 test("framing an existing row together with a new row keeps both fully in view", () => {
   const view = { width: 1080, height: 720 };
   const existing = { x: 0, y: 80, ...rowSize(7) };
@@ -148,6 +177,25 @@ test("a derived row directly below its source frames both rows inside the pane",
   }
 });
 
+test("two stacked 9-cut rows fit completely in a half-screen pane", () => {
+  const view = { width: 960, height: 780 };
+  const source = { x: 60, y: 80, ...rowSize(9) };
+  const derived = { x: 60, y: source.y + source.height + 64, ...rowSize(9) };
+  const viewport = frameRowsWithCompanion([source], [derived], view, INITIAL_FIT_MIN_ZOOM);
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+
+  for (const row of [source, derived]) {
+    const left = viewport.x + row.x * viewport.zoom;
+    const top = viewport.y + row.y * viewport.zoom;
+
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width + 0.5);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+  }
+});
+
 test("two four-cut rows keep their bottom above the bottom toolbar clearance", () => {
   const view = { width: 1080, height: 720 };
   const first = { x: 0, y: 80, ...rowSize(4) };
@@ -177,7 +225,7 @@ test("an overview with no entry row keeps its bounds above the bottom toolbar cl
 test("a widely separated companion never pulls the newly added row offscreen", () => {
   const view = { width: 1080, height: 720 };
   const active = { x: 0, y: 80, ...rowSize(7) };
-  const added = { x: 3000, y: 80, ...rowSize(7) };
+  const added = { x: 4200, y: 80, ...rowSize(7) };
   const viewport = frameRowsWithCompanion([active], [added], view, INITIAL_FIT_MIN_ZOOM);
   const left = viewport.x + added.x * viewport.zoom;
   const top = viewport.y + added.y * viewport.zoom;
@@ -190,10 +238,10 @@ test("a widely separated companion never pulls the newly added row offscreen", (
   expect(top + added.height * viewport.zoom).toBeLessThanOrEqual(view.height);
 });
 
-test("stacked rows that overflow the zoom floor still reveal every newly added row", () => {
+test("stacked rows that overflow the zoom floor still reveal the newest added rows", () => {
   const view = { width: 1080, height: 720 };
   const active = { x: 0, y: 0, ...rowSize(7) };
-  const added = [456, 912, 1368].map((y) => ({ x: 0, y, ...rowSize(7) }));
+  const added = [456, 912, 1368, 1824, 2280].map((y) => ({ x: 0, y, ...rowSize(7) }));
   const combined = frameRows([active, ...added], view, INITIAL_FIT_MIN_ZOOM);
   const last = added.at(-1)!;
 
@@ -212,6 +260,28 @@ test("stacked rows that overflow the zoom floor still reveal every newly added r
     expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width);
     expect(top).toBeGreaterThanOrEqual(0);
     expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+  }
+
+  const overflowing = [456, 912, 1368, 1824, 2280, 2736].map((y) => ({
+    x: 0,
+    y,
+    ...rowSize(7),
+  }));
+
+  const suffix = frameRowsWithCompanion([active], overflowing, view, INITIAL_FIT_MIN_ZOOM);
+  const oldest = overflowing[0]!;
+
+  expect(suffix.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+  expect(suffix.y + oldest.y * suffix.zoom).toBeLessThan(0);
+
+  for (const row of overflowing.slice(-5)) {
+    const left = suffix.x + row.x * suffix.zoom;
+    const top = suffix.y + row.y * suffix.zoom;
+
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + row.width * suffix.zoom).toBeLessThanOrEqual(view.width);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + row.height * suffix.zoom).toBeLessThanOrEqual(view.height);
   }
 });
 
@@ -237,7 +307,7 @@ test("new rows alone zoom out to fit even without a companion row", () => {
 test("widely separated targets keep the newest added row onscreen", () => {
   const view = { width: 1080, height: 720 };
   const older = { x: 0, y: 80, ...rowSize(7) };
-  const newest = { x: 3000, y: 80, ...rowSize(7) };
+  const newest = { x: 4200, y: 80, ...rowSize(7) };
   const viewport = frameRowsWithCompanion([], [older, newest], view, INITIAL_FIT_MIN_ZOOM);
   const left = viewport.x + newest.x * viewport.zoom;
   const top = viewport.y + newest.y * viewport.zoom;
