@@ -286,7 +286,7 @@ export const stored = new Map<string, string>();
 const fakes = {
   window: main,
   document: main.document,
-  location: { search: "" },
+  location: { search: "?api=http://cutfac.test" },
   localStorage: {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => stored.set(key, value),
