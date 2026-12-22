@@ -63,7 +63,7 @@ function placeRow(
   book: Planning,
   canvas: PlanningCanvas,
   production: Production,
-): DuplicatePlacement {
+): DuplicatePlacement & { readonly sourceRowId: string | undefined } {
   const creative = production.feedback.creative;
 
   const row =
@@ -71,13 +71,14 @@ function placeRow(
       ? undefined
       : Option.getOrUndefined(rowOf(canvas, book.versions, creative));
 
-  if (row === undefined) return { place: temporaryRowPlace(canvas.items), moves: [] };
+  if (row === undefined)
+    return { place: temporaryRowPlace(canvas.items), moves: [], sourceRowId: undefined };
 
   const count = rowPlan(book, row.version)?.shots.length ?? production.plan.shots.length;
 
   const source: SizedItem = { id: row.id, x: row.x, y: row.y, ...rowSize(count) };
 
-  return duplicatePlace(sizedItems(book, canvas), source);
+  return { ...duplicatePlace(sizedItems(book, canvas), source), sourceRowId: row.id };
 }
 
 export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {}) {
@@ -158,10 +159,15 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
       if (planning) await planning.settledBook();
       else await store.settled();
 
+      let sourceRowId: string | undefined;
+
       const saved = await writePlanning(
         item,
         (book, ifMatch, signal) => {
-          const { place, moves } = placeRow(book, canvasOf(book), content);
+          const placement = placeRow(book, canvasOf(book), content);
+          const { place, moves } = placement;
+
+          sourceRowId = placement.sourceRowId;
 
           return deriveFilmRow(
             item.id,
@@ -195,7 +201,12 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
         return {
           needs: row,
           go: () => {
-            focusRowOnOpen(item.id, rowNodeId(rowId));
+            const companion = sourceRowId ?? planning?.activeRowId;
+            focusRowOnOpen(
+              item.id,
+              rowNodeId(rowId),
+              companion === undefined ? undefined : rowNodeId(companion),
+            );
             session.follow(row);
 
             if (planning === undefined) detach?.reveal();

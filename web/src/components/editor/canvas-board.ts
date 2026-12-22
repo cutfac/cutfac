@@ -404,40 +404,48 @@ function roundIntoView(place: Place, size: Size, visible: Rect): Place {
   };
 }
 
+function anchorBase(anchor: Place | undefined, size: Size, visible: Rect): Place | undefined {
+  if (
+    anchor === undefined ||
+    anchor.x < visible.x ||
+    anchor.x > visible.x + visible.width ||
+    anchor.y < visible.y ||
+    anchor.y > visible.y + visible.height
+  )
+    return undefined;
+
+  return roundIntoView(
+    { x: anchor.x - size.width / 2, y: anchor.y - size.height / 2 },
+    size,
+    visible,
+  );
+}
+
 export function placeFreeItem(
   viewport: { readonly x: number; readonly y: number; readonly zoom: number },
   viewportSize: Size,
   size: Size,
   occupied: ReadonlyArray<Rect>,
   gap = 24,
+  anchor?: Place,
 ): Place {
   const visible = visibleRect(viewport, viewportSize);
   const center = viewportCenter(viewport, viewportSize.width, viewportSize.height, size);
-  const base = { x: Math.round(center.x), y: Math.round(center.y) };
-  const candidates: Place[] = [base];
 
-  const column = occupied.filter(
-    (rect) => rect.x < base.x + size.width + gap && rect.x + rect.width + gap > base.x,
-  );
+  const centered = { x: Math.round(center.x), y: Math.round(center.y) };
+  const base = anchorBase(anchor, size, visible) ?? centered;
 
-  if (column.length > 0) {
-    const bottom = Math.max(...column.map((rect) => rect.y + rect.height));
-    const top = Math.min(...column.map((rect) => rect.y));
+  const candidates: Place[] = [base, centered];
 
-    candidates.push({ x: base.x, y: bottom + gap });
-    candidates.push({ x: base.x, y: top - gap - size.height });
-  }
+  for (const rect of occupied) {
+    if (!intersects(visible, visible, rect, 0)) continue;
 
-  const row = occupied.filter(
-    (rect) => rect.y < base.y + size.height + gap && rect.y + rect.height + gap > base.y,
-  );
-
-  if (row.length > 0) {
-    const right = Math.max(...row.map((rect) => rect.x + rect.width));
-    const left = Math.min(...row.map((rect) => rect.x));
-
-    candidates.push({ x: right + gap, y: base.y });
-    candidates.push({ x: left - gap - size.width, y: base.y });
+    candidates.push(
+      { x: rect.x + rect.width + gap, y: base.y },
+      { x: rect.x - gap - size.width, y: base.y },
+      { x: base.x, y: rect.y + rect.height + gap },
+      { x: base.x, y: rect.y - gap - size.height },
+    );
   }
 
   const stepX = size.width + gap;
@@ -452,22 +460,37 @@ export function placeFreeItem(
     }
   }
 
-  let best: Place | undefined;
-  let bestDistance = Number.POSITIVE_INFINITY;
+  function pick(list: readonly Place[]): Place | undefined {
+    let best: { place: Place; distance: number } | undefined;
 
-  for (const candidate of candidates) {
-    const place = roundIntoView(candidate, size, visible);
+    for (const candidate of list) {
+      const place = roundIntoView(candidate, size, visible);
 
-    if (!contains(visible, { ...place, ...size })) continue;
+      if (!contains(visible, { ...place, ...size })) continue;
 
-    if (!placeFree(place, size, occupied, gap)) continue;
-    const distance = (place.x - base.x) ** 2 + (place.y - base.y) ** 2;
+      if (!placeFree(place, size, occupied, gap)) continue;
+      const distance = (place.x - base.x) ** 2 + (place.y - base.y) ** 2;
 
-    if (distance < bestDistance) {
-      best = place;
-      bestDistance = distance;
+      if (best === undefined || distance < best.distance) best = { place, distance };
     }
+
+    return best?.place;
   }
 
-  return best ?? base;
+  const found = pick(candidates);
+
+  if (found !== undefined) return found;
+
+  const xs = new Set([Math.ceil(visible.x), Math.floor(visible.x + visible.width - size.width)]);
+  const ys = new Set([Math.ceil(visible.y), Math.floor(visible.y + visible.height - size.height)]);
+
+  for (const rect of occupied) {
+    if (!intersects(visible, visible, rect, 0)) continue;
+    xs.add(Math.floor(rect.x - gap - size.width));
+    xs.add(Math.ceil(rect.x + rect.width + gap));
+    ys.add(Math.floor(rect.y - gap - size.height));
+    ys.add(Math.ceil(rect.y + rect.height + gap));
+  }
+
+  return pick([...xs].flatMap((x) => [...ys].map((y) => ({ x, y })))) ?? base;
 }

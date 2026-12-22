@@ -13,7 +13,7 @@ import { useMessages } from "../../../i18n/index.ts";
 import { focusCanvasPane } from "../use-canvas-shortcuts.ts";
 import type { figureCommands } from "./figure-commands.ts";
 import { figureFill, figureHalo, figureStroke, type InkSpace } from "./figure-palette.ts";
-import { figureTools } from "./figure-tools.ts";
+import { setSpaceStyle } from "./figure-tools.ts";
 
 type Edit = ReturnType<typeof figureCommands>;
 
@@ -64,6 +64,7 @@ function usePanelPosition() {
     const view = panel?.ownerDocument.defaultView;
 
     if (!panel || !tools || !view) return;
+    const stage = tools.parentElement;
     const canvas = tools.closest("[data-story-canvas]");
 
     const prompt = canvas
@@ -75,6 +76,11 @@ function usePanelPosition() {
     const position = () => {
       const bottom = tools.getBoundingClientRect().top - 8;
       const { left, right, height } = panel.getBoundingClientRect();
+      const stageTop = stage?.getBoundingClientRect().top;
+
+      const maxLift =
+        stageTop === undefined ? Infinity : Math.max(0, bottom - height - (stageTop + 8));
+
       let lift = 0;
 
       const obstacles = controls
@@ -91,13 +97,15 @@ function usePanelPosition() {
           lift = bottom - rect.top + 8;
       }
 
-      panel.style.setProperty("--lift", `${lift}px`);
+      panel.style.setProperty("--lift", `${Math.min(lift, maxLift)}px`);
     };
 
     position();
     const observer = new view.ResizeObserver(position);
     observer.observe(panel);
     observer.observe(tools);
+
+    if (stage) observer.observe(stage);
 
     const moves = new view.MutationObserver(position);
 
@@ -198,7 +206,7 @@ export function StylePanel({ edit, space }: { edit: Edit; space: InkSpace }) {
   const ink = edit.figures[0]?.color ?? DEFAULT_FIGURE_STYLE.color;
 
   function apply(patch: Partial<FigureStyle>) {
-    figureTools.set({ style: { ...figureTools.get().style, ...patch } });
+    setSpaceStyle(space, patch);
     edit.style(patch);
   }
 

@@ -20,7 +20,6 @@ import { useMessages } from "../../i18n/index.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
-import { promptPlacement } from "../../lib/prompt-place.ts";
 import {
   MAX_PROMPT_CHARACTERS,
   type StorySend,
@@ -28,10 +27,15 @@ import {
   type SubmitStory,
 } from "../../lib/story-machine.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
+import { ROW_HEADER, type CanvasBox } from "./canvas-board.ts";
 import { figureSelection } from "./canvas-data.ts";
 import type { CanvasFlowNode } from "./canvas-nodes.ts";
 import { useCanvasWindow } from "./canvas-window.tsx";
-import { figurePromptPlacement } from "./figure-prompt-place.ts";
+import {
+  figurePromptPlacement,
+  panningPromptPlacement,
+  type PromptRect,
+} from "./figure-prompt-place.ts";
 import { PendingPointers, usePendingPointerDrop } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { SelectionBar } from "./selection-bar.tsx";
@@ -45,12 +49,16 @@ function FloatingPrompt({
   selectionKey,
   still,
   bar,
+  boxes,
+  items,
   children,
 }: {
   bounds: Rect;
   selectionKey: string | undefined;
   still: boolean;
   bar: ReactNode;
+  boxes: readonly CanvasBox[];
+  items: readonly string[];
   children: ReactNode;
 }) {
   const view = useCanvasWindow();
@@ -88,6 +96,63 @@ function FloatingPrompt({
 
   const promptWidth = Math.max(0, Math.min(416, width - GAP * 2));
   const left = Math.max(GAP, Math.min(x + bounds.x * zoom, width - promptWidth - GAP));
+  const selectedIds = new Set(items);
+  const occluders: PromptRect[] = [];
+
+  const addRect = (bx: number, by: number, bw: number, bh: number) => {
+    const rectLeft = x + bx * zoom;
+    const rectTop = y + by * zoom;
+
+    occluders.push({
+      left: rectLeft,
+      top: rectTop,
+      right: rectLeft + bw * zoom,
+      bottom: rectTop + bh * zoom,
+    });
+  };
+
+  for (const box of boxes) {
+    if (selectedIds.has(box.id)) continue;
+
+    if ("figure" in box || box.kind !== "row") addRect(box.x, box.y, box.width, box.height);
+  }
+
+  const nodeRect = (id: string) => {
+    const internal = flow.getInternalNode(id);
+
+    if (!internal) return undefined;
+
+    const { x: nodeX, y: nodeY } = internal.internals.positionAbsolute;
+
+    return {
+      x: nodeX,
+      y: nodeY,
+      width: internal.measured.width ?? internal.width ?? 0,
+      height: internal.measured.height ?? internal.height ?? 0,
+    };
+  };
+
+  for (const node of nodes) {
+    if (node.hidden) continue;
+
+    if (node.type === "shot") {
+      if (node.data.active) continue;
+
+      const rect = nodeRect(node.id);
+
+      if (rect) addRect(rect.x, rect.y, rect.width, rect.height);
+
+      continue;
+    }
+
+    if (node.type !== "row" || node.data.selected) continue;
+
+    const rect = nodeRect(node.id);
+
+    if (!rect) continue;
+
+    addRect(rect.x, rect.y, rect.width, node.data.kind === "inactive" ? rect.height : ROW_HEADER);
+  }
 
   const above = {
     x: (left - x) / zoom,
@@ -96,11 +161,29 @@ function FloatingPrompt({
     height: size.barHeight / zoom,
   };
 
-  const aboveBlocked = nodes.some((node) => {
-    if (node.hidden || (node.type === "shot" ? node.data.active : node.data.selected)) return false;
+  const clearance = 4 / zoom;
 
-    return flow.isNodeIntersecting(node, above);
-  });
+  const aboveBlocked =
+    boxes.some(
+      (box) =>
+        "figure" in box &&
+        !selectedIds.has(box.id) &&
+        flow.isNodeIntersecting(
+          {
+            x: box.x - clearance,
+            y: box.y - clearance,
+            width: box.width + clearance * 2,
+            height: box.height + clearance * 2,
+          },
+          above,
+        ),
+    ) ||
+    nodes.some((node) => {
+      if (node.hidden || (node.type === "shot" ? node.data.active : node.data.selected))
+        return false;
+
+      return flow.isNodeIntersecting(node, above);
+    });
 
   const space = {
     selectionTop: y + bounds.y * zoom,
@@ -110,10 +193,15 @@ function FloatingPrompt({
     barHeight: size.barHeight,
     promptHeight: size.promptHeight,
     aboveBlocked,
+    left,
+    barWidth: size.barWidth,
+    promptWidth,
+    occluders,
   };
 
-  const { panBy } = promptPlacement(space);
-  const { barTop, promptTop } = still ? figurePromptPlacement(space) : promptPlacement(space);
+  const panning = still ? undefined : panningPromptPlacement(space);
+  const { barTop, promptTop } = panning ?? figurePromptPlacement(space);
+  const panBy = panning?.panBy ?? 0;
 
   const reveal = useEffectEvent(() => {
     if (!panBy) return;
@@ -165,6 +253,7 @@ export function StoryPrompt({
   bounds,
   agent,
   blocked,
+  boxes = [],
 }: {
   state: StoryState;
   dispatch: StorySend;
@@ -173,6 +262,7 @@ export function StoryPrompt({
   bounds: Rect;
   agent: AgentChoice;
   blocked: boolean;
+  boxes?: readonly CanvasBox[];
 }) {
   const t = useMessages();
   const view = useCanvasWindow();
@@ -315,7 +405,14 @@ export function StoryPrompt({
   }
 
   return (
-    <FloatingPrompt bounds={bounds} selectionKey={draftKey} still={figures} bar={bar}>
+    <FloatingPrompt
+      bounds={bounds}
+      selectionKey={draftKey}
+      still={figures}
+      bar={bar}
+      boxes={boxes}
+      items={items}
+    >
       {form}
     </FloatingPrompt>
   );

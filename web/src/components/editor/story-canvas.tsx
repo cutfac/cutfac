@@ -299,6 +299,7 @@ function Canvas({
       agent={agent}
       blocked={!valid || busy}
       bounds={bounds}
+      boxes={boxes}
     />
   );
 

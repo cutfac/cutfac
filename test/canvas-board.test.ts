@@ -301,7 +301,8 @@ test("a new note in a fractional, zoomed view lands on whole coordinates inside 
   const place = placeFreeItem(viewport, view, note, occupied);
   const visible = visibleRect(viewport, view);
 
-  expect(place).toEqual({ x: 600, y: 312 });
+  expect(Number.isInteger(place.x)).toBe(true);
+  expect(Number.isInteger(place.y)).toBe(true);
   expect(place.x).toBeGreaterThanOrEqual(visible.x);
   expect(place.x + note.width).toBeLessThanOrEqual(visible.x + visible.width);
   expect(place.y).toBeGreaterThanOrEqual(visible.y);

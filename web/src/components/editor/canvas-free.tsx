@@ -1,6 +1,12 @@
 import { useViewportStore, type Node, type NodeProps } from "@xyflow/react";
 import { GripVerticalIcon, Trash2Icon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -36,6 +42,52 @@ export type FreeFlowNode = Node<
 >;
 
 type SendOps = (ops: readonly CanvasOp[], before?: PlanningCanvas) => Promise<boolean>;
+
+const DRAG_SLOP = 1;
+
+function listenGrip(
+  view: Window,
+  event: ReactPointerEvent<HTMLElement>,
+  select: (shift: boolean) => void,
+): () => void {
+  const pointerId = event.pointerId;
+  const origin = { x: event.clientX, y: event.clientY };
+  const shift = event.shiftKey;
+
+  function finish() {
+    view.removeEventListener("pointermove", move, true);
+    view.removeEventListener("pointerup", up, true);
+    view.removeEventListener("pointercancel", cancel, true);
+  }
+
+  function moved(next: PointerEvent) {
+    return Math.hypot(next.clientX - origin.x, next.clientY - origin.y) > DRAG_SLOP;
+  }
+
+  function move(next: PointerEvent) {
+    if (next.pointerId !== pointerId) return;
+
+    if (moved(next)) finish();
+  }
+
+  function up(next: PointerEvent) {
+    if (next.pointerId !== pointerId) return;
+    finish();
+
+    if (!moved(next)) select(shift);
+  }
+
+  function cancel(next: PointerEvent) {
+    if (next.pointerId !== pointerId) return;
+    finish();
+  }
+
+  view.addEventListener("pointermove", move, true);
+  view.addEventListener("pointerup", up, true);
+  view.addEventListener("pointercancel", cancel, true);
+
+  return finish;
+}
 
 function NoteBody({
   item,
@@ -204,14 +256,26 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
   const reference =
     item.kind === "reference" ? references.find((r) => r.path === item.path) : undefined;
 
-  function select(event: PointerEvent<HTMLElement>) {
+  const stopGrip = useRef<(() => void) | undefined>(undefined);
+
+  useEffect(() => () => stopGrip.current?.(), []);
+
+  function select(event: ReactPointerEvent<HTMLElement>) {
     if (event.button !== 0 || !event.isPrimary) return;
     const view = event.currentTarget.ownerDocument.defaultView;
 
     if (!view || !(event.target instanceof view.Element)) return;
 
-    if (event.target.closest("textarea, input, button, a, [data-canvas-grip], [data-direct]"))
+    stopGrip.current?.();
+    stopGrip.current = undefined;
+
+    if (event.target.closest("textarea, input, button, a, [data-direct]")) return;
+
+    if (event.target.closest("[data-canvas-grip]")) {
+      stopGrip.current = listenGrip(view, event, data.select);
+
       return;
+    }
 
     event.stopPropagation();
     data.select(event.shiftKey);
@@ -229,40 +293,54 @@ function FreeNode({ data }: NodeProps<FreeFlowNode>) {
       <header
         className={cn(
           "flex shrink-0 items-center gap-1 px-2 py-1 text-xs text-muted-foreground",
-          !selected &&
-            "pointer-events-none opacity-0 group-focus-within/free:pointer-events-auto group-focus-within/free:opacity-100 group-hover/free:pointer-events-auto group-hover/free:opacity-100",
+          item.kind === "note"
+            ? cn("border-b border-border/50 bg-muted/35", canDrag && "hover:bg-muted/60")
+            : !selected &&
+                "pointer-events-none opacity-0 group-focus-within/free:pointer-events-auto group-focus-within/free:opacity-100 group-hover/free:pointer-events-auto group-hover/free:opacity-100",
         )}
       >
         <span
           data-canvas-grip
           title={canDrag ? t.drag : undefined}
-          className={
-            canDrag
-              ? "shrink-0 cursor-grab p-1 active:cursor-grabbing"
-              : "shrink-0 cursor-default p-1 text-muted-foreground/35"
-          }
-        >
-          <GripVerticalIcon className="size-4" />
-        </span>
-        <span
-          style={labelScaled ? { "--note-label-font": `${labelFont}px` } : undefined}
           className={cn(
-            "mr-auto truncate",
-            labelScaled && "text-(length:--note-label-font) leading-tight",
+            "flex min-w-0 flex-1 items-center gap-1",
+            canDrag
+              ? "cursor-grab active:cursor-grabbing"
+              : "cursor-default text-muted-foreground/35",
           )}
         >
-          {freeLabel(item, t)}
+          <span className="shrink-0 p-1">
+            <GripVerticalIcon className="size-4" />
+          </span>
+          <span
+            style={labelScaled ? { "--note-label-font": `${labelFont}px` } : undefined}
+            className={cn(
+              "truncate",
+              labelScaled && "text-(length:--note-label-font) leading-tight",
+            )}
+          >
+            {freeLabel(item, t)}
+          </span>
         </span>
-        <Button
-          size="icon-xs"
-          variant="ghost"
-          disabled={locked}
-          aria-label={t.removeItem}
-          title={t.removeItem}
-          onClick={() => void sendOps(data.removeOps())}
+        <span
+          className={cn(
+            "flex shrink-0",
+            item.kind === "note" &&
+              !selected &&
+              "pointer-events-none opacity-0 group-focus-within/free:pointer-events-auto group-focus-within/free:opacity-100 group-hover/free:pointer-events-auto group-hover/free:opacity-100",
+          )}
         >
-          <Trash2Icon />
-        </Button>
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            disabled={locked}
+            aria-label={t.removeItem}
+            title={t.removeItem}
+            onClick={() => void sendOps(data.removeOps())}
+          >
+            <Trash2Icon />
+          </Button>
+        </span>
       </header>
       <div className="flex min-h-0 flex-1">
         {item.kind === "note" && (

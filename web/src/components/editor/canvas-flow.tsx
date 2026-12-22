@@ -6,7 +6,14 @@ import { rowsOf, type PlanningCanvas } from "../../../../src/core/planningCanvas
 import { api } from "../../api.ts";
 import { useLive } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { canvasOpening, frameRow } from "../../lib/canvas-viewport.ts";
+import {
+  BOTTOM_TOOLBAR_CLEARANCE,
+  canvasOpening,
+  frameRow,
+  frameRowsWithCompanion,
+  INITIAL_FIT_MIN_ZOOM,
+  READABLE_ZOOM,
+} from "../../lib/canvas-viewport.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { LiveState } from "../../lib/live.ts";
 import { planningEntry } from "../../lib/planning-entry.ts";
@@ -45,7 +52,9 @@ import { usePlanning } from "./planning-context.ts";
 import { shotTypes } from "./story-shot.tsx";
 import {
   clearFocusedRow,
+  focusedCompanion,
   focusedRow,
+  overview,
   overviewViewport,
   rememberViewport,
   savedViewport,
@@ -54,6 +63,8 @@ import {
 const nodeTypes = { ...shotTypes, ...rowTypes, ...freeTypes };
 
 const proOptions = { hideAttribution: true };
+
+const framePad = { x: overview.padding, top: overview.padding, bottom: BOTTOM_TOOLBAR_CLEARANCE };
 
 interface Props {
   itemId: string;
@@ -123,6 +134,9 @@ function pointerOf(event: MouseEvent | TouchEvent) {
   return touch !== undefined ? { x: touch.clientX, y: touch.clientY } : { x: 0, y: 0 };
 }
 
+export const openingOverview = (all: Rect, width: number, height: number) =>
+  overviewViewport(all, width, height, framePad);
+
 export function CanvasFlow(props: Props) {
   const workspace = useLive("workspace", api.workspace);
   const root = workspace.data?.root;
@@ -168,6 +182,7 @@ function CanvasFlowScope({
   const created = planningItem.doc.created;
   const flow = useReactFlow<CanvasFlowNode>();
   const [focus] = useState(() => focusedRow(itemId));
+  const [companion] = useState(() => focusedCompanion(itemId));
 
   const [opening] = useState(() => {
     const entry = planningEntry(page.book)?.rowId;
@@ -352,15 +367,9 @@ function CanvasFlowScope({
 
     const origin = rowOrigin();
 
-    const absolute = {
-      x: origin.x + node.position.x,
-      y: origin.y + node.position.y,
-    };
+    const absolute = { x: origin.x + node.position.x, y: origin.y + node.position.y };
 
-    const center = {
-      x: absolute.x + CUT_WIDTH / 2,
-      y: absolute.y + CUT_HEIGHT / 2,
-    };
+    const center = { x: absolute.x + CUT_WIDTH / 2, y: absolute.y + CUT_HEIGHT / 2 };
 
     const count = plan.shots.length;
     const from = node.data.number - 1;
@@ -431,14 +440,23 @@ function CanvasFlowScope({
 
   const rowBox = opening.kind === "row" ? rowBoxOf(nodes, opening.node) : undefined;
 
+  const companionBox =
+    opening.kind === "row" && opening.node === focus && companion !== undefined
+      ? rowBoxOf(nodes, companion)
+      : undefined;
+
+  const historyJump = opening.kind === "row" && opening.node === TEMP_ROW_NODE_ID;
+
   const openViewport =
     opening.kind === "remembered"
       ? opening.viewport
       : !pane
         ? undefined
         : rowBox
-          ? frameRow(rowBox, pane)
-          : overviewViewport(all, pane.width, pane.height);
+          ? companionBox
+            ? frameRowsWithCompanion([companionBox], [rowBox], pane, INITIAL_FIT_MIN_ZOOM)
+            : frameRow(rowBox, pane, historyJump ? READABLE_ZOOM : INITIAL_FIT_MIN_ZOOM)
+          : openingOverview(all, pane.width, pane.height);
 
   return (
     <div ref={holder} className="size-full">

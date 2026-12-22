@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 import { videoId } from "../../../../src/core/sceneSchema.ts";
+import { desktop } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { routeEditCommands } from "../../lib/edit-commands.ts";
 import { pointerOf } from "../../lib/item-pointer.ts";
@@ -53,10 +54,59 @@ const decodeBounds = Schema.decodeUnknownOption(WindowBounds);
 
 const decodeStoredBounds = Schema.decodeUnknownOption(Schema.fromJsonString(WindowBounds));
 
-/** The `window.open` features for the canvas window: where it last was, else a default size. */
+const CANVAS_SIZE = { width: 1180, height: 780 };
+
+const MIN_POPUP_WIDTH = 600;
+
+interface ScreenArea {
+  readonly availLeft?: number;
+  readonly availTop?: number;
+  readonly availWidth: number;
+  readonly availHeight: number;
+}
+
+/** In a plain browser, opens the canvas beside the board window inside the screen's available area. */
+function browserCanvasFeatures(): string | undefined {
+  if (desktop) return undefined;
+
+  const area: ScreenArea | undefined = window.screen;
+
+  if (area === undefined || !(area.availWidth > 0) || !(area.availHeight > 0)) return undefined;
+
+  const left = area.availLeft ?? 0;
+  const top = area.availTop ?? 0;
+  const height = Math.round(Math.min(CANVAS_SIZE.height, area.availHeight));
+
+  const alignedTop = Math.round(
+    Math.min(Math.max(window.screenY, top), Math.max(top, top + area.availHeight - height)),
+  );
+
+  const openerRight = window.screenX + window.outerWidth;
+  const rightSpace = left + area.availWidth - openerRight;
+  const leftSpace = window.screenX - left;
+
+  if (rightSpace >= MIN_POPUP_WIDTH) {
+    const width = Math.round(Math.min(CANVAS_SIZE.width, area.availWidth, rightSpace));
+
+    return `popup,width=${width},height=${height},left=${Math.round(openerRight)},top=${alignedTop}`;
+  }
+
+  if (leftSpace >= MIN_POPUP_WIDTH) {
+    const width = Math.round(Math.min(CANVAS_SIZE.width, area.availWidth, leftSpace));
+
+    return `popup,width=${width},height=${height},left=${Math.round(window.screenX - width)},top=${alignedTop}`;
+  }
+
+  const width = Math.round(Math.min(CANVAS_SIZE.width, area.availWidth));
+
+  return `popup,width=${width},height=${height},left=${Math.round(left + area.availWidth - width)},top=${alignedTop}`;
+}
+
+/** The `window.open` features for the canvas window: where it last was, else beside the board. */
 function canvasWindowFeatures(stored: string | null): string {
   return Option.match(Option.flatMap(Option.fromNullishOr(stored), decodeStoredBounds), {
-    onNone: () => "popup,width=1180,height=780",
+    onNone: () =>
+      browserCanvasFeatures() ?? `popup,width=${CANVAS_SIZE.width},height=${CANVAS_SIZE.height}`,
     onSome: ({ x, y, width, height }) => `popup,width=${width},height=${height},left=${x},top=${y}`,
   });
 }

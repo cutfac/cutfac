@@ -422,3 +422,39 @@ test("the canvas window outlives editor locks and reopens where it was; only the
     await unmount();
   }
 });
+
+test("in a plain browser, the canvas window opens beside the board within the screen's available area", async () => {
+  const { useItemCanvas } = await import("../web/src/components/editor/item-canvas.ts");
+  const { useEditorSession } = await import("../web/src/lib/editor-session.ts");
+  const { render, unmount } = await board();
+  const clear = { editing: false, history: false, preview: false, merging: false };
+  const opens: Array<() => void> = [];
+
+  function Probe() {
+    opens.push(useItemCanvas(item, useEditorSession().getRun(), clear).detach.open);
+
+    return null;
+  }
+
+  Object.defineProperty(main, "screen", {
+    value: { availLeft: 0, availTop: 0, availWidth: 1920, availHeight: 1080 },
+    configurable: true,
+  });
+  main.screenX = 200;
+  main.screenY = 100;
+  main.outerWidth = 1000;
+  main.outerHeight = 700;
+
+  try {
+    await render(createElement(Probe));
+    await act(() => opens.at(-1)!());
+    expect(main.opened).toEqual(["popup,width=720,height=780,left=1200,top=100"]);
+  } finally {
+    Reflect.deleteProperty(main, "screen");
+    main.screenX = 0;
+    main.screenY = 0;
+    main.outerWidth = 0;
+    main.outerHeight = 0;
+    await unmount();
+  }
+});

@@ -17,7 +17,7 @@ export interface FigureHalo {
 const CUT_HALO: FigureHalo = {
   color: "var(--figure-cut-halo)",
   opacity: "var(--figure-cut-halo-opacity)",
-  spread: 2,
+  spread: 1.5,
 };
 
 const cutInk = (color: FigureColor, space: InkSpace) => space === "cut" && color === "ink";
@@ -25,8 +25,8 @@ const cutInk = (color: FigureColor, space: InkSpace) => space === "cut" && color
 export const figureStroke = (color: FigureColor, space: InkSpace): string =>
   cutInk(color, space) ? "var(--figure-cut-ink)" : `var(--figure-${color})`;
 
-export const figureHalo = (color: FigureColor, space: InkSpace): FigureHalo | undefined =>
-  cutInk(color, space) ? CUT_HALO : undefined;
+export const figureHalo = (_color: FigureColor, space: InkSpace): FigureHalo | undefined =>
+  space === "cut" ? CUT_HALO : undefined;
 
 export function figureFill(color: FigureColor, fill: FigureFill, space: InkSpace): string {
   const stroke = figureStroke(color, space);

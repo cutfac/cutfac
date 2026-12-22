@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 
+import type { PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { openPalette } from "../../lib/app-commands.ts";
 import {
@@ -35,7 +36,8 @@ import {
   type CanvasCommand,
 } from "../../lib/canvas-commands.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
-import type { Beat } from "../../lib/storyboard.ts";
+import type { Beat, StoryTarget } from "../../lib/storyboard.ts";
+import { figureSelection } from "./canvas-data.ts";
 import { useFigureActions } from "./canvas-palette.tsx";
 import { CanvasShortcutHelp } from "./canvas-shortcut-help.tsx";
 import { requestTitleEdit } from "./canvas-title-edit.ts";
@@ -109,6 +111,15 @@ function Tool({
   );
 }
 
+function showStylePanel(
+  figureCount: number,
+  canvas: PlanningCanvas,
+  selection: StoryTarget | undefined,
+  items: readonly string[],
+): boolean {
+  return figureCount > 0 && figureSelection(canvas, selection, items);
+}
+
 export function CanvasTools({
   add,
   bounds,
@@ -139,11 +150,19 @@ export function CanvasTools({
   const comparing = state.matches({ ready: "comparing" });
   const lock = drawLock({ previewing, comparing, layoutLocked, pan });
 
+  const styleVisible = showStylePanel(
+    edit.figures.length,
+    board,
+    state.context.selection,
+    state.context.items,
+  );
+
   const actions = useFigureActions(
     edit,
     () => setHelp(true),
     disabled,
     !disabled && !layoutLocked && !!board.items.length,
+    styleVisible,
   );
 
   function choose(next: DrawTool | undefined) {
@@ -326,7 +345,7 @@ export function CanvasTools({
       data-figure-ui
       className="@container/tools pointer-events-none absolute inset-x-3 bottom-4 z-10 grid grid-cols-[1fr_auto_1fr] items-center gap-2 @max-xl/stage:grid-cols-[auto_minmax(0,1fr)_auto]"
     >
-      {edit.figures.length > 0 && (
+      {styleVisible && (
         <StylePanel
           edit={edit}
           space={state.context.selection?.figures === undefined ? "canvas" : "cut"}

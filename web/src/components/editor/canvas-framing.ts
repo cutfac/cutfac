@@ -1,6 +1,13 @@
 import { useOptionsStore, useReactFlow, useViewportStore } from "@xyflow/react";
 import { useEffect, useRef, useState } from "react";
 
+import {
+  BOTTOM_TOOLBAR_CLEARANCE,
+  frameRowsWithCompanion,
+  INITIAL_FIT_MIN_ZOOM,
+  type CanvasViewport,
+  type PaneSize,
+} from "../../lib/canvas-viewport.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import type { StoryPick } from "../../lib/storyboard.ts";
 import { newItemsToFrame, visibleRect, type SizedItem } from "./canvas-board.ts";
@@ -33,6 +40,48 @@ function frameItem(node: CanvasFlowNode): SizedItem | undefined {
     width: node.width ?? node.measured?.width ?? 0,
     height: node.height ?? node.measured?.height ?? 0,
   };
+}
+
+function showsRow(row: SizedItem, viewport: CanvasViewport, pane: PaneSize) {
+  const left = row.x * viewport.zoom + viewport.x;
+  const top = row.y * viewport.zoom + viewport.y;
+
+  return (
+    left >= -0.5 &&
+    top >= -0.5 &&
+    left + row.width * viewport.zoom <= pane.width + 0.5 &&
+    top + row.height * viewport.zoom <= pane.height - BOTTOM_TOOLBAR_CLEARANCE + 0.5
+  );
+}
+
+function frameAddedRows(
+  added: readonly SizedItem[],
+  active: SizedItem | undefined,
+  pane: PaneSize,
+  viewport: CanvasViewport,
+): CanvasViewport {
+  // panToRows pads both ends by `padding`; its bottom padding becomes the toolbar clearance.
+  const panPane = {
+    width: pane.width,
+    height: pane.height - BOTTOM_TOOLBAR_CLEARANCE + overview.padding,
+  };
+
+  const panned = panToRows(added, panPane, viewport, overview.padding);
+
+  const companion =
+    active !== undefined && !added.some((row) => row.id === active.id) ? active : undefined;
+
+  const framed = companion === undefined ? added : [companion, ...added];
+
+  if (framed.every((row) => showsRow(row, panned, pane))) return panned;
+
+  return frameRowsWithCompanion(
+    companion === undefined ? [] : [companion],
+    added,
+    pane,
+    Math.min(INITIAL_FIT_MIN_ZOOM, viewport.zoom),
+    viewport.zoom,
+  );
 }
 
 export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
@@ -131,6 +180,9 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
       } else free.push(item);
     }
 
+    const activeNode = nodes.find((node) => node.type === "row" && node.data.kind === "active");
+    const activeItem = activeNode === undefined ? undefined : frameItem(activeNode);
+
     const pick = session.get("storyPick");
     const before = seen.current ?? (pick && previousItems.get(pick));
 
@@ -156,7 +208,11 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
 
     const viewport = flow.getViewport();
     const pane = { width, height };
-    const visible = visibleRect(viewport, pane);
+
+    const visible = visibleRect(viewport, {
+      width,
+      height: height - BOTTOM_TOOLBAR_CLEARANCE,
+    });
 
     waiting.current = new Set([...waiting.current].filter((id) => present.has(id)));
 
@@ -175,9 +231,9 @@ export function useFrameNewItems(nodes: readonly CanvasFlowNode[]) {
     waiting.current = new Set();
 
     if (added.length > 0) {
-      const target = panToRows(added, pane, viewport, overview.padding);
+      const target = frameAddedRows(added, activeItem, pane, viewport);
 
-      if (target.x !== viewport.x || target.y !== viewport.y) {
+      if (target.x !== viewport.x || target.y !== viewport.y || target.zoom !== viewport.zoom) {
         void flow.setViewport(target, { duration: duration() });
 
         return;

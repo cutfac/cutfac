@@ -4,17 +4,24 @@ import { rowSize } from "../src/core/canvasLayout.ts";
 import { canvasBounds } from "../web/src/components/editor/canvas-board.ts";
 import { figureBoxes } from "../web/src/components/editor/figures/figure-targets.ts";
 import {
+  BOTTOM_TOOLBAR_CLEARANCE,
   canvasOpening,
   decodeViewports,
   frameRow,
+  frameRows,
+  frameRowsWithCompanion,
+  INITIAL_FIT_MIN_ZOOM,
   viewportIn,
   viewportsKey,
   withViewport,
   type CanvasViewport,
   type ViewportScope,
 } from "../web/src/lib/canvas-viewport.ts";
+import { installFakeWindow } from "./canvasWindowDom.ts";
 
 const pane = { width: 1450, height: 780 };
+
+installFakeWindow();
 
 // story-shot.tsx hides cut descriptions below 0.65 zoom.
 const DESCRIPTION_ZOOM = 0.65;
@@ -79,6 +86,190 @@ test("a row taller than the pane keeps its header in view", () => {
 
   expect(viewport.zoom).toBeCloseTo(0.66);
   expect(top).toBeCloseTo(24, 1);
+});
+
+test("a 7-cut row opens fully in view on a realistic pane", () => {
+  const view = { width: 1080, height: 720 };
+  const row = { x: 0, y: 80, ...rowSize(7) };
+  const viewport = frameRow(row, view, INITIAL_FIT_MIN_ZOOM);
+  const left = viewport.x + row.x * viewport.zoom;
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width);
+});
+
+test("a 14-cut row clamps at the initial fit floor and keeps its left edge in view", () => {
+  const view = { width: 1080, height: 720 };
+  const row = { x: 60, y: 80, ...rowSize(14) };
+  const viewport = frameRow(row, view, INITIAL_FIT_MIN_ZOOM);
+  const left = viewport.x + row.x * viewport.zoom;
+
+  expect(viewport.zoom).toBeCloseTo(INITIAL_FIT_MIN_ZOOM);
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left).toBeLessThan(view.width / 4);
+});
+
+test("framing an existing row together with a new row keeps both fully in view", () => {
+  const view = { width: 1080, height: 720 };
+  const existing = { x: 0, y: 80, ...rowSize(7) };
+  const added = { x: 0, y: existing.y + existing.height + 64, ...rowSize(7) };
+  const viewport = frameRows([existing, added], view, INITIAL_FIT_MIN_ZOOM);
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+
+  for (const row of [existing, added]) {
+    const left = viewport.x + row.x * viewport.zoom;
+    const top = viewport.y + row.y * viewport.zoom;
+
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+  }
+});
+
+test("a derived row directly below its source frames both rows inside the pane", () => {
+  const view = { width: 1080, height: 720 };
+  const source = { x: 0, y: 80, ...rowSize(7) };
+  const derived = { x: 0, y: source.y + source.height + 64, ...rowSize(7) };
+  const viewport = frameRowsWithCompanion([source], [derived], view, INITIAL_FIT_MIN_ZOOM);
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+
+  for (const row of [source, derived]) {
+    const left = viewport.x + row.x * viewport.zoom;
+    const top = viewport.y + row.y * viewport.zoom;
+
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+  }
+});
+
+test("two four-cut rows keep their bottom above the bottom toolbar clearance", () => {
+  const view = { width: 1080, height: 720 };
+  const first = { x: 0, y: 80, ...rowSize(4) };
+  const second = { x: 0, y: first.y + first.height + 64, ...rowSize(4) };
+  const viewport = frameRows([first, second], view, INITIAL_FIT_MIN_ZOOM);
+  const top = viewport.y + first.y * viewport.zoom;
+  const bottom = viewport.y + (second.y + second.height) * viewport.zoom;
+
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(bottom).toBeLessThanOrEqual(view.height - BOTTOM_TOOLBAR_CLEARANCE + 0.5);
+  expect(viewport.x + first.x * viewport.zoom).toBeGreaterThanOrEqual(0);
+  expect(viewport.x + (first.x + first.width) * viewport.zoom).toBeLessThanOrEqual(view.width);
+});
+
+test("an overview with no entry row keeps its bounds above the bottom toolbar clearance", async () => {
+  const { openingOverview } = await import("../web/src/components/editor/canvas-flow.tsx");
+  const view = { width: 1080, height: 720 };
+  const bounds = { x: 0, y: 0, width: 600, height: 1000 };
+  const viewport = openingOverview(bounds, view.width, view.height);
+  const top = viewport.y + bounds.y * viewport.zoom;
+  const bottom = viewport.y + (bounds.y + bounds.height) * viewport.zoom;
+
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(bottom).toBeLessThanOrEqual(view.height - BOTTOM_TOOLBAR_CLEARANCE + 0.5);
+});
+
+test("a widely separated companion never pulls the newly added row offscreen", () => {
+  const view = { width: 1080, height: 720 };
+  const active = { x: 0, y: 80, ...rowSize(7) };
+  const added = { x: 3000, y: 80, ...rowSize(7) };
+  const viewport = frameRowsWithCompanion([active], [added], view, INITIAL_FIT_MIN_ZOOM);
+  const left = viewport.x + added.x * viewport.zoom;
+  const top = viewport.y + added.y * viewport.zoom;
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left).toBeLessThan(view.width / 4);
+  expect(left + Math.min(added.width, 266) * viewport.zoom).toBeLessThanOrEqual(view.width);
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(top + added.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+});
+
+test("stacked rows that overflow the zoom floor still reveal every newly added row", () => {
+  const view = { width: 1080, height: 720 };
+  const active = { x: 0, y: 0, ...rowSize(7) };
+  const added = [456, 912, 1368].map((y) => ({ x: 0, y, ...rowSize(7) }));
+  const combined = frameRows([active, ...added], view, INITIAL_FIT_MIN_ZOOM);
+  const last = added.at(-1)!;
+
+  expect(combined.zoom).toBeCloseTo(INITIAL_FIT_MIN_ZOOM);
+  expect(combined.y + (last.y + last.height) * combined.zoom).toBeGreaterThan(view.height);
+
+  const viewport = frameRowsWithCompanion([active], added, view, INITIAL_FIT_MIN_ZOOM);
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+
+  for (const row of added) {
+    const left = viewport.x + row.x * viewport.zoom;
+    const top = viewport.y + row.y * viewport.zoom;
+
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+  }
+});
+
+test("new rows alone zoom out to fit even without a companion row", () => {
+  const view = { width: 1080, height: 720 };
+  const added = [0, 440, 880].map((y) => ({ x: 0, y, ...rowSize(7) }));
+  const viewport = frameRowsWithCompanion([], added, view, INITIAL_FIT_MIN_ZOOM, 1);
+
+  expect(viewport.zoom).toBeLessThan(1);
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+
+  for (const row of added) {
+    const left = viewport.x + row.x * viewport.zoom;
+    const top = viewport.y + row.y * viewport.zoom;
+
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + row.width * viewport.zoom).toBeLessThanOrEqual(view.width);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(top + row.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+  }
+});
+
+test("widely separated targets keep the newest added row onscreen", () => {
+  const view = { width: 1080, height: 720 };
+  const older = { x: 0, y: 80, ...rowSize(7) };
+  const newest = { x: 3000, y: 80, ...rowSize(7) };
+  const viewport = frameRowsWithCompanion([], [older, newest], view, INITIAL_FIT_MIN_ZOOM);
+  const left = viewport.x + newest.x * viewport.zoom;
+  const top = viewport.y + newest.y * viewport.zoom;
+
+  expect(viewport.zoom).toBeGreaterThanOrEqual(INITIAL_FIT_MIN_ZOOM);
+  expect(left).toBeGreaterThanOrEqual(0);
+  expect(left).toBeLessThan(view.width / 4);
+  expect(left + Math.min(newest.width, 266) * viewport.zoom).toBeLessThanOrEqual(view.width);
+  expect(top).toBeGreaterThanOrEqual(0);
+  expect(top + newest.height * viewport.zoom).toBeLessThanOrEqual(view.height);
+});
+
+test("a focused row carries an optional companion row and clears both", async () => {
+  const { clearFocusedRow, focusedCompanion, focusedRow, focusRowOnOpen, forgetFocusedRow } =
+    await import("../web/src/components/editor/story-viewport.ts");
+
+  focusRowOnOpen("item-companion", "row:new", "row:source");
+  expect(focusedRow("item-companion")).toBe("row:new");
+  expect(focusedCompanion("item-companion")).toBe("row:source");
+
+  clearFocusedRow("item-companion", "row:other");
+  expect(focusedRow("item-companion")).toBe("row:new");
+  expect(focusedCompanion("item-companion")).toBe("row:source");
+
+  clearFocusedRow("item-companion", "row:new");
+  expect(focusedRow("item-companion")).toBeUndefined();
+  expect(focusedCompanion("item-companion")).toBeUndefined();
+
+  focusRowOnOpen("item-forgotten", "row:new", "row:source");
+  forgetFocusedRow("item-forgotten");
+  expect(focusedRow("item-forgotten")).toBeUndefined();
+  expect(focusedCompanion("item-forgotten")).toBeUndefined();
 });
 
 test("a history row takes priority over the focused row and remembered viewport", () => {

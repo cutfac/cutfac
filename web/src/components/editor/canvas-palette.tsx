@@ -69,12 +69,14 @@ export function useFigureActions(
   showHelp: () => void,
   disabled: boolean,
   canSelect: boolean,
+  canStyle: boolean,
 ) {
   const t = useMessages().canvasFigures;
   const view = useCanvasWindow();
   const { history } = usePlanning()!;
   const { locked, snapping } = useFigureTools();
   const styleDisabled = edit.disabled || !edit.figures.length;
+  const styleKeysDisabled = styleDisabled || !canStyle;
   const fillable = edit.figures.some((item) => item.kind === "rect" || item.kind === "ellipse");
 
   const shortcuts = {
@@ -111,12 +113,12 @@ export function useFigureActions(
       MagnetIcon,
     ),
     help: action("canvasHelp", t.help, showHelp, false, "?", KeyboardIcon),
-    stroke: action("stroke", t.stroke, () => focusStyleRow(view, "stroke"), styleDisabled, "S"),
+    stroke: action("stroke", t.stroke, () => focusStyleRow(view, "stroke"), styleKeysDisabled, "S"),
     fill: action(
       "fill",
       t.fill,
       () => focusStyleRow(view, "fill"),
-      styleDisabled || !fillable,
+      styleKeysDisabled || !fillable,
       "G",
     ),
     editText: action(

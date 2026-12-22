@@ -27,7 +27,7 @@ import {
   type Session,
 } from "./figure-session.ts";
 import { figureMeasure, measureIn } from "./figure-text.ts";
-import { figureTools } from "./figure-tools.ts";
+import { figureTools, styleForSpace } from "./figure-tools.ts";
 
 interface Active {
   readonly pointerId: number;
@@ -186,7 +186,8 @@ export function useFigureGestures(ctx: FigureGestureContext): FigureGestures {
 
   function press(target: Element, sample: Sample) {
     const context = latest.current;
-    const { tool, style } = figureTools.get();
+    const tools = figureTools.get();
+    const { tool } = tools;
 
     if (tool === undefined) {
       const space = canvas();
@@ -215,7 +216,14 @@ export function useFigureGestures(ctx: FigureGestureContext): FigureGestures {
     }
 
     const space = hit.kind === "editable" ? cutSpace(hit.ref) : canvas();
-    const session = beginDrawing(space, tool, sample, envFor(space), style);
+
+    const session = beginDrawing(
+      space,
+      tool,
+      sample,
+      envFor(space),
+      styleForSpace(tools, space.key.kind),
+    );
 
     return { session, space, select: undefined };
   }

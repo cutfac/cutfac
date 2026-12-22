@@ -1,4 +1,5 @@
-import { useReactFlow, useViewportStore } from "@xyflow/react";
+import { useOptionsStore, useReactFlow, useViewportStore } from "@xyflow/react";
+import { useEffect, useRef } from "react";
 
 import {
   defaultItemSize,
@@ -6,6 +7,7 @@ import {
   placeFreeItem,
   type ActiveRowSelection,
   type CanvasBox,
+  type Place,
 } from "./canvas-board.ts";
 import { usePlanning } from "./planning-context.ts";
 
@@ -14,13 +16,37 @@ export function useCanvasAdd(boxes: readonly CanvasBox[], active: ActiveRowSelec
   const flow = useReactFlow();
   const width = useViewportStore((s) => s.width);
   const height = useViewportStore((s) => s.height);
+  const domNode = useOptionsStore((s) => s.domNode);
+  const lastPointer = useRef<{ x: number; y: number } | undefined>(undefined);
 
-  function placeNew(kind: "note" | "reference") {
+  useEffect(() => {
+    if (domNode === null) return;
+
+    const move = (event: PointerEvent) => {
+      lastPointer.current = { x: event.clientX, y: event.clientY };
+    };
+
+    const leave = () => {
+      lastPointer.current = undefined;
+    };
+
+    domNode.addEventListener("pointermove", move);
+    domNode.addEventListener("pointerleave", leave);
+
+    return () => {
+      domNode.removeEventListener("pointermove", move);
+      domNode.removeEventListener("pointerleave", leave);
+    };
+  }, [domNode]);
+
+  function placeNew(kind: "note" | "reference", anchor?: Place) {
     const at = placeFreeItem(
       flow.getViewport(),
       { width, height },
       defaultItemSize(kind),
       occupiedBoxes(boxes, active),
+      undefined,
+      anchor,
     );
 
     return { x: Math.round(at.x), y: Math.round(at.y) };
@@ -28,7 +54,9 @@ export function useCanvasAdd(boxes: readonly CanvasBox[], active: ActiveRowSelec
 
   function addNote() {
     const id = crypto.randomUUID();
-    const at = placeNew("note");
+    const pointer = lastPointer.current;
+    const anchor = pointer === undefined ? undefined : flow.screenToFlowPosition(pointer);
+    const at = placeNew("note", anchor);
 
     requestNoteFocus(id);
     void sendOps([{ op: "add", item: { id, kind: "note", ...at, text: "" } }]);

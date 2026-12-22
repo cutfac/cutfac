@@ -12,7 +12,7 @@ import { figureEngine, overlay } from "./figure-engine.ts";
 import { figureBoxes, layered, lookupOf } from "./figure-resolve.ts";
 import type { GestureSpace, ItemChange, Outcome } from "./figure-session.ts";
 import { LINE_HEIGHT, figureMeasure } from "./figure-text.ts";
-import { figureTools } from "./figure-tools.ts";
+import { figureTools, styleForSpace } from "./figure-tools.ts";
 import { selectWhenSaved, writeCanvas, writeCut } from "./figure-write.ts";
 
 type Frames = Pick<Window, "requestAnimationFrame">;
@@ -169,7 +169,9 @@ export function applyOutcome(
 }
 
 export function startText(space: GestureSpace, at: Point): void {
-  const { style, locked } = figureTools.get();
+  const tools = figureTools.get();
+  const { locked } = tools;
+  const style = styleForSpace(tools, space.key.kind);
   const id = newFigureId(space);
   const y = at.y - (FIGURE_FONT[style.size] * LINE_HEIGHT) / 2;
   const geom: FigureGeom = { id, kind: "text", x: at.x, y, text: "", style };
