@@ -79,10 +79,11 @@ short and factual; keep `<!-- learned:<id> -->`, delete `> Not read yet`.
    order so completed shots stay editable; for one scene use only its clip and omit `scenes`.
 7. Clean masters: no platform watermarks or UI. Every MP4 needs an AAC track matching the video's
    start and duration; pad with silence if needed.
-8. `verify_item`, fix every failed check. Call `review_media` on each video, follow its checklist
-   at phone size; also check only real assets appear, type/color match the brief, cuts land on
-   sound beats, and the hook reads in the first 2 seconds. Fix the three largest defects, render
-   and review again; stop when nothing fails or after three rounds, and say what is left.
+8. `verify_item`, fix every failed check. Call `review_media` on each video. Open the sheet and
+   strips in the returned `absDir` and follow the checklist at phone size. Check that only
+   real assets appear, type/color match the brief, cuts land on sound beats, and the hook reads
+   in the first 2 seconds. Fix the three largest defects, render and review again; stop when
+   nothing fails or after three rounds, and say what is left.
 9. Put post copy, caption and CTA in `notes` with `update_item`, following `about.md` on voice and
    call to action. Claims must be accurate.
 10. Set status to `review`.

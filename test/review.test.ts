@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Effect, FileSystem, Option, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { requestEdit } from "../src/core/edits.ts";
 import { InvalidRequest, NotFound } from "../src/core/errors.ts";
 import { createItem } from "../src/core/items.ts";
 import { importMedia } from "../src/core/mediaImport.ts";
@@ -18,8 +19,10 @@ import {
   sheetArgs,
 } from "../src/core/review.ts";
 import { SafeZone } from "../src/core/reviewSchema.ts";
+import { chooseStyleFrame, styleCheckView } from "../src/core/styleCheckStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
+import { frame as styleFrame, image, shot } from "./styleFrameFixtures.ts";
 import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(tempWorkspace("review"));
@@ -169,6 +172,32 @@ const addVideo = Effect.gen(function* () {
 });
 
 describe("reviewing an item's video", () => {
+  liveWithFfmpeg("reviewing style-frames.mp4 preserves the production's chosen frame", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Cut" });
+      const file = "style-frames.mp4";
+      yield* makeCutVideo(yield* ws.abs(`${item.dir}/${file}`));
+      const opening = shot("opening", styleFrame([image("hero", 90, 160, 90, 90)]));
+
+      const { feedback } = yield* requestEdit(item.id, {
+        body: "Produce the opening",
+        creative: { kind: "produce", plan: { title: "Cut", why: "Hook", shots: [opening] } },
+      });
+
+      const chosen = yield* chooseStyleFrame(item.id, {
+        production: feedback.id,
+        shot: opening.id,
+        frame: 12,
+      });
+
+      const review = yield* reviewMedia(item.id, file, { times: [0], transitions: [] });
+
+      expect(review.frames).toHaveLength(1);
+      expect(yield* styleCheckView(item.id, feedback.id)).toEqual(chosen);
+    }),
+  );
+
   liveWithFfmpeg(
     "renders frames, a sheet, and a strip across the cut, and replaces them on the next run",
     () =>

@@ -1,14 +1,27 @@
 import { Effect, Option } from "effect";
 
 import { InvalidRequest, NotFound } from "./errors.ts";
+import { fileKey } from "./fileName.ts";
 import { getItem } from "./items.ts";
 import { aspectOf, ffmpeg, probe, sceneCuts } from "./media.ts";
 import { ReviewDoc, type ReviewShot, type SafeZone } from "./reviewSchema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 
-/** Item subfolder with one review folder per video, named after the video. */
-const REVIEW_DIR = "review";
+const reserved = new Set(["style-frames", "film-row", "ranges", "media"]);
+
+function reviewFolder(file: string, range: boolean) {
+  const stem = file.replace(/\.[^.]+$/, "");
+
+  if (range) return stem;
+
+  const name = stem
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[ .]+$/, "");
+
+  return name === "" || reserved.has(name) ? `review/media/${fileKey(file)}` : `review/${stem}`;
+}
 
 /** Frames on the sheet when the caller names no times. */
 export const DEFAULT_FRAMES = 12;
@@ -157,8 +170,7 @@ export function sheetArgs(abs: string, frames: ReadonlyArray<ReviewShot>, portra
 /**
  * Render what a viewer would see, for the agent to judge before it hands the video off: frames
  * from the first to the last, a contact sheet of them, and a strip of frames across each cut.
- * Writes `review/<video name>/` in the item, with a `review.yaml` the board reads, replacing the
- * last review of that video.
+ * Replace just this video's review, keeping reserved folders for style checks, stills and ranges.
  */
 export const reviewMedia = Effect.fn("review.reviewMedia")(function* (
   id: string,
@@ -205,9 +217,9 @@ export const reviewMedia = Effect.fn("review.reviewMedia")(function* (
       ? yield* detectedCuts(input, notes)
       : yield* checkTimes("transition", options.transitions, { ...limits, max: MAX_STRIPS });
 
-  const base = range ? item.dir : `${item.dir}/${REVIEW_DIR}`;
-  const dir = `${base}/${file.replace(/\.[^.]+$/, "")}`;
+  const dir = `${item.dir}/${reviewFolder(file, range)}`;
   const abs = yield* ws.abs(dir);
+  yield* ws.safeDirectory(dir.slice(0, dir.lastIndexOf("/")));
   yield* ws.remove(dir);
   yield* ws.mkdir(`${dir}/frames`);
   yield* ws.mkdir(`${dir}/strips`);
