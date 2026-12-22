@@ -34,11 +34,11 @@ export interface RequestActions {
   pick: (feedback: Feedback, variant: Variant) => Promise<void>;
   /** What taking only the request's part of `variant` would make; changes nothing. */
   previewPart: (feedback: Feedback, variant: Variant, options: PartOptions) => Promise<PartPreview>;
-  /** Take the part previewed at `revision`; resolves once the item shows it, rejects if refused. */
+  /** Apply the preview at `revision` against the live `film` the user saw. Reports stale writes before rejecting. */
   applyPart: (
     feedback: Feedback,
     variant: Variant,
-    options: PartOptions & { readonly revision: string },
+    options: PartOptions & { readonly revision: string; readonly film?: string },
   ) => Promise<void>;
   /** Put back the version a kept request left the media in; resolves once it is there. */
   backTo: (feedback: Feedback, version: MediaVersion) => Promise<void>;

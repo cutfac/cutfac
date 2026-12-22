@@ -3,10 +3,13 @@ import { toast } from "sonner";
 
 import type { Composition } from "../../../../src/core/composition.ts";
 import type { Feedback, FollowUp, Media } from "../../api.ts";
+import { playbackUrl } from "../../api/client.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import type { Player } from "../../lib/player.ts";
 import { anchorOf, NO_TARGET, targetOf, withoutRegion, type Target } from "../../lib/target.ts";
+import { mediaUrl } from "./item-media.tsx";
 
 export function useSelection(
   player: Player,
@@ -37,21 +40,34 @@ export function useSelection(
 
   const clear = () => point(() => NO_TARGET);
 
+  const currentFilm = () => (session.composition === undefined ? film : session.composition?.film);
+
   /**
    * Show `name` and put the playhead at `at`, waiting for the file to load if it is another. A
    * docked canvas closes for it; one in its own window stays beside the editor.
    */
-  function goTo(name: string | undefined, at: number | undefined) {
+  function goTo(
+    name: string | undefined,
+    at: number | undefined,
+    available = files,
+    current = media?.name,
+  ) {
     if (!isDetached()) session.follow(null);
-    const next = files.find((entry) => entry.name === name);
-    const switching = next !== undefined && next.name !== media?.name;
+    const next = available.find((entry) => entry.name === name);
 
-    if (switching) setMediaName(next.name);
+    const switching =
+      name !== undefined &&
+      name !== current &&
+      (next !== undefined || name === currentFilm()?.output);
 
-    if (at === undefined || (next ?? media)?.kind !== "video") return;
+    if (switching) setMediaName(name);
 
-    if (switching) player.seekOnLoad(at);
-    else player.seek(at);
+    if (at !== undefined && (next ?? media)?.kind === "video") {
+      if (switching) player.seekOnLoad(at);
+      else player.seek(at);
+    }
+
+    return next;
   }
 
   function retarget(next: Target, name?: string) {
@@ -93,16 +109,25 @@ export function useSelection(
   }
 
   function applied(feedback: Feedback) {
-    goTo(feedback.media, undefined);
-    const selected = targetOf(feedback, film);
+    const latestItem = session.item ? (itemStore(session.item.id).data ?? session.item) : undefined;
+    const latestFilm = currentFilm();
+    const latestFiles = latestItem?.media ?? files;
+    const currentMedia = session.get("media") ?? media?.name;
+    const targetMedia = goTo(feedback.media, undefined, latestFiles, currentMedia);
+    const selected = targetOf(feedback, latestFilm);
 
     if (selected.lost) return clear();
 
-    if (!film || media?.name !== film.output || !feedback.context?.beforeRevision) {
-      player.seekOnLoad(anchorOf(selected) ?? 0, true);
+    if (!latestFilm || feedback.media !== latestFilm.output) {
+      if (targetMedia?.kind !== "video") return;
+      const expectedSrc = latestItem ? playbackUrl(mediaUrl(latestItem, targetMedia)) : undefined;
 
-      return;
+      return player.playFrom(anchorOf(selected) ?? 0, expectedSrc);
     }
+
+    if (currentMedia !== latestFilm.output) return player.seekOnLoad(anchorOf(selected) ?? 0, true);
+
+    if (!feedback.context?.beforeRevision) return player.playFrom(anchorOf(selected) ?? 0);
 
     const { start, end } = selected;
     const range = start !== undefined && end !== undefined ? { start, end } : undefined;

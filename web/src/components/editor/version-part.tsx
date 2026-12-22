@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { secondsAt, type LiveComposition } from "../../../../src/core/composition.ts";
+import { NO_REVISION } from "../../../../src/core/itemRevision.ts";
 import type {
   PartBlock as CorePartBlock,
   PartItem,
@@ -9,6 +10,7 @@ import type {
 import type { Feedback, Variant } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { type EditorSession, useEditorSession } from "../../lib/editor-session.ts";
+import { filmStore } from "../../lib/film-store.ts";
 import { StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
@@ -52,6 +54,7 @@ export interface ChoosingPart {
   readonly status: "choosing";
   readonly variant: Variant;
   readonly preview: Ready;
+  readonly seenFilm: string | undefined;
   readonly choices: Readonly<Record<string, PartSide>>;
   readonly split: boolean;
   readonly note: "changed" | undefined;
@@ -87,6 +90,13 @@ const snapshotOf = (session: EditorSession): SessionSnapshot => ({
   previewId: session.get("previewId"),
   revision: session.composition?.revision,
 });
+
+function seenFilmOf(session: EditorSession) {
+  const stored = session.item && filmStore(session.item.id).data;
+  const doc = stored === undefined ? session.composition : stored;
+
+  return doc === null ? NO_REVISION : doc?.revision;
+}
 
 export function useVersionPart(
   feedback: Feedback,
@@ -199,16 +209,10 @@ export function useVersionPart(
     setState({ status: "blocked", variantId, reason });
   };
 
-  const enter = (
-    variant: Variant,
-    preview: Ready,
-    choices: Readonly<Record<string, PartSide>>,
-    split: boolean,
-    note: "changed" | undefined,
-    seek: boolean,
-  ) => {
+  const enter = (selection: Omit<ChoosingPart, "status" | "busy">, seek = false) => {
     if (!alive.current) return;
 
+    const { preview, choices } = selection;
     const film = preview.film;
     const firstMedia = session.get("media");
     const position = session.player.position;
@@ -216,12 +220,9 @@ export function useVersionPart(
     loadingSnapshot.current = undefined;
     owned.current = film;
     setState({
+      ...selection,
       status: "choosing",
-      variant,
-      preview,
       choices: knownChoices(choices, preview.items),
-      split,
-      note,
       busy: false,
     });
     session.set("mergeFilm", film);
@@ -246,6 +247,7 @@ export function useVersionPart(
       await actions.applyPart(feedback, trial.variant, {
         ...options,
         revision: trial.preview.revision,
+        ...(trial.seenFilm !== undefined && { film: trial.seenFilm }),
       });
 
       if (!isCurrent(turn)) return;
@@ -256,7 +258,6 @@ export function useVersionPart(
 
       if (error instanceof StaleWrite) {
         setState({ ...trial, busy: false });
-        sendFailed(error);
 
         return;
       }
@@ -273,14 +274,7 @@ export function useVersionPart(
         }
 
         if (next.revision !== trial.preview.revision) {
-          enter(
-            trial.variant,
-            next,
-            knownChoices(options.choices, next.items),
-            trial.split,
-            "changed",
-            false,
-          );
+          enter({ ...trial, preview: next, seenFilm: seenFilmOf(session), note: "changed" });
 
           return;
         }
@@ -302,6 +296,7 @@ export function useVersionPart(
     if (state.status === "choosing" && state.busy) return;
 
     const turn = bump();
+    const seenFilm = seenFilmOf(session);
 
     release();
     loadingSnapshot.current = snapshotOf(session);
@@ -328,7 +323,10 @@ export function useVersionPart(
             return;
           }
 
-          await actions.applyPart(feedback, variant, { revision: preview.revision });
+          await actions.applyPart(feedback, variant, {
+            revision: preview.revision,
+            ...(seenFilm !== undefined && { film: seenFilm }),
+          });
 
           if (!isCurrent(turn)) return;
 
@@ -337,12 +335,23 @@ export function useVersionPart(
           return;
         }
 
-        enter(variant, preview, defaultChoices(preview), false, undefined, true);
+        enter(
+          {
+            variant,
+            preview,
+            seenFilm,
+            choices: defaultChoices(preview),
+            split: false,
+            note: undefined,
+          },
+          true,
+        );
       } catch (error) {
         if (!isCurrent(turn)) return;
 
         settleIdle();
-        sendFailed(error);
+
+        if (!(error instanceof StaleWrite)) sendFailed(error);
       }
     })();
   };
@@ -371,14 +380,7 @@ export function useVersionPart(
           return;
         }
 
-        enter(
-          current.variant,
-          next,
-          knownChoices(choices, next.items),
-          current.split,
-          current.note,
-          false,
-        );
+        enter({ ...current, preview: next, choices });
       } catch (error) {
         if (!isCurrent(turn)) return;
 
@@ -415,12 +417,10 @@ export function useVersionPart(
 
         if (allSeen(current.preview.items, next.items)) {
           const trial: ChoosingPart = {
-            status: "choosing",
-            variant: current.variant,
+            ...current,
             preview: next,
             choices,
             split: true,
-            note: current.note,
             busy: true,
           };
 
@@ -432,7 +432,7 @@ export function useVersionPart(
           return;
         }
 
-        enter(current.variant, next, choices, true, current.note, false);
+        enter({ ...current, preview: next, choices, split: true });
       } catch (error) {
         if (!isCurrent(turn)) return;
 

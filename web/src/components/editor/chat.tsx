@@ -38,7 +38,13 @@ import { useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { filmStore } from "../../lib/film-store.ts";
-import { ifMatchOf, StaleWrite, StoreUncertain, writeItem } from "../../lib/item-store.ts";
+import {
+  ifMatchOf,
+  itemStore,
+  StaleWrite,
+  StoreUncertain,
+  writeItem,
+} from "../../lib/item-store.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { trackLocalSave } from "../../lib/paint-timing.ts";
@@ -83,7 +89,7 @@ interface ChatProps {
 
 /** The conversation with the agent about this item: each request, its run, and its result. */
 export function Chat({
-  film,
+  film: liveFilm,
   item,
   media,
   run,
@@ -169,8 +175,14 @@ export function Chat({
 
   async function decide(
     send: (match: IfMatch) => Promise<ItemDetail>,
-    { part = "item", revision }: { part?: "item" | "history"; revision?: string } = {},
+    { part = "item", film }: { part?: "item" | "history"; film?: string } = {},
   ) {
+    const store = itemStore(item.id);
+    const owner = item.doc.created ?? "";
+
+    if (store.missing || (store.data && (store.data.doc.created ?? "") !== owner)) return undefined;
+
+    const ticket = store.ticket();
     const films = filmStore(item.id);
     const seen = films.data;
     let next: ItemDetail | undefined;
@@ -179,9 +191,14 @@ export function Chat({
       next = await writeItem(item.id, {
         owns: ["item", "history", "files"],
         send: async () => {
-          if (revision === undefined && seen === undefined) await films.refresh();
+          if (film === undefined && seen === undefined) {
+            await films.refresh();
+
+            if (!store.current(ticket)) return undefined;
+          }
+
           const current = seen === undefined ? films.data : seen;
-          const token = revision ?? (current === null ? NO_REVISION : current?.revision);
+          const token = film ?? (current === null ? NO_REVISION : current?.revision);
 
           if (token === undefined) throw new StoreUncertain();
 
@@ -190,20 +207,26 @@ export function Chat({
       });
     } catch (cause) {
       if (cause instanceof StaleWrite) await films.refresh().catch(() => undefined);
+
+      if (!store.current(ticket)) return undefined;
       throw cause;
     }
 
     if (next) await films.refresh().catch(() => undefined);
 
-    return next;
+    return store.current(ticket) ? next : undefined;
   }
 
+  const applied = (feedback: Feedback) => (next: ItemDetail | undefined) => {
+    if (next) onApplied(feedback);
+  };
+
   const actions: RequestActions = {
-    film,
+    film: liveFilm,
     show: onShow,
     reuse,
     point,
-    retarget: (feedback) => point(targetOf(feedback, film), feedback.media),
+    retarget: (feedback) => point(targetOf(feedback, liveFilm), feedback.media),
     compare: onCompare,
     run: (feedback, runner) => {
       if (runner !== agent) onAgent(runner);
@@ -263,41 +286,33 @@ export function Chat({
     pick: (feedback, variant) =>
       trackLocalSave(
         decide((match) => api.pickVariant(item.id, feedback.id, variant, match))
-          .then((next) => {
-            if (next) onApplied(feedback);
-          })
+          .then(applied(feedback))
           .catch(sendFailed),
       ),
     previewPart: (feedback, variant, options) =>
-      api.previewMerge(item.id, {
+      api.previewMerge(item.id, { feedbackId: feedback.id, variantId: variant.id, ...options }),
+    applyPart: (feedback, variant, { choices, split, revision, film }) => {
+      const body = {
         feedbackId: feedback.id,
         variantId: variant.id,
-        ...options,
-      }),
-    applyPart: (feedback, variant, options) =>
-      trackLocalSave(
-        decide(
-          (match) =>
-            api.applyMerge(
-              item.id,
-              {
-                feedbackId: feedback.id,
-                variantId: variant.id,
-                ...options,
-              },
-              match,
-            ),
-          { revision: options.revision },
-        ).then((next) => {
-          if (next) onApplied(feedback);
+        ...(choices !== undefined && { choices }),
+        ...(split !== undefined && { split }),
+        revision,
+      };
+
+      return trackLocalSave(
+        decide((match) => api.applyMerge(item.id, body, match), {
+          ...(film !== undefined && { film }),
+        }).then(applied(feedback), (error) => {
+          if (error instanceof StaleWrite) sendFailed(error);
+          throw error;
         }),
-      ),
+      );
+    },
     backTo: (feedback, version) =>
       trackLocalSave(
         decide((match) => api.restoreVersion(item.id, version.id, match), { part: "history" })
-          .then((next) => {
-            if (next) onApplied(feedback);
-          })
+          .then(applied(feedback))
           .catch(sendFailed),
       ),
     reword: (feedback, body) =>
@@ -481,5 +496,3 @@ function Paused({
     </div>
   );
 }
-
-/** The agent's edit, waiting for the user to keep it, undo it, or ask for more. */

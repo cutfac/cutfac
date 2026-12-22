@@ -41,6 +41,7 @@ export class Player {
   #resume: Resume | undefined;
   /** A time to jump to once the next file loads, for a jump that also switches the file. */
   #cue: number | undefined;
+  #cueSrc: string | undefined;
   /** Whether to play the next file once it loads, as a finished render's does. */
   #playOnLoad = false;
   /** Whether the last preview to detach was a composition, so a remount keeps its play state. */
@@ -81,21 +82,23 @@ export class Player {
 
     const onMetadata = () => {
       const resume = this.#resume;
+      this.#resume = undefined;
 
-      if (this.#cue !== undefined) {
-        this.seek(clamp(this.#cue, video.duration));
+      const mismatch = this.#cueSrc !== undefined && this.#cueSrc !== video.getAttribute("src");
+      const cue = mismatch ? undefined : this.#cue;
+      const play = !mismatch && this.#playOnLoad;
+
+      if (!mismatch) this.#clearCue();
+
+      if (cue !== undefined) {
+        this.seek(clamp(cue, video.duration));
       } else if (resume !== undefined && resume.path === pathOf(video.currentSrc)) {
         this.seek(clamp(resume.time, video.duration));
       }
 
-      this.#cue = undefined;
-      this.#resume = undefined;
       this.#read();
 
-      if (this.#playOnLoad) {
-        this.#playOnLoad = false;
-        this.play();
-      }
+      if (play) this.play();
     };
 
     const onPlay = () => {
@@ -157,8 +160,7 @@ export class Player {
     this.#holdPicture = holdPicture;
     this.#composition = true;
     this.#audioTime = audioTime;
-    const at = this.#cue ?? this.#state.time;
-    this.#cue = undefined;
+    const at = this.#takeCompositionCue() ?? this.#state.time;
     const previous = this.#compositionDetached ? this.#state : INITIAL;
     this.#compositionDetached = false;
     this.#set({ ...previous, time: at, muted: this.#muted });
@@ -189,18 +191,19 @@ export class Player {
     const current = this.#state.time;
 
     const time = clamp(
-      this.#cue ?? (edit ? positionAfter(edit.before, edit.after, current) : current),
+      this.#takeCompositionCue() ??
+        (edit ? positionAfter(edit.before, edit.after, current) : current),
       duration,
     );
 
-    this.#cue = undefined;
     this.#origin = originAt(performance.now(), time);
     this.#set({ ...this.#state, duration, time, ratio });
 
-    if (this.#playOnLoad || (!this.#state.paused && this.#frame === 0)) {
-      this.#playOnLoad = false;
-      this.play();
-    }
+    const play = this.#cueSrc === undefined && this.#playOnLoad;
+
+    if (play) this.#playOnLoad = false;
+
+    if (play || (!this.#state.paused && this.#frame === 0)) this.play();
   }
 
   play() {
@@ -236,6 +239,9 @@ export class Player {
   }
 
   pause() {
+    if (this.#cueSrc !== undefined) this.#clearCue();
+    else this.#playOnLoad = false;
+
     if (this.#composition) {
       if (this.#frame) cancelAnimationFrame(this.#frame);
       this.#frame = 0;
@@ -327,29 +333,42 @@ export class Player {
     this.#set({ ...this.#state, time: at });
   }
 
+  #clearCue() {
+    this.#cue = undefined;
+    this.#cueSrc = undefined;
+    this.#playOnLoad = false;
+  }
+
+  #takeCompositionCue() {
+    if (this.#cueSrc !== undefined) return undefined;
+    const cue = this.#cue;
+    this.#cue = undefined;
+
+    return cue;
+  }
+
   /** Jump to `time` in the file about to load, rather than the one showing now, and maybe play it. */
-  seekOnLoad(time: number, play = false) {
+  seekOnLoad(time: number, play = false, src?: string) {
     this.#cue = time;
+    this.#cueSrc = src;
     this.#playOnLoad = play;
   }
 
-  /** Play from `time` in the file showing: now if it has loaded, or once it does. */
-  playFrom(time: number) {
-    if (this.#composition) {
-      this.seek(time);
-      this.play();
-
-      return;
-    }
-
+  /** Play from `time` now if the requested source has loaded, or once it does. */
+  playFrom(time: number, expectedSrc?: string) {
     const video = this.#video;
 
-    if (video === undefined || video.readyState < HTMLMediaElement.HAVE_METADATA) {
-      this.seekOnLoad(time, true);
+    const ready =
+      expectedSrc === undefined
+        ? this.#composition ||
+          (video !== undefined && video.readyState >= HTMLMediaElement.HAVE_METADATA)
+        : video !== undefined &&
+          video.getAttribute("src") === expectedSrc &&
+          (video.readyState >= HTMLMediaElement.HAVE_METADATA ||
+            this.#state.settledSrc === expectedSrc);
 
-      return;
-    }
-
+    if (!ready) return this.seekOnLoad(time, true, expectedSrc);
+    this.#clearCue();
     this.seek(time);
     this.play();
   }
