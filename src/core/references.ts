@@ -145,20 +145,44 @@ export const listReferences = Effect.fn("references.listReferences")(function* (
   );
 });
 
-/**
- * `logo.png` → `logo-2.png`, `photos` → `photos-2`: the first name not in `taken`, which holds
- * lowercased names. Case is ignored because the Mac's disk treats `Logo.png` and `logo.png` as one
- * file.
- */
+const nameKey = (name: string) => name.normalize("NFC").toLowerCase();
+
 function freeName(name: string, dir: boolean, taken: ReadonlySet<string>): string {
   const ext = dir ? "" : extension(name);
   const stem = ext === "" ? name : name.slice(0, name.length - ext.length - 1);
   const suffix = name.slice(stem.length);
   let free = name;
 
-  for (let n = 2; taken.has(free.toLowerCase()); n++) free = `${stem}-${n}${suffix}`;
+  for (let n = 2; taken.has(nameKey(free)); n++) free = `${stem}-${n}${suffix}`;
 
   return free;
+}
+
+function nestedPaths() {
+  const directories = new Map<string, string>();
+  const siblings = new Map<string, Set<string>>();
+
+  return (path: string) => {
+    const parts = path.split("/");
+
+    return parts.reduce((parent, part, i) => {
+      const dir = i < parts.length - 1;
+      const key = `${parent}${nameKey(part)}`;
+      const existing = directories.get(key);
+
+      if (dir && existing !== undefined) return existing;
+
+      const taken = siblings.get(parent) ?? new Set<string>();
+      siblings.set(parent, taken);
+      const name = freeName(part, dir, taken);
+      taken.add(nameKey(name));
+      const allocated = `${parent}${name}${dir ? "/" : ""}`;
+
+      if (dir) directories.set(key, allocated);
+
+      return allocated;
+    }, "");
+  };
 }
 
 const publishReference = Effect.fnUntraced(function* (
@@ -221,12 +245,12 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
       continue;
     }
 
-    const grouped = folders.get(top);
+    const grouped = folders.get(nameKey(top));
     const file = { ...upload, path: rest.join("/") };
 
     if (grouped === undefined) {
       const files = [file];
-      folders.set(top, files);
+      folders.set(nameKey(top), files);
       entries.push({ name: top, dir: true, files });
     } else {
       grouped.push(file);
@@ -235,15 +259,16 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
 
   return yield* withReferences(folder, (held) =>
     Effect.gen(function* () {
-      const taken = new Set((yield* ws.list(root)).map((entry) => entry.name.toLowerCase()));
+      const taken = new Set((yield* ws.list(root)).map((entry) => nameKey(entry.name)));
       const added: string[] = [];
 
       for (const entry of entries) {
         const name = freeName(entry.name, entry.dir, taken);
-        taken.add(name.toLowerCase());
+        taken.add(nameKey(name));
+        const nested = nestedPaths();
 
         for (const file of entry.files) {
-          const to = file.path === "" ? `${root}/${name}` : `${root}/${name}/${file.path}`;
+          const to = file.path === "" ? `${root}/${name}` : `${root}/${name}/${nested(file.path)}`;
           yield* publishReference(file.source, to, held);
         }
 

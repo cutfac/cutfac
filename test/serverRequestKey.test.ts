@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test";
 
-import { Effect, Fiber, Layer, Option, Queue, Ref, Schema, Stream } from "effect";
+import { Effect, Fiber, Layer, Option, Queue, Ref, Result, Schema, Stream } from "effect";
 
 import { type RunInput, RunRegistry } from "../src/core/agentRun.ts";
-import { acceptEdit } from "../src/core/editAccept.ts";
+import { acceptEdit, steerEdit } from "../src/core/editAccept.ts";
+import { admitAttachments } from "../src/core/feedbackAdmission.ts";
 import {
   addFeedback,
   createItem,
@@ -12,7 +13,8 @@ import {
   resolveFeedback,
   updateItem,
 } from "../src/core/items.ts";
-import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
+import { changePlanning, preparePlanning, readPlanning } from "../src/core/planningStore.ts";
+import { feedbackForRequest } from "../src/core/requestKey.ts";
 import { setRun } from "../src/core/runQueue.ts";
 import { makeRunRegistry } from "../src/core/runRegistry.ts";
 import { ItemDoc } from "../src/core/schema.ts";
@@ -171,7 +173,108 @@ const interleavedServer = Effect.fnUntraced(function* <E>(
   );
 });
 
+const storedSteer = Effect.fnUntraced(function* (id: string) {
+  const { feedback } = yield* addFeedback(id, { body: "First" });
+  const input = { body: "Louder", requestKey: "steered" };
+  const saved = yield* steerEdit(id, feedback.id, input, () => Effect.succeed(true));
+
+  return { ...Option.getOrThrow(saved), input };
+});
+
 describe("request keys", () => {
+  it.live("planning replays a steer without checkpointing a newer draft", () =>
+    Effect.gen(function* () {
+      const { item, base, parent, plan } = yield* openBoard();
+      const { input } = yield* storedSteer(item.id);
+      yield* changePlanning(item.id, {
+        kind: "draft",
+        base,
+        expected: null,
+        value: { kind: "board", plan: { ...plan, title: "New draft" } },
+      });
+      const before = yield* readPlanning(item);
+
+      const replay = yield* preparePlanning(item.id, {
+        ...input,
+        creative: { kind: "board", base, parent },
+      });
+
+      expect(yield* readPlanning(item)).toEqual(before);
+      expect(replay).toMatchObject({ duplicate: true, steered: true });
+    }),
+  );
+
+  it.live("attachment admission replays a steer before validating a missing pointer", () =>
+    Effect.gen(function* () {
+      const { id } = yield* createItem({ title: "Clip" });
+      const { input } = yield* storedSteer(id);
+
+      const admission = yield* admitAttachments(id, {
+        ...input,
+        pointers: [{ kind: "item", item: { id: "gone" } }],
+      });
+
+      const replay = Option.getOrThrow(Result.getFailure(admission));
+      expect(replay).toMatchObject({ duplicate: true, steered: true });
+    }),
+  );
+
+  it.live("a follow-up is a duplicate even when its parent is the latest entry", () =>
+    Effect.gen(function* () {
+      const { id } = yield* createItem({ title: "Clip" });
+      const { item, input, feedback } = yield* storedSteer(id);
+
+      expect(feedbackForRequest(item, input.requestKey, feedback)).toMatchObject({
+        duplicate: true,
+        steered: true,
+      });
+    }),
+  );
+
+  for (const operation of ["acceptEdit", "addFeedback"] as const) {
+    it.live(`${operation} replays a stored follow-up instead of appending a request`, () =>
+      Effect.gen(function* () {
+        const { id } = yield* createItem({ title: "Clip" });
+        const { feedback, input } = yield* storedSteer(id);
+        yield* addFeedback(id, { body: "Later" });
+
+        const replay = yield* operation === "acceptEdit"
+          ? acceptEdit(id, input)
+          : addFeedback(id, input);
+
+        expect(replay).toMatchObject({
+          duplicate: true,
+          steered: true,
+          feedback: { id: feedback.id },
+        });
+        expect((yield* getItem(id)).doc.feedback).toHaveLength(2);
+      }),
+    );
+  }
+
+  it.live("a steer saved during queued dispatch is reported as a follow-up", () =>
+    Effect.gen(function* () {
+      const { id } = yield* createItem({ title: "Clip" });
+      const { item, feedback } = yield* addFeedback(id, { body: "First" });
+      const input = { body: "Louder", requestKey: "steered" };
+
+      const server = yield* interleavedServer(
+        item,
+        Effect.asVoid(steerEdit(id, feedback.id, input, () => Effect.succeed(true))),
+      );
+
+      const response = yield* server.sendJson("POST", `/api/item/edit?id=${id}`, {
+        ...input,
+        agent: "queue",
+      });
+
+      expect(yield* decodedOf(Receipt, response)).toMatchObject({
+        feedbackId: feedback.id,
+        steered: true,
+      });
+    }),
+  );
+
   it.live("media removed during dispatch rejects both sends without recording an answer", () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;
@@ -356,55 +459,30 @@ describe("request keys", () => {
       }),
   );
 
-  it.live("a repeated steered follow-up with the same requestKey is applied to the run once", () =>
-    Effect.gen(function* () {
-      const { release } = yield* fakeClaude;
-      const server = yield* boardServer();
-      yield* server.sendJson("POST", "/api/items", { title: "Clip" });
-      yield* ask(server, "First");
+  for (const concurrency of [1, 2]) {
+    it.live(`steered POSTs with the same requestKey apply once at concurrency ${concurrency}`, () =>
+      Effect.gen(function* () {
+        const { release } = yield* fakeClaude;
+        const server = yield* boardServer();
+        yield* server.sendJson("POST", "/api/items", { title: "Clip" });
+        yield* ask(server, "First");
 
-      const body = {
-        agent: "claude",
-        body: "Make it louder",
-        delivery: "steer",
-        requestKey: "steer-once",
-      };
+        const body = {
+          agent: "claude",
+          body: "Make it louder",
+          delivery: "steer",
+          requestKey: "steer-once",
+        };
 
-      const post = () =>
-        Effect.flatMap(server.sendJson("POST", "/api/item/edit?id=clip", body), (response) =>
-          decodedOf(Receipt, response),
-        );
+        const post = () =>
+          Effect.flatMap(server.sendJson("POST", "/api/item/edit?id=clip", body), (response) =>
+            decodedOf(Receipt, response),
+          );
 
-      const receipts = yield* Effect.all([post(), post()]);
+        const receipts = yield* Effect.all([post(), post()], { concurrency });
 
-      yield* expectSteeredOnce(server, release, body.requestKey, receipts);
-    }),
-  );
-
-  it.live("concurrent steered POSTs with the same requestKey are applied to the run once", () =>
-    Effect.gen(function* () {
-      const { release } = yield* fakeClaude;
-      const server = yield* boardServer();
-
-      yield* server.sendJson("POST", "/api/items", { title: "Clip" });
-      yield* ask(server, "First");
-
-      const requestKey = "steer-concurrent";
-
-      const send = () =>
-        Effect.flatMap(
-          server.sendJson("POST", "/api/item/edit?id=clip", {
-            agent: "claude",
-            body: "Make it louder",
-            delivery: "steer",
-            requestKey,
-          }),
-          (response) => decodedOf(Receipt, response),
-        );
-
-      const receipts = yield* Effect.all([send(), send()], { concurrency: 2 });
-
-      yield* expectSteeredOnce(server, release, requestKey, receipts);
-    }),
-  );
+        yield* expectSteeredOnce(server, release, body.requestKey, receipts);
+      }),
+    );
+  }
 });

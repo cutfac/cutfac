@@ -115,6 +115,35 @@ it.live("a name that differs only in case is taken too, so the first file stays"
   }),
 );
 
+for (const mode of ["separate drops", "one batch", "a nested folder"]) {
+  it.live(`preserves NFC and NFD filenames in ${mode}`, () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Launch" });
+      const prefix = mode === "a nested folder" ? "photos/2024/" : "";
+      const first = { source: yield* upload("first"), path: `${prefix}영상.png` };
+      const second = { source: yield* upload("second"), path: first.path.normalize("NFD") };
+
+      if (mode === "separate drops") {
+        yield* add(item.id, [first]);
+        yield* add(item.id, [second]);
+      } else {
+        yield* add(item.id, [first, second]);
+      }
+
+      const dir = `${item.dir}/references/${prefix}`;
+
+      const files = yield* Effect.forEach(yield* ws.list(dir), (file) =>
+        ws
+          .readText(`${dir}${file.name}`)
+          .pipe(Effect.map((text) => [file.name.normalize("NFC"), text])),
+      );
+
+      expect(Object.fromEntries(files)).toEqual({ "영상.png": "first", "영상-2.png": "second" });
+    }),
+  );
+}
+
 it.live("refuses a path that climbs out of the drop", () =>
   Effect.gen(function* () {
     const item = yield* createItem({ title: "Launch" });

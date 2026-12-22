@@ -13,7 +13,7 @@ import { creativeFor, type Planning, type PlanVersion } from "./planning.ts";
 import { advanceRows, canvasOf, rowOf } from "./planningCanvas.ts";
 import { loadPlanning, withPlanningWrite, writePlanning } from "./planningFile.ts";
 import { PlanValue } from "./planningResult.ts";
-import { feedbackForKey } from "./requestKey.ts";
+import { storedRequestForKey } from "./requestKey.ts";
 import { type Feedback, type FeedbackInput, ItemPointer } from "./schema.ts";
 import { Concept } from "./storyboard.ts";
 import { checkArtwork } from "./styleFrameStore.ts";
@@ -167,7 +167,12 @@ const checkpointRequest = Effect.fnUntraced(function* (
  * checkpoint is saved.
  */
 export type PlanningRequest =
-  | { readonly duplicate: true; readonly item: Item; readonly feedback: Feedback }
+  | {
+      readonly duplicate: true;
+      readonly item: Item;
+      readonly feedback: Feedback;
+      readonly steered: boolean;
+    }
   | {
       readonly duplicate: false;
       readonly input: FeedbackInput;
@@ -191,10 +196,10 @@ export const preparePlanning = <E = never, R = never>(
     id,
     Effect.gen(function* () {
       const item = yield* getItem(id);
-      const existing = feedbackForKey(item, input.requestKey);
+      const existing = storedRequestForKey(item, input.requestKey);
 
       if (Option.isSome(existing))
-        return { duplicate: true, item, feedback: existing.value } satisfies PlanningRequest;
+        return { duplicate: true, item, ...existing.value } satisfies PlanningRequest;
       const owner = ownerOf(item);
       yield* checkOwner(ifMatch, owner);
       const target = input.storyboard ?? input.creative;

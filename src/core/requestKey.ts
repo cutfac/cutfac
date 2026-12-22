@@ -15,9 +15,31 @@ export const feedbackForKey = (
     key === undefined ? undefined : item.doc.feedback.find((entry) => entry.requestKey === key),
   );
 
-/** The stored request for this key, or the new entry; duplicate says the stored one won. */
-export const feedbackForRequest = (item: FeedbackDoc, key: string | undefined, entry: Feedback) => {
-  const feedback = Option.getOrElse(feedbackForKey(item, key), () => entry);
+export const followUpForKey = (item: FeedbackDoc, key: string | undefined) =>
+  Option.fromUndefinedOr(
+    key === undefined
+      ? undefined
+      : item.doc.feedback.find((entry) =>
+          entry.followUps?.some((message) => message.requestKey === key),
+        ),
+  );
 
-  return { feedback, duplicate: feedback.id !== entry.id };
+export const storedRequestForKey = (
+  item: FeedbackDoc,
+  key: string | undefined,
+): Option.Option<{ readonly feedback: Feedback; readonly steered: boolean }> => {
+  const direct = feedbackForKey(item, key);
+
+  if (Option.isSome(direct)) return Option.some({ feedback: direct.value, steered: false });
+
+  return Option.map(followUpForKey(item, key), (feedback) => ({ feedback, steered: true }));
+};
+
+export const feedbackForRequest = (item: FeedbackDoc, key: string | undefined, entry: Feedback) => {
+  const { feedback, steered } = Option.getOrElse(storedRequestForKey(item, key), () => ({
+    feedback: entry,
+    steered: false,
+  }));
+
+  return { feedback, duplicate: steered || feedback.id !== entry.id, steered };
 };

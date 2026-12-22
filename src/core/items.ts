@@ -32,7 +32,7 @@ import {
   withEvidence,
 } from "./pointerEvidenceFiles.ts";
 import { checkAttachments } from "./references.ts";
-import { feedbackForKey, feedbackForRequest } from "./requestKey.ts";
+import { feedbackForRequest, storedRequestForKey } from "./requestKey.ts";
 import {
   type AgentPick,
   type EditContext,
@@ -292,12 +292,8 @@ export const feedbackMessage = Effect.fn("items.feedbackMessage")(function* (
 });
 
 /**
- * Append a comment or edit request; `waiting` lines it up for the board's agent. An approved item
- * goes back to review. Its attachments are admitted here, before the item is locked, unless
- * `admitted` already holds them. The item is named as its folder is on disk. The parts' files are
- * staged before the item is locked; its id is picked under the lock, and the files move into the
- * request's folder as it is saved. A request sent before is found by its key before `ifMatch` is
- * checked, so a retry still finds what its first send saved.
+ * Admit and stage attachments before locking, then pick the request id and move the files
+ * under the lock. Check retries before `ifMatch`: the first send changed the item.
  */
 export const addFeedback = Effect.fn("items.addFeedback")(function* (
   id: string,
@@ -313,6 +309,13 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   yield* requireItemDir(id);
   const owner = Option.getOrElse(yield* itemOnDisk(id), () => id);
 
+  if (input.requestKey !== undefined) {
+    const item = yield* getItem(owner);
+    const prior = storedRequestForKey(item, input.requestKey);
+
+    if (Option.isSome(prior)) return { item, ...prior.value, duplicate: true as const };
+  }
+
   const admission: Admission =
     admitted !== undefined || !hasItemPointers(input)
       ? Result.succeed(admitted ?? {})
@@ -325,7 +328,7 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
   const addTo =
     (files: RequestFiles, staged: ReadonlyArray<StagedPart>) => (doc: ItemDoc, current: Item) =>
       Effect.gen(function* () {
-        if (Option.isSome(feedbackForKey(current, input.requestKey))) return doc;
+        if (Option.isSome(storedRequestForKey(current, input.requestKey))) return doc;
         yield* checkMatch(ifMatch, "item", ownerOf(current), current.revision);
         const kept = notesKept ? yield* keptObservations(owner) : [];
         const shot = input.shot === undefined ? undefined : yield* storedShot(current, input.shot);
@@ -386,9 +389,9 @@ export const addFeedback = Effect.fn("items.addFeedback")(function* (
       const item = yield* mutateItem(owner, addTo(files, staged), committing(dir, files, staged));
       const stored = yield* Ref.get(files.committed);
       const key = stored ? undefined : input.requestKey;
-      const { feedback } = feedbackForRequest(item, key, item.doc.feedback.at(-1)!);
+      const { feedback, steered } = feedbackForRequest(item, key, item.doc.feedback.at(-1)!);
 
-      return { item, feedback, ...(!stored && { duplicate: true as const }) };
+      return { item, feedback, ...(!stored && { duplicate: true as const, steered }) };
     }),
   );
 });

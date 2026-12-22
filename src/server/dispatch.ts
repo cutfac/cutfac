@@ -1,7 +1,7 @@
 import { Effect, Option, Predicate, Schedule } from "effect";
 
 import { RunRegistry } from "../core/agentRun.ts";
-import { acceptEdit, followUpForKey, skipsMedia, steerEdit } from "../core/editAccept.ts";
+import { acceptEdit, skipsMedia, steerEdit } from "../core/editAccept.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
 import { waitingLine, waitingPick } from "../core/editWaiting.ts";
 import { Conflict } from "../core/errors.ts";
@@ -9,7 +9,7 @@ import { hasItemPointers } from "../core/itemPointers.ts";
 import { checkOwner, type IfMatch, ownerOf } from "../core/itemRevision.ts";
 import { findFeedback, getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";
-import { feedbackForKey } from "../core/requestKey.ts";
+import { storedRequestForKey } from "../core/requestKey.ts";
 import type {
   AgentChoice,
   AgentName,
@@ -139,12 +139,10 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
   const material = yield* EditMaterial;
   const active = yield* runs.active(id);
   const item = yield* getItem(id);
-  const existing = feedbackForKey(item, input.requestKey);
+  const existing = storedRequestForKey(item, input.requestKey);
 
-  if (Option.isSome(existing)) return yield* resent(id, existing.value);
-  const followUp = followUpForKey(item, input.requestKey);
-
-  if (Option.isSome(followUp)) return yield* resent(id, followUp.value, true);
+  if (Option.isSome(existing))
+    return yield* resent(id, existing.value.feedback, existing.value.steered);
 
   const authorizeOnce = yield* Effect.cached(authorize);
 
@@ -187,7 +185,8 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
   if (via === "queue") {
     const accepted = yield* accept();
 
-    if (accepted.duplicate === true) return yield* resent(id, accepted.feedback);
+    if (accepted.duplicate === true)
+      return yield* resent(id, accepted.feedback, accepted.steered === true);
 
     return receipt(accepted, { sent: "queue", warnings: [] });
   }
@@ -222,7 +221,8 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
   if (Option.isSome(problem)) {
     const accepted = yield* accept();
 
-    if (accepted.duplicate === true) return yield* resent(id, accepted.feedback);
+    if (accepted.duplicate === true)
+      return yield* resent(id, accepted.feedback, accepted.steered === true);
 
     const dispatched = queuedInstead(problem.value);
 
@@ -234,7 +234,8 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
 
   const accepted = yield* accept(pick);
 
-  if (accepted.duplicate === true) return yield* resent(id, accepted.feedback);
+  if (accepted.duplicate === true)
+    return yield* resent(id, accepted.feedback, accepted.steered === true);
 
   if (busy) {
     return receipt(accepted, { sent: via, warnings: missed });

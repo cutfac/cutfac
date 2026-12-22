@@ -26,12 +26,14 @@ import {
 } from "./items.ts";
 import { isPlanning } from "./planningResult.ts";
 import { type PlanningRequest, freezeProduction, preparePlanning } from "./planningStore.ts";
-import { feedbackForKey } from "./requestKey.ts";
+import { feedbackForKey, followUpForKey, storedRequestForKey } from "./requestKey.ts";
 import type { Steer } from "./runRegistry.ts";
 import type { AgentPick, EditContext, Feedback, FeedbackInput, FollowUp } from "./schema.ts";
 import { storedShot } from "./shotContext.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
+
+export { followUpForKey };
 
 export interface EditRequested {
   readonly item: Item;
@@ -48,6 +50,7 @@ export interface EditAccepted {
   readonly live: LiveComposition | undefined;
   /** The board already sent this request: its stored entry, made and prepared before. */
   readonly duplicate?: true;
+  readonly steered?: true;
 }
 
 const planningOrCanvas = (input: FeedbackInput) =>
@@ -104,15 +107,6 @@ const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput)
   return undefined;
 });
 
-export const followUpForKey = (item: Item, key: string | undefined) =>
-  Option.fromUndefinedOr(
-    key === undefined
-      ? undefined
-      : item.doc.feedback.find((entry) =>
-          entry.followUps?.some((message) => message.requestKey === key),
-        ),
-  );
-
 export const steerEdit = Effect.fn("edits.steerEdit")(function* <E = never, R = never>(
   id: string,
   feedbackId: string,
@@ -129,11 +123,7 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* <E = never, R = 
     { id },
     mutateItem(id, (doc, current) =>
       Effect.gen(function* () {
-        if (
-          Option.isSome(feedbackForKey(current, input.requestKey)) ||
-          Option.isSome(followUpForKey(current, input.requestKey))
-        )
-          return doc;
+        if (Option.isSome(storedRequestForKey(current, input.requestKey))) return doc;
         yield* checkOwner(ifMatch, ownerOf(current));
         const original = yield* findFeedback(current, feedbackId);
         const media = yield* editMedia(current, input);
@@ -298,16 +288,19 @@ const selectEdit = Effect.fnUntraced(function* <E, R>(
   };
 });
 
-const duplicate = (item: Item, feedback: Feedback): EditAccepted => ({
+const duplicate = (item: Item, feedback: Feedback, steered = false): EditAccepted => ({
   item,
   feedback,
   warnings: [],
   live: undefined,
   duplicate: true,
+  ...(steered && { steered: true }),
 });
 
 const priorRequest = (item: Item, key: string | undefined) =>
-  Option.map(feedbackForKey(item, key), (feedback) => duplicate(item, feedback));
+  Option.map(storedRequestForKey(item, key), ({ feedback, steered }) =>
+    duplicate(item, feedback, steered),
+  );
 
 /**
  * Record an edit request: fix its film revision and selection, and mark `preparing` when the
@@ -345,7 +338,7 @@ const acceptSelected = Effect.fnUntraced(function* <E, R>(
   }
 
   if (selection.success.duplicate)
-    return duplicate(selection.success.item, selection.success.feedback);
+    return duplicate(selection.success.item, selection.success.feedback, selection.success.steered);
 
   const { media, prepared, canvas, pointed, checkpointed } = selection.success;
   const film = media?.live;
@@ -415,9 +408,15 @@ const acceptSelected = Effect.fnUntraced(function* <E, R>(
     ),
   );
 
-  if (fresh.duplicate === true) return duplicate(fresh.item, fresh.feedback);
+  if (fresh.duplicate === true) return duplicate(fresh.item, fresh.feedback, fresh.steered);
 
-  if (startAtAcceptance) return { ...fresh, warnings: [], live: film } satisfies EditAccepted;
+  if (startAtAcceptance)
+    return {
+      item: fresh.item,
+      feedback: fresh.feedback,
+      warnings: [],
+      live: film,
+    } satisfies EditAccepted;
 
   const warnings = yield* freezeProduction(fresh.item, fresh.feedback).pipe(
     Effect.match({

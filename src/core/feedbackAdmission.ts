@@ -2,13 +2,14 @@ import { Effect, Option, Result } from "effect";
 
 import { type CheckedPointers, checkItemPointers } from "./itemPointers.ts";
 import { type Item, getItem } from "./itemRead.ts";
-import { feedbackForKey } from "./requestKey.ts";
+import { storedRequestForKey } from "./requestKey.ts";
 import type { Feedback, FeedbackInput } from "./schema.ts";
 
 interface StoredRequest {
   readonly item: Item;
   readonly feedback: Feedback;
   readonly duplicate: true;
+  readonly steered: boolean;
 }
 
 /** A request's attachments as admitted, or, as the failure, the request already stored. */
@@ -19,9 +20,9 @@ const storedBefore = Effect.fnUntraced(function* (id: string, key: string | unde
   if (key === undefined) return Option.none<StoredRequest>();
   const item = yield* getItem(id);
 
-  return Option.map(feedbackForKey(item, key), (feedback): StoredRequest => ({
+  return Option.map(storedRequestForKey(item, key), (stored): StoredRequest => ({
     item,
-    feedback,
+    ...stored,
     duplicate: true,
   }));
 });
