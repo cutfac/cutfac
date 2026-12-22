@@ -4,7 +4,7 @@ import { Conflict, InvalidRequest, NotFound, WorkspaceError } from "./errors.ts"
 import { withItemLease } from "./itemLock.ts";
 import { checkItemPointers } from "./itemPointers.ts";
 import { type Item, getItem, itemDir, requireItemDir } from "./itemRead.ts";
-import { type IfMatch, NO_REVISION, checkMatch, ownerOf, textRevision } from "./itemRevision.ts";
+import { type IfMatch, NO_REVISION, checkMatch, ownerOf } from "./itemRevision.ts";
 import {
   KEPT_FILE,
   type KeptChange,
@@ -64,29 +64,33 @@ const canonical = Effect.fnUntraced(function* (file: string, kept: ReadonlyArray
   return [...seen.values()];
 });
 
-const keptText = Effect.fnUntraced(function* (owner: string) {
+const keptBytes = Effect.fnUntraced(function* (owner: string) {
   const ws = yield* Workspace;
   const file = keptFile(ws, owner);
 
-  if (isScene(owner) || !(yield* ws.exists(file))) return Option.none<string>();
+  if (isScene(owner) || !(yield* ws.exists(file))) return Option.none<Uint8Array>();
 
-  return Option.some(yield* ws.readText(file));
+  return Option.some(yield* ws.peekBytes(yield* ws.regularFile(file), Number.MAX_SAFE_INTEGER));
 });
 
 /** The token of the list's raw bytes, whether or not they decode. */
-const keptRevision = (text: Option.Option<string>) =>
-  Option.match(text, { onNone: () => Effect.succeed(NO_REVISION), onSome: textRevision });
+const keptRevision = (bytes: Option.Option<Uint8Array>) =>
+  Option.match(bytes, {
+    onNone: () => NO_REVISION,
+    onSome: (data) => new Bun.CryptoHasher("sha256").update(data).digest("hex"),
+  });
 
-const decodeKept = Effect.fnUntraced(function* (owner: string, text: Option.Option<string>) {
-  if (Option.isNone(text)) return EMPTY;
+const decodeKept = Effect.fnUntraced(function* (owner: string, bytes: Option.Option<Uint8Array>) {
+  if (Option.isNone(bytes)) return EMPTY;
   const file = keptFile(yield* Workspace, owner);
-  const stored = yield* decode(text.value).pipe(Effect.mapError(fileError(file)));
+  const text = new TextDecoder().decode(bytes.value);
+  const stored = yield* decode(text).pipe(Effect.mapError(fileError(file)));
 
   return { ...stored, kept: yield* canonical(file, stored.kept) };
 });
 
 const readFile = Effect.fnUntraced(function* (owner: string) {
-  return yield* decodeKept(owner, yield* keptText(owner));
+  return yield* decodeKept(owner, yield* keptBytes(owner));
 });
 
 /** The videos kept on an item; none on a scene or without the file, an error when it can't be read. */
@@ -101,15 +105,15 @@ export const keptOrEmpty = (id: string) => readKept(id).pipe(Effect.orElseSuccee
 export const loadKept = Effect.fn("kept.load")(function* (id: string) {
   const read = yield* Effect.result(
     Effect.flatMap(spelledOnDisk(id), (owner) =>
-      Effect.map(keptText(owner), (text) => ({ owner, text })),
+      Effect.map(keptBytes(owner), (bytes) => ({ owner, bytes })),
     ),
   );
 
   if (Result.isFailure(read)) return { kept: EMPTY, revision: NO_REVISION };
-  const { owner, text } = read.success;
-  const kept = yield* decodeKept(owner, text).pipe(Effect.orElseSucceed(() => EMPTY));
+  const { owner, bytes } = read.success;
+  const kept = yield* decodeKept(owner, bytes).pipe(Effect.orElseSucceed(() => EMPTY));
 
-  return { kept, revision: yield* keptRevision(text) };
+  return { kept, revision: keptRevision(bytes) };
 });
 
 /** The kept videos as attachments to resolve, titled as they were kept. */
@@ -230,8 +234,8 @@ export const changeKept = Effect.fn("kept.change")(function* (
   yield* withItemLease("item", { id: owner }, (lease) =>
     Effect.gen(function* () {
       const item = yield* getItem(owner);
-      const stored = yield* keptText(owner);
-      yield* checkMatch(ifMatch, "kept", ownerOf(item), yield* keptRevision(stored));
+      const stored = yield* keptBytes(owner);
+      yield* checkMatch(ifMatch, "kept", ownerOf(item), keptRevision(stored));
       const reset = "reset" in named;
 
       const current = reset
@@ -263,8 +267,8 @@ const viewOf = (owner: string, entry: KeptEntry) =>
     }),
   );
 
-const keptView = (owner: string, text: Option.Option<string>) =>
-  decodeKept(owner, text).pipe(
+const keptView = (owner: string, bytes: Option.Option<Uint8Array>) =>
+  decodeKept(owner, bytes).pipe(
     Effect.flatMap(({ kept }) => Effect.forEach(kept, (entry) => viewOf(owner, entry))),
     Effect.match({
       onSuccess: (kept) => ({ kept }),
@@ -277,14 +281,14 @@ export const keptRevisionDetail = Effect.fn("kept.revisionDetail")(function* (it
   const owner = yield* spelledOnDisk(item.id);
 
   if (isScene(owner)) return { shown: {}, revision: NO_REVISION };
-  const read = yield* Effect.result(keptText(owner));
+  const read = yield* Effect.result(keptBytes(owner));
 
   if (Result.isFailure(read))
     return { shown: { kept: [], keptError: read.failure.message }, revision: NO_REVISION };
 
   return {
     shown: yield* keptView(owner, read.success),
-    revision: yield* keptRevision(read.success),
+    revision: keptRevision(read.success),
   };
 });
 

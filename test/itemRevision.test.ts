@@ -6,7 +6,7 @@ import { Effect } from "effect";
 import { updateDetails } from "../src/core/history.ts";
 import { NO_REVISION, staleRevision } from "../src/core/itemRevision.ts";
 import { type Item, addFeedback, createItem, getItem } from "../src/core/items.ts";
-import { changeKept } from "../src/core/keptStore.ts";
+import { changeKept, keptRevisionDetail, loadKept } from "../src/core/keptStore.ts";
 import { loadPlanning } from "../src/core/planningFile.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -167,6 +167,28 @@ it.live("a kept list is checked by its bytes, so a corrupt one can still be rese
     yield* changeKept(item.id, { reset: true }, { owner: owner(item), kept: corrupt });
 
     expect(yield* ws.readText(file)).not.toBe("{ not json");
+  }),
+);
+
+it.live("a reset cannot replace different corrupt kept bytes that decode to the same text", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const item = yield* createItem({ title: "Harbor" });
+    const file = `${item.dir}/pointers.json`;
+    yield* ws.writeBytes(file, Uint8Array.of(0xff));
+    const seen = yield* keptRevisionDetail(item);
+    const replacement = Uint8Array.of(0xfe);
+    yield* ws.writeBytes(file, replacement);
+    const current = yield* loadKept(item.id);
+
+    const error = yield* Effect.flip(
+      changeKept(item.id, { reset: true }, { owner: owner(item), kept: seen.revision }),
+    );
+
+    expect(current.revision).not.toBe(seen.revision);
+    expect(current.revision).toBe(createHash("sha256").update(replacement).digest("hex"));
+    expect(error).toStrictEqual(staleRevision("kept", current.revision));
+    expect(yield* ws.peekBytes(yield* ws.abs(file), 2)).toEqual(replacement);
   }),
 );
 
