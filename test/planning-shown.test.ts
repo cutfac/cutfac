@@ -88,14 +88,15 @@ test("a request about a row stops when the plan that row shows changed under it"
   }
 });
 
+// The coordinates a straight arrow and this move resolve to differ by a hair across the round trip.
 const arrow = {
   id: "look",
   kind: "arrow",
-  x: 40,
-  y: 88,
+  x: 32.1,
+  y: 543,
   rev: 8,
   start: { x: 0, y: 0 },
-  end: { x: 20, y: 0, bind: { to: { row: row.id, cut: "door" } } },
+  end: { x: 10, y: 0, bind: { to: { row: row.id, cut: "door" } } },
 } as const;
 
 const bound = savedAt(8, [row, sticky, arrow]);
@@ -136,7 +137,7 @@ for (const scenario of ["moved", "shifted", "rebound"] as const) {
     const { toast } = await import("sonner");
     const editor = await planningEditor(`arrow ${scenario}`, bound);
     const { canvas } = editor;
-    const place = { op: "move", id: row.id, x: 300, y: 0 } as const;
+    const place = { op: "move", id: row.id, x: -327, y: 0 } as const;
     const answer = Promise.withResolvers<PlanningResult>();
     using errors = spyOn(toast, "error").mockReturnValue("");
     using writes = spyOn(editor.api, "changePlanning").mockReturnValue(answer.promise);
@@ -207,7 +208,7 @@ test("a whole-board chat stands on the writes the board still has in flight", as
   const { toast } = await import("sonner");
   const editor = await planningEditor("whole board write", bound);
   const { canvas } = editor;
-  const place = { op: "move", id: row.id, x: 300, y: 0 } as const;
+  const place = { op: "move", id: row.id, x: -327, y: 0 } as const;
   const answer = Promise.withResolvers<PlanningResult>();
   using errors = spyOn(toast, "error").mockReturnValue("");
   using writes = spyOn(editor.api, "changePlanning").mockReturnValue(answer.promise);

@@ -12,7 +12,6 @@ import { STALE_WRITE_TOAST } from "../../lib/notify.ts";
 import { bookOf } from "../../lib/planning-lane.ts";
 import { followShots } from "../../lib/storyboard.ts";
 import { rowPlan } from "./canvas-data.ts";
-import { sameCanvasItems } from "./canvas-guards.ts";
 import { sameContent } from "./canvas-history.ts";
 
 export function selectionChanged() {
@@ -72,6 +71,39 @@ function asDrawn(named: ReadonlySet<string>, canvas: PlanningCanvas, book: Plann
   };
 }
 
+type DrawnItem = PlanningCanvas["items"][number];
+
+type DrawnArrow = Extract<DrawnItem, { readonly kind: "arrow" }>;
+
+const atOrigin = { x: 0, y: 0 };
+
+const corners = (arrow: DrawnArrow) => [
+  arrow.x,
+  arrow.y,
+  arrow.start.x,
+  arrow.start.y,
+  arrow.end.x,
+  arrow.end.y,
+];
+
+const withoutCorners = (arrow: DrawnArrow): DrawnArrow => ({
+  ...arrow,
+  ...atOrigin,
+  start: { ...arrow.start, ...atOrigin },
+  end: { ...arrow.end, ...atOrigin },
+});
+
+/** Storing an arrow puts its ends relative to its corner, which can shift them by a hair. */
+function sameDrawn(before: DrawnItem, after: DrawnItem) {
+  if (before.kind !== "arrow" || after.kind !== "arrow") return sameContent(before, after);
+  const theirs = corners(after);
+
+  return (
+    sameContent(withoutCorners(before), withoutCorners(after)) &&
+    corners(before).every((value, index) => Math.abs(value - theirs[index]!) < 1e-9)
+  );
+}
+
 /**
  * Whether the canvas a request names is still the one the page showed: the same items, drawn the
  * same way, over the same plan in every row it names. `superseded` says the page's own save wrote
@@ -86,9 +118,15 @@ export function sameShownBoard(
 ): boolean {
   const named = new Set(ids);
   const canvas = canvasOf(book);
+  const was = new Map(asDrawn(named, seen, shownBook(shown)).items.map((item) => [item.id, item]));
+  const now = new Map(asDrawn(named, canvas, book).items.map((item) => [item.id, item]));
 
-  if (!sameCanvasItems(named, asDrawn(named, seen, shownBook(shown)), asDrawn(named, canvas, book)))
-    return false;
+  for (const id of named) {
+    const before = was.get(id);
+    const after = now.get(id);
+
+    if (before && after ? !sameDrawn(before, after) : before !== after) return false;
+  }
 
   for (const item of canvas.items) {
     if (item.kind !== "row" || !named.has(item.id)) continue;
