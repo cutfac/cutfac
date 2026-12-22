@@ -15,15 +15,16 @@ import { downloadComposition } from "../core/compositionDownload.ts";
 import { exportPlan } from "../core/compositionExport.ts";
 import { openRevision } from "../core/compositionRevision.ts";
 import { footage } from "../core/compositionScene.ts";
-import { editableSource, FootagePreview, replacementInfo } from "../core/compositionSource.ts";
+import { FootagePreview, replacementInfo } from "../core/compositionSource.ts";
 import {
   describeFilm,
   liveComposition,
   loadFilm,
   saveFilm,
   saveCommand,
+  saveSourceFilm,
 } from "../core/compositionStore.ts";
-import { Conflict, NotFound, StaleRevision } from "../core/errors.ts";
+import { Conflict, NotFound } from "../core/errors.ts";
 import { getItem, requireItemDir } from "../core/items.ts";
 import { Renders } from "../core/render.ts";
 import { ScrubPreview } from "../core/scrubPreview.ts";
@@ -157,20 +158,7 @@ export const compositionRoutes = HttpRouter.addAll(
             yield* workOn(id);
 
             if (source === undefined) yield* saveFilm(item, film, revision, { cause: "edit" });
-            else {
-              const base = yield* editableSource(item, source);
-              const reopen = "Open the latest video before editing it.";
-
-              if (base.revision !== revision)
-                return yield* new StaleRevision({
-                  message: reopen,
-                  part: "film",
-                  current: base.revision,
-                });
-
-              if (film.output !== base.film.output) return yield* new Conflict({ message: reopen });
-              yield* saveFilm(item, film, undefined, { cause: "edit", base });
-            }
+            else yield* saveSourceFilm(id, source, film, revision);
 
             return Option.getOrNull(yield* liveComposition(item));
           }),

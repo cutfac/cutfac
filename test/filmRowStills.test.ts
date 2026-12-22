@@ -9,7 +9,8 @@ import { CACHE } from "../src/core/compositionScheduler.ts";
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { deriveFilmRow } from "../src/core/filmRow.ts";
 import type { FilmRowRequest } from "../src/core/filmRowSchema.ts";
-import { sceneStills } from "../src/core/filmRowStills.ts";
+import { sceneStills, stageSceneStills } from "../src/core/filmRowStills.ts";
+import { staleRevision } from "../src/core/itemRevision.ts";
 import { probe } from "../src/core/media.ts";
 import { Planning } from "../src/core/planning.ts";
 import { MAIN_ROW, rowsOf } from "../src/core/planningCanvas.ts";
@@ -17,9 +18,11 @@ import { readPlanning } from "../src/core/planningStore.ts";
 import { runChecked } from "../src/core/process.ts";
 import { sceneDigest } from "../src/core/sceneDigest.ts";
 import { Workspace } from "../src/core/workspace.ts";
+import { STATE_DIR } from "../src/core/workspaceRoot.ts";
 import { filmRowRoutes } from "../src/server/filmRow.ts";
 import { testEffect } from "./effect.ts";
 import { filmFor, filmRowRequest, plainProduction } from "./filmRowFixtures.ts";
+import { itemFiles } from "./itemFiles.ts";
 import { decodedOf, workspaceRoutes } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
 
@@ -269,8 +272,7 @@ live(
             onSuccess: () => ({ ok: true as const }),
             onFailure: (error) => ({
               ok: false as const,
-              tag: error._tag,
-              message: error.message,
+              error,
             }),
           }),
         ),
@@ -283,17 +285,19 @@ live(
 
       const recolored = film.scenes.map((scene) => ({ ...scene, background: "#20a040" }));
 
-      yield* saveFilm(item, { ...film, scenes: recolored }, doc.revision);
+      const current = yield* saveFilm(item, { ...film, scenes: recolored }, doc.revision);
+      const before = yield* itemFiles(item.id);
       yield* Deferred.succeed(resume, undefined);
 
       const outcome = yield* Fiber.join(deriving);
 
-      expect(outcome).toEqual({
+      expect(outcome).toStrictEqual({
         ok: false,
-        tag: "Conflict",
-        message: "The video changed. Make the row again.",
+        error: staleRevision("film", current),
       });
       expect((yield* readPlanning(item)).versions).toHaveLength(1);
+      expect(yield* itemFiles(item.id)).toEqual(before);
+      expect(yield* (yield* Workspace).list(`${STATE_DIR}/film-row`)).toEqual([]);
     }),
   30000,
 );
@@ -326,7 +330,17 @@ live(
 
       expect(doc.published).toBeFalse();
 
-      const stills = yield* sceneStills(item, doc, [{ frame: 15 }, { frame: 40 }]);
+      const stills = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const staged = yield* stageSceneStills(item, doc, [{ frame: 15 }, { frame: 40 }]);
+
+          for (const still of staged.stills)
+            expect(yield* ws.exists(`${item.dir}/${still.src}`)).toBe(false);
+          yield* staged.publish;
+
+          return staged.stills;
+        }),
+      );
 
       expect(stills).toHaveLength(2);
 
@@ -339,6 +353,7 @@ live(
 
       expect(cache.filter((entry) => entry.name.endsWith(".m4a"))).toEqual([]);
       expect(yield* ws.list(`${item.dir}/review/film-row`)).toEqual([]);
+      expect(yield* ws.list(`${STATE_DIR}/film-row`)).toEqual([]);
     }),
   30000,
 );

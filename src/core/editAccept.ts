@@ -1,18 +1,19 @@
-import { Effect, Option, Predicate, Result } from "effect";
+import { Effect, Option, Predicate, Ref, Result } from "effect";
 
 import { checkAdoption } from "./adoption.ts";
 import { anchorSelection } from "./clipSelection.ts";
 import { type LiveComposition, sources } from "./composition.ts";
 import { checkSource, rememberRevision } from "./compositionRevision.ts";
-import { liveComposition } from "./compositionStore.ts";
+import { liveComposition, withFilmLock } from "./compositionStore.ts";
 import { newUuid } from "./crypto.ts";
 import { buildContext } from "./editContext.ts";
 import { editDir } from "./editFiles.ts";
 import { editImages, followUpPrompt } from "./editPrompt.ts";
 import { saveBefore } from "./editSnapshots.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
+import { withItemLock } from "./itemLock.ts";
 import { type CheckedPointers, checkItemPointers, hasItemPointers } from "./itemPointers.ts";
-import { type IfMatch, checkOwner, ownerOf } from "./itemRevision.ts";
+import { type IfMatch, checkOwner, NO_REVISION, ownerOf, staleRevision } from "./itemRevision.ts";
 import {
   type Item,
   addFeedback,
@@ -52,9 +53,11 @@ export interface EditAccepted {
 const planningOrCanvas = (input: FeedbackInput) =>
   input.canvas !== undefined || isPlanning({ ...input, body: input.body.trim() });
 
-/** A request is checked against the item's incarnation only; its film has its own revision. */
-const ownerOnly = (ifMatch: IfMatch | undefined): IfMatch | undefined =>
-  ifMatch === undefined ? undefined : { owner: ifMatch.owner };
+const reconcile = () =>
+  new Conflict({
+    message:
+      "Part of this request was saved, but the conversation could not be updated. Check the video and conversation before sending again.",
+  });
 
 export const skipsMedia = (input: FeedbackInput) => {
   // Trimming alone must not turn a message with a media selection into a command that ignores it.
@@ -72,17 +75,16 @@ export const skipsMedia = (input: FeedbackInput) => {
 const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput) {
   if (skipsMedia(input)) return undefined;
   const current = yield* liveComposition(item);
+  const revision = Option.isSome(current) ? current.value.revision : NO_REVISION;
+
+  if (input.revision !== undefined && input.revision !== revision)
+    return yield* staleRevision("film", revision);
 
   if (
     Option.isSome(current) &&
     (input.media === undefined || input.media === current.value.film.output)
   ) {
     const live = current.value;
-
-    if (input.revision !== undefined && input.revision !== live.revision)
-      return yield* new Conflict({
-        message: "The selected film has changed. Review it before sending.",
-      });
 
     return { name: live.film.output, kind: "video" as const, live };
   }
@@ -102,6 +104,15 @@ const editMedia = Effect.fnUntraced(function* (item: Item, input: FeedbackInput)
   return undefined;
 });
 
+export const followUpForKey = (item: Item, key: string | undefined) =>
+  Option.fromUndefinedOr(
+    key === undefined
+      ? undefined
+      : item.doc.feedback.find((entry) =>
+          entry.followUps?.some((message) => message.requestKey === key),
+        ),
+  );
+
 export const steerEdit = Effect.fn("edits.steerEdit")(function* <E = never, R = never>(
   id: string,
   feedbackId: string,
@@ -111,59 +122,122 @@ export const steerEdit = Effect.fn("edits.steerEdit")(function* <E = never, R = 
   ifMatch?: IfMatch,
 ) {
   if (hasItemPointers(input)) return Option.none<EditRequested>();
-  const current = yield* getItem(id);
-  yield* checkOwner(ifMatch, ownerOf(current));
-  const original = yield* findFeedback(current, feedbackId);
-  const media = yield* editMedia(current, input);
-  const message = yield* feedbackMessage(id, input, yield* newUuid);
+  const messageId = yield* newUuid;
+  const warnings = yield* Ref.make<ReadonlyArray<string>>([]);
 
-  yield* authorize;
-  const selected = input.timecode !== undefined || input.region !== undefined;
+  const saved = yield* withFilmLock(
+    { id },
+    mutateItem(id, (doc, current) =>
+      Effect.gen(function* () {
+        if (
+          Option.isSome(feedbackForKey(current, input.requestKey)) ||
+          Option.isSome(followUpForKey(current, input.requestKey))
+        )
+          return doc;
+        yield* checkOwner(ifMatch, ownerOf(current));
+        const original = yield* findFeedback(current, feedbackId);
+        const media = yield* editMedia(current, input);
+        const message = yield* feedbackMessage(id, input, messageId);
+        yield* authorize;
+        yield* checkOwner({ owner: ownerOf(current) }, ownerOf(yield* getItem(id)));
+        const selected = input.timecode !== undefined || input.region !== undefined;
 
-  const made =
-    media !== undefined && selected
-      ? yield* buildContext(current, message, media.name, media.kind, media.live)
-      : undefined;
+        const made =
+          media !== undefined && selected
+            ? yield* buildContext(current, message, media.name, media.kind, media.live)
+            : undefined;
 
-  const followUp: FollowUp = {
-    ...message,
-    requestKey: input.requestKey,
-    media: selected || media?.name !== original.media ? media?.name : undefined,
-    context:
-      media?.live !== undefined
-        ? { ...made?.context, revision: media.live.revision }
-        : made?.context,
-  };
+        const followUp: FollowUp = {
+          ...message,
+          requestKey: input.requestKey,
+          media: selected || media?.name !== original.media ? media?.name : undefined,
+          context:
+            media?.live !== undefined
+              ? { ...made?.context, revision: media.live.revision }
+              : made?.context,
+        };
 
-  const text = yield* followUpPrompt(current, followUp, input.variants);
-  const images = yield* editImages(current, followUp);
+        yield* Ref.set(warnings, made?.warnings ?? []);
 
-  if (!(yield* steer(message.id, text, images))) {
-    const ws = yield* Workspace;
-    yield* ws.remove(editDir(current, message.id)).pipe(Effect.ignore);
+        return yield* updateFeedback(doc, id, feedbackId, (entry) => ({
+          ...entry,
+          followUps: [...(entry.followUps ?? []), followUp],
+        }));
+      }),
+    ),
+  );
+
+  if (Option.isSome(feedbackForKey(saved, input.requestKey))) return Option.none<EditRequested>();
+  const prior = followUpForKey(saved, input.requestKey);
+
+  const entry = Option.isSome(prior)
+    ? prior.value
+    : yield* findFeedback(saved, feedbackId).pipe(Effect.mapError(reconcile));
+
+  const followUp = entry.followUps?.find((message) => message.id === messageId);
+
+  if (followUp === undefined) {
+    if (Option.isNone(prior)) return yield* reconcile();
+
+    return Option.some<EditRequested>({ item: saved, feedback: entry, warnings: [] });
+  }
+
+  // The run may need film → item to start. Release both before waiting for delivery, with the
+  // replay key already on disk. An interrupted send can never deliver the same message twice.
+  const delivered = yield* Effect.result(
+    Effect.gen(function* () {
+      const text = yield* followUpPrompt(saved, followUp, input.variants);
+      const images = yield* editImages(saved, followUp);
+      const owner = ifMatch?.owner ?? ownerOf(saved);
+
+      if (ownerOf(yield* getItem(id)) !== owner) return yield* reconcile();
+
+      return yield* steer(messageId, text, images);
+    }),
+  );
+
+  const accepted = Result.isSuccess(delivered) && delivered.success;
+
+  const item = yield* mutateItem(id, (doc, current) =>
+    Effect.gen(function* () {
+      if (ownerOf(current) !== (ifMatch?.owner ?? ownerOf(saved))) return yield* reconcile();
+      const stored = yield* findFeedback(current, feedbackId);
+
+      if (stored.followUps?.some((message) => message.id === messageId) !== true)
+        return yield* reconcile();
+
+      if (!accepted) {
+        const remaining = stored.followUps.filter((message) => message.id !== messageId);
+
+        return yield* updateFeedback(doc, id, feedbackId, (f) => ({
+          ...f,
+          followUps: remaining.length > 0 ? remaining : undefined,
+        }));
+      }
+
+      const wanted = input.variants;
+
+      if (wanted === undefined || wanted < 2) return doc;
+
+      return yield* updateFeedback(doc, id, feedbackId, (f) => ({
+        ...f,
+        variants: { saved: [], ...f.variants, wanted },
+      }));
+    }),
+  ).pipe(Effect.catchTag(["StaleRevision", "NotFound"], () => Effect.fail(reconcile())));
+
+  if (!accepted) {
+    yield* (yield* Workspace).remove(editDir(saved, messageId)).pipe(Effect.ignore);
+
+    if (Result.isFailure(delivered)) return yield* delivered.failure;
 
     return Option.none<EditRequested>();
   }
 
-  const item = yield* mutateItem(
-    id,
-    (doc) =>
-      updateFeedback(doc, id, feedbackId, (entry) => ({
-        ...entry,
-        followUps: [...(entry.followUps ?? []), followUp],
-        variants:
-          input.variants !== undefined && input.variants > 1
-            ? { saved: [], ...entry.variants, wanted: input.variants }
-            : entry.variants,
-      })),
-    undefined,
-    ownerOnly(ifMatch),
-  );
-
   return Option.some<EditRequested>({
     item,
     feedback: yield* findFeedback(item, feedbackId),
-    warnings: made?.warnings ?? [],
+    warnings: yield* Ref.get(warnings),
   });
 });
 
@@ -210,10 +284,18 @@ const selectEdit = Effect.fnUntraced(function* <E, R>(
   const prepared = planning.input;
   const adopted = prepared.creative;
 
-  if (adopted?.adopt !== undefined) yield* checkAdoption(current, adopted);
+  if (planning.checkpointed !== true && adopted?.adopt !== undefined)
+    yield* checkAdoption(current, adopted);
   yield* authorize;
 
-  return { duplicate: false as const, media, prepared, canvas: planning.canvas, pointed };
+  return {
+    duplicate: false as const,
+    media,
+    prepared,
+    canvas: planning.canvas,
+    pointed,
+    checkpointed: planning.checkpointed,
+  };
 });
 
 const duplicate = (item: Item, feedback: Feedback): EditAccepted => ({
@@ -236,21 +318,21 @@ const priorRequest = (item: Item, key: string | undefined) =>
  * so does `ifMatch`: the item must still be the incarnation it names, and a request on the plan
  * the plan it names, checked as the draft it was made from is saved.
  */
-export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R = never>(
-  target: string | Item,
+const acceptSelected = Effect.fnUntraced(function* <E, R>(
+  id: string,
   input: FeedbackInput,
-  waiting?: AgentPick,
-  authorize: Effect.Effect<void, E, R> = Effect.void,
-  ifMatch?: IfMatch,
+  waiting: AgentPick | undefined,
+  authorize: Effect.Effect<void, E, R>,
+  ifMatch: IfMatch | undefined,
 ) {
-  const current = Predicate.isString(target) ? yield* getItem(target) : target;
-  const { id } = current;
+  const current = yield* getItem(id);
   const existing = priorRequest(current, input.requestKey);
 
   if (Option.isSome(existing)) return existing.value;
-  yield* checkOwner(ifMatch, ownerOf(current));
+  const owner = ownerOf(current);
+  yield* checkOwner(ifMatch, owner);
   const once = yield* Effect.cached(authorize);
-  const selection = yield* Effect.result(selectEdit(current, input, once, ifMatch));
+  const selection = yield* Effect.result(selectEdit(current, input, once, ifMatch ?? { owner }));
 
   if (Result.isFailure(selection)) {
     if (input.requestKey !== undefined) {
@@ -265,12 +347,32 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R 
   if (selection.success.duplicate)
     return duplicate(selection.success.item, selection.success.feedback);
 
-  const { media, prepared, canvas, pointed } = selection.success;
+  const { media, prepared, canvas, pointed, checkpointed } = selection.success;
   const film = media?.live;
   let fixed: EditContext | undefined;
 
   if (film !== undefined) {
-    yield* rememberRevision(current, film);
+    const prior = yield* withItemLock(
+      "item",
+      current,
+      Effect.gen(function* () {
+        const locked = yield* getItem(id);
+        const seen = priorRequest(locked, input.requestKey);
+
+        if (Option.isSome(seen)) return seen;
+
+        if (ownerOf(locked) !== owner)
+          return yield* checkpointed === true
+            ? reconcile()
+            : staleRevision("owner", ownerOf(locked));
+
+        yield* rememberRevision(locked, film);
+
+        return seen;
+      }),
+    );
+
+    if (Option.isSome(prior)) return prior.value;
 
     const anchor = anchorSelection(film.film, {
       start: input.timecode,
@@ -304,7 +406,13 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R 
     startAtAcceptance,
     pointed,
     true,
-    ownerOnly(ifMatch),
+    { owner },
+  ).pipe(
+    Effect.mapError((error) =>
+      (film !== undefined || checkpointed === true) && !Predicate.isTagged(error, "WorkspaceError")
+        ? reconcile()
+        : error,
+    ),
   );
 
   if (fresh.duplicate === true) return duplicate(fresh.item, fresh.feedback);
@@ -349,4 +457,22 @@ export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R 
     warnings,
     live: film,
   } satisfies EditAccepted;
+});
+
+export const acceptEdit = Effect.fn("edits.acceptEdit")(function* <E = never, R = never>(
+  target: string | Item,
+  input: FeedbackInput,
+  waiting?: AgentPick,
+  authorize: Effect.Effect<void, E, R> = Effect.void,
+  ifMatch?: IfMatch,
+) {
+  const current = Predicate.isString(target) ? yield* getItem(target) : target;
+  const existing = priorRequest(current, input.requestKey);
+
+  if (Option.isSome(existing)) return existing.value;
+  const accept = acceptSelected(current.id, input, waiting, authorize, ifMatch);
+
+  return yield* skipsMedia(input) && input.creative?.adopt === undefined
+    ? accept
+    : withFilmLock(current, accept);
 });

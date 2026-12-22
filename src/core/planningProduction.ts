@@ -1,18 +1,17 @@
 import { Effect, Option, Schema } from "effect";
 
-import { adoptedPlan } from "./adoption.ts";
+import { adoptedPlan, checkAdoption } from "./adoption.ts";
 import type { CanvasRequest } from "./canvasChange.ts";
 import { canvasRequestOf } from "./canvasEdit.ts";
 import { syncRowBindings } from "./canvasFigureEdit.ts";
 import { CreativeRequest, Outline, Pitch } from "./creative.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { fileKey } from "./fileName.ts";
-import { withItemLock } from "./itemLock.ts";
 import { type IfMatch, checkMatch, checkOwner, ownerOf } from "./itemRevision.ts";
 import { getItem, type Item } from "./items.ts";
 import { creativeFor, type Planning, type PlanVersion } from "./planning.ts";
 import { advanceRows, canvasOf, rowOf } from "./planningCanvas.ts";
-import { loadPlanning, writePlanning } from "./planningFile.ts";
+import { loadPlanning, withPlanningWrite, writePlanning } from "./planningFile.ts";
 import { PlanValue } from "./planningResult.ts";
 import { feedbackForKey } from "./requestKey.ts";
 import { type Feedback, type FeedbackInput, ItemPointer } from "./schema.ts";
@@ -173,6 +172,7 @@ export type PlanningRequest =
       readonly duplicate: false;
       readonly input: FeedbackInput;
       readonly canvas: CanvasRequest | undefined;
+      readonly checkpointed?: true;
     };
 
 const ready = (input: FeedbackInput, canvas: CanvasRequest | undefined): PlanningRequest => ({
@@ -187,9 +187,8 @@ export const preparePlanning = <E = never, R = never>(
   ifMatch?: IfMatch,
   authorize: Effect.Effect<void, E, R> = Effect.void,
 ) =>
-  withItemLock(
-    "planning",
-    { id },
+  withPlanningWrite(
+    id,
     Effect.gen(function* () {
       const item = yield* getItem(id);
       const existing = feedbackForKey(item, input.requestKey);
@@ -215,14 +214,22 @@ export const preparePlanning = <E = never, R = never>(
         input.canvas === undefined ? undefined : yield* canvasRequestOf(checked.book, input.canvas);
 
       if (checked.book === read.book) return ready(checked.input, selection);
+
+      if (checked.input.creative?.adopt !== undefined)
+        yield* checkAdoption(item, checked.input.creative);
       yield* authorize;
+      yield* checkOwner({ owner }, ownerOf(yield* getItem(id)));
       const saved = yield* writePlanning(item, checked.book);
 
-      return ready(
-        checked.input,
-        selection === undefined ? undefined : { ...selection, revision: saved.revision ?? 0 },
-      );
+      return {
+        duplicate: false,
+        input: checked.input,
+        canvas:
+          selection === undefined ? undefined : { ...selection, revision: saved.revision ?? 0 },
+        checkpointed: true,
+      } satisfies PlanningRequest;
     }),
+    "item",
   );
 
 export const ProductionCopy = Schema.Struct({

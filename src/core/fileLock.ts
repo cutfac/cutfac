@@ -224,14 +224,6 @@ export const acquireLock = Effect.fn("fileLock.acquire")(function* (
     release,
   );
 
-  yield* ws
-    .touch(`${rel}/heartbeat`)
-    .pipe(
-      Effect.ignore,
-      Effect.repeat(Schedule.spaced(Math.max(100, Math.floor(resolved.staleMs / 3)))),
-      Effect.forkScoped,
-    );
-
   const check = ws.readText(handle.metaRel).pipe(
     Effect.option,
     Effect.flatMap((text) =>
@@ -244,6 +236,13 @@ export const acquireLock = Effect.fn("fileLock.acquire")(function* (
         },
       ),
     ),
+  );
+
+  yield* check.pipe(
+    Effect.andThen(ws.touch(`${rel}/heartbeat`).pipe(Effect.ignore)),
+    Effect.repeat(Schedule.spaced(Math.max(100, Math.floor(resolved.staleMs / 3)))),
+    Effect.ignore,
+    Effect.forkScoped,
   );
 
   return { path: rel, check };

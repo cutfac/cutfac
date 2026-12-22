@@ -1,17 +1,16 @@
 import { Effect, Option, Result, Schema } from "effect";
 
-import { secondsAt, timeline } from "./composition.ts";
-import { liveComposition } from "./compositionStore.ts";
+import { type LiveComposition, secondsAt, timeline } from "./composition.ts";
+import { liveComposition, withFilmLock } from "./compositionStore.ts";
 import { newUuid } from "./crypto.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import type { FilmRowRequest } from "./filmRowSchema.ts";
-import { sceneStills } from "./filmRowStills.ts";
-import { withItemLock } from "./itemLock.ts";
-import { checkMatch, checkOwner, ownerOf } from "./itemRevision.ts";
+import { stageSceneStills, type SceneStill } from "./filmRowStills.ts";
+import { checkMatch, checkOwner, NO_REVISION, ownerOf, staleRevision } from "./itemRevision.ts";
 import { getItem, type Item } from "./items.ts";
 import type { Planning, PlanVersion } from "./planning.ts";
 import { applyCanvasOps, canvasOf, type CanvasOp } from "./planningCanvas.ts";
-import { loadPlanning, readPlanning, savePlanning } from "./planningFile.ts";
+import { commitPlanning, loadPlanning, readPlanning, withPlanningWrite } from "./planningFile.ts";
 import { sceneDigest } from "./sceneDigest.ts";
 import { Concept } from "./storyboard.ts";
 import { nowIso } from "./time.ts";
@@ -50,34 +49,41 @@ const produceOf = (item: Item, production: string) => {
   return Result.succeed({ entry, creative });
 };
 
-/**
- * In the planning lock, the row lands on the item and plan as they are now: the film must still be
- * the one the request saw and, with `ifMatch`, the item and plan the ones it names. A row this
- * request already made is its answer again, for the same owner only.
- */
-const placeRow = Effect.fnUntraced(function* (
-  id: string,
-  request: FilmRowRequest,
-  concept: Option.Option<Concept>,
-) {
+const readFilm = Effect.fnUntraced(function* (id: string, request: FilmRowRequest) {
   const item = yield* getItem(id);
   const owner = ownerOf(item);
   yield* checkOwner(request.ifMatch, owner);
   const latest = yield* liveComposition(item);
+  const revision = Option.isSome(latest) ? latest.value.revision : NO_REVISION;
 
-  if (!Option.exists(latest, (now) => now.revision === request.revision)) return yield* changed();
+  if (revision !== request.revision) return yield* staleRevision("film", revision);
+  yield* checkMatch(request.ifMatch, "film", owner, revision);
 
+  if (Option.isNone(latest)) return yield* invalid("Save composition.json first.");
+  const production = yield* Effect.fromResult(produceOf(item, request.production));
+
+  return { item, owner, doc: latest.value, production };
+});
+
+type Stills = Effect.Success<ReturnType<typeof stageSceneStills>>;
+
+const placeRow = Effect.fnUntraced(function* (
+  id: string,
+  request: FilmRowRequest,
+  staged: Option.Option<Stills>,
+) {
+  const { item, owner, doc, production } = yield* readFilm(id, request);
   const read = yield* loadPlanning(item);
+  yield* checkMatch(request.ifMatch, "planning", owner, read.revision);
   const { book } = read;
   const current = rowState(book, request.row.id);
 
   if (current === "film") return read;
-  yield* checkMatch(request.ifMatch, "planning", owner, read.revision);
 
   if (current === "taken") return yield* rowTaken();
 
-  if (Option.isNone(concept)) return yield* changed();
-  const production = yield* Effect.fromResult(produceOf(item, request.production));
+  if (Option.isNone(staged)) return yield* changed();
+  const plan = yield* makeConcept(request, doc, production.creative.plan, staged.value.stills);
   const parentBase = production.creative.base;
 
   const parent =
@@ -93,7 +99,7 @@ const placeRow = Effect.fnUntraced(function* (
     ...(parent !== undefined && { parent }),
     manual: true,
     origin: "film",
-    value: { kind: "board", plan: concept.value },
+    value: { kind: "board", plan },
   };
 
   const versions = [...book.versions, version];
@@ -115,11 +121,12 @@ const placeRow = Effect.fnUntraced(function* (
       ? new Conflict({ message: placed.failure.message })
       : invalid(placed.failure.message);
 
-  return yield* savePlanning(item, { ...book, versions, canvas: placed.success });
+  return yield* commitPlanning(
+    item,
+    { ...book, versions, canvas: placed.success },
+    staged.value.publish,
+  );
 });
-
-const inPlanningLock = <A, E, R>(id: string, work: Effect.Effect<A, E, R>) =>
-  withItemLock("planning", { id }, work);
 
 /**
  * Make a throwaway storyboard row from the current film: one cut per scene, its still taken at the
@@ -130,14 +137,8 @@ export const deriveFilmRowWithRevision = Effect.fn("filmRow.derive")(function* (
   id: string,
   request: FilmRowRequest,
 ) {
-  const item = yield* getItem(id);
-  const live = yield* liveComposition(item);
-
-  if (Option.isNone(live)) return yield* invalid("Save composition.json first.");
-  const doc = live.value;
+  const { item, doc } = yield* readFilm(id, request);
   const { film } = doc;
-
-  if (doc.revision !== request.revision) return yield* changed();
 
   const tracks = timeline(film);
 
@@ -156,20 +157,27 @@ export const deriveFilmRowWithRevision = Effect.fn("filmRow.derive")(function* (
       );
   }
 
-  const production = yield* Effect.fromResult(produceOf(item, request.production));
   const state = rowState(yield* readPlanning(item), request.row.id);
-
-  if (state === "film") return yield* inPlanningLock(id, placeRow(id, request, Option.none()));
 
   if (state === "taken") return yield* rowTaken();
 
-  const stills = yield* sceneStills(
-    item,
-    doc,
-    request.shots.map((entry) => ({ frame: entry.frame })),
-  );
+  const staged =
+    state === "film"
+      ? Option.none<Stills>()
+      : Option.some(yield* stageSceneStills(item, doc, request.shots));
 
-  const planShots = production.creative.plan?.shots ?? [];
+  return yield* withFilmLock(item, withPlanningWrite(id, placeRow(id, request, staged), "item"));
+}, Effect.scoped);
+
+const makeConcept = Effect.fnUntraced(function* (
+  request: FilmRowRequest,
+  doc: LiveComposition,
+  production: Concept | undefined,
+  stills: readonly SceneStill[],
+) {
+  const { film } = doc;
+  const tracks = timeline(film);
+  const planShots = production?.shots ?? [];
 
   const shots = yield* Effect.forEach(
     request.shots,
@@ -201,7 +209,7 @@ export const deriveFilmRowWithRevision = Effect.fn("filmRow.derive")(function* (
     }),
   );
 
-  const concept = yield* Schema.decodeEffect(Concept)({
+  return yield* Schema.decodeEffect(Concept)({
     title: request.title,
     why: request.why,
     shots,
@@ -210,8 +218,6 @@ export const deriveFilmRowWithRevision = Effect.fn("filmRow.derive")(function* (
       invalid("Cannot make a storyboard row from the video. " + error.message),
     ),
   );
-
-  return yield* inPlanningLock(id, placeRow(id, request, Option.some(concept)));
 });
 
 export const deriveFilmRow = Effect.fn("filmRow.deriveBook")(function* (

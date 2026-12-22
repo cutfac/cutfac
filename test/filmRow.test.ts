@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Effect, Option } from "effect";
+import { Context, Deferred, Effect, Fiber, Layer, Option, Result } from "effect";
 
 import { liveComposition, saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
@@ -16,6 +16,7 @@ import { runChecked } from "../src/core/process.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { filmFor, filmRowRequest, openBoard, plainProduction } from "./filmRowFixtures.ts";
+import { itemFiles } from "./itemFiles.ts";
 import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(tempWorkspace("film row"));
@@ -48,8 +49,7 @@ it.live("refuses a stale revision, mismatched cuts and a taken row ID", () =>
 
     const stale = yield* Effect.flip(deriveFilmRow(item.id, { ...base, revision: "older" }));
 
-    expect(stale._tag).toBe("Conflict");
-    expect(stale.message).toBe("The video changed. Make the row again.");
+    expect(stale).toStrictEqual(staleRevision("film", doc.revision));
 
     const wrong: ReadonlyArray<FilmRowRequest> = [
       { ...base, shots: base.shots.slice(0, 1) },
@@ -81,6 +81,65 @@ it.live("refuses a stale revision, mismatched cuts and a taken row ID", () =>
     expect(clash._tag).toBe("Conflict");
     expect((yield* readPlanning(item)).versions).toHaveLength(1);
   }),
+);
+
+it.live("a film row on a replaced video refuses the owner before looking for its production", () =>
+  Effect.gen(function* () {
+    const { item, plan } = yield* openBoard();
+    const revision = yield* saveFilm(item, filmFor(plan), undefined);
+    const request = filmRowRequest({ production: "gone", revision, plan });
+
+    const failure = yield* Effect.flip(
+      deriveFilmRow(item.id, { ...request, ifMatch: { owner: "previous" } }),
+    );
+
+    expect(failure).toStrictEqual(staleRevision("owner", item.doc.created ?? ""));
+  }),
+);
+
+live(
+  "a competing film save cannot slip between a film row's checks and its planning write",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { item, production, plan } = yield* plainProduction();
+      const film = filmFor(plan);
+      const revision = yield* saveFilm(item, film, undefined);
+      const request = filmRowRequest({ production: production.id, revision, plan });
+      const writing = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+
+      const row = yield* deriveFilmRow(item.id, request).pipe(
+        Effect.provideService(Workspace, {
+          ...ws,
+          writeText: (file, text) =>
+            Effect.gen(function* () {
+              if (file === `${item.dir}/planning.json`) {
+                yield* Deferred.succeed(writing, undefined);
+                yield* Deferred.await(resume);
+              }
+
+              yield* ws.writeText(file, text);
+            }),
+        }),
+        Effect.forkScoped,
+      );
+
+      yield* Deferred.await(writing);
+      const second = Context.get(yield* Layer.build(Workspace.layer(ws.root)), Workspace);
+
+      const competing = yield* saveFilm(item, { ...film, width: 320 }, revision).pipe(
+        Effect.provideService(Workspace, second),
+        Effect.result,
+      );
+
+      yield* Deferred.succeed(resume, undefined);
+      const saved = yield* Fiber.join(row);
+      expect(Result.isFailure(competing) && competing.failure._tag).toBe("Conflict");
+      expect(Option.getOrThrow(yield* liveComposition(item)).revision).toBe(revision);
+      expect(saved.versions.at(-1)?.origin).toBe("film");
+    }),
+  30000,
 );
 
 live(
@@ -193,6 +252,7 @@ live(
         rowId: "row-retry",
       });
 
+      const seen = yield* loadPlanning(item);
       const first = yield* deriveFilmRow(item.id, request);
       const file = `${item.dir}/planning.json`;
       const text = yield* ws.readText(file);
@@ -201,6 +261,15 @@ live(
       expect(again).toEqual(first);
       expect(yield* ws.readText(file)).toBe(text);
       expect(again.versions).toHaveLength(2);
+
+      const stale = yield* Effect.flip(
+        deriveFilmRow(item.id, {
+          ...request,
+          ifMatch: { owner: item.doc.created ?? "", planning: seen.revision },
+        }),
+      );
+
+      expect(stale).toStrictEqual(staleRevision("planning", (yield* loadPlanning(item)).revision));
     }),
   30000,
 );
@@ -232,6 +301,7 @@ live(
         ifMatch: { owner: item.doc.created ?? "", planning: seen.revision },
       };
 
+      const before = yield* itemFiles(item.id);
       const error = yield* Effect.flip(deriveFilmRow(item.id, request));
       const book = yield* readPlanning(item);
       const moved = canvasOf(book).items.find((entry) => entry.id === "n1");
@@ -241,6 +311,7 @@ live(
       );
       expect([moved?.x, moved?.y]).toEqual([1300, 600]);
       expect(book.versions).toHaveLength(1);
+      expect(yield* itemFiles(item.id)).toEqual(before);
     }),
   30000,
 );

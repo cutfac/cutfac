@@ -156,8 +156,6 @@ const editRoute = Effect.gen(function* () {
         yield* trackUsage("edit_requested", { versions: input.variants ?? 1 });
 
       return {
-        // Once the run starts, `item.doc` shows the request out of the line before the run saves
-        // it; `item.revisions.item` is still the token of what this send saved.
         item: yield* itemDetail(requested.item),
         feedbackId: requested.feedback.id,
         sent: dispatched.sent,

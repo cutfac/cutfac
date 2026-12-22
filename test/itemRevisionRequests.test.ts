@@ -1,16 +1,18 @@
 import { expect } from "bun:test";
 
-import { Effect, Fiber } from "effect";
+import { Effect, Fiber, Result } from "effect";
 
+import { defineVideo } from "../src/core/composition.ts";
+import { describeFilm, saveFilm, sourceFile } from "../src/core/compositionStore.ts";
 import { acceptEdit } from "../src/core/editAccept.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
 import { rewordWaiting } from "../src/core/editWaiting.ts";
 import { StaleRevision } from "../src/core/errors.ts";
-import { ownerOf } from "../src/core/itemRevision.ts";
+import { ownerOf, staleRevision } from "../src/core/itemRevision.ts";
 import { type Item, addFeedback, createItem, getItem } from "../src/core/items.ts";
 import { loadPlanning } from "../src/core/planningFile.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
-import type { FeedbackInput } from "../src/core/schema.ts";
+import { type FeedbackInput, ItemDoc } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { itemFiles } from "./itemFiles.ts";
@@ -30,6 +32,15 @@ const concept = {
 
 const entryOf = (item: Item, feedbackId: string) =>
   item.doc.feedback.find((f) => f.id === feedbackId);
+
+const film = defineVideo({
+  version: 1,
+  output: "Return.mp4",
+  width: 320,
+  height: 180,
+  fps: { num: 30, den: 1 },
+  scenes: [{ id: "station", frames: 30, background: "#223344", layers: [] }],
+});
 
 /** A storyboard the user is editing: a draft on its first version, and the plan's revision. */
 const drafting = Effect.fnUntraced(function* () {
@@ -96,6 +107,62 @@ it.live("a send retried with its request key is answered as the first send was",
     expect(again.feedback.id).toBe(first.feedback.id);
   }),
 );
+
+it.live("a chat selection made on an older film returns the current film token", () =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Return" });
+    const revision = yield* saveFilm(item, film, undefined);
+    const error = yield* Effect.flip(acceptEdit(item.id, { body: "Fix it", revision: "old" }));
+    expect(error).toStrictEqual(staleRevision("film", revision));
+  }),
+);
+
+for (const publication of ["checkpoint", "remembered film"] as const) {
+  it.live(`a replaced owner after a chat ${publication} is not a retryable stale send`, () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { id, input, ifMatch } = yield* drafting();
+      const item = yield* getItem(id);
+      const checkpoint = publication === "checkpoint";
+
+      if (!checkpoint) yield* ws.writeText(sourceFile(item), JSON.stringify(film));
+      const media = { body: "Edit this", revision: (yield* describeFilm(item, film)).revision };
+      const replaced = "2030-01-01T00:00:00.000Z";
+
+      const result = yield* acceptEdit(
+        id,
+        checkpoint ? input : media,
+        undefined,
+        Effect.void,
+        ifMatch,
+      ).pipe(
+        Effect.provideService(Workspace, {
+          ...ws,
+          writeText: (file, text) =>
+            Effect.gen(function* () {
+              yield* ws.writeText(file, text);
+
+              if (
+                checkpoint
+                  ? file === `${item.dir}/planning.json`
+                  : file.includes("/compositions/revisions/")
+              )
+                yield* ws.writeYaml(`${item.dir}/item.yaml`, ItemDoc, {
+                  ...item.doc,
+                  created: replaced,
+                });
+            }),
+        }),
+        Effect.result,
+      );
+
+      const stored = yield* getItem(id);
+      expect(ownerOf(stored)).toBe(replaced);
+      expect(stored.doc.feedback).toEqual(item.doc.feedback);
+      expect(Result.isFailure(result) && result.failure._tag).toBe("Conflict");
+    }),
+  );
+}
 
 // Regression: a comment added from a board that read the item before another change was saved
 // as if the board had seen that change.

@@ -1,13 +1,14 @@
 import { Effect, Option, Result, Schema } from "effect";
 
 import { Conflict, InvalidRequest, WorkspaceError } from "./errors.ts";
+import { planFile } from "./itemLock.ts";
 import { NO_REVISION, derivedPlanning, textRevision } from "./itemRevision.ts";
 import type { Item } from "./items.ts";
 import { Planning, priorPlanning } from "./planning.ts";
 import { canvasOf } from "./planningCanvas.ts";
 import { Workspace } from "./workspace.ts";
 
-export const planFile = (item: Pick<Item, "dir">) => `${item.dir}/planning.json`;
+export { planFile, withPlanningWrite } from "./itemLock.ts";
 
 const json = Schema.fromJsonString(Planning);
 
@@ -100,8 +101,12 @@ export const planningDetail = Effect.fn("planning.detail")(function* (item: Item
   return (yield* planningRevisionDetail(item)).shown;
 });
 
-/** Write the plan with its revision counter moved on; the saved book and the token of its text. */
-export const savePlanning = Effect.fn("planning.save")(function* (item: Item, book: Planning) {
+/** Validate the exact bytes first, so rejected books never publish the pictures they refer to. */
+export const commitPlanning = Effect.fn("planning.save")(function* <E, R>(
+  item: Item,
+  book: Planning,
+  publish: Effect.Effect<void, E, R>,
+) {
   const ws = yield* Workspace;
 
   const saved = { ...book, revision: (book.revision ?? 0) + 1 };
@@ -117,10 +122,13 @@ export const savePlanning = Effect.fn("planning.save")(function* (item: Item, bo
 
   if (!readable) return yield* new InvalidRequest({ message: "This plan could not be saved." });
 
+  yield* publish;
   yield* ws.writeText(planFile(item), content);
 
   return { book: saved, revision: yield* textRevision(content) };
 });
+
+export const savePlanning = (item: Item, book: Planning) => commitPlanning(item, book, Effect.void);
 
 export const writePlanning = Effect.fn("planning.write")(function* (item: Item, book: Planning) {
   return (yield* savePlanning(item, book)).book;

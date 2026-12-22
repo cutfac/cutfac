@@ -220,42 +220,48 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   return result;
 });
 
-export const saveCommand = Effect.fn("composition.saveCommand")(function* (
+const saveSource = Effect.fnUntraced(function* (
   id: string,
-  command: ClipCommand,
+  source: string,
+  change: ClipCommand | Composition,
   revision: string,
-  via: "board" | "agent",
-  source?: string,
-  before?: Effect.Effect<void, CutfacError, Workspace>,
 ) {
-  return yield* withFilmLock(
-    { id },
-    Effect.gen(function* () {
-      if (before !== undefined) yield* before;
-      const item = yield* getItem(id);
+  const item = yield* getItem(id);
+  const base = yield* editableSource(item, source);
+  const message = "The source video changed. Open it again.";
 
-      if (source !== undefined) {
-        const base = yield* editableSource(item, source);
+  if (base.revision !== revision)
+    return yield* new StaleRevision({ message, part: "film", current: base.revision });
 
-        if (base.revision !== revision)
-          return yield* new StaleRevision({
-            message: "The source video changed. Open it again.",
-            part: "film",
-            current: base.revision,
-          });
+  if ("version" in change && change.output !== base.film.output)
+    return yield* new Conflict({ message: "Open the latest video before editing it." });
 
-        return yield* writeFilm(item, command, undefined, { cause: "edit", base });
-      }
-
-      return yield* writeFilm(
-        item,
-        command,
-        revision,
-        via === "board" ? { cause: "edit" } : undefined,
-      );
-    }),
-  );
+  return yield* writeFilm(item, change, undefined, { cause: "edit", base });
 });
+
+export const saveCommand = Effect.fn("composition.saveCommand")(
+  function* (
+    id: string,
+    command: ClipCommand,
+    revision: string,
+    via: "board" | "agent",
+    source?: string,
+    before?: Effect.Effect<void, CutfacError, Workspace>,
+  ) {
+    if (before !== undefined) yield* before;
+
+    if (source !== undefined) return yield* saveSource(id, source, command, revision);
+
+    const item = yield* getItem(id);
+    const edit: RevisionEdit | undefined = via === "board" ? { cause: "edit" } : undefined;
+
+    return yield* writeFilm(item, command, revision, edit);
+  },
+  (effect, id) => withFilmLock({ id }, effect),
+);
+
+export const saveSourceFilm = (id: string, source: string, film: Composition, revision: string) =>
+  withFilmLock({ id }, saveSource(id, source, film, revision));
 
 /** Caller holds the item's composition lock (withFilmLock). */
 export const saveFilmInLock = (

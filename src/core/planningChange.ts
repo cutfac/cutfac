@@ -4,12 +4,11 @@ import { syncRowBindings } from "./canvasFigureEdit.ts";
 import { undoCanvasEdit } from "./canvasUndo.ts";
 import { newUuid } from "./crypto.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
-import { withItemLock } from "./itemLock.ts";
 import { type IfMatch, checkMatch, checkOwner, ownerOf } from "./itemRevision.ts";
 import { getItem } from "./items.ts";
 import type { PlanVersion, Planning, PlanningChange } from "./planning.ts";
 import { advanceRows, applyCanvasOps, canvasOf } from "./planningCanvas.ts";
-import { loadPlanning, savePlanning } from "./planningFile.ts";
+import { loadPlanning, savePlanning, withPlanningWrite } from "./planningFile.ts";
 import { checkpoint, versionOf } from "./planningProduction.ts";
 import { identifyShots } from "./planningResult.ts";
 import { nowIso } from "./time.ts";
@@ -187,7 +186,7 @@ export const changePlanningWithRevision = Effect.fn("planning.change")(
       drafts: [...drafts, { base: change.base, token, value: ready }],
     });
   },
-  (effect, id) => withItemLock("planning", { id }, effect),
+  (effect, id) => withPlanningWrite(id, effect),
 );
 
 export const changePlanning = Effect.fn("planning.changeBook")(function* (

@@ -1,4 +1,4 @@
-import { Effect, Option, Schema } from "effect";
+import { Context, Effect, Option, Schema, Scope } from "effect";
 
 import {
   Composition,
@@ -229,12 +229,34 @@ export const discardSource = Effect.fnUntraced(function* (source: StagedSource) 
   yield* Effect.ignore(ws.remove(source.staged.value));
 });
 
+const TemporaryPins = Context.Reference<Option.Option<Scope.Scope>>("cutfac/TemporaryPins", {
+  defaultValue: Option.none,
+});
+
+/** For speculative renders: keep even newly discovered source media private to this scope. */
+export const withTemporaryPins = <A, E, R>(render: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(Effect.scope, (scope) =>
+    Effect.provideService(render, TemporaryPins, Option.some(scope)),
+  );
+
 export const pinSource = Effect.fn("composition.pinSource")(function* (
   item: FilmFolder,
   src: string,
   stamp: string | undefined,
 ) {
   const ws = yield* Workspace;
+  const temporary = yield* TemporaryPins;
+
+  if (Option.isSome(temporary)) {
+    const source = yield* Effect.acquireRelease(stageSource(item, src, stamp), discardSource).pipe(
+      Effect.provideService(Scope.Scope, temporary.value),
+    );
+
+    const path = Option.getOrElse(source.staged, () => source.pin);
+
+    return { path: yield* ws.regularFile(path), digest: source.digest };
+  }
+
   const source = yield* stageSource(item, src, stamp);
 
   yield* publishSource(source).pipe(Effect.onError(() => discardSource(source)));

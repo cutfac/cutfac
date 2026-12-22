@@ -5,11 +5,16 @@ import { applyAgentCanvas, editCanvasOf } from "./canvasEdit.ts";
 import { syncRowBindings } from "./canvasFigureEdit.ts";
 import { placeAlternatives } from "./canvasPlace.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
-import { withItemLock } from "./itemLock.ts";
 import { findFeedback, getItem, type Item } from "./items.ts";
 import { asVersion, latestVersion, type Planning } from "./planning.ts";
 import { advanceRows, canvasOf, derivedRows, placeRows, workingRow } from "./planningCanvas.ts";
-import { planningDetail, readPlanning, writePlanning } from "./planningFile.ts";
+import {
+  commitPlanning,
+  planningDetail,
+  readPlanning,
+  withPlanningWrite,
+  writePlanning,
+} from "./planningFile.ts";
 import {
   isPlanning,
   planningResult,
@@ -104,9 +109,10 @@ const recordPlanning = (save: boolean) =>
       const commit = (next: Option.Option<Planning>) =>
         Effect.scoped(
           Effect.gen(function* () {
-            yield* publishArtwork(yield* stageArtwork(item, board?.artwork ?? NO_ARTWORK));
+            const publish = publishArtwork(yield* stageArtwork(item, board?.artwork ?? NO_ARTWORK));
 
-            if (Option.isSome(next)) yield* writePlanning(item, syncRowBindings(book, next.value));
+            if (Option.isNone(next)) return yield* publish;
+            yield* commitPlanning(item, syncRowBindings(book, next.value), publish);
           }),
         );
 
@@ -178,7 +184,7 @@ const recordPlanning = (save: boolean) =>
 
       return applied;
     },
-    (effect, id) => withItemLock("planning", { id }, effect),
+    (effect, id) => withPlanningWrite(id, effect),
   );
 
 /** Whether a planning request ends with a plan: one given, one in the reply, or one saved before. */

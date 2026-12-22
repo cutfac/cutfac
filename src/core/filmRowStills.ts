@@ -4,7 +4,13 @@ import { type Composition, type LiveComposition, secondsAt } from "./composition
 import { encodePictures, engineVersion, frameParts } from "./compositionCache.ts";
 import type { Part } from "./compositionEncode.ts";
 import { inspect } from "./compositionExport.ts";
-import { assetFile, pinSource } from "./compositionRevision.ts";
+import {
+  assetFile,
+  directory,
+  publishSource,
+  type StagedSource,
+  withTemporaryPins,
+} from "./compositionRevision.ts";
 import { assertOutput } from "./compositionStore.ts";
 import { newUuid } from "./crypto.ts";
 import { CommandFailed, Conflict } from "./errors.ts";
@@ -97,14 +103,24 @@ const preparePictures = Effect.fnUntraced(function* (
 
   yield* Effect.acquireRelease(ws.safeDirectory(scratch), () => Effect.ignore(ws.remove(scratch)));
   const scenes = parts.map((part) => part.shot.scene);
-  const assets = yield* inspect(item, { ...film, scenes }, live.assets, pictureSources(parts));
+
+  const assets = yield* withTemporaryPins(
+    inspect(item, { ...film, scenes }, live.assets, pictureSources(parts)),
+  );
+
   const engine = yield* engineVersion;
 
   return yield* encodePictures(film, parts, assets, scratch, "selection", engine);
 });
 
-/** Pull one still per target scene from the film, pin it under the composition assets and clean up. */
-export const sceneStills = Effect.fn("filmRow.stills")(function* (
+const publishStills = Effect.fnUntraced(function* (item: Item, staged: readonly StagedSource[]) {
+  const ws = yield* Workspace;
+  yield* ws.safeDirectory(`${directory(item)}/assets`);
+  yield* Effect.forEach(staged, publishSource, { discard: true });
+});
+
+/** Render private files now. Only a validated row publishes them; the scope removes the rest. */
+export const stageSceneStills = Effect.fn("filmRow.stageStills")(function* (
   item: Item,
   live: LiveComposition,
   targets: ReadonlyArray<StillTarget>,
@@ -112,8 +128,7 @@ export const sceneStills = Effect.fn("filmRow.stills")(function* (
   const ws = yield* Workspace;
   const { film } = live;
   const size = stillSize(film.width, film.height);
-  const folder = `review/film-row/${yield* newUuid}`;
-  const dir = `${item.dir}/${folder}`;
+  const dir = `${STATE_DIR}/film-row/${yield* newUuid}`;
   const outputRel = `${item.dir}/${film.output}`;
   const fast = live.published && (live.sinceExport?.length ?? 0) === 0;
 
@@ -130,12 +145,12 @@ export const sceneStills = Effect.fn("filmRow.stills")(function* (
       ? undefined
       : Option.getOrUndefined(Option.map(confirmed, (output) => output.digest));
 
-  yield* ws.safeDirectory(dir);
+  yield* Effect.acquireRelease(ws.safeDirectory(dir), () => Effect.ignore(ws.remove(dir)));
 
   const indexed = targets.map((target, index) => ({ target, index }));
   const frames = targets.map((target) => target.frame);
 
-  const stills = yield* Effect.scoped(
+  const rendered = yield* Effect.scoped(
     Effect.gen(function* () {
       const pictures =
         videoAbs === undefined ? yield* preparePictures(item, film, live, frames) : undefined;
@@ -143,8 +158,7 @@ export const sceneStills = Effect.fn("filmRow.stills")(function* (
       return yield* Effect.forEach(
         indexed,
         Effect.fnUntraced(function* ({ target, index }) {
-          const rel = `${folder}/${index}.jpg`;
-          const fileRel = `${item.dir}/${rel}`;
+          const fileRel = `${dir}/${index}.jpg`;
           const outputAbs = yield* ws.abs(fileRel);
 
           if (videoAbs !== undefined) {
@@ -174,19 +188,18 @@ export const sceneStills = Effect.fn("filmRow.stills")(function* (
             );
           }
 
-          const stamp = yield* ws.identity(fileRel);
-          const pinned = yield* pinSource(item, rel, stamp);
+          const digest = yield* ws.digest(fileRel);
+          const src = assetFile(digest, fileRel);
 
           return {
-            src: assetFile(pinned.digest, rel),
-            width: size.width,
-            height: size.height,
-          } satisfies SceneStill;
+            still: { src, ...size } satisfies SceneStill,
+            source: { digest, pin: `${item.dir}/${src}`, staged: Option.some(fileRel) },
+          };
         }),
         { concurrency: 4 },
       );
     }),
-  ).pipe(Effect.ensuring(Effect.ignore(ws.remove(dir))));
+  );
 
   if (pinnedDigest !== undefined) {
     const current = yield* ws.digest(outputRel).pipe(Effect.option);
@@ -195,5 +208,22 @@ export const sceneStills = Effect.fn("filmRow.stills")(function* (
       return yield* new Conflict({ message: "The video changed. Make the row again." });
   }
 
-  return stills;
+  return {
+    stills: rendered.map(({ still }) => still),
+    publish: publishStills(
+      item,
+      rendered.map(({ source }) => source),
+    ),
+  };
 });
+
+export const sceneStills = Effect.fn("filmRow.stills")(function* (
+  item: Item,
+  live: LiveComposition,
+  targets: ReadonlyArray<StillTarget>,
+) {
+  const staged = yield* stageSceneStills(item, live, targets);
+  yield* staged.publish;
+
+  return staged.stills;
+}, Effect.scoped);

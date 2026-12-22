@@ -1,7 +1,8 @@
 import { describe, expect } from "bun:test";
 
-import { Effect, Fiber, Layer, Option, Queue, Schema, Stream } from "effect";
+import { Effect, Fiber, Layer, Option, Queue, Ref, Schema, Stream } from "effect";
 
+import { type RunInput, RunRegistry } from "../src/core/agentRun.ts";
 import { acceptEdit } from "../src/core/editAccept.ts";
 import {
   addFeedback,
@@ -13,14 +14,105 @@ import {
 } from "../src/core/items.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import { setRun } from "../src/core/runQueue.ts";
+import { makeRunRegistry } from "../src/core/runRegistry.ts";
+import { ItemDoc } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { eventually, testEffect } from "./effect.ts";
 import { ask, asked, endings, ended, fakeClaude } from "./fakeAgent.ts";
 import { openBoard } from "./filmRowFixtures.ts";
-import { type BoardServer, boardServer, decodedOf } from "./routeSupport.ts";
-import { fakeAgents, tempWorkspace, type TestServices } from "./support.ts";
+import { type BoardServer, boardServer, decodedOf, jsonOf } from "./routeSupport.ts";
+import { FakeAgentDir, fakeAgents, tempWorkspace, type TestServices } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("Request keys"), fakeAgents));
+
+const idleRuns = makeRunRegistry<RunInput, never>({
+  key: (input) => input.itemId,
+  subject: (input) => input.feedbackId,
+  busy: "Already running",
+  runner: () => Effect.never,
+});
+
+it.live(
+  "a started run's first and replay receipts describe the same item bytes as their tokens",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      yield* (yield* FakeAgentDir).bin("claude", "exit 0");
+      const runs = yield* idleRuns;
+      const server = yield* boardServer({ runs: Layer.succeed(RunRegistry, runs) });
+      const item = yield* createItem({ title: "Clip" });
+      const file = `${item.dir}/item.yaml`;
+
+      const snapshot = Schema.Struct({
+        item: Schema.Struct({ doc: ItemDoc, revisions: Schema.Struct({ item: Schema.String }) }),
+        feedbackId: Schema.String,
+      });
+
+      const body = { agent: "claude", body: "Edit", requestKey: "early" };
+
+      for (let send = 0; send < 2; send++) {
+        const response = yield* server.sendJson("POST", `/api/item/edit?id=${item.id}`, body);
+        const receipt = yield* decodedOf(snapshot, response);
+        expect(Option.getOrThrow(yield* runs.active(item.id)).input.feedbackId).toBe(
+          receipt.feedbackId,
+        );
+        expect(receipt.item.revisions.item).toBe(yield* ws.digest(file));
+        expect(receipt.item.doc).toEqual(yield* ws.readYaml(file, ItemDoc));
+      }
+    }),
+);
+
+it.live(
+  "a steer has its replay key by delivery and is never sent twice after an owner change",
+  () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const item = yield* createItem({ title: "Clip" });
+      const { feedback } = yield* addFeedback(item.id, { body: "First" });
+      const registry = yield* idleRuns;
+      const deliveries = yield* Ref.make(0);
+      const requestKey = "change-owner";
+
+      const runs = RunRegistry.of({
+        ...registry,
+        active: () =>
+          Effect.succeedSome({
+            input: { itemId: item.id, feedbackId: feedback.id, agent: "claude" as const },
+            steer: () =>
+              Effect.gen(function* () {
+                yield* Ref.update(deliveries, (n) => n + 1);
+                const file = `${item.dir}/item.yaml`;
+                const doc = yield* ws.readYaml(file, ItemDoc);
+                yield* ws.writeYaml(file, ItemDoc, { ...doc, created: "2030-01-01T00:00:00.000Z" });
+
+                return true;
+              }).pipe(Effect.orDie),
+          }),
+      });
+
+      const server = yield* boardServer({ runs: Layer.succeed(RunRegistry, runs) });
+
+      const post = server.sendJson("POST", `/api/item/edit?id=${item.id}`, {
+        agent: "claude",
+        delivery: "steer",
+        body: "Louder",
+        requestKey,
+        ifMatch: { owner: item.doc.created ?? "" },
+      });
+
+      const first = yield* post;
+      expect(first.status).toBe(409);
+      expect(yield* jsonOf(first)).not.toHaveProperty("stale");
+      const again = yield* post;
+      expect(again.status).toBe(200);
+      expect(yield* decodedOf(Receipt, again)).toMatchObject({
+        feedbackId: feedback.id,
+        steered: true,
+      });
+      expect(yield* Ref.get(deliveries)).toBe(1);
+      expect((yield* getItem(item.id)).doc.feedback[0]?.followUps).toMatchObject([{ requestKey }]);
+    }),
+);
 
 const Shown = Schema.Struct({ id: Schema.String, waiting: Schema.optionalKey(Schema.String) });
 

@@ -12,7 +12,7 @@ import { createItem, getItem, type Item } from "../src/core/items.ts";
 import { runChecked } from "../src/core/process.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
-import { boardServer, decodedOf } from "./routeSupport.ts";
+import { boardServer, decodedOf, jsonOf } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(tempWorkspace());
@@ -186,6 +186,61 @@ it.live("three draft takes can be compared, picked, switched and undone without 
 );
 
 const cut = (src: string) => ({ ...make(red), music: { src } });
+
+video("a source replaced at lock acquisition refuses the first full-film edit", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const item = yield* createItem({ title: "Footage" });
+    const file = `${item.dir}/raw.mp4`;
+
+    for (const color of ["red", "blue"])
+      yield* runChecked("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        `color=${color}:s=160x90`,
+        "-frames:v",
+        "30",
+        yield* ws.abs(color === "red" ? file : "new.mp4"),
+      ]);
+
+    const api = yield* boardServer().pipe(
+      Effect.provideService(Workspace, {
+        ...ws,
+        claimFolder: (path) =>
+          Effect.andThen(
+            path.includes("/compositions/") && path.endsWith(".lock")
+              ? ws.copy("new.mp4", file)
+              : Effect.void,
+            ws.claimFolder(path),
+          ),
+      }),
+    );
+
+    const open = () =>
+      api
+        .send(`/api/item/composition/source?id=${item.id}&media=raw.mp4`)
+        .pipe(Effect.flatMap((response) => decodedOf(LiveComposition, response)));
+
+    const original = yield* open();
+
+    const response = yield* api.sendJson("POST", `/api/item/composition?id=${item.id}`, {
+      source: "raw.mp4",
+      revision: original.revision,
+      film: original.film,
+    });
+
+    const current = yield* open();
+    expect(current.revision).not.toBe(original.revision);
+    expect(response.status).toBe(409);
+    expect(yield* jsonOf(response)).toMatchObject({
+      stale: { part: "film", current: current.revision },
+    });
+    expect(yield* ws.exists(`${item.dir}/history/compositions/first.json`)).toBe(false);
+  }),
+);
 
 it.live("an edit can relink a missing reference and undo keeps the actual source bytes", () =>
   Effect.gen(function* () {

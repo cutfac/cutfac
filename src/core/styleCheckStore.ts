@@ -152,17 +152,14 @@ export const loadStyleCheck = Effect.fn("styleCheck.load")(function* (
 ) {
   const ws = yield* Workspace;
   const file = fileOf(item, production);
-  const found = yield* ws.exists(file).pipe(Effect.option);
   const absent = { doc: Option.none<StyleCheckDoc>(), revision: NO_REVISION };
 
-  if (!Option.contains(found, true)) return absent;
-  const text = yield* ws.readText(file).pipe(Effect.option);
-
-  if (Option.isNone(text)) return absent;
+  if (!(yield* ws.exists(file))) return absent;
+  const text = yield* ws.readText(file);
 
   return {
-    doc: yield* decodeDoc(text.value).pipe(Effect.option),
-    revision: yield* textRevision(text.value),
+    doc: yield* decodeDoc(text).pipe(Effect.option),
+    revision: yield* textRevision(text),
   };
 });
 

@@ -1,4 +1,4 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Random } from "effect";
 
 import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
 import { withLock } from "./fileLock.ts";
@@ -33,12 +33,20 @@ const LEASE = { timeoutMs: 10_000, baseDelayMs: 5, maxDelayMs: 100 };
 const busy = () =>
   new Conflict({ message: "Another process kept these files busy for 10 s. Try again." });
 
+const lost = () =>
+  new Conflict({
+    message: "Another process took over these references. Check the files before continuing.",
+  });
+
 /**
  * Hold a references folder across processes, so two drops at once never take the same name and
  * a removal never races an addition. Named by the owner's spelling on disk; taken alone, never
  * while holding another lock.
  */
-const withReferences = <A, E, R>(folder: ReferenceFolder, work: Effect.Effect<A, E, R>) =>
+const withReferences = <A, E, R>(
+  folder: ReferenceFolder,
+  work: (held: Effect.Effect<void, Conflict | WorkspaceError>) => Effect.Effect<A, E, R>,
+) =>
   Effect.gen(function* () {
     const ws = yield* Workspace;
 
@@ -51,9 +59,11 @@ const withReferences = <A, E, R>(folder: ReferenceFolder, work: Effect.Effect<A,
 
     return yield* ws.exclusive(
       lease,
-      withLock(lease, () => work, LEASE).pipe(
-        Effect.catchTag("LockBusy", () => Effect.fail(busy())),
-      ),
+      withLock(
+        lease,
+        ({ check }) => work(check.pipe(Effect.catchTag("LockLost", () => Effect.fail(lost())))),
+        LEASE,
+      ).pipe(Effect.catchTag("LockBusy", () => Effect.fail(busy()))),
     );
   });
 
@@ -151,6 +161,33 @@ function freeName(name: string, dir: boolean, taken: ReadonlySet<string>): strin
   return free;
 }
 
+const publishReference = Effect.fnUntraced(function* (
+  source: string,
+  to: string,
+  held: Effect.Effect<void, Conflict | WorkspaceError>,
+) {
+  const ws = yield* Workspace;
+  const staged = `${to.slice(0, to.lastIndexOf("/"))}/.staged-${yield* Random.nextInt}`;
+
+  const reserve = Effect.gen(function* () {
+    yield* held;
+
+    if (!(yield* ws.claimFile(staged)))
+      return yield* new Conflict({
+        message: "Could not reserve a temporary file for this reference.",
+      });
+  });
+
+  yield* Effect.acquireUseRelease(
+    reserve,
+    () =>
+      ws
+        .importFile(source, staged)
+        .pipe(Effect.andThen(held), Effect.andThen(ws.publish(staged, to))),
+    () => Effect.ignore(ws.remove(staged)),
+  );
+});
+
 /**
  * Copy what the user dropped, pasted or picked into a references folder. A folder keeps its
  * structure; a name already taken gets a `-2`, `-3`… suffix. Dotfiles such as `.DS_Store` are
@@ -196,8 +233,7 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
     }
   }
 
-  return yield* withReferences(
-    folder,
+  return yield* withReferences(folder, (held) =>
     Effect.gen(function* () {
       const taken = new Set((yield* ws.list(root)).map((entry) => entry.name.toLowerCase()));
       const added: string[] = [];
@@ -208,7 +244,7 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
 
         for (const file of entry.files) {
           const to = file.path === "" ? `${root}/${name}` : `${root}/${name}/${file.path}`;
-          yield* ws.importFile(file.source, to);
+          yield* publishReference(file.source, to, held);
         }
 
         added.push(`${folder.name}/${name}`);
@@ -248,8 +284,7 @@ export const removeReference = Effect.fn("references.removeReference")(function*
 
   const folder = itemReferences(item);
 
-  yield* withReferences(
-    folder,
+  yield* withReferences(folder, (held) =>
     Effect.gen(function* () {
       const ws = yield* Workspace;
       const shown = yield* listReferences(folder);
@@ -262,6 +297,7 @@ export const removeReference = Effect.fn("references.removeReference")(function*
           message: `${path} was replaced since it was listed, so it stays. Look at it again.`,
         });
 
+      yield* held;
       yield* ws.remove(`${folder.owner}/${REFERENCES}/${name.value}`);
     }),
   );
