@@ -13,6 +13,12 @@ export interface LiveFilm extends LiveComposition {
   editing?: boolean;
   id: string;
   dir: string;
+  /**
+   * Which incarnation of the item the film was read from, as `ownerOf` gives it. A save made from
+   * it names that incarnation, so an edit begun before a video was replaced under the same id
+   * cannot land on the replacement.
+   */
+  owner?: string;
 }
 
 export const sourceUrl = (doc: LiveFilm, file: string) =>

@@ -131,11 +131,12 @@ async function makeVideo({
 
   try {
     let item = made;
+    const ifMatch = { owner: made.doc.created ?? "" };
 
     if (footage !== undefined) {
       const uploaded = await writeItem(made.id, {
         owns: ["files"],
-        send: () => api.uploadMedia(made.id, footage),
+        send: () => api.uploadMedia(made.id, footage, ifMatch),
       });
 
       if (!uploaded) return false;
@@ -145,7 +146,7 @@ async function makeVideo({
     if (uploads.length > 0) {
       const saved = await writeItem(item.id, {
         owns: ["files"],
-        send: () => api.uploadReferences(item.id, uploads),
+        send: () => api.uploadReferences(item.id, uploads, ifMatch),
         accept: (answer) => answer.item,
       });
 

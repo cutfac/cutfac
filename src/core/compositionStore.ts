@@ -4,7 +4,6 @@ import { ADOPTION_CHANGED, adoptedPlan, checkAdoptedFilm, checkAdoptionCuts } fr
 import { applyClipCommand, type ClipCommand } from "./clipCommands.ts";
 import {
   Composition,
-  FrameRange,
   MAX_COMPOSITION_BYTES,
   changedRanges,
   type LiveComposition,
@@ -24,6 +23,7 @@ import {
   openRevision,
 } from "./compositionRevision.ts";
 import { matchesSelection } from "./compositionSelection.ts";
+import { encodeSnapshot, firstDraft, latest, readSnapshot } from "./compositionSnapshot.ts";
 import { checkReplacement, editableSource } from "./compositionSource.ts";
 
 export { describeFilm, encodeFilm, loadFilm, sourceFile } from "./compositionRevision.ts";
@@ -32,43 +32,12 @@ import { Conflict, type CutfacError, InvalidRequest, StaleRevision } from "./err
 import { byteLength } from "./fileName.ts";
 import { readHistory } from "./historyStore.ts";
 import { withItemLock } from "./itemLock.ts";
-import { NO_REVISION, staleRevision } from "./itemRevision.ts";
+import { checkOwner, type IfMatch, NO_REVISION, ownerOf, staleRevision } from "./itemRevision.ts";
 import { getItem, type Item } from "./items.ts";
 import { applyArtwork, resizedArtwork } from "./styleFrameStore.ts";
 import { Workspace, type FileStat } from "./workspace.ts";
 
-const Stamp = Schema.Struct({ size: Schema.Int, mtime: Schema.Finite });
-
-const Snapshot = Schema.fromJsonString(
-  Schema.Struct({
-    film: Composition,
-    revision: Schema.String,
-    assets: Schema.Record(Schema.String, Schema.String),
-    master: Stamp,
-    changes: Schema.optionalKey(Schema.Array(FrameRange)),
-    digest: Schema.String,
-    plan: Schema.optionalKey(Schema.String),
-    content: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
-  }),
-);
-
-type Snapshot = typeof Snapshot.Type;
-
-const latest = (item: FilmFolder) => `${directory(item)}/latest.json`;
-
-const firstDraft = (item: FilmFolder) => `${directory(item)}/first.json`;
-
-const readSnapshot = Effect.fnUntraced(function* (file: string) {
-  const ws = yield* Workspace;
-
-  if (!(yield* ws.exists(file))) return Option.none<Snapshot>();
-
-  yield* ws.regularFile(file);
-
-  return yield* ws
-    .readText(file)
-    .pipe(Effect.flatMap(Schema.decodeEffect(Snapshot)), Effect.option);
-});
+type Before = Effect.Effect<void, CutfacError, Workspace>;
 
 const sameFilm = Schema.toEquivalence(Composition);
 
@@ -138,6 +107,7 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   expected: string | undefined,
   edit?: RevisionEdit,
   requestId?: string,
+  ifMatch?: IfMatch,
 ) {
   const ws = yield* Workspace;
   const current = yield* currentRevision(item);
@@ -165,12 +135,13 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
     return { film: result.success, changes: changedRanges(doc.film, result.success) };
   });
 
-  const { film, changes } = "version" in input ? { film: input, changes: [] } : yield* apply(input);
   const isFilm = "version" in input;
+  const { film, changes } = isFilm ? { film: input, changes: [] } : yield* apply(input);
+  const feedbackId = isFilm ? requestId : input.feedbackId;
 
   const owner =
     edit === undefined && !(isFilm && requestId !== undefined)
-      ? openRequest(item, film.output, isFilm ? requestId : input.feedbackId)
+      ? openRequest(item, film.output, feedbackId)
       : undefined;
 
   const ownerAdopt = owner?.creative?.kind === "produce" ? owner.creative.adopt : undefined;
@@ -202,6 +173,10 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   if (Option.exists(current, (d) => d.revision === next.revision) && edit === undefined)
     return result;
 
+  // Preparing the revision reads and probes the media, which can take until after another video
+  // has taken the id. Nothing of this edit is written unless the one the caller named still holds.
+  if (ifMatch !== undefined) yield* checkOwner(ifMatch, ownerOf(yield* getItem(item.id)));
+
   if (!(yield* ws.exists(latest(item))) && !(yield* ws.exists(firstDraft(item)))) {
     const before = Option.isSome(initial)
       ? yield* encodeFilm(initial.value.film).pipe(Effect.orDie)
@@ -212,10 +187,7 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
   }
 
   yield* ws.safeDirectory(item.dir);
-  yield* commitRevision(item, initial, next, edit, {
-    text,
-    feedbackId: "version" in input ? requestId : input.feedbackId,
-  });
+  yield* commitRevision(item, initial, next, edit, { text, feedbackId });
 
   return result;
 });
@@ -225,8 +197,10 @@ const saveSource = Effect.fnUntraced(function* (
   source: string,
   change: ClipCommand | Composition,
   revision: string,
+  ifMatch?: IfMatch,
 ) {
   const item = yield* getItem(id);
+  yield* checkOwner(ifMatch, ownerOf(item));
   const base = yield* editableSource(item, source);
   const message = "The source video changed. Open it again.";
 
@@ -236,7 +210,7 @@ const saveSource = Effect.fnUntraced(function* (
   if ("version" in change && change.output !== base.film.output)
     return yield* new Conflict({ message: "Open the latest video before editing it." });
 
-  return yield* writeFilm(item, change, undefined, { cause: "edit", base });
+  return yield* writeFilm(item, change, undefined, { cause: "edit", base }, undefined, ifMatch);
 });
 
 export const saveCommand = Effect.fn("composition.saveCommand")(
@@ -246,43 +220,59 @@ export const saveCommand = Effect.fn("composition.saveCommand")(
     revision: string,
     via: "board" | "agent",
     source?: string,
-    before?: Effect.Effect<void, CutfacError, Workspace>,
+    before?: Before,
+    ifMatch?: IfMatch,
   ) {
     if (before !== undefined) yield* before;
 
-    if (source !== undefined) return yield* saveSource(id, source, command, revision);
+    if (source !== undefined) return yield* saveSource(id, source, command, revision, ifMatch);
 
     const item = yield* getItem(id);
+    yield* checkOwner(ifMatch, ownerOf(item));
     const edit: RevisionEdit | undefined = via === "board" ? { cause: "edit" } : undefined;
 
-    return yield* writeFilm(item, command, revision, edit);
+    return yield* writeFilm(item, command, revision, edit, undefined, ifMatch);
   },
   (effect, id) => withFilmLock({ id }, effect),
 );
 
-export const saveSourceFilm = (id: string, source: string, film: Composition, revision: string) =>
-  withFilmLock({ id }, saveSource(id, source, film, revision));
+export const saveSourceFilm = (
+  id: string,
+  source: string,
+  film: Composition,
+  revision: string,
+  ifMatch?: IfMatch,
+) => withFilmLock({ id }, saveSource(id, source, film, revision, ifMatch));
 
 /** Caller holds the item's composition lock (withFilmLock). */
-export const saveFilmInLock = (
+export const saveFilmInLock = Effect.fnUntraced(function* (
   item: Item,
   film: Composition,
   expected: string | undefined,
   edit?: RevisionEdit,
-  before?: Effect.Effect<void, CutfacError, Workspace>,
-) =>
-  Effect.andThen(
-    before ?? Effect.void,
-    writeFilm(item, film, expected, edit).pipe(Effect.map((saved) => saved.revision)),
-  );
+  before?: Before,
+  ifMatch?: IfMatch,
+) {
+  if (before !== undefined) yield* before;
+  yield* checkOwner(ifMatch, ownerOf(item));
 
-export const saveFilm = (
-  item: Item,
-  film: Composition,
-  expected: string | undefined,
-  edit?: RevisionEdit,
-  before?: Effect.Effect<void, CutfacError, Workspace>,
-) => withFilmLock(item, saveFilmInLock(item, film, expected, edit, before));
+  return (yield* writeFilm(item, film, expected, edit, undefined, ifMatch)).revision;
+});
+
+export const saveFilm = Effect.fnUntraced(
+  function* (...args: Parameters<typeof saveFilmInLock>) {
+    const [item, film, expected, edit, before, ifMatch] = args;
+
+    if (ifMatch === undefined) return yield* saveFilmInLock(...args);
+
+    if (before !== undefined) yield* before;
+
+    // Another video can have taken the id since the caller read it, `before` included: read it
+    // again under the lock so only the one the caller named is written.
+    return yield* saveFilmInLock(yield* getItem(item.id), film, expected, edit, undefined, ifMatch);
+  },
+  (effect, item) => withFilmLock(item, effect),
+);
 
 export const saveProduction = Effect.fn("composition.saveProduction")(
   function* (
@@ -290,7 +280,7 @@ export const saveProduction = Effect.fn("composition.saveProduction")(
     film: Composition,
     expected: string | undefined,
     feedbackId: string,
-    before?: Effect.Effect<void, CutfacError, Workspace>,
+    before?: Before,
   ) {
     if (before !== undefined) yield* before;
     const item = yield* getItem(id);
@@ -349,19 +339,14 @@ export const saveProduction = Effect.fn("composition.saveProduction")(
   (effect, id) => withFilmLock({ id }, effect),
 );
 
-export const savePatch = (
-  id: string,
-  patch: ScenePatch,
-  expected: string,
-  before?: Effect.Effect<void, CutfacError, Workspace>,
-) =>
-  withFilmLock(
-    { id },
-    Effect.andThen(
-      before ?? Effect.void,
-      Effect.flatMap(getItem(id), (item) => writeFilm(item, patch, expected)),
-    ),
-  );
+export const savePatch = Effect.fnUntraced(
+  function* (id: string, patch: ScenePatch, expected: string, before?: Before) {
+    if (before !== undefined) yield* before;
+
+    return yield* writeFilm(yield* getItem(id), patch, expected);
+  },
+  (effect, id) => withFilmLock({ id }, effect),
+);
 
 export const assertOutput = Effect.fn("composition.assertOutput")(function* (
   item: Item,
@@ -409,9 +394,7 @@ export const publishFilm = Effect.fn("composition.publish")(function* (
   yield* ws.safeDirectory(directory(item));
   const master = yield* ws.stat(file);
 
-  const text = yield* Schema.encodeEffect(Snapshot)({ ...doc, master, digest, content, plan }).pipe(
-    Effect.orDie,
-  );
+  const text = yield* encodeSnapshot({ ...doc, master, digest, content, plan });
 
   yield* ws.writeText(`${directory(item)}/${digest}.json`, text);
   const previous = yield* readSnapshot(latest(item));
@@ -419,10 +402,7 @@ export const publishFilm = Effect.fn("composition.publish")(function* (
   const rollback = Option.match(previous, {
     onNone: () => ws.remove(latest(item)),
     onSome: (value) =>
-      Schema.encodeEffect(Snapshot)(value).pipe(
-        Effect.orDie,
-        Effect.flatMap((data) => ws.writeText(latest(item), data)),
-      ),
+      Effect.flatMap(encodeSnapshot(value), (data) => ws.writeText(latest(item), data)),
   });
 
   yield* ws.writeText(latest(item), text);
@@ -436,8 +416,6 @@ export const restoreComposition = Effect.fn("composition.restore")(function* (
   media: string,
 ) {
   const ws = yield* Workspace;
-
-  if (!(yield* ws.exists(latest(item)))) return;
   const last = yield* readSnapshot(latest(item));
 
   if (!Option.exists(last, (s) => s.film.output === media)) return;
@@ -449,10 +427,7 @@ export const restoreComposition = Effect.fn("composition.restore")(function* (
   const snapshot = found.value;
   const master = yield* ws.stat(file);
   yield* ws.writeText(sourceFile(item), yield* encodeFilm(snapshot.film).pipe(Effect.orDie));
-  yield* ws.writeText(
-    latest(item),
-    yield* Schema.encodeEffect(Snapshot)({ ...snapshot, master }).pipe(Effect.orDie),
-  );
+  yield* ws.writeText(latest(item), yield* encodeSnapshot({ ...snapshot, master }));
 });
 
 export const placeRevision = Effect.fn("composition.placeRevision")(function* (

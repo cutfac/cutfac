@@ -4,10 +4,14 @@ import { HttpServerRequest, Multipart } from "effect/http";
 import { InvalidRequest } from "../core/errors.ts";
 import type { ReferenceUpload } from "../core/references.ts";
 
-export const MediaForm = Schema.Struct({ file: Multipart.SingleFileSchema });
+export const MediaForm = Schema.Struct({
+  file: Multipart.SingleFileSchema,
+  owner: Schema.optional(Schema.String),
+});
 
 /** Dropped files and, in the same order, each one's path in the drop: `logo.png`, `photos/a.jpg`. */
 export const ReferencesForm = Schema.Struct({
+  owner: Schema.optional(Schema.String),
   files: Multipart.FilesSchema,
   paths: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
 });

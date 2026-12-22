@@ -25,6 +25,7 @@ import {
   saveSourceFilm,
 } from "../core/compositionStore.ts";
 import { Conflict, NotFound } from "../core/errors.ts";
+import { IfMatch, checkOwner, ownerOf } from "../core/itemRevision.ts";
 import { getItem, requireItemDir } from "../core/items.ts";
 import { Renders } from "../core/render.ts";
 import { ScrubPreview } from "../core/scrubPreview.ts";
@@ -48,12 +49,14 @@ const Source = Schema.Struct({ media: Schema.NonEmptyString });
 const Replacement = Schema.Struct({ media: footage.fields.src });
 
 const Edit = Schema.Struct({
+  ifMatch: Schema.optional(IfMatch),
   revision: Schema.NonEmptyString,
   film: Composition,
   source: Schema.optionalKey(Schema.NonEmptyString),
 });
 
 const Command = Schema.Struct({
+  ifMatch: Schema.optional(IfMatch),
   revision: Schema.NonEmptyString,
   command: ClipCommand,
   source: Schema.optionalKey(Schema.NonEmptyString),
@@ -134,9 +137,22 @@ export const compositionRoutes = HttpRouter.addAll(
         "/api/item/composition/command",
         withId((id) =>
           Effect.gen(function* () {
-            const { command, revision, source } = yield* HttpServerRequest.schemaBodyJson(Command);
+            const { command, revision, source, ifMatch } =
+              yield* HttpServerRequest.schemaBodyJson(Command);
+
+            if (ifMatch !== undefined) yield* checkOwner(ifMatch, ownerOf(yield* getItem(id)));
             yield* workOn(id);
-            const saved = yield* saveCommand(id, command, revision, "board", source);
+
+            const saved = yield* saveCommand(
+              id,
+              command,
+              revision,
+              "board",
+              source,
+              undefined,
+              ifMatch,
+            );
+
             const doc = yield* liveComposition({ dir: yield* requireItemDir(id) });
 
             if (Option.isNone(doc) || doc.value.revision !== saved.revision)
@@ -153,12 +169,16 @@ export const compositionRoutes = HttpRouter.addAll(
         "/api/item/composition",
         withId((id) =>
           Effect.gen(function* () {
-            const { film, revision, source } = yield* HttpServerRequest.schemaBodyJson(Edit);
+            const { film, revision, source, ifMatch } =
+              yield* HttpServerRequest.schemaBodyJson(Edit);
+
             const item = yield* getItem(id);
+            yield* checkOwner(ifMatch, ownerOf(item));
             yield* workOn(id);
 
-            if (source === undefined) yield* saveFilm(item, film, revision, { cause: "edit" });
-            else yield* saveSourceFilm(id, source, film, revision);
+            if (source === undefined)
+              yield* saveFilm(item, film, revision, { cause: "edit" }, undefined, ifMatch);
+            else yield* saveSourceFilm(id, source, film, revision, ifMatch);
 
             return Option.getOrNull(yield* liveComposition(item));
           }),

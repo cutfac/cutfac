@@ -46,7 +46,10 @@ function useUpload(item: ItemDetail, onUploaded: (name: string) => void) {
 
     setUploading(true);
 
-    writeItem(item.id, { owns: ["files"], send: () => api.uploadMedia(item.id, file) })
+    writeItem(item.id, {
+      owns: ["files"],
+      send: () => api.uploadMedia(item.id, file, { owner: item.doc.created ?? "" }),
+    })
       .then((next) => {
         if (!next) return;
 

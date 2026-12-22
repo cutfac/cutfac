@@ -10,13 +10,21 @@ import { cn } from "@/lib/utils";
 
 import { api, fileUrl, type ItemDetail, type Reference } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
-import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
-import { itemStore, writeItem } from "../../lib/item-store.ts";
+import { useEditorSession, useSessionField, type EditorSession } from "../../lib/editor-session.ts";
+import { itemStore, writeItem, type ItemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { ReferencePreview } from "./reference-preview.tsx";
 
 /** What files the user handed an agent belong to: an item, or a template import. */
 export type FileOwner = Pick<ItemDetail, "dir" | "references">;
+
+/** Which video the board shows under the id; "" for one made before videos were stamped. */
+function shownOwner(store: ItemStore, session: EditorSession) {
+  if (store.data) return store.data.doc.created ?? "";
+  const saved = session.snapshot();
+
+  return saved && (saved.created ?? "");
+}
 
 /**
  * Keep files as the item's reference files. Resolves to the paths they were kept under, such as
@@ -28,17 +36,26 @@ function useReferenceUpload(
 ) {
   const session = useEditorSession();
   const [uploading, setUploading] = useSessionField(field);
+  const store = itemStore(id);
+  // The video the files were dropped on: reading a dropped folder can take until after a
+  // replacement under the same id, which must not be handed another video's files.
+  const owner = shownOwner(store, session);
 
   async function upload(files: ReadonlyArray<DroppedFile>): Promise<ReadonlyArray<string>> {
-    const store = itemStore(id);
+    // Unnamed, the upload would take whichever video holds the id when it lands.
+    if (owner === undefined) {
+      store.reload();
+
+      return [];
+    }
+
     const ticket = store.ticket();
-    const owner = store.data ? store.data.doc.created : session.snapshot()?.created;
     setUploading((count) => count + 1);
 
     try {
       const saved = await writeItem(id, {
         owns: ["files"],
-        send: () => api.uploadReferences(id, files),
+        send: () => api.uploadReferences(id, files, { owner }),
         accept: ({ item }) => item,
       });
 
@@ -48,9 +65,7 @@ function useReferenceUpload(
 
       return [];
     } finally {
-      const currentOwner = store.data ? store.data.doc.created : session.snapshot()?.created;
-
-      if (store.current(ticket) || currentOwner === owner)
+      if (store.current(ticket) || shownOwner(store, session) === owner)
         setUploading((count) => Math.max(0, count - 1));
     }
   }
@@ -358,7 +373,8 @@ export function ReferenceStrip({ item, onPreview, onAttach, onDetach }: Referenc
       settled = true;
       writeItem(item.id, {
         owns: ["files"],
-        send: () => api.removeReference(item.id, path, { size, mtime }),
+        send: () =>
+          api.removeReference(item.id, path, { size, mtime }, { owner: item.doc.created ?? "" }),
       })
         .catch(sendFailed)
         .finally(restore);

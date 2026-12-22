@@ -231,18 +231,35 @@ export const itemApi = {
     send(ItemDetail, "PATCH", `/api/item${q(id)}`, { ...patch, ifMatch }),
   changeKept: (id: string, change: KeptChange, ifMatch?: IfMatch) =>
     send(ItemDetail, "POST", `/api/item/kept${q(id)}`, { ...change, ifMatch }),
-  uploadMedia: (id: string, file: File) => {
+  uploadMedia: (id: string, file: File, ifMatch?: IfMatch) => {
     const form = new FormData();
     form.set("file", file);
 
+    if (ifMatch !== undefined) form.set("owner", ifMatch.owner);
+
     return request(ItemDetail, `/api/item/media${q(id)}`, { method: "POST", body: form });
   },
-  uploadReferences: (id: string, uploads: ReadonlyArray<Upload>) =>
-    request(Added, `/api/item/references${q(id)}`, { method: "POST", body: uploadForm(uploads) }),
-  addLinkedVideo: (id: string, url: string) =>
-    send(Added, "POST", `/api/item/references/link${q(id)}`, { url }),
-  removeReference: (id: string, path: string, expect: Pick<Reference, "size" | "mtime">) =>
-    send(ItemDetail, "POST", `/api/item/references/remove${q(id)}`, { path, expect }),
+  uploadReferences: (id: string, uploads: ReadonlyArray<Upload>, ifMatch?: IfMatch) =>
+    request(Added, `/api/item/references${q(id)}`, {
+      method: "POST",
+      body: uploadForm(uploads, ifMatch !== undefined ? { owner: ifMatch.owner } : {}),
+    }),
+  addLinkedVideo: (id: string, url: string, ifMatch?: IfMatch) =>
+    send(Added, "POST", `/api/item/references/link${q(id)}`, {
+      url,
+      ...(ifMatch !== undefined && { ifMatch }),
+    }),
+  removeReference: (
+    id: string,
+    path: string,
+    expect: Pick<Reference, "size" | "mtime">,
+    ifMatch?: IfMatch,
+  ) =>
+    send(ItemDetail, "POST", `/api/item/references/remove${q(id)}`, {
+      path,
+      expect,
+      ...(ifMatch !== undefined && { ifMatch }),
+    }),
   addFeedback: (id: string, input: NewFeedback) =>
     send(ItemDetail, "POST", `/api/item/feedback${q(id)}`, input),
   resolveFeedback: (id: string, feedbackId: string, resolution?: string, ifMatch?: IfMatch) =>

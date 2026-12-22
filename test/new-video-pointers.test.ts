@@ -90,8 +90,8 @@ for (const prior of ["missing", "loaded"]) {
     if (prior === "missing") late.reject(new Error(itemNotFoundMessage(id)));
     else late.resolve(old);
     await reading;
-    expect(upload).toHaveBeenCalledWith(id, footage);
-    expect(references).toHaveBeenCalledTimes(1);
+    expect(upload.mock.calls).toEqual([[id, footage, { owner: "t2" }]]);
+    expect(references.mock.calls).toEqual([[id, [{ file, path: file.name }], { owner: "t2" }]]);
     expect(post.mock.calls[0]?.[1]).toMatchObject({
       body: "Trim the intro",
       ifMatch: { owner: "t2" },
@@ -168,7 +168,10 @@ test("a video attached to a New video made straight from footage keeps it direct
   await act(() => page.box().onSend("steer"));
   await settle();
 
-  expect([create.mock.calls.length, upload.mock.calls]).toEqual([1, [["new-video", footage]]]);
+  expect([create.mock.calls.length, upload.mock.calls]).toEqual([
+    1,
+    [["new-video", footage, { owner: made.doc.created ?? "" }]],
+  ]);
   expect(post.mock.calls[0]?.[1].creative).toBeUndefined();
   expect(post.mock.calls[0]?.[1]).toMatchObject({
     body: text,

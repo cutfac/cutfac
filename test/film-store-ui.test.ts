@@ -244,6 +244,56 @@ test("a stale download refreshes the item and film and shows the localized stale
   expect(ui.view().live?.revision).toBe("newer");
 });
 
+for (const kind of ["split", "start"]) {
+  test(`a stale owner drops the ${kind} and reloads both stores silently`, async () => {
+    const { startFilm } = await import("../web/src/lib/clip-edit.ts");
+    await using ui = await editor(`owner-${kind}`);
+    const { id, dir, doc } = ui.original;
+    const before = toast.getHistory().length;
+    const saved = kind === "start" ? startFilm({ ...live, id, dir }, "raw.mp4") : await ui.split();
+    ui.server.item = episode(id, "2026-12-22");
+    ui.server.film = { ...live, revision: "replacement" };
+    await ui.reply(
+      Response.json(
+        { error: "Replaced", stale: { part: "owner", current: "2026-12-22" } },
+        { status: 409 },
+      ),
+    );
+    expect(await saved).toBeUndefined();
+    expect(ui.writes).toHaveLength(1);
+    expect(await ui.writes[0]!.json()).toMatchObject({ ifMatch: { owner: doc.created } });
+    expect(ui.view().data?.doc.created).toBe("2026-12-22");
+    expect(ui.view().live?.revision).toBe("replacement");
+    expect(toast.getHistory().length).toBe(before);
+  });
+}
+
+// Regression: an edit begun on one video saved under whichever video held the id when it landed,
+// which a matching film revision does not catch.
+test("a caption begun before the video was replaced names the video it was begun on", async () => {
+  const { addCaption, captionCommand } = await import("../web/src/lib/caption-edit.ts");
+  const { saveCommand } = await import("../web/src/lib/clip-edit.ts");
+  await using ui = await editor("replaced-caption");
+  const before = toast.getHistory().length;
+  const draft = addCaption(ui.view().live!, {}, 0, "Harbor");
+  ui.server.item = episode(ui.original.id, "2026-12-22");
+  await act(() => ui.store.refresh());
+  expect(ui.view().live?.revision).toBe(draft.base.revision);
+  const saved = saveCommand(draft.base, captionCommand(draft));
+  await ui.reply(
+    Response.json(
+      { error: "Replaced", stale: { part: "owner", current: "2026-12-22" } },
+      { status: 409 },
+    ),
+  );
+  expect(await saved).toBeUndefined();
+  expect(await ui.writes[0]!.json()).toMatchObject({
+    ifMatch: { owner: ui.original.doc.created },
+  });
+  expect(ui.view().data?.doc.created).toBe("2026-12-22");
+  expect(toast.getHistory().length).toBe(before);
+});
+
 test("a film stale split refreshes and warns without replay", async () => {
   await using ui = await editor("stale-split-film");
   using warnings = spyOn(toast, "warning").mockReturnValue("");

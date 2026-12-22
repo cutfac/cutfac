@@ -16,7 +16,7 @@ import {
 import { apiUrl, failure, q, request, StaleRevisionError } from "../api/client.ts";
 import type { LiveFilm } from "./composition-preview.ts";
 import { filmStore } from "./film-store.ts";
-import { itemStore, StaleWrite } from "./item-store.ts";
+import { itemStore, type ItemStore, StaleWrite } from "./item-store.ts";
 import { noteLocalRevision, trackLocalSave } from "./paint-timing.ts";
 import type { Target } from "./target.ts";
 
@@ -25,6 +25,8 @@ export interface Footage {
   dir: string;
   name: string;
   stamp: string;
+  /** The incarnation of the item the board showed the file under; see `LiveFilm.owner`. */
+  owner?: string;
 }
 
 export function framesOf(film: Composition, target: Target): FrameRange | undefined {
@@ -42,13 +44,13 @@ export function replacementInfo(id: string, path: string) {
   );
 }
 
-export async function openFootage({ id, dir, name }: Footage): Promise<LiveFilm> {
+export async function openFootage({ id, dir, name, owner }: Footage): Promise<LiveFilm> {
   const doc = await request(
     LiveComposition,
     "/api/item/composition/source" + q(id) + "&media=" + encodeURIComponent(name),
   );
 
-  return { ...doc, id, dir };
+  return { ...doc, id, dir, ...(owner !== undefined && { owner }) };
 }
 
 export function previewCommand(doc: LiveFilm, command: ClipCommand) {
@@ -64,36 +66,66 @@ export function previewCommand(doc: LiveFilm, command: ClipCommand) {
 
 export type PrepareFootage = () => Promise<{ media: string; revision: string }>;
 
+/** The incarnation the film was read from; for one built by hand, the one the board shows. */
+function ownerOf(base: LiveFilm, items: ItemStore) {
+  if (base.owner !== undefined) return base.owner;
+
+  if (items.data) return items.data.doc.created ?? "";
+
+  try {
+    return items.ifMatch([]).owner;
+  } catch {
+    return undefined;
+  }
+}
+
 async function save(
   base: LiveFilm,
   change: { film: Composition } | { command: ClipCommand },
   source?: string,
 ) {
   const items = itemStore(base.id);
-  const owner = items.ticket();
   const store = filmStore(base.id);
+  const owner = ownerOf(base, items);
+
+  // Unnamed, the save would take whichever video holds the id when it lands.
+  if (owner === undefined) {
+    items.reload();
+    store.reload();
+
+    return undefined;
+  }
+
+  const seen = items.ticket();
   const ticket = store.ticket();
   const route = "command" in change ? "/command" : "";
 
   const response = await fetch(apiUrl("/api/item/composition" + route + q(base.id)), {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ revision: base.revision, source, ...change }),
+    body: JSON.stringify({ revision: base.revision, source, ...change, ifMatch: { owner } }),
   });
 
   if (!response.ok) {
     const error = await failure(response);
 
+    if (error instanceof StaleRevisionError && error.part === "owner") {
+      items.reload();
+      store.reload();
+
+      return undefined;
+    }
+
     if (error instanceof StaleRevisionError && error.part === "film") {
-      if (!items.current(owner)) return;
+      if (!items.current(seen)) return;
       items.reload();
       await store.refresh();
 
-      if (!items.current(owner)) return;
+      if (!items.current(seen)) return;
       throw new StaleWrite();
     }
 
-    if (response.status === 409 && items.current(owner)) {
+    if (response.status === 409 && items.current(seen)) {
       items.reload();
       store.reload();
     }
@@ -103,13 +135,13 @@ async function save(
 
   const saved = await Schema.decodeUnknownPromise(LiveComposition)(await response.json());
 
-  if (!items.current(owner)) return;
+  if (!items.current(seen)) return;
 
   noteLocalRevision(saved.revision);
   items.reload();
   const current = await store.accept(ticket, saved);
 
-  if (!items.current(owner)) return;
+  if (!items.current(seen)) return;
 
   return current ?? saved;
 }

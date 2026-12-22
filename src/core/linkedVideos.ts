@@ -3,7 +3,7 @@ import { Effect } from "effect";
 import { shortId } from "./items.ts";
 import { extension } from "./media.ts";
 import { downloadVideo } from "./preprocess.ts";
-import { addReferences, type ReferenceFolder } from "./references.ts";
+import { addReferences, type ReferenceCheck, type ReferenceFolder } from "./references.ts";
 import { cleanUrl } from "./sources.ts";
 import { Workspace, slugify } from "./workspace.ts";
 
@@ -28,6 +28,7 @@ function nameFrom(title: string | undefined): string {
 export const addLinkedVideo = Effect.fn("linkedVideos.addLinkedVideo")(function* (
   folder: ReferenceFolder,
   url: string,
+  check?: ReferenceCheck,
 ) {
   const ws = yield* Workspace;
   const link = yield* cleanUrl(url);
@@ -36,10 +37,11 @@ export const addLinkedVideo = Effect.fn("linkedVideos.addLinkedVideo")(function*
   yield* ws.mkdir(temp);
 
   return yield* Effect.gen(function* () {
+    if (check !== undefined) yield* check;
     const downloaded = yield* downloadVideo(link, temp);
     const name = `${nameFrom(downloaded.title)}.${extension(downloaded.video)}`;
     const source = yield* ws.abs(`${temp}/${downloaded.video}`);
-    const [added = ""] = yield* addReferences(folder, [{ source, path: name }]);
+    const [added = ""] = yield* addReferences(folder, [{ source, path: name }], check);
 
     return added;
   }).pipe(Effect.ensuring(ws.remove(temp).pipe(Effect.ignore)));

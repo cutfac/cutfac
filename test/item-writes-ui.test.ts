@@ -64,8 +64,8 @@ const original = (id: string) => {
   };
 };
 
-const stale = () =>
-  Response.json({ error: "Changed", stale: { part: "item", current: "i2" } }, { status: 409 });
+const stale = (part = "item", current = "i2") =>
+  Response.json({ error: "Changed", stale: { part, current } }, { status: 409 });
 
 const waiting = (id: string, index: number) => request(id, index, { waiting: "claude" });
 
@@ -459,6 +459,26 @@ test("removing a source on stale keeps sources added meanwhile", async () => {
   );
 });
 
+for (const kind of ["media", "references"]) {
+  test(`a stale ${kind} upload sends its original owner and never retries on the replacement`, async () => {
+    const { api } = await import("../web/src/api.ts");
+    const { writeItem } = await import("../web/src/lib/item-store.ts");
+    await using view = await editor("late-upload");
+    const { id, doc } = view.initial;
+    const file = new File(["clip"], "clip.mp4");
+
+    if (kind === "media")
+      void writeItem(id, { owns: ["files"], send: (match) => api.uploadMedia(id, file, match) });
+    else await view.begin();
+    const body = view.writes[0]?.body;
+    expect(body instanceof FormData && body.get("owner")).toBe(doc.created ?? "");
+    await view.changed(episode(id, "replacement"), false);
+    await view.answer(stale("owner", "replacement"));
+    expect(view.shown()?.doc.created).toBe("replacement");
+    expect(view.writes).toHaveLength(1);
+  });
+}
+
 test("delayed reference removal names the file seen before the toast", async () => {
   await using view = await editor("delayed-remove");
   await view.click(en.attachments.remove(reference.name));
@@ -469,7 +489,8 @@ test("delayed reference removal names the file seen before the toast", async () 
   if (!("onDismiss" in notice) || !notice.onDismiss) throw new Error("No removal toast");
   await act(async () => notice.onDismiss?.(notice));
   await view.answer(Response.json(view.initial));
+  const ifMatch = { owner: view.initial.doc.created };
   expect(view.writes[0]?.body).toBe(
-    JSON.stringify({ path: reference.path, expect: { size: 14, mtime: 77 } }),
+    JSON.stringify({ path: reference.path, expect: { size: 14, mtime: 77 }, ifMatch }),
   );
 });

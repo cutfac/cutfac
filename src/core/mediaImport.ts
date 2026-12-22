@@ -1,6 +1,8 @@
-import { Effect, Option, Path } from "effect";
+import { Effect, Option, Path, Random } from "effect";
 
-import { InvalidRequest } from "./errors.ts";
+import { Conflict, InvalidRequest } from "./errors.ts";
+import { withItemLock } from "./itemLock.ts";
+import { checkOwner, type IfMatch, ownerOf } from "./itemRevision.ts";
 import { getItem } from "./items.ts";
 import { aspectOf, extension, mediaKind, probe } from "./media.ts";
 import { Workspace } from "./workspace.ts";
@@ -16,10 +18,11 @@ export const importMedia = Effect.fn("items.importMedia")(function* (
   id: string,
   source: string,
   fileName: string,
+  ifMatch?: IfMatch,
 ) {
-  const ws = yield* Workspace;
   const path = yield* Path.Path;
   const item = yield* getItem(id);
+  yield* checkOwner(ifMatch, ownerOf(item));
   const clean = stripAspectTag(path.basename(fileName.replaceAll("\\", "/")).trim());
 
   if (Option.isNone(mediaKind(clean))) {
@@ -31,15 +34,48 @@ export const importMedia = Effect.fn("items.importMedia")(function* (
   const ext = extension(clean);
   const stem = clean.slice(0, clean.length - ext.length - 1);
   const tag = Option.match(aspect, { onNone: () => "", onSome: (value) => `[${value}] ` });
-  let name = `${tag}${stem}.${ext}`;
 
-  for (let n = 2; !(yield* ws.claimFile(`${item.dir}/${name}`)); n++) {
-    name = `${tag}${stem}-${n}.${ext}`;
-  }
+  return yield* withItemLock(
+    "item",
+    { id },
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const before = yield* getItem(id);
+      yield* checkOwner(ifMatch, ownerOf(before));
+      const staged = `${before.dir}/.staged-${yield* Random.nextInt}`;
 
-  const target = `${item.dir}/${name}`;
+      const reserve = Effect.gen(function* () {
+        if (!(yield* ws.claimFile(staged)))
+          return yield* new Conflict({
+            message: "Could not reserve a temporary file for this video.",
+          });
+      });
 
-  yield* ws.importFile(source, target).pipe(Effect.onError(() => Effect.ignore(ws.remove(target))));
+      return yield* Effect.acquireUseRelease(
+        reserve,
+        () =>
+          Effect.gen(function* () {
+            yield* ws.importFile(source, staged);
+            // Copying can take until after another video has taken the id: only one that still
+            // holds it gets the file, and under a name no file of its own has.
+            const current = yield* getItem(id);
+            yield* checkOwner(ifMatch, ownerOf(current));
+            let name = `${tag}${stem}.${ext}`;
 
-  return { item: yield* getItem(id), name };
+            for (let n = 2; !(yield* ws.claimFile(`${current.dir}/${name}`)); n++) {
+              name = `${tag}${stem}-${n}.${ext}`;
+            }
+
+            const target = `${current.dir}/${name}`;
+
+            yield* ws
+              .publish(staged, target)
+              .pipe(Effect.onError(() => Effect.ignore(ws.remove(target))));
+
+            return { item: yield* getItem(id), name };
+          }),
+        () => Effect.ignore(ws.remove(staged)),
+      );
+    }),
+  );
 });

@@ -1,5 +1,5 @@
 import { Option, Result } from "effect";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import type { ClipCommand } from "../../../../src/core/clipCommands.ts";
@@ -39,11 +39,25 @@ export interface LayerPick {
 
 export function useClipEditing(
   item: ItemDetail | undefined,
-  doc: LiveFilm | undefined,
-  file: Footage | undefined,
+  film: LiveFilm | undefined,
+  video: Footage | undefined,
   blocked: boolean,
   commit: (next: LiveComposition) => void,
 ) {
+  // What the board shows an edit as it begins: a save made from it names that incarnation, so an
+  // edit still in flight when a video is replaced under the same id cannot land on the replacement.
+  const owner = item ? (item.doc.created ?? "") : undefined;
+
+  const doc = useMemo(
+    () => (film && owner !== undefined ? { ...film, owner } : film),
+    [film, owner],
+  );
+
+  const file = useMemo(
+    () => (video && owner !== undefined ? { ...video, owner } : video),
+    [video, owner],
+  );
+
   const { render: t } = useMessages();
   const session = useEditorSession();
   const { player } = session;
@@ -58,7 +72,9 @@ export function useClipEditing(
   }>();
 
   const [selection] = useSessionField("target");
-  const raw = file && JSON.stringify([file.id, file.name, file.stamp]);
+  // The owner belongs in the key: a replacement can keep the file's name and stamp, and the film
+  // opened for the video before it must not be edited as the one on screen now.
+  const raw = file && JSON.stringify([file.id, file.name, file.stamp, file.owner]);
   const ready = useRef<{ key: string; opening: Promise<LiveFilm> } | undefined>(undefined);
   useEffect(() => {
     if (

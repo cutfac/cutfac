@@ -6,7 +6,7 @@ import type { Approval } from "../core/approval.ts";
 import { sourceFile } from "../core/compositionRevision.ts";
 import { awaitsDecision } from "../core/editVariants.ts";
 import { loadHistory } from "../core/historyStore.ts";
-import { IfMatch } from "../core/itemRevision.ts";
+import { checkOwner, IfMatch, ownerOf } from "../core/itemRevision.ts";
 import { type Item, getItem, listItems } from "../core/items.ts";
 import { keptRevisionDetail } from "../core/keptStore.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
@@ -19,6 +19,7 @@ import {
   itemReferences,
   listReferences,
   removeReference,
+  type ReferenceCheck,
 } from "../core/references.ts";
 import { readRender } from "../core/render.ts";
 import { DRAFT_FRAME, MAX_PREVIEW_BYTES } from "../core/renderProgress.ts";
@@ -44,12 +45,19 @@ const PlanningBody = Schema.Struct({ change: PlanningChange, ifMatch: Schema.opt
 
 /** `expect`: the reference as the board listed it, so a file put under its name since stays. */
 const ReferenceBody = Schema.Struct({
+  ifMatch: Schema.optional(IfMatch),
   path: Schema.NonEmptyString,
   expect: Schema.Struct({ size: Schema.Finite, mtime: Schema.Finite }),
 });
 
 /** A video link to download into an item's references. */
-const LinkBody = Schema.Struct({ url: Schema.NonEmptyString });
+const LinkBody = Schema.Struct({ url: Schema.NonEmptyString, ifMatch: Schema.optional(IfMatch) });
+
+/** Re-read the item: copying what was dropped can take until after another video took the id. */
+const ownerCheck = (id: string, ifMatch: IfMatch | undefined): ReferenceCheck =>
+  ifMatch === undefined
+    ? Effect.void
+    : Effect.flatMap(getItem(id), (item) => checkOwner(ifMatch, ownerOf(item)));
 
 const FrameRateQuery = Schema.Struct({ id: Schema.NonEmptyString, file: Schema.NonEmptyString });
 
@@ -157,8 +165,12 @@ const itemSummary = Effect.fn("server.itemSummary")(function* (
 
 /** Files dropped, pasted or picked on the board, kept as the item's references. */
 const addReferencesRoute = Effect.fn("server.addReferences")(function* (id: string) {
-  const uploads = yield* uploadsOf(yield* HttpServerRequest.schemaBodyMultipart(ReferencesForm));
-  const added = yield* addReferences(itemReferences(yield* getItem(id)), uploads);
+  const form = yield* HttpServerRequest.schemaBodyMultipart(ReferencesForm);
+  const ifMatch = form.owner === undefined ? undefined : { owner: form.owner };
+  const item = yield* getItem(id);
+  yield* checkOwner(ifMatch, ownerOf(item));
+  const uploads = yield* uploadsOf(form);
+  const added = yield* addReferences(itemReferences(item), uploads, ownerCheck(id, ifMatch));
 
   return { item: yield* itemDetail(yield* getItem(id)), added };
 });
@@ -218,8 +230,9 @@ export const itemRoutes = HttpRouter.addAll([
     "/api/item/media",
     withId((id) =>
       Effect.gen(function* () {
-        const { file } = yield* HttpServerRequest.schemaBodyMultipart(MediaForm);
-        const { item } = yield* importMedia(id, file.path, file.name);
+        const { file, owner } = yield* HttpServerRequest.schemaBodyMultipart(MediaForm);
+        const ifMatch = owner === undefined ? undefined : { owner };
+        const { item } = yield* importMedia(id, file.path, file.name, ifMatch);
 
         return yield* itemDetail(item);
       }),
@@ -231,8 +244,10 @@ export const itemRoutes = HttpRouter.addAll([
     "/api/item/references/link",
     withId((id) =>
       Effect.gen(function* () {
-        const { url } = yield* HttpServerRequest.schemaBodyJson(LinkBody);
-        const added = yield* addLinkedVideo(itemReferences(yield* getItem(id)), url);
+        const { url, ifMatch } = yield* HttpServerRequest.schemaBodyJson(LinkBody);
+        const item = yield* getItem(id);
+        yield* checkOwner(ifMatch, ownerOf(item));
+        const added = yield* addLinkedVideo(itemReferences(item), url, ownerCheck(id, ifMatch));
 
         return { item: yield* itemDetail(yield* getItem(id)), added: [added] };
       }),
@@ -243,8 +258,8 @@ export const itemRoutes = HttpRouter.addAll([
     "/api/item/references/remove",
     withId((id) =>
       Effect.gen(function* () {
-        const { path, expect } = yield* HttpServerRequest.schemaBodyJson(ReferenceBody);
-        yield* removeReference(yield* getItem(id), path, expect);
+        const { path, expect, ifMatch } = yield* HttpServerRequest.schemaBodyJson(ReferenceBody);
+        yield* removeReference(yield* getItem(id), path, expect, ifMatch);
 
         return yield* itemDetail(yield* getItem(id));
       }),

@@ -1,9 +1,16 @@
 import { Effect, Option, Random } from "effect";
 
-import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
+import {
+  Conflict,
+  InvalidRequest,
+  NotFound,
+  type StaleRevision,
+  type WorkspaceError,
+} from "./errors.ts";
 import { withLock } from "./fileLock.ts";
 import { fileKey } from "./fileName.ts";
-import type { Item } from "./items.ts";
+import { getItem, type Item } from "./itemRead.ts";
+import { checkOwner, type IfMatch, ownerOf } from "./itemRevision.ts";
 import { extension, type MediaKind, mediaKind } from "./media.ts";
 import { Workspace, type WorkspaceService } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
@@ -185,13 +192,25 @@ function nestedPaths() {
   };
 }
 
+/** What the caller requires to still hold, such as the owner of the item taking the files. */
+export type ReferenceCheck = Effect.Effect<
+  void,
+  StaleRevision | NotFound | InvalidRequest | WorkspaceError,
+  Workspace
+>;
+
 const publishReference = Effect.fnUntraced(function* (
+  root: string,
   source: string,
   to: string,
   held: Effect.Effect<void, Conflict | WorkspaceError>,
+  check?: ReferenceCheck,
 ) {
   const ws = yield* Workspace;
-  const staged = `${to.slice(0, to.lastIndexOf("/"))}/.staged-${yield* Random.nextInt}`;
+  // Staged in the folder that holds the references, not beside the file: the folders of a nested
+  // drop are made only once the copy is through and the video taking it is still the one asked.
+  const staged = `${root}/.staged-${yield* Random.nextInt}`;
+  const parent = to.slice(0, to.lastIndexOf("/"));
 
   const reserve = Effect.gen(function* () {
     yield* held;
@@ -207,7 +226,12 @@ const publishReference = Effect.fnUntraced(function* (
     () =>
       ws
         .importFile(source, staged)
-        .pipe(Effect.andThen(held), Effect.andThen(ws.publish(staged, to))),
+        .pipe(
+          Effect.andThen(held),
+          Effect.andThen(check ?? Effect.void),
+          Effect.andThen(parent === root ? Effect.void : ws.mkdir(parent)),
+          Effect.andThen(ws.publish(staged, to)),
+        ),
     () => Effect.ignore(ws.remove(staged)),
   );
 });
@@ -221,6 +245,7 @@ const publishReference = Effect.fnUntraced(function* (
 export const addReferences = Effect.fn("references.addReferences")(function* (
   folder: ReferenceFolder,
   uploads: ReadonlyArray<ReferenceUpload>,
+  check?: ReferenceCheck,
 ) {
   const ws = yield* Workspace;
   const root = `${folder.owner}/${folder.name}`;
@@ -257,6 +282,8 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
     }
   }
 
+  if (check !== undefined) yield* check;
+
   return yield* withReferences(folder, (held) =>
     Effect.gen(function* () {
       const taken = new Set((yield* ws.list(root)).map((entry) => nameKey(entry.name)));
@@ -269,7 +296,7 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
 
         for (const file of entry.files) {
           const to = file.path === "" ? `${root}/${name}` : `${root}/${name}/${nested(file.path)}`;
-          yield* publishReference(file.source, to, held);
+          yield* publishReference(root, file.source, to, held, check);
         }
 
         added.push(`${folder.name}/${name}`);
@@ -300,6 +327,7 @@ export const removeReference = Effect.fn("references.removeReference")(function*
   item: Item,
   path: string,
   expect: ReferenceStamp,
+  ifMatch?: IfMatch,
 ) {
   const name = topLevelName(path);
 
@@ -313,6 +341,8 @@ export const removeReference = Effect.fn("references.removeReference")(function*
     Effect.gen(function* () {
       const ws = yield* Workspace;
       const shown = yield* listReferences(folder);
+      const currentItem = yield* getItem(item.id);
+      yield* checkOwner(ifMatch, ownerOf(currentItem));
       const current = shown.find((entry) => entry.name === name.value);
 
       if (current === undefined) return;
