@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, expect, jest, spyOn, test } from "bun:test";
 
+import { itemNotFoundMessage } from "../src/core/errors.ts";
 import type { ItemDetail } from "../web/src/api.ts";
 import { FreeLimitReached } from "../web/src/api/errors.ts";
 import { flush, stubBrowser } from "./canvasReloadSupport.ts";
+import { live } from "./canvasWindowFilmRow.ts";
 import { episode } from "./editorTabsSupport.ts";
 import { video } from "./itemPointerDragSupport.ts";
 
@@ -66,6 +68,84 @@ function setup(id: string) {
     [Symbol.dispose]: () => network.mockRestore(),
   };
 }
+
+test("expiring a missing item releases its write block for a recreated video", async () => {
+  using view = setup("expired-missing");
+  const { store } = view;
+  const missing = store.refresh();
+  view.requests[0]!.reject(new Error(itemNotFoundMessage(store.id)));
+  await missing;
+  expect(store.missing).toBe(true);
+  store.expire();
+  expect(store.missing).toBe(false);
+  const recreated = episode(store.id, "2026-12-02");
+  const reload = store.refresh();
+  await view.reply(1, recreated);
+  await reload;
+
+  const owner = await stores.writeItem(store.id, {
+    owns: ["item"],
+    send: async (match) => match.owner,
+  });
+
+  expect(owner).toBe(recreated.doc.created);
+});
+
+test("workspace changes isolate same-id item details", () => {
+  const id = "shared-item";
+  stores.itemStore(id, episode(id));
+  stores.resetItemStores();
+  expect(stores.itemStore(id, episode(id, "2026-12-02")).data?.doc.created).toBe("2026-12-02");
+});
+
+test("workspace changes isolate same-id compositions", async () => {
+  const { filmStore, resetFilmStores } = await import("../web/src/lib/film-store.ts");
+  const old = filmStore("shared-film", live);
+  resetFilmStores();
+  expect(filmStore(old.id, null).data).toBeNull();
+});
+
+test.each(["initial", "cleared"])(
+  "a film arriving before the %s item appears only once its owner returns",
+  async (phase) => {
+    const { EditorSession } = await import("../web/src/lib/editor-session.ts");
+    const { FilmStore } = await import("../web/src/lib/film-store.ts");
+    using view = setup(`${phase}-film`);
+    const session = new EditorSession();
+
+    if (phase === "cleared") session.rememberItem(view.initial);
+    const film = new FilmStore(view.initial.id, live.revision);
+    const stop = film.mirror(session);
+
+    try {
+      if (phase === "cleared") session.clearView();
+      await view.reply(0, Response.json(live));
+      expect(film.data?.revision).toBe(live.revision);
+      expect(session.composition).toBeUndefined();
+      session.rememberItem(view.initial);
+      expect(session.composition?.revision).toBe(live.revision);
+    } finally {
+      stop();
+    }
+  },
+);
+
+test("a stale write notification identifies a film conflict after refreshing the item", async () => {
+  using view = setup("stale-film");
+
+  const result = stores.writeItem(view.initial.id, {
+    owns: ["item"],
+    send: (match) => client.api.updateItem(view.initial.id, { title: "New" }, match),
+  });
+
+  await view.reply(
+    0,
+    Response.json({ error: "Changed", stale: { part: "film", current: "new" } }, { status: 409 }),
+  );
+  view.requests[1]!.resolve(Response.json(view.initial));
+  await expect(result).rejects.toBeInstanceOf(stores.StaleWrite);
+  await expect(result).rejects.toMatchObject({ part: "film" });
+});
 
 test("a planning acknowledgement losing to an older GET waits for the saved book", async () => {
   using view = setup("plan-ack");

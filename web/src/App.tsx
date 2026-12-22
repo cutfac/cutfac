@@ -1,5 +1,5 @@
 import { Match } from "effect";
-import { type CSSProperties, useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useLayoutEffect, useState } from "react";
 
 import { AnnouncementDialog } from "@/components/announcement-dialog";
 import { AppSidebar } from "@/components/app-sidebar";
@@ -31,7 +31,8 @@ import {
   useSidebarWidth,
 } from "./hooks.ts";
 import { useMessages } from "./i18n/index.ts";
-import { inactiveItems } from "./lib/item-store.ts";
+import { resetFilmStores } from "./lib/film-store.ts";
+import { inactiveItems, resetItemStores } from "./lib/item-store.ts";
 import { LiveState } from "./lib/live.ts";
 import {
   agentsToConnect,
@@ -71,6 +72,8 @@ export function App() {
   );
 }
 
+let activeRoot: string | undefined;
+
 /** The board on a workspace: the sidebar and the page, or the first template while it has none. */
 function Shell({ view, id }: { view: string; id: string | undefined }) {
   const t = useMessages();
@@ -80,6 +83,17 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   const plan = usePlan();
   const [skipped] = useState(view === "new" && id === "skip");
   useConnectAgents(ws?.root, skipped);
+  const root = ws?.root;
+  useLayoutEffect(() => {
+    if (root === undefined) return;
+
+    if (activeRoot !== undefined && activeRoot !== root) {
+      resetItemStores();
+      resetFilmStores();
+    }
+
+    activeRoot = root;
+  }, [root]);
   const sessions = useEditorSessions(ws?.root);
   useEffect(
     () => onWorkspaceChange((affects) => sessions.invalidate(inactiveItems(affects))),

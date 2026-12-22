@@ -1,7 +1,7 @@
 import { Option, Schema } from "effect";
 import { useLayoutEffect, useSyncExternalStore } from "react";
 
-import { itemNotFoundMessage } from "../../../src/core/errors.ts";
+import { itemNotFoundMessage, ItemPart } from "../../../src/core/errors.ts";
 import type { IfMatch } from "../../../src/core/itemRevision.ts";
 import {
   api,
@@ -18,7 +18,9 @@ import { SerialReads, StoreUncertain } from "./serial-reads.ts";
 
 export { StoreUncertain };
 
-export class StaleWrite extends Schema.TaggedError<StaleWrite>()("StaleWrite", {}) {}
+export class StaleWrite extends Schema.TaggedError<StaleWrite>()("StaleWrite", {
+  part: Schema.optional(ItemPart),
+}) {}
 
 const fields = {
   item: ["doc"],
@@ -106,6 +108,8 @@ export class ItemStore {
 
   expire() {
     if (this.active) return;
+
+    this.#missing = false;
 
     if (this.data) this.#summary = ifMatchOf(this.data, parts);
     this.#state = { state: LiveState.Loading(), data: undefined, dirty: true };
@@ -285,6 +289,10 @@ export class ItemStore {
 
 const stores = new Map<string, ItemStore>();
 
+export function resetItemStores() {
+  stores.clear();
+}
+
 export function itemStore(id: string, initial?: ItemDetail | ItemSummary) {
   let store = stores.get(id);
 
@@ -364,7 +372,7 @@ export async function writeItem<A>(
 
       if (policy === "drop") return undefined;
 
-      if (policy === "notify") throw new StaleWrite();
+      if (policy === "notify") throw new StaleWrite({ part: cause.part });
     }
   }
 

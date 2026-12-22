@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { act, createElement } from "react";
 
+import { itemNotFoundMessage } from "../src/core/errors.ts";
 import type { ItemDetail } from "../web/src/api.ts";
 import { installFakeWindow } from "./canvasWindowDom.ts";
 import { heldFilmRow, live, replanned } from "./canvasWindowFilmRow.ts";
@@ -24,6 +25,142 @@ installFakeWindow();
 const item = itemWith([page.feedback], page.book);
 
 type Requests = Awaited<ReturnType<typeof requests>>;
+
+type Editor = Awaited<ReturnType<typeof editors>>;
+
+async function missing({ read, latest }: Editor) {
+  read.mockRejectedValueOnce(new Error(itemNotFoundMessage(item.id)));
+  await act(() => latest().reload());
+  expect(latest().shown).toBeUndefined();
+}
+
+test("a missing read keeps the popup until the page is gone or the editor unmounts", async () => {
+  const editor = await editors(item);
+  const { latest, popup, serve, away, unmount } = editor;
+
+  try {
+    await act(() => latest().detach.open());
+    await missing(editor);
+    expect(popup().closed).toBe(false);
+    await act(() => latest().reload());
+    expect(latest().canvasPage?.key).toBe(page.key);
+    serve(itemWith([]));
+    await act(() => latest().reload());
+    expect(popup().closed).toBe(true);
+
+    serve(item);
+    await act(() => latest().reload());
+    await act(() => latest().detach.open());
+    await missing(editor);
+    expect(popup().closed).toBe(false);
+    await away();
+    expect(popup().closed).toBe(true);
+  } finally {
+    await unmount();
+  }
+});
+
+async function replaceAndHide(editor: Editor, field: "sending" | "uploading") {
+  editor.serve({ ...item, doc: { ...item.doc, created: "2026-12-02" } });
+  await act(() => editor.latest().reload());
+  await act(() => {
+    if (field === "sending") editor.session.set("sending", true);
+    else editor.session.set("uploading", 1);
+  });
+  await missing(editor);
+}
+
+test.each(["same", "replacement"])(
+  "a planning request only releases its own sending flag (%s owner)",
+  async (owner) => {
+    const editor = await editors(item);
+    const { session, latest, unmount } = editor;
+    const sent = await requests(session);
+
+    try {
+      const answer = await sending(sent.post, () => sent.chat("Warmer"));
+      expect(session.get("sending")).toBe(true);
+
+      if (owner === "replacement") await replaceAndHide(editor, "sending");
+      else {
+        await missing(editor);
+        await act(() => latest().reload());
+      }
+
+      await answer(receiptFor(sent.post, "chat"));
+      expect(session.get("sending")).toBe(owner === "replacement");
+    } finally {
+      sent.post.mockRestore();
+      await unmount();
+    }
+  },
+);
+
+test("a planning version action releases sending after the same item returns", async () => {
+  const { planningVersions } = await import("../web/src/components/editor/planning-versions.ts");
+  const editor = await editors(item);
+  const { session, latest, unmount } = editor;
+  const gate = Promise.withResolvers<void>();
+
+  const versions = planningVersions({
+    session,
+    item,
+    page,
+    writer: { generation: () => 0, clear: () => {}, flush: () => gate.promise },
+  });
+
+  try {
+    let done: Promise<void>;
+    await act(() => {
+      done = versions.select("checkpoint");
+    });
+    expect(session.get("sending")).toBe(true);
+    await missing(editor);
+    await act(() => latest().reload());
+    gate.resolve();
+    await act(() => done);
+    expect(session.get("sending")).toBe(false);
+  } finally {
+    await unmount();
+  }
+});
+
+test.each(["same", "replacement"])(
+  "a reference upload only releases its own busy count (%s owner)",
+  async (owner) => {
+    const { api } = await import("../web/src/api.ts");
+    const { useAttachments } = await import("../web/src/components/editor/attachments.tsx");
+    const reply = Promise.withResolvers<Awaited<ReturnType<typeof api.uploadReferences>>>();
+    using upload = spyOn(api, "uploadReferences");
+    upload.mockReturnValueOnce(reply.promise);
+    const files: Array<ReturnType<typeof useAttachments>> = [];
+
+    function Probe() {
+      files.push(useAttachments(item.id));
+
+      return null;
+    }
+
+    const editor = await editors(item, () => createElement(Probe));
+    const { session, latest, unmount } = editor;
+
+    try {
+      await act(() => files.at(-1)!.add([{ file: new File(["a"], "a.txt"), path: "a.txt" }]));
+      expect(session.get("uploading")).toBe(1);
+
+      if (owner === "replacement") await replaceAndHide(editor, "uploading");
+      else {
+        await missing(editor);
+        await act(() => latest().reload());
+      }
+
+      await act(async () => reply.resolve({ item, added: ["references/a.txt"] }));
+      expect(session.get("uploading")).toBe(owner === "replacement" ? 1 : 0);
+    } finally {
+      await unmount();
+    }
+  },
+);
 
 const sends: ReadonlyArray<readonly [string, (sent: Requests) => Promise<boolean>]> = [
   ["chat", (sent) => sent.chat("Warmer")],

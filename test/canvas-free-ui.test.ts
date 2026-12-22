@@ -16,7 +16,13 @@ function textarea(element: FakeElement): FakeElement | undefined {
   return element.children.map(textarea).find(Boolean);
 }
 
-test("a note moved during debounce keeps the typing and saves it against the new position on blur", async () => {
+test("a note moved during debounce keeps the typing and saves it against the new position on blur", () =>
+  editNote(false));
+
+test("a remote text edit keeps the draft on blur and a new edit saves against the remote revision", () =>
+  editNote(true));
+
+async function editNote(conflict: boolean) {
   const { ReactFlowProvider } = await import("@xyflow/react");
   const { api } = await import("../web/src/api.ts");
   const { itemStore, useItemStore } = await import("../web/src/lib/item-store.ts");
@@ -27,11 +33,17 @@ test("a note moved during debounce keeps the typing and saves it against the new
     await import("../web/src/components/editor/planning-controller.tsx");
 
   const note = { kind: "note", id: "note", text: "Before", x: 0, y: 0, rev: 1 } as const;
-  const initial = { ...episode("moving-note"), planning: savedAt(1, [note]) };
+
+  const initial = {
+    ...episode(conflict ? "edited-note" : "moving-note"),
+    planning: savedAt(1, [note]),
+  };
+
   const { session, render, unmount } = await board(initial);
   const store = itemStore(initial.id, initial);
-  const moved = { ...note, x: 25, rev: 2 };
-  const written = { ...moved, text: "My draft", rev: 3 };
+  const moved = { ...note, ...(conflict ? { text: "Theirs" } : { x: 25 }), rev: 2 };
+  const text = conflict ? "My revised draft" : "My draft";
+  const written = { ...moved, text, rev: 3 };
   using errors = spyOn(toast, "error").mockReturnValue("");
   using reads = spyOn(api, "item").mockResolvedValue(initial);
 
@@ -114,8 +126,20 @@ test("a note moved during debounce keeps the typing and saves it against the new
     expect(writes).not.toHaveBeenCalled();
     expect(input.value).toBe("My draft");
     await dispatch("focusout");
+
+    if (conflict) {
+      expect(writes).not.toHaveBeenCalled();
+      expect(input.value).toBe("My draft");
+      expect(store.data?.planning?.canvas?.items).toEqual([moved]);
+
+      await dispatch("focusin");
+      input.value = text;
+      await dispatch("keydown");
+      await act(async () => jest.advanceTimersByTime(500));
+    }
+
     expect(writes.mock.calls[0]?.[1]).toMatchObject({
-      ops: [{ op: "write", id: note.id, text: "My draft", expected: { rev: 2 } }],
+      ops: [{ op: "write", id: note.id, text, expected: { rev: 2 } }],
     });
     expect(writes.mock.calls[0]?.[3]?.planning).toBe("moved");
     expect(store.data?.planning?.canvas?.items).toEqual([written]);
@@ -124,4 +148,4 @@ test("a note moved during debounce keeps the typing and saves it against the new
     jest.useRealTimers();
     await unmount();
   }
-});
+}

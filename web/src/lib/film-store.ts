@@ -106,21 +106,25 @@ export class FilmStore {
   settled = () => (this.dirty ? this.refresh() : Promise.resolve());
 
   mirror(session: EditorSession) {
+    const show = () => {
+      if (session.item?.id !== this.id) return;
+
+      if (this.data !== undefined && session.composition !== this.data)
+        session.rememberComposition(this.data);
+    };
+
     const ownerChanged = () => {
       if (session.item?.id !== this.id) return;
       const owner = session.item.doc.created ?? "";
 
       if (this.#owner !== undefined && this.#owner !== owner) this.reset(owner);
-      else this.#owner = owner;
-    };
-
-    const show = () => {
-      if (this.data !== undefined && session.composition !== this.data)
-        session.rememberComposition(this.data);
+      else {
+        this.#owner = owner;
+        show();
+      }
     };
 
     ownerChanged();
-    show();
     const unwatch = session.subscribe(ownerChanged);
     const unsubscribe = this.subscribe(show);
 
@@ -161,6 +165,10 @@ export class FilmStore {
 }
 
 const stores = new Map<string, WeakRef<FilmStore>>();
+
+export function resetFilmStores() {
+  stores.clear();
+}
 
 export function filmStore(id: string, initial?: Film) {
   const existing = stores.get(id)?.deref();

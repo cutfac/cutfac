@@ -44,7 +44,7 @@ export function useItemCanvas(
   const detached = child !== undefined;
   const blocked = storyPageBlocked(locks);
   const canvasPage = detached || !blocked ? page : undefined;
-  const gone = detached && !dirty && page === undefined;
+  const gone = detached && !dirty && item !== undefined && page === undefined;
 
   // The latest request leads an implicit pick, so the editor's next one would take the canvas away.
   const implicit = detached && pick === undefined && page !== undefined;

@@ -57,7 +57,7 @@ function NoteBody({
         before: CanvasNote;
         text: string;
         save: SendOps;
-        state: "editing" | "saving" | "refused";
+        state: "editing" | "saving" | "refused" | "conflict";
       }
     | undefined
   >(undefined);
@@ -85,7 +85,7 @@ function NoteBody({
     clearTimeout(debounce.current);
     const sent = pending.current;
 
-    if (!sent || sent.state === "saving") return;
+    if (!sent || sent.state === "saving" || sent.state === "conflict") return;
     const { before, text, save } = sent;
     sent.state = "saving";
 
@@ -101,15 +101,22 @@ function NoteBody({
 
       const fresh = itemStore(itemId).data?.planning?.canvas?.items.find((n) => n.id === before.id);
 
-      if (fresh?.kind === "note") sent.before = fresh;
-      sent.state = "refused";
+      if (fresh?.kind === "note" && fresh.text === before.text) {
+        sent.before = fresh;
+        sent.state = "refused";
+      } else sent.state = "conflict";
     });
   }, [itemId]);
 
   function edit(next: string) {
     setDraft(next);
     const previous = pending.current;
-    const before = previous && previous.state !== "saving" ? previous.before : item;
+
+    const before =
+      previous && previous.state !== "saving" && previous.state !== "conflict"
+        ? previous.before
+        : item;
+
     pending.current = { before, text: next, save: sendOps, state: "editing" };
     clearTimeout(debounce.current);
     debounce.current = setTimeout(flush, 500);

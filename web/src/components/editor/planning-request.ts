@@ -321,7 +321,9 @@ export function planningRequests({
       unpin();
       stop?.();
 
-      if (store.current(ticket)) session.set("sending", false);
+      const currentOwner = store.data ? store.data.doc.created : session.snapshot()?.created;
+
+      if (store.current(ticket) || currentOwner === item.doc.created) session.set("sending", false);
     }
   }
 

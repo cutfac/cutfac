@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 
 import { api, fileUrl, type ItemDetail, type Reference } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
-import { useSessionField } from "../../lib/editor-session.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { itemStore, writeItem } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { ReferencePreview } from "./reference-preview.tsx";
@@ -26,11 +26,13 @@ function useReferenceUpload(
   id: string,
   field: "uploading" | "uploadingBox" | "uploadingReference" = "uploadingReference",
 ) {
+  const session = useEditorSession();
   const [uploading, setUploading] = useSessionField(field);
 
   async function upload(files: ReadonlyArray<DroppedFile>): Promise<ReadonlyArray<string>> {
     const store = itemStore(id);
     const ticket = store.ticket();
+    const owner = store.data ? store.data.doc.created : session.snapshot()?.created;
     setUploading((count) => count + 1);
 
     try {
@@ -46,7 +48,10 @@ function useReferenceUpload(
 
       return [];
     } finally {
-      if (store.current(ticket)) setUploading((count) => count - 1);
+      const currentOwner = store.data ? store.data.doc.created : session.snapshot()?.created;
+
+      if (store.current(ticket) || currentOwner === owner)
+        setUploading((count) => Math.max(0, count - 1));
     }
   }
 
