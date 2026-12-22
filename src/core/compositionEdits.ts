@@ -1,4 +1,4 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Predicate, Schedule } from "effect";
 
 import { type LiveComposition } from "./composition.ts";
 import { commitRevision, trackDraft, type RevisionEdit } from "./compositionHistory.ts";
@@ -99,13 +99,23 @@ export const returnToSelectionInLock = Effect.fnUntraced(function* (
   else yield* placeRevision(item, revision);
 });
 
-export const returnToSelection = Effect.fnUntraced(function* (
-  item: Item,
-  f: Feedback,
-  revision?: string,
-) {
-  yield* withFilmLock(item, returnToSelectionInLock(item, f, revision));
-});
+/**
+ * withFilmLock, waiting up to a minute while another process holds it, as an agent's MCP server
+ * does through a long style check, rather than failing at once. Only taking the lock is retried;
+ * `work` runs once.
+ */
+export const withFilmLockWaiting = <A, E, R>(
+  item: Pick<Item, "id">,
+  work: Effect.Effect<A, E, R>,
+) =>
+  withFilmLock(item, Effect.result(work)).pipe(
+    Effect.retry({
+      schedule: Schedule.spaced("100 millis"),
+      times: 600,
+      while: Predicate.isTagged("Conflict"),
+    }),
+    Effect.flatMap(Effect.fromResult),
+  );
 
 /** The token of the live film; "none" without one. */
 export const filmToken = (item: Pick<Item, "dir">) =>

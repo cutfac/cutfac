@@ -4,7 +4,7 @@ import { captureDraft } from "./compositionHistory.ts";
 import { currentRevision } from "./compositionRevision.ts";
 import { liveComposition, withFilmLock } from "./compositionStore.ts";
 import { pruneVersions, verdictOn } from "./editVariants.ts";
-import { InvalidRequest, NotFound } from "./errors.ts";
+import { Conflict, InvalidRequest, NotFound } from "./errors.ts";
 import { capture, putVersion, versionOf } from "./historyMedia.ts";
 import {
   DETAIL_FIELDS,
@@ -102,8 +102,25 @@ export const updateDetails = Effect.fn("history.updateDetails")(function* (
     }),
   );
 
-  // A done video won't switch versions any more, so the ones not kept go.
-  return patch.status === "done" ? yield* pruneVersions(id) : updated;
+  if (patch.status !== "done") return updated;
+
+  return yield* pruneVersions(id, { owner: ownerOf(updated) }).pipe(
+    Effect.catchTags({
+      StaleRevision: () =>
+        Effect.fail(
+          new Conflict({
+            message: "The video was marked Done, but another video took its place before cleanup.",
+          }),
+        ),
+      Conflict: () =>
+        Effect.fail(
+          new Conflict({
+            message:
+              "The video was marked Done, but cleanup of its saved versions could not finish.",
+          }),
+        ),
+    }),
+  );
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -282,23 +299,24 @@ const expectEntry = Effect.fnUntraced(function* (
 
 export const undo = Effect.fn("history.undo")((id: string, ifMatch?: IfMatch, entry?: string) =>
   mutateSynced(id, ifMatch, (item, doc, save) =>
-    doc.cursor === 0
-      ? Effect.fail(new InvalidRequest({ message: "Nothing to undo" }))
-      : Effect.andThen(
-          expectEntry(item, doc.entries[doc.cursor - 1], entry),
-          travel(item, doc, doc.cursor - 1, save),
-        ),
+    Effect.gen(function* () {
+      yield* expectEntry(item, doc.entries[doc.cursor - 1], entry);
+
+      if (doc.cursor === 0) return yield* new InvalidRequest({ message: "Nothing to undo" });
+      yield* travel(item, doc, doc.cursor - 1, save);
+    }),
   ),
 );
 
 export const redo = Effect.fn("history.redo")((id: string, ifMatch?: IfMatch, entry?: string) =>
   mutateSynced(id, ifMatch, (item, doc, save) =>
-    doc.cursor >= doc.entries.length
-      ? Effect.fail(new InvalidRequest({ message: "Nothing to redo" }))
-      : Effect.andThen(
-          expectEntry(item, doc.entries[doc.cursor], entry),
-          travel(item, doc, doc.cursor + 1, save),
-        ),
+    Effect.gen(function* () {
+      yield* expectEntry(item, doc.entries[doc.cursor], entry);
+
+      if (doc.cursor >= doc.entries.length)
+        return yield* new InvalidRequest({ message: "Nothing to redo" });
+      yield* travel(item, doc, doc.cursor + 1, save);
+    }),
   ),
 );
 

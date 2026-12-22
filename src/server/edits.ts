@@ -5,12 +5,12 @@ import { agentBin } from "../core/agentCommand.ts";
 import { RunRegistry } from "../core/agentRun.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
 import { buildEditPrompt } from "../core/editPrompt.ts";
-import { approveEdit, pickVariant, resolveEditWithCanvas, restoreBefore } from "../core/edits.ts";
+import { approveEdit, pickVariant, resolveAsIs, restoreBefore } from "../core/edits.ts";
 import { pruneVersions } from "../core/editVariants.ts";
 import { cancelWaiting, rewordWaiting } from "../core/editWaiting.ts";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { IfMatch } from "../core/itemRevision.ts";
-import { type Item, addFeedback, checkItem, findFeedback, getItem } from "../core/items.ts";
+import { type Item, addFeedback, findFeedback, getItem } from "../core/items.ts";
 import { runIsLive } from "../core/runOwnership.ts";
 import { nextQueued } from "../core/runQueue.ts";
 import { AgentChoice, AgentName, Delivery, FeedbackInput, ModelSettings } from "../core/schema.ts";
@@ -267,18 +267,7 @@ export const editRoutes = HttpRouter.addAll([
     "POST",
     "/api/item/feedback/resolve",
     changeItem(ResolveBody, (id, body) =>
-      Effect.map(
-        resolveEditWithCanvas(
-          id,
-          body.feedbackId,
-          resolutionOf(body.resolution),
-          undefined,
-          undefined,
-          undefined,
-          checkItem(id, body.ifMatch),
-        ),
-        (resolved) => resolved.item,
-      ),
+      resolveAsIs(id, body.feedbackId, resolutionOf(body.resolution), body.ifMatch),
     ),
   ),
   json("POST", "/api/item/edit", editRoute),

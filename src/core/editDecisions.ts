@@ -5,7 +5,7 @@ import { clearReview } from "./compositionReview.ts";
 import { restoreComposition, withFilmLock } from "./compositionStore.ts";
 import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { keptFile, itemRel, variantCodeDir } from "./editFiles.ts";
-import { showsBaseline, snapshotAfter } from "./editSnapshots.ts";
+import { showsBaseline, snapshotAfterInLock } from "./editSnapshots.ts";
 import { hasVersions, markKept, pendingVariants, versionChoices } from "./editVariants.ts";
 import { Conflict, InvalidRequest } from "./errors.ts";
 import { recordMedia } from "./historyMedia.ts";
@@ -70,7 +70,7 @@ export const approveEdit = Effect.fn("edits.approveEdit")(function* (
       if (pendingVariants(entry))
         return yield* new InvalidRequest({ message: "Pick one of the versions, or keep none" });
 
-      yield* snapshotAfter(id, feedbackId, true);
+      yield* snapshotAfterInLock(id, feedbackId);
       const now = yield* nowIso;
 
       return yield* mutateItem(id, (doc) =>
@@ -105,7 +105,7 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
       )
         return yield* noBefore;
 
-      const item = yield* snapshotAfter(id, feedbackId, true);
+      const item = yield* snapshotAfterInLock(id, feedbackId);
       const f = yield* findFeedback(item, feedbackId);
       const { media } = f;
       const before = f.context?.before;
@@ -198,7 +198,7 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
       const expected =
         showsBaseline(entry) && entry.status === "open" ? entry.context?.beforeRevision : film;
 
-      const item = yield* snapshotAfter(id, feedbackId, true);
+      const item = yield* snapshotAfterInLock(id, feedbackId);
       const { media } = variants;
 
       if (chosen.revision !== undefined) {

@@ -327,4 +327,24 @@ describe("item history", () => {
       expect((yield* history).entries.map((e) => e.id)).toEqual([entry, expect.any(String)]);
     }),
   );
+
+  it.live("an outside capture truncating the expected Redo reports stale history", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { id, write, edit } = yield* fixture;
+      yield* edit("brighter");
+      const item = yield* undo(id);
+      const seen = yield* loadHistory(item);
+      const entry = seen.doc.entries[seen.doc.cursor]!.id;
+      yield* write("changed outside");
+      const media = `${item.dir}/${VIDEO}`;
+      const outside = yield* ws.digest(media);
+      const ifMatch = { owner: item.doc.created ?? "", history: seen.revision, film: NO_REVISION };
+      const error = yield* Effect.flip(redo(id, ifMatch, entry));
+      const captured = yield* loadHistory(item);
+      expect(error).toStrictEqual(staleRevision("history", captured.revision));
+      expect(captured.doc.entries).toMatchObject([{ kind: "media", cause: "outside" }]);
+      expect(yield* ws.digest(media)).toBe(outside);
+    }),
+  );
 });

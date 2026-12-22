@@ -28,7 +28,7 @@ const settleRun = Effect.fnUntraced(function* (
     entry.context?.beforeRevision !== undefined;
 
   if (hasBefore) {
-    yield* snapshotAfter(itemId, feedbackId).pipe(
+    yield* snapshotAfter(itemId, feedbackId, (f) => sameRunningRun(f.run, read)).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("Could not save the result of an interrupted run", Cause.pretty(cause)),
       ),
@@ -37,18 +37,16 @@ const settleRun = Effect.fnUntraced(function* (
 
   const finishedAt = yield* nowIso;
 
-  const item = yield* mutateItem(itemId, (doc) =>
-    updateFeedback(doc, itemId, feedbackId, (latest) => {
-      const run = latest.run;
+  const item = yield* mutateItem(itemId, (doc) => {
+    const run = doc.feedback.find((feedback) => feedback.id === feedbackId)?.run;
 
-      if (!sameRunningRun(run, read)) return latest;
+    if (!sameRunningRun(run, read)) return Effect.succeed(doc);
 
-      return {
-        ...latest,
-        run: { ...run, status: "stopped", interrupted: true, finishedAt },
-      };
-    }),
-  );
+    return updateFeedback(doc, itemId, feedbackId, (latest) => ({
+      ...latest,
+      run: { ...run, status: "stopped", interrupted: true, finishedAt },
+    }));
+  });
 
   const run = item.doc.feedback.find((feedback) => feedback.id === feedbackId)?.run;
 

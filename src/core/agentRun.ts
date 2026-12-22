@@ -1,15 +1,4 @@
-import {
-  Cause,
-  Context,
-  type Crypto,
-  type Deferred,
-  Effect,
-  Option,
-  Predicate,
-  Ref,
-  Schedule,
-  identity,
-} from "effect";
+import { Cause, Context, type Crypto, type Deferred, Effect, Option, Ref, identity } from "effect";
 
 import { agentBin, agentInvocation } from "./agentCommand.ts";
 import type { RunEvent } from "./agentParse.ts";
@@ -24,16 +13,15 @@ import {
 import { converse, noteCompaction } from "./agentTurn.ts";
 import type { Ask } from "./approval.ts";
 import { codexRunName, registeredRunServer } from "./codexRuns.ts";
+import { withFilmLockWaiting } from "./compositionEdits.ts";
 import { newUuid } from "./crypto.ts";
 import { EditMaterial } from "./editMaterial.ts";
 import { buildEditPrompt, editImages } from "./editPrompt.ts";
 import { editReply } from "./editReply.ts";
-import { resolveEdit } from "./edits.ts";
-import { baselineMillis, snapshotAfter } from "./editSnapshots.ts";
+import { baselineMillis, snapshotAfter, snapshotAfterInLock } from "./editSnapshots.ts";
 import { pendingVariants } from "./editVariants.ts";
 import { beginEdit } from "./editWaiting.ts";
 import { Conflict, type CutfacError } from "./errors.ts";
-import { withItemLock } from "./itemLock.ts";
 import { resolveFeedback, findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
 import { approvedClaudeServers, approvedCodexServers } from "./mcpApprovals.ts";
 import { codexServers } from "./mcpServers.ts";
@@ -52,7 +40,7 @@ import {
   firstLine,
   runsLayer,
 } from "./runRegistry.ts";
-import type { AgentName, AgentPick, AgentRun } from "./schema.ts";
+import type { AgentName, AgentPick, AgentRun, Feedback } from "./schema.ts";
 import { sourceHosts } from "./sources.ts";
 import { styleCheckNeeded } from "./styleCheckStore.ts";
 import { nowIso } from "./time.ts";
@@ -70,6 +58,8 @@ type RunState = Pick<
 /** Saves the run as it stands now, with what every save of it carries. */
 type RecordRun = (state: RunState) => ReturnType<typeof setRun>;
 
+type RunPhase = "starting" | "preparing" | "editing";
+
 /** How a run that got to the end of its work ended: what to save, and the event that reports it. */
 interface RunEnd {
   readonly state: RunState;
@@ -81,35 +71,52 @@ const saveSession = (itemId: string, agent: AgentName, sessionId: string | undef
     Effect.succeed({ ...doc, sessions: { ...doc.sessions, [agent]: sessionId } }),
   );
 
+/** A stop records "stopped" before interrupting the runner to save its work. */
+const unfinished = (runId: string) => (f: Feedback) =>
+  f.run?.id === runId && f.run.status !== "done" && f.run.status !== "failed";
+
+const running = (runId: string) => (f: Feedback) =>
+  f.run?.id === runId && f.run.status === "running";
+
 /**
  * The request is handled once its media changed or versions of it were saved, even if the agent
  * forgot resolve_feedback, unless resolving still needs a style frame check.
  */
-const settleFeedback = Effect.fnUntraced(function* (input: RunInput, reply: string) {
-  const { itemId, feedbackId } = input;
-  const item = yield* snapshotAfter(itemId, feedbackId);
-  const f = yield* findFeedback(item, feedbackId);
+const settleFeedback = (input: RunInput, runId: string, reply: string) =>
+  withFilmLockWaiting(
+    { id: input.itemId },
+    Effect.gen(function* () {
+      const { itemId, feedbackId } = input;
+      const current = running(runId);
+      const item = yield* snapshotAfterInLock(itemId, feedbackId, current);
+      const f = yield* findFeedback(item, feedbackId);
 
-  if (f.status !== "open") return Option.fromUndefinedOr(f.run?.suggestion);
-  const since = baselineMillis(f);
+      if (!current(f) || f.status !== "open" || f.decision !== undefined) return;
+      const since = baselineMillis(f);
 
-  const changed =
-    pendingVariants(f) ||
-    (f.context?.before === undefined
-      ? item.media.some((m) => m.mtime > since)
-      : f.context.after !== undefined);
+      const changed =
+        pendingVariants(f) ||
+        (f.context?.before === undefined
+          ? item.media.some((m) => m.mtime > since)
+          : f.context.after !== undefined);
 
-  if (changed) {
-    const mayResolve = yield* styleCheckNeeded(itemId, feedbackId).pipe(
-      Effect.map((needed) => Option.isNone(needed)),
-      Effect.orElseSucceed(() => false),
-    );
+      if (changed) {
+        const mayResolve = yield* styleCheckNeeded(itemId, feedbackId).pipe(
+          Effect.map((needed) => Option.isNone(needed)),
+          Effect.orElseSucceed(() => false),
+        );
 
-    if (mayResolve) yield* resolveEdit(itemId, feedbackId, firstLine(reply) || "Edited by agent");
-  }
-
-  return Option.none<string>();
-});
+        if (mayResolve)
+          yield* resolveFeedback(
+            itemId,
+            feedbackId,
+            firstLine(reply) || "Edited by agent",
+            undefined,
+            { runId },
+          );
+      }
+    }),
+  );
 
 /**
  * The MCP servers the run loads: this workspace's, and the ones the user turned on in Setup. With
@@ -162,7 +169,7 @@ const performEdit = Effect.fnUntraced(function* (
   record: RecordRun,
   ask: Ask,
   ready: Deferred.Deferred<Steer> | undefined,
-  began: Ref.Ref<boolean>,
+  phase: Ref.Ref<RunPhase>,
 ) {
   const { itemId, feedbackId, agent, model, effort } = input;
   const pick: AgentPick = { agent, model, effort };
@@ -171,23 +178,19 @@ const performEdit = Effect.fnUntraced(function* (
   // Claim the request before preparing material or doing anything that can fail.
   // Another process (an agent's MCP server) can hold the item's composition lock through a long
   // style check or publish; wait for it rather than fail the run.
-  yield* withItemLock("composition", { id: itemId }, record({ status: "running" })).pipe(
-    Effect.retry({
-      schedule: Schedule.spaced("100 millis"),
-      times: 600,
-      while: Predicate.isTagged("Conflict"),
-    }),
+  yield* withFilmLockWaiting({ id: itemId }, record({ status: "running" })).pipe(
     Effect.catchTag("Conflict", () =>
       Effect.fail(
         new Conflict({ message: "Another edit is still being saved on this video. Try again." }),
       ),
     ),
   );
+  yield* Ref.set(phase, "preparing");
   const warnings = yield* (yield* EditMaterial).ready(itemId, feedbackId);
   yield* Effect.forEach(warnings, (warning) => Effect.logWarning(warning), { discard: true });
   // First write of the "before" side, once the material is ready.
   const { item, feedback: f } = yield* beginEdit(itemId, feedbackId);
-  yield* Ref.set(began, true);
+  yield* Ref.set(phase, "editing");
   const bin = yield* agentBin(agent);
   const trust = yield* requireTrust(agent);
   const prompt = yield* buildEditPrompt(item, f, agent);
@@ -253,21 +256,13 @@ const performEdit = Effect.fnUntraced(function* (
     (isPlanning(f) || f.creative?.kind === "auto") &&
     (yield* finishPlanning(itemId, feedbackId, result.reply));
 
-  if (planned) {
-    const entry = yield* findFeedback(yield* getItem(itemId), feedbackId);
-
-    if (entry.status === "open")
-      yield* resolveFeedback(itemId, feedbackId, "Planning result saved");
-  }
-
-  const draft =
-    planned || isPlanning(f) ? Option.none<string>() : yield* settleFeedback(input, result.reply);
-
-  const completed = Option.isSome(draft) ? { ...result, suggestion: draft.value } : result;
+  if (planned)
+    yield* resolveFeedback(itemId, feedbackId, "Planning result saved", undefined, { runId });
+  else if (!isPlanning(f)) yield* settleFeedback(input, runId, result.reply);
 
   return {
-    state: { status: "done", ...completed, effortKeepsCache },
-    event: { type: "done", ...completed },
+    state: { status: "done", ...result, effortKeepsCache },
+    event: { type: "done", ...result },
   } satisfies RunEnd;
 });
 
@@ -290,7 +285,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
     const runId = yield* newUuid;
     const host = process.pid;
     const owned = cli !== undefined;
-    const began = yield* Ref.make(false);
+    const phase = yield* Ref.make<RunPhase>("starting");
     const { emit, compacted } = yield* noteCompaction(report);
 
     // Read before this run's first save replaces the run it retries.
@@ -317,10 +312,26 @@ export const runEdit = (cli: CliEntry | undefined) =>
           finishedAt,
         };
 
-        return yield* setRun(itemId, feedbackId, { ...run, compacted: yield* compacted });
+        return yield* setRun(
+          itemId,
+          feedbackId,
+          { ...run, compacted: yield* compacted },
+          state.status === "stopped" || (yield* Ref.get(phase)) !== "starting",
+        );
       });
 
-    const finish = ({ state, event }: RunEnd) => settle(Effect.andThen(record(state), emit(event)));
+    const finish = ({ state, event }: RunEnd) =>
+      settle(
+        Effect.gen(function* () {
+          const saved = yield* record(state);
+          const run = (yield* findFeedback(saved, feedbackId)).run;
+          yield* emit(
+            event.type === "done" && run?.id === runId && run.suggestion !== undefined
+              ? { ...event, suggestion: run.suggestion }
+              : event,
+          );
+        }),
+      );
 
     const recordFailure = (error: CutfacError) =>
       settle(
@@ -342,8 +353,8 @@ export const runEdit = (cli: CliEntry | undefined) =>
 
       if (run.status === "done" || run.status === "failed") return;
 
-      if (yield* Ref.get(began)) {
-        yield* snapshotAfter(itemId, feedbackId).pipe(
+      if ((yield* Ref.get(phase)) === "editing") {
+        yield* snapshotAfter(itemId, feedbackId, unfinished(runId)).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Could not save the result of a stopped run", Cause.pretty(cause)),
           ),
@@ -356,7 +367,7 @@ export const runEdit = (cli: CliEntry | undefined) =>
       yield* record(state);
     }).pipe(Effect.ignore({ log: true }));
 
-    yield* performEdit(cli, runId, input, emit, record, ask, ready, began).pipe(
+    yield* performEdit(cli, runId, input, emit, record, ask, ready, phase).pipe(
       Effect.flatMap(finish),
       Effect.catch(recordFailure),
       Effect.onInterrupt(() => recordStop),

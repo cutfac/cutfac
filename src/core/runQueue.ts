@@ -23,13 +23,33 @@ const withoutAfter = (context: EditContext | undefined): EditContext | undefined
   return rest;
 };
 
+/** An explicit resolve_feedback suggestion takes priority over an older reply footer. */
+const keepingSuggestion = (saved: AgentRun | undefined, run: AgentRun): AgentRun =>
+  run.status === "done" &&
+  run.id !== undefined &&
+  saved?.id === run.id &&
+  saved.suggestion !== undefined
+    ? { ...run, suggestion: saved.suggestion }
+    : run;
+
 /** A request with a run is no longer waiting for its turn; the run keeps its model and effort. */
-export const setRun = (itemId: string, feedbackId: string, run: AgentRun) =>
-  mutateItem(itemId, (doc) =>
-    updateFeedback(doc, itemId, feedbackId, (entry) => {
+export const setRun = (itemId: string, feedbackId: string, run: AgentRun, finishing = false) =>
+  mutateItem(itemId, (doc) => {
+    if (finishing) {
+      const saved = doc.feedback.find((entry) => entry.id === feedbackId)?.run;
+
+      if (
+        saved?.id !== run.id ||
+        saved?.host !== run.host ||
+        (saved?.status !== "running" && !(saved?.status === "stopped" && run.status === "stopped"))
+      )
+        return Effect.succeed(doc);
+    }
+
+    return updateFeedback(doc, itemId, feedbackId, (entry) => {
       const base = {
         ...entry,
-        run,
+        run: keepingSuggestion(entry.run, run),
         waiting: undefined,
         model: undefined,
         effort: undefined,
@@ -38,8 +58,8 @@ export const setRun = (itemId: string, feedbackId: string, run: AgentRun) =>
       return run.status === "running" && entry.run?.id !== run.id
         ? { ...base, context: withoutAfter(entry.context) }
         : base;
-    }),
-  );
+    });
+  });
 
 const byStart = Order.mapInput(Order.String, (run: AgentRun) => run.startedAt);
 

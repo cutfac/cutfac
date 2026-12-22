@@ -402,29 +402,42 @@ export const resolveFeedback = (
   feedbackId: string,
   resolution: string,
   suggestion?: string,
+  options?: { readonly ifMatch?: IfMatch; readonly runId?: string },
 ) =>
   Effect.flatMap(nowIso, (resolvedAt) =>
-    mutateItem(id, (doc) =>
-      updateFeedback(doc, id, feedbackId, (entry) => {
-        const run =
-          entry.run?.status === "running"
-            ? { ...entry.run, suggestion: Option.getOrUndefined(suggestedPrompt(suggestion)) }
-            : entry.run;
+    mutateItem(
+      id,
+      (doc, item) =>
+        Effect.gen(function* () {
+          const entry = yield* findFeedback(item, feedbackId);
 
-        return entry.status === "open" && entry.decision === undefined
-          ? { ...entry, status: "resolved", resolution, resolvedAt, run }
-          : { ...entry, run };
-      }),
+          if (
+            options?.runId !== undefined &&
+            (entry.run?.id !== options.runId || entry.run.status !== "running")
+          )
+            return doc;
+          const prompt = suggestedPrompt(suggestion);
+          const run = entry.run;
+
+          const next =
+            run?.status === "running" && Option.isSome(prompt)
+              ? { ...entry, run: { ...run, suggestion: prompt.value } }
+              : entry;
+
+          if (entry.status !== "open" || entry.decision !== undefined)
+            return next === entry ? doc : yield* updateFeedback(doc, id, feedbackId, () => next);
+
+          return yield* updateFeedback(doc, id, feedbackId, () => ({
+            ...Struct.omit(next, ["waiting", "model", "effort"]),
+            status: "resolved",
+            resolution,
+            resolvedAt,
+          }));
+        }),
+      undefined,
+      options?.ifMatch,
     ),
   );
-
-/** Fails when the item on disk is no longer the one `ifMatch` names. */
-export const checkItem = (id: string, ifMatch: IfMatch | undefined) =>
-  ifMatch === undefined
-    ? Effect.void
-    : Effect.flatMap(getItem(id), (item) =>
-        checkMatch(ifMatch, "item", ownerOf(item), item.revision),
-      );
 
 /** The agent's run on the request ended with it still open: it asked the user and waits. */
 export const asksUser = (f: Feedback) =>

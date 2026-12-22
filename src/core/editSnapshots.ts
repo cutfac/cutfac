@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect";
 
 import type { LiveComposition } from "./composition.ts";
-import { returnToSelection, returnToSelectionInLock, saveSelection } from "./compositionEdits.ts";
+import { returnToSelectionInLock, saveSelection, withFilmLockWaiting } from "./compositionEdits.ts";
 import { trackDraft } from "./compositionHistory.ts";
 import { rememberRevision } from "./compositionRevision.ts";
 import { liveComposition } from "./compositionStore.ts";
@@ -70,25 +70,28 @@ export const showsBaseline = (f: Feedback) =>
  * Save the media as it is now as the "after" side, if it changed since the request.
  * Agents edit the media file in place, so a later request would otherwise lose this result.
  * Files the request changed are also saved into the item's history, so they can be undone.
- * While versions wait for the user's pick, the media is put back as it was instead.
+ * While versions wait for the user's pick on an open request, the media is put back as it was
+ * instead; once the request is closed, it was put back then, and what came after stays.
+ * The caller holds the item's film lock; with `still`, the request read under it must pass, or
+ * nothing changes.
  */
-export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
+export const snapshotAfterInLock = Effect.fn("edits.snapshotAfter")(function* (
   id: string,
   feedbackId: string,
-  locked: boolean = false,
+  still?: (f: Feedback) => boolean,
 ) {
   const item = yield* getItem(id);
   const f = yield* findFeedback(item, feedbackId);
 
-  if (isPlanning(f) || f.canvas !== undefined || f.decision !== undefined) return item;
+  if (still !== undefined && !still(f)) return item;
+
+  if (isPlanning(f) || f.canvas !== undefined || f.decision !== undefined || f.status !== "open")
+    return item;
 
   const baseline = f.context?.beforeRevision;
 
   if (showsBaseline(f)) {
-    if (f.status === "open") {
-      if (locked) yield* returnToSelectionInLock(item, f, baseline);
-      else yield* returnToSelection(item, f, baseline);
-    }
+    yield* returnToSelectionInLock(item, f, baseline);
 
     return yield* getItem(id);
   }
@@ -137,7 +140,8 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
   // The media stays as it was until the user picks one of the versions.
   if (pendingVariants(f)) {
     yield* putBack(item, f.variants.media);
-    yield* restoreDraft(item, f.id);
+
+    if (f.media === undefined) yield* restoreDraft(item, f.id);
 
     return yield* getItem(id);
   }
@@ -163,6 +167,10 @@ export const snapshotAfter = Effect.fn("edits.snapshotAfter")(function* (
     })),
   );
 });
+
+/** snapshotAfterInLock under the item's film lock, waiting while another process holds it. */
+export const snapshotAfter = (id: string, feedbackId: string, still?: (f: Feedback) => boolean) =>
+  withFilmLockWaiting({ id }, snapshotAfterInLock(id, feedbackId, still));
 
 /** Copy the request's media to its "after" file once it changed. Returns the item-relative copy. */
 const saveAfter = Effect.fnUntraced(function* (item: Item, f: Feedback) {

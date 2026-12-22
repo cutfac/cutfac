@@ -26,42 +26,62 @@ const it = testEffect(
   ),
 );
 
-it.live(
-  "a draft sent through resolve_feedback survives the final one-line reply and reopening",
-  () =>
-    Effect.gen(function* () {
-      const fakes = yield* FakeAgentDir;
-      const server = yield* mcpServer((yield* Workspace).root);
-      const reply = "Did anyone pack the passports?";
-      const suggestion = "Make the passport line sound more frantic";
-      yield* fakes.bin(
-        "codex",
-        codexAppServer(fakes.calls, codexItem({ type: "agentMessage", text: reply })),
-      );
-      const { id } = yield* createItem({ title: "Airport" });
-      const { feedback } = yield* addFeedback(id, { body: "Give me just the opening line" });
+for (const planning of [false, true])
+  it.live(
+    `a ${planning ? "planning " : ""}draft sent through resolve_feedback survives the final one-line reply and reopening`,
+    () =>
+      Effect.gen(function* () {
+        const fakes = yield* FakeAgentDir;
+        const server = yield* mcpServer((yield* Workspace).root);
+        const reply = "Did anyone pack the passports?";
+        const suggestion = "Make the passport line sound more frantic";
+        yield* fakes.bin(
+          "codex",
+          codexAppServer(fakes.calls, codexItem({ type: "agentMessage", text: reply })),
+        );
+        const { id } = yield* createItem({ title: "Airport" });
 
-      const resolve = server
-        .call(
-          "resolve_feedback",
-          { item: id, feedbackId: feedback.id, resolution: "Wrote a hook", suggestion },
-          Schema.Json,
-        )
-        .pipe(Effect.asVoid, Effect.orDie);
+        const { feedback } = yield* addFeedback(id, {
+          body: "Give me just the opening line",
+          ...(planning && { creative: { kind: "ideas" } }),
+        });
 
-      const events = yield* Ref.make<ReadonlyArray<RunEvent>>([]);
-      yield* runEdit(undefined)(
-        { itemId: id, feedbackId: feedback.id, agent: "codex" },
-        (event) => (event.type === "text" ? resolve : Ref.update(events, (all) => [...all, event])),
-        refuse,
-      );
+        const idea = {
+          title: "Airport",
+          hook: reply,
+          premise: "Packing",
+          why: "Panic",
+          seconds: 15,
+        };
 
-      expect((yield* Ref.get(events)).at(-1)).toMatchObject({ type: "done", reply, suggestion });
-      const [saved] = (yield* getItem(id)).doc.feedback;
-      expect(saved?.run).toMatchObject({ reply, suggestion });
-    }),
-  20_000,
-);
+        const resolve = server
+          .call(
+            "resolve_feedback",
+            {
+              item: id,
+              feedbackId: feedback.id,
+              resolution: "Wrote a hook",
+              suggestion,
+              ...(planning && { planning: { ideas: [idea] } }),
+            },
+            Schema.Json,
+          )
+          .pipe(Effect.asVoid, Effect.orDie);
+
+        const events = yield* Ref.make<ReadonlyArray<RunEvent>>([]);
+        yield* runEdit(undefined)(
+          { itemId: id, feedbackId: feedback.id, agent: "codex" },
+          (event) =>
+            event.type === "text" ? resolve : Ref.update(events, (all) => [...all, event]),
+          refuse,
+        );
+
+        const [saved] = (yield* getItem(id)).doc.feedback;
+        expect(saved?.run).toMatchObject({ reply, suggestion });
+        expect((yield* Ref.get(events)).at(-1)).toMatchObject({ type: "done", reply, suggestion });
+      }),
+    20_000,
+  );
 
 it.live("Codex continues an item's edits without reopening its old sidebar thread", () =>
   Effect.gen(function* () {

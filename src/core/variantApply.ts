@@ -13,7 +13,7 @@ import { filmToken } from "./compositionEdits.ts";
 import { describeFilm, openRevision, revisionFile } from "./compositionRevision.ts";
 import { requestSelection } from "./compositionSelection.ts";
 import { liveComposition, saveFilmInLock, withFilmLock } from "./compositionStore.ts";
-import { showsBaseline, snapshotAfter } from "./editSnapshots.ts";
+import { showsBaseline, snapshotAfterInLock } from "./editSnapshots.ts";
 import { markKept, versionChoices } from "./editVariants.ts";
 import { Conflict, type CutfacError, InvalidRequest, StaleRevision } from "./errors.ts";
 import { type IfMatch, checkMatch, ownerOf } from "./itemRevision.ts";
@@ -330,7 +330,7 @@ export const applyVariantMerge = Effect.fn("variantApply.applyVariantMerge")(fun
         });
 
       // The preview already counts the film as back on the request's selection.
-      const item = yield* snapshotAfter(id, feedbackId, true);
+      const item = yield* snapshotAfterInLock(id, feedbackId);
 
       if (preview.taken === 0) return { item, revision: undefined, taken: 0 };
 

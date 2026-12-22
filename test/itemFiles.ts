@@ -15,14 +15,14 @@ const filesIn = (
 
         return entry.dir
           ? filesIn(ws, path)
-          : Effect.map(ws.readText(path), (text) => [[path, text] as const]);
+          : Effect.map(ws.digest(path), (digest) => [[path, digest] as const]);
       }),
       (lists) => lists.flat(),
     ),
   );
 
 /**
- * Every file of an item with its text: item.yaml, the plan, the film and its revisions, the
+ * Every file of an item with its byte digest: item.yaml, the plan, the film and its revisions, the
  * history. Equal before and after a refused write when the write changed nothing.
  */
 export const itemFiles = (id: string) =>

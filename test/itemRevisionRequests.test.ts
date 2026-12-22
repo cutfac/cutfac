@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
 
 import { acceptEdit } from "../src/core/editAccept.ts";
 import { requestEdit, resolveEdit } from "../src/core/edits.ts";
@@ -11,8 +11,11 @@ import { type Item, addFeedback, createItem, getItem } from "../src/core/items.t
 import { loadPlanning } from "../src/core/planningFile.ts";
 import { changePlanning, readPlanning } from "../src/core/planningStore.ts";
 import type { FeedbackInput } from "../src/core/schema.ts";
+import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
 import { itemFiles } from "./itemFiles.ts";
+import { gate } from "./pointerPartSupport.ts";
+import { boardServer, jsonOf } from "./routeSupport.ts";
 import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(tempWorkspace("requests"));
@@ -136,6 +139,51 @@ it.live("rewording a request whose text changed since it was read keeps the newe
     expect(error).toBeInstanceOf(StaleRevision);
     expect(error).toMatchObject({ part: "item" });
     expect(entryOf(yield* getItem(item.id), feedback.id)?.body).toBe("Make it shorter");
+  }),
+);
+
+it.live("Done as is refuses a waiting request reworded before its item lease", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const { id } = yield* createItem({ title: "Clip" });
+    const { item, feedback } = yield* addFeedback(id, { body: "before" }, { agent: "claude" });
+    const resolving = yield* gate();
+
+    const server = yield* boardServer().pipe(
+      Effect.provideService(Workspace, {
+        ...ws,
+        exclusive: (key, effect) =>
+          Effect.andThen(
+            key.startsWith("item:") ? resolving.hold : Effect.void,
+            ws.exclusive(key, effect),
+          ),
+      }),
+    );
+
+    const response = yield* Effect.forkChild(
+      server.sendJson("POST", `/api/item/feedback/resolve?id=${id}`, {
+        feedbackId: feedback.id,
+        resolution: "Keep before",
+        ifMatch: { owner: ownerOf(item), item: item.revision },
+      }),
+    );
+
+    yield* resolving.reached;
+    const reworded = yield* rewordWaiting(id, feedback.id, "later", "before");
+    const before = yield* itemFiles(id);
+    yield* resolving.release;
+    const result = yield* Fiber.join(response);
+
+    expect(result.status).toBe(409);
+    expect(yield* jsonOf(result)).toMatchObject({
+      stale: { part: "item", current: reworded.revision },
+    });
+    expect(yield* itemFiles(id)).toEqual(before);
+    expect(entryOf(yield* getItem(id), feedback.id)).toMatchObject({
+      body: "later",
+      status: "open",
+      waiting: "claude",
+    });
   }),
 );
 
