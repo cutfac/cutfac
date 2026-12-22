@@ -272,7 +272,11 @@ export interface Pin {
   readonly state: PinState;
 }
 
-function pinState(item: ItemDetail, feedback: Feedback, live: LiveRun): Option.Option<PinState> {
+export function pinState(
+  item: ItemDetail,
+  feedback: Feedback,
+  live: LiveRun,
+): Option.Option<PinState> {
   const run = runView(feedback.run, liveFor(live, feedback), item.running);
 
   if (run.running) return Option.some("working");

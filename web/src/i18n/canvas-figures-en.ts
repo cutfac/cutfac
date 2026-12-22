@@ -46,6 +46,8 @@ export const canvasFiguresEn = {
   cutFull: "A cut can hold up to 64 shapes.",
   cutBounds: "These shapes don’t fit in the cut.",
   cutFigures: (cut: number, count: number) => `Cut ${cut} · ${canvasEn.figures(count)}`,
+  pinViewInChat: "View in chat",
+  pinPromptLabel: "Request prompt",
   duplicate: "Duplicate",
   delete: "Delete",
   selectAll: "Select all",

@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 
 import type { CanvasFigure } from "../../../../../src/core/canvasFigure.ts";
 import type { BindBox } from "../../../../../src/core/figureModel.ts";
+import { CanvasFigurePins } from "../canvas-figure-pins.tsx";
 import { CANVAS_SPACE } from "./figure-press.ts";
 import { canvasGeom } from "./figure-resolve.ts";
 import { useSpaceFigures } from "./figure-space-view.tsx";
@@ -59,6 +60,7 @@ export function CanvasFigureLayer({
         {items}
         {selection}
       </svg>
+      <CanvasFigurePins figures={figures} targets={targets} selected={selected} />
       {editor !== undefined && (
         <FigureTextEditor key={editor.geom.id} target={editor} resolved={editorResolved} unit={1} />
       )}

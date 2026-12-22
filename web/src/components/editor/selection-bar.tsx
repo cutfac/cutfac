@@ -14,9 +14,12 @@ import { Spinner } from "@/components/ui/spinner";
 
 import { useMessages } from "../../i18n/index.ts";
 import { adoptableCuts, runningAdopt } from "../../lib/adopt.ts";
+import { useEditorSession } from "../../lib/editor-session.ts";
+import { sendFailed } from "../../lib/notify.ts";
 import type { StorySend, StoryState } from "../../lib/story-machine.ts";
 import { shotNumbers, timeline, type StoryTarget } from "../../lib/storyboard.ts";
 import { requestAdopt, trimPromptAdopt, useAdoptFlow, useBoardFilm } from "./adopt-flow.tsx";
+import { canTryAlternativeRow, createAlternativeRowFromCuts } from "./alternative-row.ts";
 import { cutFiguresChip, selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
 import { usePlanning } from "./planning-context.ts";
 import { CanvasMenuContent } from "./planning-version-menu.tsx";
@@ -31,7 +34,8 @@ export function SelectionBar({
   blocked: boolean;
 }) {
   const t = useMessages();
-  const { page, canvas, item, disabled } = usePlanning()!;
+  const session = useEditorSession();
+  const { page, canvas, item, disabled, forkRow, forking, sendOps } = usePlanning()!;
   const { selection, items, text, ends } = state.context;
   const sending = state.matches("submitting");
   const film = useBoardFilm();
@@ -54,7 +58,7 @@ export function SelectionBar({
     trimPromptAdopt(item.id, adoptKey);
   }, [item.id, adoptKey]);
 
-  if (page.kind !== "board") return null;
+  if (page.kind !== "board" && page.kind !== "blank") return null;
 
   const running =
     selection && page.version
@@ -118,6 +122,21 @@ export function SelectionBar({
   const color = selection?.styleFrames === true;
   const cut = number !== undefined && !ends.length;
   const locked = sending || disabled || !page.version || page.queued;
+  const canAlternative = canTryAlternativeRow({ page, selection, items, ends });
+
+  function tryAnother() {
+    if (locked || forking || !canAlternative || page.kind !== "board" || !selection) return;
+
+    return createAlternativeRowFromCuts({
+      page,
+      canvas,
+      item,
+      selection,
+      forkRow,
+      sendOps,
+      session,
+    }).catch(sendFailed);
+  }
 
   const missing = shots.flatMap((shot, i) => (shot.frame ? [] : [i + 1]));
   const rest = missing.length > 0 && missing.length < shots.length;
@@ -178,6 +197,16 @@ export function SelectionBar({
           {t.canvasSelect.inspect}
         </Button>
       )}
+      {canAlternative && (
+        <Button
+          size="xs"
+          variant="ghost"
+          disabled={locked || forking}
+          onClick={() => void tryAnother()}
+        >
+          {t.canvasSelect.tryAnother}
+        </Button>
+      )}
       {(loading || applying) && (
         <output className="flex min-w-0 items-center gap-1 px-1" title={applying ?? t.adopt.action}>
           <Spinner />
@@ -194,6 +223,11 @@ export function SelectionBar({
           <EllipsisIcon className="size-4" />
         </DropdownMenuTrigger>
         <CanvasMenuContent align="end">
+          {canAlternative && (
+            <DropdownMenuItem disabled={locked || forking} onClick={() => void tryAnother()}>
+              {t.canvasSelect.tryAnother}
+            </DropdownMenuItem>
+          )}
           {canAdopt && (
             <DropdownMenuItem disabled={adoptDisabled} onClick={openAdopt}>
               {t.adopt.action}

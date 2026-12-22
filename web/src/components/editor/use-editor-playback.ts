@@ -8,6 +8,7 @@ import { playbackUrl } from "../../api/client.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { filmStore } from "../../lib/film-store.ts";
 import type { Player } from "../../lib/player.ts";
+import { useSyncPlayingCut } from "../../lib/playing-cut.ts";
 import { renderedName, shellRender } from "../../lib/render.ts";
 import type { LiveRun } from "../../lib/run.ts";
 import type { Target } from "../../lib/target.ts";
@@ -120,6 +121,7 @@ export function useEditorPlayback(
   );
 
   const live = clips.display;
+  useSyncPlayingCut(id, item, player, live?.film, session);
   const output = live?.film.output ?? source?.film.output;
   const master = item?.media.find((m) => m.name === output);
   const rendered = live ? master : selected;

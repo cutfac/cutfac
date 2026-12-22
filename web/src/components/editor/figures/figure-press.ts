@@ -22,7 +22,13 @@ const CONTROLS = [
   "[contenteditable]:not([contenteditable='false'])",
   "[role=textbox]",
   "[data-canvas-grip]",
+  "[data-figure-pin-ui]",
 ].join(", ");
+
+/** Presses on the editor or a pin's popup belong to that UI, never to a figure gesture. */
+export function gestureBlocked(target: { closest(selector: string): object | null }): boolean {
+  return target.closest("[data-figure-editor], [data-figure-pin-ui]") !== null;
+}
 
 /** The event's element, checked against the window it came from, which may be a detached one. */
 export function elementOf(

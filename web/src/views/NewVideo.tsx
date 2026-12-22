@@ -1,7 +1,7 @@
 import { Option } from "effect";
 import {
   ArrowLeftIcon,
-  PlugZapIcon,
+  PanelsTopLeftIcon,
   XIcon,
   LightbulbIcon,
   LinkIcon,
@@ -16,26 +16,17 @@ import { useEffect, useRef, useState } from "react";
 import { sendSlashFeedback } from "@/components/feedback-dialog";
 import { FirstIdeaChips, type PickedIdea } from "@/components/first-ideas";
 import { PointerDropTarget } from "@/components/item-pointer-provider";
-import { AgentStep } from "@/components/onboarding/agent-step";
 import { InTitleBar } from "@/components/title-bar";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 import { Dropzone, type DroppedFile } from "@/components/ui/dropzone";
-import {
-  Empty,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty";
 
-import { api, type AgentChoice } from "../api.ts";
+import type { AgentChoice } from "../api.ts";
 import { ComposerBox } from "../components/editor/composer-box.tsx";
 import { preferredAgent } from "../components/editor/composer.tsx";
 import { HeldChips, useHeldFiles } from "../components/editor/held-files.tsx";
 import { PointerChips } from "../components/editor/pointer-chips.tsx";
-import { type CutfacOnboarding, desktop } from "../desktop.ts";
-import { href, publishAgentStatuses, useAgentStatuses, useModelPicks } from "../hooks.ts";
+import { desktop } from "../desktop.ts";
+import { href, useAgentStatuses, useModelPicks } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { initialStage } from "../lib/creative.ts";
 import { feedbackCommand } from "../lib/feedback.ts";
@@ -44,8 +35,17 @@ import { draftTitle, heldDraft, takeDrafts, type NewVideoDraft } from "../lib/ne
 import { sendFailed } from "../lib/notify.ts";
 import { routeOf } from "../lib/route.ts";
 import { NO_TARGET } from "../lib/target.ts";
+import { AgentPrompt } from "./new-video-agent-prompt.tsx";
 import { useNewVideoPointers } from "./new-video-pointers.ts";
-import { firstAsk, startVideo, type StartMode } from "./new-video-start.ts";
+import {
+  blankAttempt,
+  firstAsk,
+  startBlankCanvas,
+  startVideo,
+  type StartMode,
+} from "./new-video-start.ts";
+
+const noop = () => undefined;
 
 /**
  * A video not made yet: the editor as it is before its first version, with the footage and files
@@ -98,6 +98,9 @@ function NewVideoDraft({
   const [versions, setVersions] = useState(1);
   const [footage, setFootage] = useState<File>();
   const [sending, setSending] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const busy = sending || starting;
+  const blank = useRef(blankAttempt());
   const { pointers, attach, remove, sendPointers } = useNewVideoPointers();
   const files = useHeldFiles();
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -114,10 +117,13 @@ function NewVideoDraft({
     onRemove: remove,
   };
 
-  const heldFiles = files.entries.length === 0 ? null : <HeldChips files={files} />;
+  const heldFiles =
+    files.entries.length === 0 ? null : (
+      <HeldChips files={busy ? { ...files, detach: () => undefined } : files} />
+    );
 
   // Once the video is being made, its first request is set: the videos it takes show, fixed.
-  const sentPointers = sending && pointers.length > 0 ? <PointerChips pointers={pointers} /> : null;
+  const sentPointers = busy && pointers.length > 0 ? <PointerChips pointers={pointers} /> : null;
 
   const planningInput =
     mode === "auto"
@@ -145,6 +151,7 @@ function NewVideoDraft({
   }
 
   function drop(dropped: readonly DroppedFile[]) {
+    if (busy) return;
     const file = dropped[0]?.file;
 
     if (
@@ -166,7 +173,7 @@ function NewVideoDraft({
 
   useEffect(() => {
     // While the video is being made, what is handed over waits for the next New video.
-    if (sending) return;
+    if (busy) return;
 
     const take = ({ body: held, pointers: added }: NewVideoDraft) => {
       if (held !== undefined) setBody(held);
@@ -177,12 +184,45 @@ function NewVideoDraft({
     take(heldDraft());
 
     return takeDrafts(take);
-  }, [sending, attach]);
+  }, [busy, attach]);
+
+  useEffect(() => {
+    const input = inputRef.current;
+
+    if (input) input.readOnly = busy;
+  }, [busy]);
+
+  async function startBlank() {
+    if (busy) return;
+    setStarting(true);
+
+    try {
+      const opened = await sendPointers((taken) =>
+        startBlankCanvas(
+          {
+            title: draftTitle(text),
+            fallback: t.newItem.untitled,
+            footage,
+            uploads: files.uploads,
+            message: body,
+            pointers: taken,
+          },
+          blank.current,
+        ),
+      );
+
+      if (opened) onMade();
+    } catch (cause) {
+      sendFailed(cause);
+    } finally {
+      setStarting(false);
+    }
+  }
 
   async function send(inspire = false) {
     const plan = firstAsk({ text, mode, versions, inspire, attached }, c);
 
-    if (Option.isNone(plan) || sending) return;
+    if (Option.isNone(plan) || busy) return;
 
     setSending(true);
 
@@ -236,7 +276,7 @@ function NewVideoDraft({
       <PointerDropTarget
         label={c.startFromVideo}
         onPointerDrop={(pointer) => attach([pointer])}
-        disabled={sending}
+        disabled={busy}
         className="flex min-h-0 flex-1 flex-col"
       >
         <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -248,7 +288,9 @@ function NewVideoDraft({
               <div className="flex h-56 min-h-0">
                 <Footage
                   file={footage}
+                  disabled={busy}
                   onRemove={() => {
+                    if (busy) return;
                     setFootage(undefined);
                     setMode("auto");
                   }}
@@ -282,8 +324,9 @@ function NewVideoDraft({
                 target={NO_TARGET}
                 onClearTarget={() => undefined}
                 body={body}
-                onBody={setBody}
+                onBody={busy ? noop : setBody}
                 onIdea={(idea) => {
+                  if (busy) return;
                   setBody(idea.prompt);
                   setPicked(idea);
                 }}
@@ -296,14 +339,14 @@ function NewVideoDraft({
                     </>
                   ) : null
                 }
-                pointerInput={sending ? undefined : pointerInput}
-                onFiles={files.add}
-                ready={(!!text || (attached && mode !== "direct")) && !sending}
-                sending={sending}
+                pointerInput={busy ? undefined : pointerInput}
+                onFiles={busy ? noop : files.add}
+                ready={(!!text || (attached && mode !== "direct")) && !busy}
+                sending={busy}
                 onSend={() => void send()}
                 onStop={Option.none()}
                 versions={versions}
-                onVersions={setVersions}
+                onVersions={busy ? noop : setVersions}
                 statuses={statuses}
                 agent={agent}
                 picks={picks}
@@ -316,7 +359,7 @@ function NewVideoDraft({
                 variant={
                   !text && !attached && !footage && mode === "auto" ? "default" : "secondary"
                 }
-                disabled={sending || Option.isSome(feedbackCommand(text))}
+                disabled={busy || Option.isSome(feedbackCommand(text))}
                 onClick={() => void send(true)}
               >
                 <LightbulbIcon />
@@ -346,6 +389,10 @@ function NewVideoDraft({
                 <FileTextIcon />
                 {c.fromScript}
               </Button>
+              <Button variant="outline" disabled={busy} onClick={() => void startBlank()}>
+                <PanelsTopLeftIcon />
+                {c.blankCanvas}
+              </Button>
               {!footage && (
                 <Button
                   variant="outline"
@@ -362,12 +409,14 @@ function NewVideoDraft({
                 label={t.attachments.drop.media}
                 openRef={mediaPicker}
                 accept="video/*,image/*"
-                onFiles={drop}
+                disabled={busy}
+                onFiles={busy ? noop : drop}
               >
                 <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-dashed p-4">
                   <Button
                     size="sm"
                     variant="ghost"
+                    disabled={busy}
                     onClick={() => {
                       choose("direct");
                       mediaPicker.current?.();
@@ -384,6 +433,7 @@ function NewVideoDraft({
               <FirstIdeaChips
                 fallback={[]}
                 onPick={(idea) => {
+                  if (busy) return;
                   setBody(idea.prompt);
                   setPicked(idea);
                   choose("outline");
@@ -398,52 +448,16 @@ function NewVideoDraft({
   );
 }
 
-function AgentPrompt({
-  onboarding,
-  onAgent,
-}: {
-  onboarding: CutfacOnboarding;
-  onAgent: (agent: AgentChoice) => void;
-}) {
-  const t = useMessages().onboarding.agent;
-  const [open, setOpen] = useState(false);
-
-  const change = (next: boolean) => {
-    setOpen(next);
-
-    if (!next) void api.agents().then(publishAgentStatuses, sendFailed);
-  };
-
-  return (
-    <Empty className="my-auto select-none">
-      <EmptyHeader>
-        <EmptyMedia variant="icon">
-          <PlugZapIcon />
-        </EmptyMedia>
-        <EmptyTitle>{t.draftTitle}</EmptyTitle>
-        <EmptyDescription className="break-keep">{t.draftBody}</EmptyDescription>
-      </EmptyHeader>
-      <Dialog open={open} onOpenChange={change}>
-        <DialogTrigger render={<Button variant="outline" size="sm" />}>{t.setup}</DialogTrigger>
-        <DialogContent
-          aria-label={t.title}
-          className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg"
-        >
-          <AgentStep
-            onboarding={onboarding}
-            onDone={(agent) => {
-              if (agent !== undefined) onAgent(agent);
-              change(false);
-            }}
-          />
-        </DialogContent>
-      </Dialog>
-    </Empty>
-  );
-}
-
 /** The footage the video starts from, shown as it is until the video is made. */
-function Footage({ file, onRemove }: { file: File; onRemove: () => void }) {
+function Footage({
+  file,
+  onRemove,
+  disabled,
+}: {
+  file: File;
+  onRemove: () => void;
+  disabled: boolean;
+}) {
   const t = useMessages();
   const shown = useRef<HTMLImageElement & HTMLVideoElement>(null);
   const image = file.type.startsWith("image/");
@@ -474,6 +488,7 @@ function Footage({ file, onRemove }: { file: File; onRemove: () => void }) {
         size="icon-sm"
         className="absolute top-2 right-2"
         aria-label={t.attachments.detach(file.name)}
+        disabled={disabled}
         onClick={onRemove}
       >
         <XIcon />

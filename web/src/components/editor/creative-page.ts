@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { useMemo } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 import { planningOnly, type CreativeRequest } from "../../../../src/core/creative.ts";
 import {
@@ -11,13 +11,63 @@ import {
   type PlanDraft,
   type PlanVersion,
 } from "../../../../src/core/planning.ts";
+import { canvasOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import type { ItemDetail } from "../../api.ts";
-import { useSessionField } from "../../lib/editor-session.ts";
+import {
+  clearEditorLanding,
+  keepEditorLanding,
+  keepsEditorLanding,
+  takeBlankCanvasDraft,
+} from "../../lib/blank-canvas-draft.ts";
+import { clearBlankCanvasStart, startsOnBlankCanvas } from "../../lib/editor-fields.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { notePlanningBook } from "../../lib/planning-timing.ts";
 import { asksUser } from "../../lib/requests.ts";
 import { liveFor, runView, type LiveRun } from "../../lib/run.ts";
-import { compareShots, type Concept, type StoryboardEdit } from "../../lib/storyboard.ts";
+import {
+  compareShots,
+  type Concept,
+  type StoryPick,
+  type StoryboardEdit,
+} from "../../lib/storyboard.ts";
 import { pageFeedback } from "./canvas-data.ts";
+import { sameShownBoard } from "./planning-selection.ts";
+
+export const BLANK_CANVAS_KEY = "blank";
+
+export const BLANK_CANVAS_PICK: StoryPick = { id: BLANK_CANVAS_KEY, index: 0 };
+
+const blankPlan: Concept = { title: "", why: "", shots: [] };
+
+/** Whether a blank canvas selection is still the canvas and geometry the page showed. */
+export function sameBlankSelection(
+  shown: PlanningCanvas,
+  shownBook: Planning,
+  book: Planning,
+  selected?: readonly string[],
+) {
+  const current = canvasOf(book);
+  const ids = selected ?? shown.items.map((item) => item.id);
+  const before = new Map(shown.items.map((item) => [item.id, item]));
+  const after = new Map(current.items.map((item) => [item.id, item]));
+
+  if (!selected && before.size !== after.size) return false;
+
+  for (const id of ids) {
+    const a = before.get(id);
+    const b = after.get(id);
+
+    if (!a || !b || ((a.rev ?? 0) >= 0 && (a.rev ?? 0) !== (b.rev ?? 0))) return false;
+  }
+
+  return sameShownBoard(
+    { key: BLANK_CANVAS_KEY, plan: blankPlan, book: shownBook },
+    ids,
+    shown,
+    book,
+    false,
+  );
+}
 
 export interface CompareState {
   readonly kind: "mine" | "agent";
@@ -135,10 +185,34 @@ export const storyPageBlocked = ({ editing, history, preview, merging }: StoryPa
   editing || history || preview || merging;
 
 export function useStoryPage(item: ItemDetail | undefined, run: LiveRun) {
-  const [pick] = useSessionField("storyPick");
+  const session = useEditorSession();
+  const [pick, setPick] = useSessionField("storyPick");
   const [drafts] = useSessionField("storyDrafts");
   const [outlines] = useSessionField("outlineDrafts");
   const [draftTokens] = useSessionField("draftTokens");
+
+  const restoringDraft = useSyncExternalStore(
+    session.subscribe,
+    () => session.firstDraft !== undefined,
+  );
+
+  const blankStart = item !== undefined && pick === undefined && startsOnBlankCanvas(item.id);
+
+  const blankPick = pick?.id === BLANK_CANVAS_KEY || pick?.back?.id === BLANK_CANVAS_KEY;
+
+  useEffect(() => {
+    if (!blankStart || item === undefined) return;
+    clearBlankCanvasStart(item.id);
+    setPick(BLANK_CANVAS_PICK);
+    takeBlankCanvasDraft(item.id, session);
+  }, [blankStart, item, session, setPick]);
+
+  useEffect(() => {
+    if (item === undefined) return;
+
+    if (blankPick) clearEditorLanding(item);
+    else if (restoringDraft) keepEditorLanding(item);
+  }, [blankPick, item, restoringDraft]);
 
   const book = useMemo(
     () =>
@@ -150,7 +224,15 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun) {
   if (item && book) notePlanningBook(item.id, book);
 
   if (!item || !book || item.planningError || pick === null) return;
-  const { pick: activePick, last } = pageFeedback(item.doc.feedback, pick, book.versions);
+
+  const explicitBlank = blankPick || blankStart;
+
+  const { pick: activePick, last } = pageFeedback(
+    item.doc.feedback,
+    explicitBlank ? undefined : pick,
+    book.versions,
+  );
+
   const current = book.versions.find((v) => v.id === book.current);
 
   const chosen = activePick?.version
@@ -165,7 +247,44 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun) {
   const entryId = activePick?.id ?? resume?.feedbackId ?? last?.id;
   const entry = item.doc.feedback.find((f) => f.id === entryId);
 
-  if (!entry) return;
+  const blank = () => {
+    if (book.versions.length) return;
+    // Canvas-only requests don't lead a versioned page, but still own the blank canvas's run.
+    const latest = item.doc.feedback.at(-1);
+    const feedback = latest?.canvas ? latest : entry;
+
+    if (
+      !explicitBlank &&
+      (item.media.length ||
+        restoringDraft ||
+        keepsEditorLanding(item) ||
+        (item.doc.feedback.length && !feedback?.canvas))
+    )
+      return;
+
+    const state = feedback
+      ? runView(feedback.run, liveFor(run, feedback), item.running)
+      : undefined;
+
+    const creative: CreativeRequest = { kind: "board" };
+
+    return {
+      kind: "blank" as const,
+      feedback,
+      key: BLANK_CANVAS_KEY,
+      version: undefined,
+      saved: undefined,
+      book,
+      parent: undefined,
+      approval: state ? state.approvals.length > 0 : false,
+      question: feedback !== undefined && state !== undefined && asksUser(item, feedback, state),
+      pending: !!feedback?.waiting || !!state?.running,
+      queued: feedback?.status === "open" && !feedback.waiting && !feedback.run && !state?.running,
+      creative,
+    };
+  };
+
+  if (!entry) return blank();
   const index = activePick?.index ?? resume?.index ?? 0;
   const result = Option.getOrUndefined(latestVersion(book, entry.id, index));
   const version = chosen ?? resume ?? result;
@@ -258,8 +377,12 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun) {
 
   if (entry.creative && planningOnly(entry.creative))
     return { ...info, kind: "waiting" as const, creative: entry.creative };
+
+  if (!work) return blank();
 }
 
 export type CreativePage = NonNullable<ReturnType<typeof useStoryPage>>;
 
 export type BoardPage = Extract<CreativePage, { kind: "board" }>;
+
+export type BlankPage = Extract<CreativePage, { kind: "blank" }>;

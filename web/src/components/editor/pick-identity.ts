@@ -2,7 +2,7 @@ import type { PlanVersion } from "../../../../src/core/planning.ts";
 import type { ItemDetail } from "../../api.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import type { StoryPick } from "../../lib/storyboard.ts";
-import type { CreativePage } from "./creative-page.ts";
+import { BLANK_CANVAS_PICK, type CreativePage } from "./creative-page.ts";
 
 export const versionPick = (version: PlanVersion): StoryPick => ({
   id: version.feedbackId,
@@ -28,7 +28,7 @@ export const pageSelection = ({
   version,
   feedback,
 }: Pick<CreativePage, "version" | "feedback">): StoryPick =>
-  version ? versionPick(version) : { id: feedback.id, index: 0 };
+  version ? versionPick(version) : feedback ? { id: feedback.id, index: 0 } : BLANK_CANVAS_PICK;
 
 /** Pins the page an implicit pick shows, for the user rather than by them, as detaching does. */
 export function pinPage(session: EditorSession, page: CreativePage) {

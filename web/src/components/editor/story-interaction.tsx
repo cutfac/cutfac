@@ -6,8 +6,10 @@ import {
   useCallback,
   useEffectEvent,
   useLayoutEffect,
+  useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
@@ -27,6 +29,7 @@ import { usePlanning } from "./planning-context.ts";
 interface Interaction {
   state: StoryState;
   dispatch: StorySend;
+  framedSelection?: RefObject<StoryTarget | undefined>;
 }
 
 const StoryInteraction = createContext<Interaction | undefined>(undefined);
@@ -44,6 +47,7 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   });
 
   const [jump, setJump] = useSessionField("storyJump");
+  const framedSelection = useRef<StoryTarget | undefined>(undefined);
   const { selection, items, text } = state.context;
   const plan = page.kind === "board" ? page.plan : undefined;
   const asking = state.matches({ ready: "asking" });
@@ -127,9 +131,13 @@ export function StoryProvider({ children }: { children: ReactNode }) {
     if (jump === undefined) return;
     setJump(undefined);
 
-    if (page.kind === "board" && key === jump.version)
+    if (page.kind === "board" && key === jump.version) {
       dispatch({ type: "select", target: jump.target, items: [] });
-  }, [jump, page.kind, key, setJump, dispatch]);
+      framedSelection.current = jump.preserveFraming
+        ? actor.getSnapshot().context.selection
+        : undefined;
+    }
+  }, [jump, page.kind, key, setJump, dispatch, actor]);
 
   useLayoutEffect(() => {
     if (!asking || !selection) return;
@@ -170,14 +178,21 @@ export function StoryProvider({ children }: { children: ReactNode }) {
 
   const interact = useCallback<StorySend>(
     (event) => {
-      if (event.type === "select" && event.target && !event.target.figures)
+      if (event.type === "select" || event.type === "cancel") {
         session.navigation.pick();
+        framedSelection.current = undefined;
+      }
+
       dispatch(event);
     },
     [dispatch, session],
   );
 
-  return <StoryInteraction value={{ state, dispatch: interact }}>{children}</StoryInteraction>;
+  return (
+    <StoryInteraction value={{ state, dispatch: interact, framedSelection }}>
+      {children}
+    </StoryInteraction>
+  );
 }
 
 export function useStoryInteraction() {

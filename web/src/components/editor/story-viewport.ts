@@ -93,7 +93,7 @@ export function useStoryViewport(
   height: number,
   attached: boolean,
 ) {
-  const { state, dispatch } = useStoryInteraction();
+  const { state, dispatch, framedSelection } = useStoryInteraction();
   const { selection, items, index } = state.context;
   const playing = state.matches({ ready: "playing" });
   const editing = state.matches({ ready: "editing" });
@@ -157,7 +157,11 @@ export function useStoryViewport(
         const below = height - above - rect.height * viewport.zoom;
         const left = viewport.x + rect.x * viewport.zoom;
         const right = width - left - rect.width * viewport.zoom;
-        const fits = Math.min(left, right, above, below) >= 0 && Math.max(above, below) >= room;
+        const visible = Math.min(left, right, above, below) >= 0;
+
+        if (asking && selection && framedSelection?.current === selection && visible) return;
+
+        const fits = visible && Math.max(above, below) >= room;
 
         if (
           asking &&
@@ -207,11 +211,12 @@ export function useStoryViewport(
     w,
     h,
     asking,
+    framedSelection,
     picked.cuts.length,
     idle,
     count,
     attached,
-    selection?.styleFrames,
+    selection,
     drawing,
     nodeIds,
   ]);

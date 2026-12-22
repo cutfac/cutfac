@@ -18,9 +18,11 @@ import { useMessages } from "../../i18n/index.ts";
 import type { Box } from "../../lib/box.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { cutTimeLabels, shotPlaces, usePlanFilm } from "../../lib/plan-time.ts";
+import { PLAYING_CUT_OUTLINE, PLAYING_CUT_RING } from "../../lib/playing-cut.ts";
 import { shotHeadline } from "../../lib/shot-text.ts";
 import type { Concept, Shot } from "../../lib/storyboard.ts";
 import { CUT_HEIGHT, CUT_WIDTH } from "./canvas-board.ts";
+import { CutFigurePins } from "./canvas-figure-pins.tsx";
 import { shownPlan } from "./creative-page.ts";
 import { CutFigureLayer } from "./figures/cut-figure-layer.tsx";
 import { CutFiguresView } from "./figures/cut-figures-view.tsx";
@@ -53,6 +55,7 @@ export type ShotNode = Node<
     locked: boolean;
     canDrag: boolean;
     only: boolean;
+    playing?: boolean;
     region: Box | undefined;
     selectedFigures: readonly string[] | undefined;
     choose: () => void;
@@ -131,6 +134,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   const small = useViewportStore((s) => s.transform[2] < 0.43);
   const tiny = useViewportStore((s) => s.transform[2] < 0.28);
   const { number, shot, start, end, active, editing, locked, canDrag } = data;
+  const playing = data.playing === true;
   const frame = useRef<HTMLButtonElement>(null);
 
   const chrome =
@@ -150,6 +154,7 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
   return (
     <article
       data-story-shot={number}
+      data-playing-cut={playing ? "" : undefined}
       aria-label={t.selection(String(number))}
       onPointerDown={(event) => {
         // Keep double-clicks on the frame while selection still receives move/up by bubbling.
@@ -159,6 +164,8 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
       className={cn(
         "group/shot pointer-events-auto relative flex size-full flex-col rounded-3xl border bg-card p-3 text-card-foreground shadow-sm transition-colors",
         active || editing ? "border-brand ring-2 ring-brand/40" : "hover:border-foreground/40",
+        playing && !active && !editing && PLAYING_CUT_RING,
+        playing && (active || editing) && PLAYING_CUT_OUTLINE,
       )}
     >
       <header
@@ -346,6 +353,12 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
                 ratio={ratio}
                 editable={cutEditing && canDrag && !!shot.id}
                 selected={data.selectedFigures ?? []}
+              />
+              <CutFigurePins
+                shot={shot}
+                number={number}
+                ratio={ratio}
+                selectedFigures={data.selectedFigures}
               />
             </div>
           </div>

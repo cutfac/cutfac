@@ -32,7 +32,7 @@ test("a canvas window keeps the request it opened on when the editor sends a vid
   try {
     await show(itemWith([request, edit]));
     expect(popup().closed).toBe(false);
-    expect(latest().canvasPage?.feedback.id).toBe("plan");
+    expect(latest().canvasPage?.feedback?.id).toBe("plan");
 
     await show(itemWith([request, edit], book("v1", [version("v1")])));
     expect(latest().canvasPage?.version?.id).toBe("v1");

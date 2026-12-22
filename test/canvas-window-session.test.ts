@@ -4,6 +4,7 @@ import { act, createElement } from "react";
 
 import { itemNotFoundMessage } from "../src/core/errors.ts";
 import type { ItemDetail } from "../web/src/api.ts";
+import { request as videoRequest } from "./boardRequests.ts";
 import { installFakeWindow } from "./canvasWindowDom.ts";
 import { heldFilmRow, live, replanned } from "./canvasWindowFilmRow.ts";
 import {
@@ -44,7 +45,7 @@ test("a missing read keeps the popup until the page is gone or the editor unmoun
     expect(popup().closed).toBe(false);
     await act(() => latest().reload());
     expect(latest().canvasPage?.key).toBe(page.key);
-    serve(itemWith([]));
+    serve(itemWith([videoRequest("edit", 1, { status: "resolved" })]));
     await act(() => latest().reload());
     expect(popup().closed).toBe(true);
 
@@ -187,7 +188,7 @@ test("a planning request answered after a tab switch lands in the canvas window 
       await answer(receipt);
       await settle();
       expect({ id, closed: popup().closed }).toEqual({ id, closed: false });
-      expect(latest().canvasPage?.feedback.id).toBe(id === "revision" ? id : "plan");
+      expect(latest().canvasPage?.feedback?.id).toBe(id === "revision" ? id : "plan");
     } finally {
       sent.post.mockRestore();
       await unmount();
@@ -227,7 +228,7 @@ test("a skipped revision receipt waits for a read that actually contains its pag
     await release();
     await act(() => done);
     expect(before).toEqual({ picked: "plan", closed: false });
-    expect(latest().canvasPage?.feedback.id).toBe("revision");
+    expect(latest().canvasPage?.feedback?.id).toBe("revision");
     expect(popup().closed).toBe(false);
   } finally {
     sent.post.mockRestore();
@@ -434,7 +435,7 @@ test("an unchanged video selection follows an inactive tab's result only once it
     await landing;
     await open("again");
     expect(before).toBeNull();
-    expect(latest().mainPage?.feedback.id).toBe("story");
+    expect(latest().mainPage?.feedback?.id).toBe("story");
   } finally {
     await unmount();
   }
@@ -470,7 +471,7 @@ test("a storyboard request sent from the video opens its result on return when t
     await act(() => sent("story"));
     await open("again");
     expect(session.get("storyPick")).toBeUndefined();
-    expect(latest().mainPage?.feedback.id).toBe("story");
+    expect(latest().mainPage?.feedback?.id).toBe("story");
 
     await act(() => latest().detach.open());
     const pin = session.get("storyPick");

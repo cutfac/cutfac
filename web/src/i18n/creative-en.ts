@@ -67,6 +67,7 @@ export const creativeEn = {
   revised: "New proposal",
   waitLater: "A new plan is ready",
   unreadable: "The workspace plan could not be read. You can still use the editor.",
+  blankCanvas: "Start from blank canvas",
   heading: "What would you like to make?",
   intro: "Get ideas with no brief, or start with a thought, a link, a script or a clip.",
   auto: "Describe a video or ask for ideas…",

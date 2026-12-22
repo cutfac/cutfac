@@ -5,7 +5,7 @@ import type { Planning } from "../../../../src/core/planning.ts";
 import { canvasOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import type { AgentChoice, ItemDetail, ModelSettings } from "../../api.ts";
 import type { Messages } from "../../i18n/index.ts";
-import { chatAction } from "../../lib/creative.ts";
+import { chatAction, initialStage } from "../../lib/creative.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { itemStore } from "../../lib/item-store.ts";
 import { bookOf } from "../../lib/planning-lane.ts";
@@ -26,7 +26,12 @@ import {
   type StoryboardEdit,
 } from "../../lib/storyboard.ts";
 import { filterCanvasIds, rowPlan, type Payload } from "./canvas-data.ts";
-import type { BoardPage, CreativePage } from "./creative-page.ts";
+import {
+  BLANK_CANVAS_PICK,
+  sameBlankSelection,
+  type BoardPage,
+  type CreativePage,
+} from "./creative-page.ts";
 import { landResult } from "./open-editor.ts";
 import { checkpointed, pageSelection, pinned, versionPick } from "./pick-identity.ts";
 import {
@@ -103,7 +108,6 @@ function storyboardFor(
   };
 }
 
-/** What a selection asks about, read from the settled canvas and the latest plan. */
 function selectionPayload(
   board: BoardPage,
   plan: Concept,
@@ -152,7 +156,6 @@ const shownOf = (board: BoardPage): ShownBoard => ({
   book: board.book,
 });
 
-/** Whether the page's own save, rather than anyone else, wrote the draft the request found. */
 const superseded = (book: Planning, key: string, flushed: Flushed) =>
   flushed !== undefined && matchesFlush(book, key, flushed);
 
@@ -251,6 +254,9 @@ export function planningRequests({
     const attached = snapshot ?? session.get("pointers");
     const unpin = pinFrames(requestPointers(attached));
     let stop: (() => void) | undefined;
+    const blankSeen = page.kind === "blank" ? (shownCanvas?.() ?? canvasOf(page.book)) : undefined;
+    const blankIds = options.selection?.items.length ? options.selection.items : undefined;
+    let blankRefused = false;
 
     try {
       if (attachments.length)
@@ -258,7 +264,7 @@ export function planningRequests({
           for (const path of retained) if (!paths.includes(path)) retained.delete(path);
         });
 
-      const back = pageSelection(page);
+      const back = page.kind === "blank" ? BLANK_CANVAS_PICK : pageSelection(page);
 
       session.set("sending", true);
       const started = startPlanningSend();
@@ -281,7 +287,25 @@ export function planningRequests({
 
       const payload = built.value;
 
-      // A retry sends a waiting page's own request again, as it was; it keeps the videos it went with.
+      const canSend = () => {
+        if (options.canSend && !options.canSend()) return false;
+
+        if (blankSeen === undefined) return true;
+
+        const latest = store.data;
+
+        const ok =
+          latest !== undefined &&
+          sameBlankSelection(blankSeen, page.book, bookOf(latest), blankIds);
+
+        if (!ok && !blankRefused) {
+          blankRefused = true;
+          selectionChanged();
+        }
+
+        return ok;
+      };
+
       const retry =
         page.kind === "waiting" &&
         body === page.feedback.body &&
@@ -299,7 +323,6 @@ export function planningRequests({
       const produce = "creative" in payload && payload.creative.kind === "produce";
       const submitted = "creative" in payload ? payload.creative.base : undefined;
 
-      /** Where the result takes the canvas, by the canvas as it is once it lands. */
       const resultPick = (next: ItemDetail, id: string): StoryPick | null | undefined => {
         if (produce && isDetached()) {
           const made = checkpointed(next, id, submitted);
@@ -310,7 +333,6 @@ export function planningRequests({
         if ("creative" in payload || "storyboard" in payload)
           return produce ? null : chatWithCanvas ? { id, index: 0, back } : { id, index: 0 };
 
-        // An implicit pick follows a canvas request once it has a result; a pin does so and stays one.
         return pinned(session) ? { id, index: 0, back, pinned: true } : undefined;
       };
 
@@ -356,7 +378,7 @@ export function planningRequests({
         },
         onRun,
         undefined,
-        options.canSend,
+        canSend,
       );
 
       if (sent === "item")
@@ -379,6 +401,19 @@ export function planningRequests({
   function ask(body: string, selection: StorySelection): Promise<boolean> {
     const board = page.kind === "board" ? page : undefined;
     const { target, items } = selection;
+
+    if (page.kind === "blank" && target === undefined && items.length > 0) {
+      const seen = shownCanvas?.() ?? canvasOf(page.book);
+
+      return send(
+        body.trim(),
+        (book) =>
+          sameBlankSelection(seen, page.book, book, items)
+            ? Option.some({ canvas: { selected: items } })
+            : Option.none(),
+        { selection },
+      );
+    }
 
     if (!board || (target === undefined && items.length === 0)) return Promise.resolve(false);
 
@@ -418,8 +453,25 @@ export function planningRequests({
     return ask(body, { target, items });
   }
 
-  /** On the board, the request carries the plan as it is once every queued write has landed. */
   function chat(body: string) {
+    if (page.kind === "blank") {
+      const seen = shownCanvas?.() ?? canvasOf(page.book);
+
+      const creative = body.trim().startsWith("/")
+        ? undefined
+        : chatAction({ kind: initialStage(body) }, body);
+
+      const payload: Payload = creative ? { creative } : { canvas: { selected: [] } };
+
+      if (!seen.items.length) return submit(body, payload);
+
+      return send(body, (book) =>
+        sameBlankSelection(seen, page.book, book)
+          ? Option.some({ ...payload, canvas: { selected: [] } })
+          : Option.none(),
+      );
+    }
+
     if (page.kind !== "board") return submit(body, { creative: chatAction(page.creative, body) });
     const board = page;
     const seen = shownCanvas?.() ?? canvasOf(board.book);
@@ -432,7 +484,6 @@ export function planningRequests({
 
       if (creative.kind === "produce") return Option.some<Payload>({ creative });
 
-      // An empty selection asks about the whole board, so every item on it has to be the one shown.
       const whole = [...seen.items, ...canvasOf(book).items].map((entry) => entry.id);
       const mine = superseded(book, board.key, flushed);
 

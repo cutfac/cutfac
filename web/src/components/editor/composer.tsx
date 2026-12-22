@@ -24,6 +24,7 @@ import {
 } from "../../api.ts";
 import { agentInstalled } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { takeBlankCanvasDraft } from "../../lib/blank-canvas-draft.ts";
 import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { validOutline, type CreativeRequest } from "../../lib/creative.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
@@ -149,9 +150,12 @@ export function Composer({
 }: ComposerProps) {
   const [draft, setBody] = useMessageDraft(reuse, inputRef);
   const controller = usePlanning();
-  const creative = controller?.page.creative;
+  const creative: CreativeRequest | undefined = controller?.page.creative;
   const selected = useSelectedCanvas();
-  const activeSelection = !answering && creative?.plan ? selected : undefined;
+
+  const activeSelection =
+    !answering && (creative?.plan || controller?.page.kind === "blank") ? selected : undefined;
+
   const cutTarget = activeSelection?.selection;
 
   const shots =
@@ -160,7 +164,8 @@ export function Composer({
   const body = activeSelection?.text ?? draft;
   const [picked, setPicked] = useState<PickedIdea>();
   const session = useEditorSession();
-  const restored = useSyncExternalStore(session.subscribe, () => session.firstDraft?.pick);
+  const firstDraft = useSyncExternalStore(session.subscribe, () => session.firstDraft);
+  const restored = firstDraft?.pick;
   const picks = restored?.agent === agent ? { ...defaults, [agent]: restored.settings } : defaults;
   const [sending, setSending] = useSessionField("sending");
   const [versions, setVersions] = useSessionField("versions");
@@ -168,6 +173,7 @@ export function Composer({
   const t = useMessages();
   const mode = useFollowUp();
   const text = body.trim();
+  const retrying = firstDraft !== undefined && body === firstDraft.message;
   const scope = scopeOf(target, hasContent);
   const openCut = Option.getOrUndefined(useOpenCutOnCanvas(item, target, blocked === true));
 
@@ -176,6 +182,8 @@ export function Composer({
 
   function creativeHint(request: CreativeRequest) {
     if (shots) return shots.selection.styleFrames ? t.story.colorAsk : t.story.ask;
+
+    if (controller?.page.kind === "blank") return t.creative.auto;
 
     if (request.plan) return t.creative.boardPlaceholder;
 
@@ -187,7 +195,7 @@ export function Composer({
   const planning = answering ? undefined : creative;
 
   const boardPage =
-    planning && controller !== undefined && controller.page.kind === "board"
+    planning && (controller?.page.kind === "board" || controller?.page.kind === "blank")
       ? controller.page
       : undefined;
 
@@ -199,7 +207,7 @@ export function Composer({
       : -1;
 
   const boardBase =
-    boardPage !== undefined && boardVersion !== undefined && boardIndex >= 0
+    boardPage?.kind === "board" && boardVersion !== undefined && boardIndex >= 0
       ? t.creative.boardBase(t.creative.version(boardIndex + 1), boardPage.plan.title)
       : undefined;
 
@@ -260,8 +268,11 @@ export function Composer({
   });
 
   useEffect(() => {
-    if (hydrated) return takeHandedPointers(item.id, (incoming, first) => receive(incoming, first));
-  }, [hydrated, item.id]);
+    if (!hydrated) return;
+    takeBlankCanvasDraft(item.id, session);
+
+    return takeHandedPointers(item.id, (incoming, first) => receive(incoming, first));
+  }, [hydrated, item.id, session]);
 
   function grip(): SelectionGrip | undefined {
     if (item.id !== videoId(item.id)) return;
@@ -307,13 +318,15 @@ export function Composer({
         return;
       }
 
-      try {
-        if (await controller.chat(text)) setBody((value) => (value === body ? "" : value));
-      } catch (error) {
-        sendFailed(error);
-      }
+      if (!retrying) {
+        try {
+          if (await controller.chat(text)) setBody((value) => (value === body ? "" : value));
+        } catch (error) {
+          sendFailed(error);
+        }
 
-      return;
+        return;
+      }
     }
 
     const land = editorRequest?.();
@@ -375,14 +388,14 @@ export function Composer({
       target={target}
       grip={grip()}
       selectionLabel={
-        activeSelection && activeSelection.items.length > 0 && controller?.page.kind === "board"
+        activeSelection && activeSelection.items.length > 0 && boardPage && controller
           ? selectionChip(
               selectionCounts(
                 selectionItems(
                   controller.canvas,
-                  controller.page.book,
-                  controller.page.key,
-                  controller.page.plan.shots.length,
+                  boardPage.book,
+                  boardPage.key,
+                  boardPage.kind === "board" ? boardPage.plan.shots.length : 0,
                 ),
                 activeSelection.items,
                 activeSelection.selection?.selected.length ?? 0,

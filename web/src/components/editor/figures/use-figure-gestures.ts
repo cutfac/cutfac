@@ -14,6 +14,7 @@ import {
   directControl,
   elementOf,
   figureSpace,
+  gestureBlocked,
   pressFigure,
 } from "./figure-press.ts";
 import {
@@ -240,12 +241,7 @@ export function useFigureGestures(ctx: FigureGestureContext): FigureGestures {
     pressed.current =
       target === undefined ? undefined : { target, client: sample.client, time: sample.time };
 
-    if (
-      target === undefined ||
-      context.layoutLocked ||
-      target.closest("[data-figure-editor]") !== null
-    )
-      return false;
+    if (target === undefined || context.layoutLocked || gestureBlocked(target)) return false;
 
     const started = press(target, sample);
 

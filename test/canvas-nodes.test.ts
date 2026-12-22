@@ -142,7 +142,7 @@ const nodesInput = (
   canvas: { items: [] },
   book: { version: 1, created: "2026-12-18T00:00:00.000Z", versions: [], drafts: [] },
   pageKey: "v2",
-  beats: timeline(fields.shown.shots),
+  beats: timeline(fields.shown?.shots ?? []),
   editing: false,
   locked: false,
   blocked: false,
@@ -172,6 +172,8 @@ test("a history click opens a wide temporary row at readable zoom once, not on r
   const input = nodesInput({ plan: shown, shown, compare: undefined });
   input.canvas = { items: [{ kind: "row", id: "main", version: "v3", x: 0, y: 0 }] };
   const { nodes, active } = buildCanvasNodes(input);
+
+  if (!active) throw new Error("Expected a temporary row");
   const { sessions, written } = saving();
   const session = editor(sessions, "news");
   const pane = { width: 900, height: 600 };

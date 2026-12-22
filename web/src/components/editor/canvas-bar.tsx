@@ -59,7 +59,8 @@ export function CanvasBar({
   close,
 }: CanvasBarProps): React.JSX.Element {
   const { story, creative, canvas, composer, canvasBar: t } = useMessages();
-  const { making, save } = usePlanning()!;
+  const { making, save, page } = usePlanning()!;
+  const blank = page.kind === "blank";
   const menu = usePlanningVersions();
   const detach = useCanvasDetach();
   const fold = barFolds(menu.dirty, detach?.detached ?? false);
@@ -102,7 +103,7 @@ export function CanvasBar({
     );
   }
 
-  useCanvasCommands("bar", [
+  const planCommands: CanvasCommand[] = [
     {
       id: "make",
       group: "make",
@@ -127,6 +128,10 @@ export function CanvasBar({
       run: menu.openCompare,
     },
     ...(updated ? [toggle] : []),
+  ];
+
+  useCanvasCommands("bar", [
+    ...(blank ? [] : planCommands),
     ...windows,
     {
       id: "exit",
@@ -146,8 +151,10 @@ export function CanvasBar({
           </DropdownMenuItem>
         )}
       </PlanningBreadcrumb>
-      <PlanningActions menu={menu} previewing={previewing} labelClassName={fold.edits} />
-      {!previewing && (
+      {!blank && (
+        <PlanningActions menu={menu} previewing={previewing} labelClassName={fold.edits} />
+      )}
+      {!previewing && !blank && (
         <>
           {comparing && (
             <Button size="xs" variant="soft" disabled={submitting} onClick={onToggleCompare}>
@@ -181,9 +188,9 @@ export function CanvasBar({
               </CanvasMenuContent>
             </DropdownMenu>
           </div>
-          <CanvasExit close={close} labelClassName={fold.dock} />
         </>
       )}
+      {!previewing && <CanvasExit close={close} labelClassName={fold.dock} />}
     </div>
   );
 }

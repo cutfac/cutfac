@@ -70,6 +70,7 @@ export const creativeKo: typeof creativeEn = {
   revised: "새 제안",
   waitLater: "새 기획이 도착했어요",
   unreadable: "저장된 기획을 읽지 못했어요. 편집기는 계속 사용할 수 있어요.",
+  blankCanvas: "빈 캔버스에서 시작",
   heading: "어떤 영상을 만들어 볼까요?",
   intro:
     "주제가 없어도 아이디어를 추천받을 수 있어요. 떠오른 생각이나 참고 자료가 있다면 여기에 남겨 주세요.",

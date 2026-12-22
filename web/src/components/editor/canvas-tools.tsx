@@ -290,7 +290,7 @@ export function CanvasTools({
       group: "view",
       label: voice.enabled ? t.voiceOff : t.voiceOn,
       icon: voice.enabled ? VolumeXIcon : Volume2Icon,
-      disabled: voice.disabled,
+      disabled: beats.length === 0 || voice.disabled,
       run: voice.toggle,
     },
     {

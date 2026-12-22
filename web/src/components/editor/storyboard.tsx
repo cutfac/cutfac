@@ -251,10 +251,11 @@ export function StoryStage() {
             close={close}
           />
         );
+      case "blank":
       case "board":
         return (
           <StoryCanvas
-            plan={page.plan}
+            plan={page.kind === "board" ? page.plan : undefined}
             page={page}
             agent={agent}
             busy={disabled}

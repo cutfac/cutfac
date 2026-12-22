@@ -22,7 +22,7 @@ import {
 import { useMessages } from "../../i18n/index.ts";
 import { READABLE_ZOOM } from "../../lib/canvas-viewport.ts";
 import { carryEdits, missingEdits, rowOrigin, rowTitle, workingRow } from "../../lib/row-meta.ts";
-import { timeline, type Concept } from "../../lib/storyboard.ts";
+import { timeline, type Concept, type Shot } from "../../lib/storyboard.ts";
 import {
   DUPLICATE_GAP,
   duplicateFrame,
@@ -37,7 +37,7 @@ import {
   type MovedFrameItem,
   type SizedItem,
 } from "./canvas-board.ts";
-import { ReadOnlyCut } from "./canvas-cut.tsx";
+import { ReadOnlyCut as Cut } from "./canvas-cut.tsx";
 import { roomMoves, rowPlan } from "./canvas-data.ts";
 import { CanvasRowControls } from "./canvas-row-controls.tsx";
 import { CanvasRowExtras } from "./canvas-row-extras.tsx";
@@ -55,6 +55,7 @@ export type RowData = {
   readonly canDrag: boolean;
   readonly rowActions: boolean;
   readonly selected: boolean;
+  readonly playingCutId?: string | undefined;
   readonly removeOps: (() => CanvasOp[]) | undefined;
 };
 
@@ -97,7 +98,8 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
 
   const flow = useReactFlow();
   const { viewportStore } = useReactFlowStoreApi();
-  const { kind, working, row, plan, locked, canDrag, rowActions, selected } = data;
+  const { kind, working, row, plan, locked, canDrag, rowActions, selected, playingCutId } = data;
+  const plays = (shot: Shot) => playingCutId !== undefined && shot.id === playingCutId;
   const shots = plan?.shots ?? [];
   const beats = timeline(shots);
   const total = beats.at(-1)?.end ?? 0;
@@ -454,9 +456,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
           />
           {kind === "inactive" && (
             <div className="flex min-h-0 flex-1 items-start gap-9 overflow-hidden px-4 pb-4">
-              {beats.map(({ shot, number, start, end }) => (
-                <div key={shot.id ?? number} className="h-[312px] w-[266px] shrink-0">
-                  <ReadOnlyCut shot={shot} number={number} start={start} end={end} plan={plan} />
+              {beats.map(({ shot, number: n, start: s, end: e }) => (
+                <div key={shot.id ?? n} className="h-[312px] w-[266px] shrink-0">
+                  <Cut shot={shot} number={n} start={s} end={e} plan={plan} playing={plays(shot)} />
                 </div>
               ))}
             </div>

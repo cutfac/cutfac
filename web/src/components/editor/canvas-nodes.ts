@@ -175,8 +175,9 @@ export interface CanvasNodesInput {
   canvas: PlanningCanvas;
   book: Planning;
   pageKey: string;
-  plan: Concept;
-  shown: Concept;
+  playingCutId?: string | undefined;
+  plan: Concept | undefined;
+  shown: Concept | undefined;
   beats: readonly Beat[];
   editing: boolean;
   locked: boolean;
@@ -203,6 +204,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
     canvas,
     book,
     pageKey,
+    playingCutId,
     plan,
     shown,
     beats,
@@ -226,13 +228,13 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
     refit,
   } = input;
 
-  const rows = rowsOf(canvas);
+  const rows = shown ? rowsOf(canvas) : [];
   const working = workingRow(book);
   const activeRow: CanvasRow | undefined = rows.find((row) => row.version === pageKey);
   const parentId = activeRow === undefined ? TEMP_ROW_NODE_ID : rowNodeId(activeRow.id);
   const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
   const disabled = locked || comparing;
-  const tempPlace = activeRow === undefined ? temporaryRowPlace(canvas.items) : undefined;
+  const tempPlace = shown && activeRow === undefined ? temporaryRowPlace(canvas.items) : undefined;
   const boxes: CanvasBox[] = [];
 
   function removeItem(item: CanvasRow | CanvasFreeItem): CanvasOp[] {
@@ -262,6 +264,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       zIndex: 0,
       data: {
         kind: active ? "active" : "inactive",
+        ...(playingCutId !== undefined && { playingCutId }),
         working: row.version === working,
         row,
         plan: rowShown,
@@ -288,6 +291,7 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
       zIndex: 0,
       data: {
         kind: "temp",
+        ...(playingCutId !== undefined && { playingCutId }),
         working: pageKey === working,
         row: undefined,
         plan: shown,
@@ -300,102 +304,109 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
     });
   }
 
-  const activeRowBox: ActiveRowSelection = {
+  const activeRowBox: ActiveRowSelection | undefined = shown && {
     id: activeRow?.id,
     x: activeRow?.x ?? tempPlace?.x ?? 0,
     y: activeRow?.y ?? tempPlace?.y ?? 0,
     count: beats.length,
   };
 
-  const shots: ShotNode[] = beats.map(({ start, end, shot }, i) => {
-    const number = i + 1;
+  const shots: ShotNode[] =
+    !shown || !plan
+      ? []
+      : beats.map(({ start, end, shot }, i) => {
+          const number = i + 1;
 
-    const edited =
-      shot.id && edit?.shotIds
-        ? edit.shotIds.includes(shot.id)
-        : edit?.plan.shots.length === shown.shots.length && edit.selected.includes(number);
+          const edited =
+            shot.id && edit?.shotIds
+              ? edit.shotIds.includes(shot.id)
+              : edit?.plan.shots.length === shown.shots.length && edit.selected.includes(number);
 
-    const changed =
-      compare !== undefined
-        ? shot.id !== undefined && compare.changed.includes(shot.id)
-        : !updated && edited;
+          const changed =
+            compare !== undefined
+              ? shot.id !== undefined && compare.changed.includes(shot.id)
+              : !updated && edited;
 
-    const active = previewing
-      ? index === i
-      : selection
-        ? selection.selected.includes(number)
-        : changed && (compare === undefined || comparing);
+          const active = previewing
+            ? index === i
+            : selection
+              ? selection.selected.includes(number)
+              : changed && (compare === undefined || comparing);
 
-    return {
-      id: shotNodeId(shot.id, number),
-      type: "shot",
-      parentId,
-      position: cutPosition(i),
-      width: CUT_WIDTH,
-      height: CUT_HEIGHT,
-      measured: { width: CUT_WIDTH, height: CUT_HEIGHT },
-      draggable: moves.cut,
-      dragHandle: "[data-canvas-grip]",
-      zIndex: 1,
-      data: {
-        number,
-        shot,
-        start,
-        end,
-        active,
-        changed: changed && compare !== undefined && !comparing,
-        editing: editing && index === i,
-        locked,
-        canDrag: moves.cut,
-        only: beats.length === 1,
-        next: number < beats.length,
-        selectedFigures: active && !previewing ? selection?.figures : undefined,
-        region: active && !previewing ? (selection ? selection.region : edit?.region) : undefined,
-        choose: () => {
-          if (!blocked) choose({ selected: [number] });
-        },
-        inspect: () => dispatch({ type: "inspect", index: i, ends: beats.map((b) => b.end) }),
-        forget: () => {
-          const { frame: _, ...sketch } = shot;
+          return {
+            id: shotNodeId(shot.id, number),
+            type: "shot",
+            parentId,
+            position: cutPosition(i),
+            width: CUT_WIDTH,
+            height: CUT_HEIGHT,
+            measured: { width: CUT_WIDTH, height: CUT_HEIGHT },
+            draggable: moves.cut,
+            dragHandle: "[data-canvas-grip]",
+            zIndex: 1,
+            data: {
+              number,
+              shot,
+              start,
+              end,
+              active,
+              playing: playingCutId !== undefined && shot.id === playingCutId,
+              changed: changed && compare !== undefined && !comparing,
+              editing: editing && index === i,
+              locked,
+              canDrag: moves.cut,
+              only: beats.length === 1,
+              next: number < beats.length,
+              selectedFigures: active && !previewing ? selection?.figures : undefined,
+              region:
+                active && !previewing ? (selection ? selection.region : edit?.region) : undefined,
+              choose: () => {
+                if (!blocked) choose({ selected: [number] });
+              },
+              inspect: () => dispatch({ type: "inspect", index: i, ends: beats.map((b) => b.end) }),
+              forget: () => {
+                const { frame: _, ...sketch } = shot;
 
-          change({ ...plan, shots: plan.shots.with(i, sketch) });
-          cancel();
-        },
-        edit: () => (editing && index === i ? cancel() : dispatch({ type: "edit", index: i })),
-        update: (patch: Partial<Shot>) =>
-          change({ ...plan, shots: plan.shots.with(i, { ...shot, ...patch }) }),
-        insert: () => {
-          const blank: Shot = {
-            id: crypto.randomUUID(),
-            seconds: 2,
-            sketch: "",
-            visual: "",
-            line: "",
-            purpose: "",
+                change({ ...plan, shots: plan.shots.with(i, sketch) });
+                cancel();
+              },
+              edit: () =>
+                editing && index === i ? cancel() : dispatch({ type: "edit", index: i }),
+              update: (patch: Partial<Shot>) =>
+                change({ ...plan, shots: plan.shots.with(i, { ...shot, ...patch }) }),
+              insert: () => {
+                const blank: Shot = {
+                  id: crypto.randomUUID(),
+                  seconds: 2,
+                  sketch: "",
+                  visual: "",
+                  line: "",
+                  purpose: "",
+                };
+
+                change({ ...plan, shots: plan.shots.toSpliced(i + 1, 0, blank) });
+                dispatch({ type: "edit", index: i + 1 });
+              },
+              remove: async (commit, current) => {
+                const detached = freezeTargets(
+                  figures,
+                  targets,
+                  (target) =>
+                    "row" in target && target.row === activeRow?.id && target.cut === shot.id,
+                );
+
+                if (detached.length && !(await commit(detached, { record: false }))) return;
+                const latest = current() ?? plan;
+                const at = shot.id ? latest.shots.findIndex((s) => s.id === shot.id) : i;
+
+                if (at < 0 || latest.shots.length <= 1) return;
+                change({ ...latest, shots: latest.shots.toSpliced(at, 1) });
+                cancel();
+                refit();
+              },
+            },
           };
-
-          change({ ...plan, shots: plan.shots.toSpliced(i + 1, 0, blank) });
-          dispatch({ type: "edit", index: i + 1 });
-        },
-        remove: async (commit, current) => {
-          const detached = freezeTargets(
-            figures,
-            targets,
-            (target) => "row" in target && target.row === activeRow?.id && target.cut === shot.id,
-          );
-
-          if (detached.length && !(await commit(detached, { record: false }))) return;
-          const latest = current() ?? plan;
-          const at = shot.id ? latest.shots.findIndex((s) => s.id === shot.id) : i;
-
-          if (at < 0 || latest.shots.length <= 1) return;
-          change({ ...latest, shots: latest.shots.toSpliced(at, 1) });
-          cancel();
-          refit();
-        },
-      },
-    };
-  });
+        });
 
   const freeNodes: FreeFlowNode[] = canvas.items.flatMap((item) => {
     if (item.kind === "row" || isFigure(item)) return [];

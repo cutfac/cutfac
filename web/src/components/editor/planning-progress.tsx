@@ -29,7 +29,7 @@ export function PlanningElapsed() {
   } = usePlanning()!;
 
   const { render } = useMessages();
-  const start = isoMillis(feedback.run?.startedAt ?? feedback.at);
+  const start = feedback ? isoMillis(feedback.run?.startedAt ?? feedback.at) : 0;
   const now = useNow(start > 0);
 
   if (start <= 0) return null;
@@ -45,6 +45,9 @@ export function PlanningProgress() {
   const { creative: t } = useMessages();
   const { page, disabled, close, show, retry } = usePlanning()!;
   const { creative, feedback, pending, queued, parent, question } = page;
+
+  if (!feedback) return null;
+
   const source = material(creative);
   const retryable = !pending && !queued && !question;
 

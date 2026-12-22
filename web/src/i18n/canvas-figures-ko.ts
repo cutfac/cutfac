@@ -46,6 +46,8 @@ export const canvasFiguresKo: typeof canvasFiguresEn = {
   cutFull: "한 컷에는 도형을 64개까지 그릴 수 있어요.",
   cutBounds: "도형이 컷 범위를 벗어나요.",
   cutFigures: (cut, count) => `${cut}번 컷 · ${canvasKo.figures(count)}`,
+  pinViewInChat: "채팅에서 보기",
+  pinPromptLabel: "요청 내용",
   duplicate: "복제",
   delete: "삭제",
   selectAll: "전체 선택",

@@ -19,6 +19,7 @@ import {
   noteCanvasCommitted,
   notePlanningShown,
 } from "../../lib/planning-timing.ts";
+import { usePlayingCut } from "../../lib/playing-cut.ts";
 import type { SubmitStory } from "../../lib/story-machine.ts";
 import { timeline, validPlan, type Concept } from "../../lib/storyboard.ts";
 import { CanvasBar } from "./canvas-bar.tsx";
@@ -28,7 +29,7 @@ import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { CanvasPalette } from "./canvas-palette.tsx";
 import { CanvasTools } from "./canvas-tools.tsx";
 import { useCanvasWindow } from "./canvas-window.tsx";
-import { compareView, shownPlan, type BoardPage } from "./creative-page.ts";
+import { compareView, shownPlan, type BlankPage, type BoardPage } from "./creative-page.ts";
 import type { FigureGestureContext } from "./figures/figure-contract.ts";
 import { figureTools } from "./figures/figure-tools.ts";
 import { useFigureGestures } from "./figures/use-figure-gestures.ts";
@@ -50,10 +51,12 @@ import { ShowCutFigures } from "./story-shot.tsx";
 import { overviewViewport, useStoryViewport } from "./story-viewport.ts";
 import { useCanvasAdd } from "./use-canvas-add.ts";
 
+const noCuts: Concept = { title: "", why: "", shots: [] };
+
 interface Props {
-  page: BoardPage;
+  page: BoardPage | BlankPage;
   make: () => void;
-  plan: Concept;
+  plan: Concept | undefined;
   change: (next: Concept) => void;
   close: () => void;
   handoff: () => void;
@@ -129,6 +132,7 @@ function Canvas({
   const { show, item, canvas, reload, commitCanvas, updateShot, setCutLock, cutEditing } =
     usePlanning()!;
 
+  const playingCutId = usePlayingCut(item.id);
   const flow = useReactFlow<CanvasFlowNode>();
   const { state, dispatch, width, height, panButtons } = useStoryControls();
   const [pointers] = useSessionField("pointers");
@@ -151,7 +155,9 @@ function Canvas({
   const editing = state.matches({ ready: "editing" });
   const previewing = state.context.ends.length > 0;
   const pan = state.matches({ ready: "panning" }) || (spacePan && !previewing);
-  const { edit, updated, compare } = page;
+
+  const { edit, updated, compare } =
+    page.kind === "board" ? page : { edit: undefined, updated: false, compare: undefined };
 
   const rawComparing = state.matches({ ready: "comparing" });
   const { comparing, cancel: leaveCompare } = compareView(rawComparing, compare);
@@ -167,9 +173,9 @@ function Canvas({
   }, [leaveCompare, dispatch]);
 
   const shown = shownPlan(page, rawComparing);
-  const beats = timeline(shown.shots);
+  const beats = shown ? timeline(shown.shots) : [];
   const total = beats.at(-1)?.end ?? 0;
-  const valid = validPlan(plan);
+  const valid = page.kind === "board" && validPlan(page.plan);
   const blocked = busy || page.pending || page.queued || submitting || comparing;
   const stage = usePendingPointerDrop(item.id, !blocked && !previewing);
   const locked = blocked || previewing || !page.version;
@@ -196,13 +202,14 @@ function Canvas({
 
   const { choose, choosePick, selectItem, select, cutSelected } = useBoardSelection(
     page.key,
-    plan,
+    plan ?? noCuts,
     canvas,
     { target: selection, items: selectedItems },
     dispatch,
   );
 
   const board = buildCanvasNodes({
+    playingCutId,
     canvas,
     book: page.book,
     pageKey: page.key,
@@ -230,7 +237,7 @@ function Canvas({
   });
 
   const { nodes, shots, boxes, active: activeBox } = board;
-  const all = canvasBounds(occupiedBoxes(boxes, activeBox));
+  const all = canvasBounds(activeBox ? occupiedBoxes(boxes, activeBox) : boxes);
 
   const mark = useStorySelection(
     blocked || pan,
@@ -243,15 +250,19 @@ function Canvas({
   );
 
   const revision = page.book.revision;
-  const add = useCanvasAdd(boxes, activeBox);
+  // A defined id keeps the placement helper from reserving space for a temporary row.
+  const add = useCanvasAdd(boxes, activeBox ?? { id: page.key, x: 0, y: 0, count: 0 });
 
-  const hint = canvasHint({
-    valid,
-    previewing,
-    pan,
-    hasRows: boxes.some((box) => box.kind === "row"),
-    selectedBefore,
-  });
+  const hint =
+    page.kind === "blank"
+      ? Option.none<never>()
+      : canvasHint({
+          valid,
+          previewing,
+          pan,
+          hasRows: boxes.some((box) => box.kind === "row"),
+          selectedBefore,
+        });
 
   useLayoutEffect(() => {
     if (revision !== undefined) return notePlanningShown(item.id, revision, nodes.length, view);
@@ -263,9 +274,10 @@ function Canvas({
 
   useEffect(() => clearCanvasEdit, []);
 
-  const painted = plan.shots.filter((s) => s.frame).length;
+  const painted = plan?.shots.filter((s) => s.frame).length ?? 0;
 
   function styleFrames() {
+    if (!plan) return;
     const next = plan.shots.findIndex((s) => !s.frame);
 
     const target = selection?.figures
@@ -297,7 +309,7 @@ function Canvas({
       submit={send}
       attachments={attachments}
       agent={agent}
-      blocked={!valid || busy}
+      blocked={(page.kind === "board" && !valid) || busy}
       bounds={bounds}
       boxes={boxes}
     />
@@ -316,8 +328,8 @@ function Canvas({
         valid={valid}
         locked={locked}
         comparing={comparing}
-        updated={page.compare !== undefined}
-        {...(page.compare !== undefined && { compareKind: page.compare.kind })}
+        updated={compare !== undefined}
+        {...(compare !== undefined && { compareKind: compare.kind })}
         submitting={submitting}
         previewing={previewing}
         agent={agent}
@@ -344,14 +356,15 @@ function Canvas({
             selected: selectedItems,
             cutSelected,
             layoutLocked: moves.layoutLocked,
-            cutAt: (client) => cutAt(view, shown, cutLocked, canvasFigures.cutLocked, client),
+            cutAt: (client) =>
+              cutAt(view, shown ?? noCuts, cutLocked, canvasFigures.cutLocked, client),
             commitCanvas,
             updateShot,
             select,
             notify: (message) => toast(message, { id: message }),
           }}
           all={all}
-          plan={plan}
+          plan={plan ?? noCuts}
           pan={pan}
           panButtons={panButtons}
           locked={locked}
@@ -376,7 +389,7 @@ function Canvas({
           {!prompt && (
             <PendingPointers className="pointer-events-auto max-w-full rounded-2xl bg-popover px-2 py-1.5 shadow" />
           )}
-          {page.pending && edit && (
+          {page.kind === "board" && page.pending && edit && (
             <output className="pointer-events-auto flex items-center gap-2 rounded-full bg-popover px-3 py-2 whitespace-nowrap shadow">
               <Spinner />
               {page.approval ? c.approval : edit.styleFrames ? t.colorCreating : t.revising}
@@ -396,7 +409,7 @@ function Canvas({
               {c.lost}
             </p>
           )}
-          {edit && !updated && !page.pending && (
+          {page.kind === "board" && edit && !updated && !page.pending && (
             <div className="pointer-events-auto flex items-center gap-2 rounded-2xl bg-popover px-3 py-2 shadow">
               <span className="select-text">
                 {page.queued ? t.queued : page.question ? c.answer : t.failed}
@@ -459,11 +472,13 @@ function Canvas({
         />
         <DropOutline drag={stage.drag} label={labels.attach} />
       </div>
-      <StoryScript
-        beats={beats}
-        why={shown.why}
-        choose={(number) => choose({ selected: [number] })}
-      />
+      {page.kind === "board" && shown !== undefined && (
+        <StoryScript
+          beats={beats}
+          why={shown.why}
+          choose={(number) => choose({ selected: [number] })}
+        />
+      )}
       <CanvasPalette open={palette} onOpenChange={setPalette} />
     </section>
   );

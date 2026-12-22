@@ -3,7 +3,12 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 
 import type { Adoption } from "../../../../src/core/adoptionSchema.ts";
 import type { DraftValue } from "../../../../src/core/planning.ts";
-import { rowsOf, type CanvasRow } from "../../../../src/core/planningCanvas.ts";
+import {
+  rowsOf,
+  type CanvasOp,
+  type CanvasRow,
+  type PlanningCanvas,
+} from "../../../../src/core/planningCanvas.ts";
 import type { AgentChoice, ItemDetail, ModelSettings } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { adoptBody } from "../../lib/adopt.ts";
@@ -98,7 +103,15 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     change,
   });
 
-  const { canvas, commitCanvas, sendOps, waitForOps } = board;
+  const { canvas, commitCanvas, waitForOps } = board;
+
+  function sendOps(
+    ops: readonly CanvasOp[],
+    before?: PlanningCanvas,
+    options?: { readonly record?: boolean },
+  ) {
+    return commitCanvas(ops, { ...(before !== undefined && { before }), ...options });
+  }
 
   const [forking, setForking] = useState(false);
   const forkingRef = useRef(false);
@@ -241,11 +254,13 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
   }, [writer, session]);
 
   function change(value: DraftValue) {
+    if (!page.feedback) return;
+
     if (value.kind === "board") noteCanvasEdit();
 
     writer.queue(value, page.saved?.token ?? null);
 
-    if (value.kind === "ideas")
+    if (value.kind === "ideas" && page.kind === "ideas")
       session.follow({
         id: page.feedback.id,
         index: 0,
@@ -284,7 +299,10 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     );
   }
 
-  const retry = () => submit(page.feedback.body, { creative: page.creative });
+  const retry = () =>
+    page.feedback
+      ? submit(page.feedback.body, { creative: page.creative })
+      : Promise.resolve(false);
 
   async function placeActiveRow() {
     let row = activeRowId;

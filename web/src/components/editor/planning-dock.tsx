@@ -17,6 +17,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { AdoptDialogHost, BoardRowAdopt } from "./adopt-flow.tsx";
 import { CanvasHost, CanvasSidebar, useCanvasDetach } from "./canvas-window.tsx";
+import { ChatDrawer } from "./chat-focus.tsx";
 import { PinPlanningChat } from "./composer.tsx";
 import { EditorDock, type EditorDockProps } from "./dock.tsx";
 import { PlanningContext } from "./planning-context.ts";
@@ -88,6 +89,7 @@ function PlanningDock({
   const [pinned, setPinned] = useState(false);
   const [dismissed, dismiss] = useState<string>();
   const [tab, setTab] = useSessionField("tab");
+  const [chatFocus] = useSessionField("chatFocus");
   const panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
 
@@ -105,6 +107,13 @@ function PlanningDock({
     if (!needsReply) return;
     setTab("chat");
   }, [needsReply, setTab]);
+
+  useEffect(() => {
+    if (chatFocus === undefined || child) return;
+    // oxlint-disable-next-line react/set-state-in-effect, react-compiler/set-state-in-effect -- a pin's "View in chat" expands the drawer
+    setPinned(true);
+    setTab("chat");
+  }, [chatFocus, child, setTab]);
 
   const expanded = pinned || (needsReply && dismissed !== page.key);
 
@@ -195,7 +204,7 @@ function PlanningDock({
             <div
               className={cn(
                 "@container/desk relative flex min-h-0 min-w-0 flex-1 gap-3 px-4 pt-1",
-                page.kind !== "board" && "pb-3",
+                page.kind !== "board" && page.kind !== "blank" && "pb-3",
               )}
             >
               {canvas}
@@ -206,16 +215,18 @@ function PlanningDock({
                 className={cn(
                   "min-h-0 min-w-0 flex-col overflow-hidden rounded-3xl border bg-background",
                   expanded ? "flex" : "hidden",
-                  page.kind === "board" && "mb-3",
+                  (page.kind === "board" || page.kind === "blank") && "mb-3",
                   "w-[clamp(19rem,30%,24rem)] shrink-0 @max-3xl/desk:absolute @max-3xl/desk:inset-y-2 @max-3xl/desk:right-3 @max-3xl/desk:z-20 @max-3xl/desk:max-w-[calc(100%-1.5rem)] @max-3xl/desk:shadow-xl",
                 )}
               >
-                {references && tab === "chat" && (
-                  <div className="flex min-h-0 max-w-full shrink-0 border-b px-3 pt-2 pb-1">
-                    {references}
-                  </div>
-                )}
-                <PinPlanningChat value={setPinned}>{chat}</PinPlanningChat>
+                <ChatDrawer value={expanded}>
+                  {references && tab === "chat" && (
+                    <div className="flex min-h-0 max-w-full shrink-0 border-b px-3 pt-2 pb-1">
+                      {references}
+                    </div>
+                  )}
+                  <PinPlanningChat value={setPinned}>{chat}</PinPlanningChat>
+                </ChatDrawer>
               </section>
             </div>
           )}

@@ -1,5 +1,5 @@
 import { CrosshairIcon, HourglassIcon, PlayIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { toast } from "sonner";
 
 import { SelectionArea } from "@/components/selection-area";
@@ -60,6 +60,7 @@ import {
 } from "../../lib/requests.ts";
 import { liveFor, type LiveRun, type OnRun } from "../../lib/run.ts";
 import { targetOf, type Target } from "../../lib/target.ts";
+import { chatTarget, FocusChatRequest } from "./chat-focus.tsx";
 import { Composer, type ComposerProps, editInput, sendRequest } from "./composer.tsx";
 import { SectionGrip } from "./dock-grip.tsx";
 import type { RequestActions } from "./request-actions.ts";
@@ -107,8 +108,8 @@ export function Chat({
   onApplied,
 }: ChatProps) {
   const t = useMessages();
-
   const session = useEditorSession();
+  const [targets] = useState(() => new Map<string, Element>());
   const requests = inOrder(item);
   const line = waitingLine(requests);
   const running = item.running || run.status === "running";
@@ -352,6 +353,7 @@ export function Chat({
                   <MessageScrollerItem
                     key={`${item.doc.created ?? ""}:${feedback.id}`}
                     messageId={feedback.id}
+                    ref={(node) => chatTarget(targets, feedback.id, node)}
                     className="first:mt-4 last:mb-4"
                   >
                     <Request
@@ -378,6 +380,7 @@ export function Chat({
             0,
           )}
         />
+        <FocusChatRequest targets={targets} />
       </MessageScrollerProvider>
       {linePaused(item, run) ? (
         <Paused
