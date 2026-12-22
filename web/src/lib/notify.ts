@@ -1,11 +1,35 @@
 import { toast } from "sonner";
 
 import { FreeLimitReached } from "../api/errors.ts";
-import { currentLocale, messages } from "../i18n/index.ts";
+import { currentLocale, messages, type Messages } from "../i18n/index.ts";
 import { StaleWrite, StoreUncertain } from "./item-store.ts";
 import { pricingUrl } from "./license.ts";
 
 export const STALE_WRITE_TOAST = { id: "stale-write" };
+
+const SERVER_MESSAGES = new Map<string, (t: Messages) => string>([
+  [
+    "The plan changed elsewhere. Open the latest version or save your edits separately.",
+    (t) => t.creative.planChanged,
+  ],
+  ["The plan is being saved. Try again.", (t) => t.creative.planSaving],
+  ["The plan changed since it was read. Read it again and retry.", (t) => t.creative.planStale],
+  [
+    "Cannot read planning.json. Your plan has not been overwritten.",
+    (t) => t.creative.planUnreadable,
+  ],
+  ["That item changed on the board.", (t) => t.canvasChange.changedOnBoard],
+  ["That storyboard version is not available.", (t) => t.creative.storyboardVersion],
+  [
+    "Storyboard image changed. Restore the approved image or make a new style frame.",
+    (t) => t.creative.storyboardImage,
+  ],
+  ["Another process kept this item busy for 10 s. Try again.", (t) => t.creative.itemBusy],
+  [
+    "Another process took over while saving. Check the latest version before continuing.",
+    (t) => t.creative.saveTakenOver,
+  ],
+]);
 
 /** What went wrong, as the message to show. */
 export const errorText = (cause: unknown) => {
@@ -15,7 +39,10 @@ export const errorText = (cause: unknown) => {
 
   if (cause instanceof StoreUncertain) return messages().item.uncertain;
 
-  return cause instanceof Error ? cause.message : String(cause);
+  const raw = cause instanceof Error ? cause.message : String(cause);
+  const known = SERVER_MESSAGES.get(raw);
+
+  return known ? known(messages()) : raw;
 };
 
 /** Show why a request, upload or delete did not go through, with a way on past the free limit. */

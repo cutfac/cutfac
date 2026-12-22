@@ -29,6 +29,17 @@ export const creativeKo: typeof creativeEn = {
   nextVersion: "다음 버전",
   lost: "선택한 컷이 사라졌어요. 다른 컷을 고르면 작성하던 요청을 이어 쓸 수 있어요.",
   selectionChanged: "선택한 내용이 바뀌었어요. 확인하고 다시 보내 주세요.",
+  planChanged:
+    "다른 곳에서 기획이 바뀌었어요. 최신 버전을 열거나 내 수정을 새 버전으로 보관해 주세요.",
+  planSaving: "기획을 저장하고 있어요. 잠시 후 다시 시도해 주세요.",
+  planStale: "읽는 사이에 기획이 바뀌었어요. 다시 불러온 뒤 시도해 주세요.",
+  planUnreadable: "planning.json을 읽을 수 없어요. 저장된 기획은 덮어쓰지 않았어요.",
+  storyboardVersion: "그 스토리보드 버전은 쓸 수 없어요.",
+  storyboardImage:
+    "스토리보드 이미지가 바뀌었어요. 승인한 이미지로 되돌리거나 새 스타일 프레임을 만들어 주세요.",
+  itemBusy: "다른 프로세스가 이 항목을 10초 동안 쓰고 있어요. 다시 시도해 주세요.",
+  saveTakenOver:
+    "저장하는 사이에 다른 프로세스가 넘겨받았어요. 최신 버전을 확인한 뒤 계속해 주세요.",
   answer: "채팅에서 에이전트의 질문에 답해 주세요.",
   changesOnly: "바뀐 컷만",
   allShots: "모든 컷",

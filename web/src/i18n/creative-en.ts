@@ -27,6 +27,16 @@ export const creativeEn = {
   nextVersion: "Next version",
   lost: "A selected shot was removed. Pick another shot to continue your request.",
   selectionChanged: "Your selection changed. Check it and send your request again.",
+  planChanged: "The plan changed elsewhere. Open the latest version or save your edits separately.",
+  planSaving: "The plan is being saved. Try again.",
+  planStale: "The plan changed since it was read. Read it again and retry.",
+  planUnreadable: "Cannot read planning.json. Your plan has not been overwritten.",
+  storyboardVersion: "That storyboard version is not available.",
+  storyboardImage:
+    "Storyboard image changed. Restore the approved image or make a new style frame.",
+  itemBusy: "Another process kept this item busy for 10 s. Try again.",
+  saveTakenOver:
+    "Another process took over while saving. Check the latest version before continuing.",
   answer: "Answer the agent’s question in chat.",
   changesOnly: "Changed shots only",
   allShots: "All shots",

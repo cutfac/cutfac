@@ -17,7 +17,7 @@ import type { Feedback, ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { historyLabel, previousWork } from "../../lib/creative.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
-import { sendFailed } from "../../lib/notify.ts";
+import { errorText, sendFailed } from "../../lib/notify.ts";
 import { replyText } from "../../lib/reply-emphasis.ts";
 import { shotNumbers, type StoryPick } from "../../lib/storyboard.ts";
 import { Reply } from "./agent-question.tsx";
@@ -56,7 +56,7 @@ export function CreativeHistory({ item }: { item: ItemDetail }) {
   if (item.planningError)
     return (
       <span
-        title={item.planningError}
+        title={errorText(item.planningError)}
         role="alert"
         className="max-w-52 truncate text-xs text-destructive"
       >

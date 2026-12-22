@@ -107,6 +107,39 @@ test("a locally refused canvas change shows the board conflict in Korean", async
   }
 });
 
+test("a planning conflict from the server shows in Korean", async () => {
+  const { toast } = await import("sonner");
+  const { currentLocale, setLocale } = await import("../web/src/i18n/index.ts");
+  const { errorText } = await import("../web/src/lib/notify.ts");
+  const editor = await planningEditor("server conflict language", savedAt(8, [added]));
+  const previous = currentLocale();
+  using errors = spyOn(toast, "error").mockReturnValue("");
+
+  const fetched = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(
+      {
+        error: "The plan changed elsewhere. Open the latest version or save your edits separately.",
+      },
+      { status: 409 },
+    ),
+  );
+
+  try {
+    await act(async () => setLocale("ko"));
+    await act(() => editor.canvas().select("discard", page.key, "A"));
+    expect(errors.mock.calls.map(([message]) => message)).toEqual([
+      "다른 곳에서 기획이 바뀌었어요. 최신 버전을 열거나 내 수정을 새 버전으로 보관해 주세요.",
+    ]);
+    expect(errorText("Another process kept this item busy for 10 s. Try again.")).toBe(
+      "다른 프로세스가 이 항목을 10초 동안 쓰고 있어요. 다시 시도해 주세요.",
+    );
+  } finally {
+    fetched.mockRestore();
+    await act(async () => setLocale(previous));
+    await editor.close();
+  }
+});
+
 test("agent Undo cannot overwrite a different note restored under the same rev and record", async () => {
   const { undoAgentCanvas } = await import("../web/src/components/editor/canvas-ops.ts");
   const { StaleWrite } = await import("../web/src/lib/item-store.ts");
