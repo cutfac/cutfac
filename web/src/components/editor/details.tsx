@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { composing } from "@/lib/utils";
 
 import { api, type ItemDetail } from "../../api.ts";
 import { href, useLive } from "../../hooks.ts";
@@ -87,8 +88,7 @@ function TextField({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) {
-    // Enter while an IME is composing (Korean, Japanese, …) confirms the syllable, not the field.
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (composing(event)) return;
 
     if (event.key === "Escape") {
       discard.current = true;

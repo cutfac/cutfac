@@ -4,7 +4,8 @@ import { Schema } from "effect";
 import { createElement, Fragment, useLayoutEffect } from "react";
 import { toast } from "sonner";
 
-import { NO_REVISION } from "../src/core/itemRevision.ts";
+import { itemNotFoundMessage } from "../src/core/errors.ts";
+import { IfMatch, NO_REVISION } from "../src/core/itemRevision.ts";
 import type { PartPreview } from "../src/core/variantMergeSchema.ts";
 import type { ItemDetail } from "../web/src/api.ts";
 import type { RequestActions } from "../web/src/components/editor/request-actions.ts";
@@ -52,14 +53,7 @@ function preview(revision: string, conflict = false): PartPreview {
 }
 
 const decodeWrite = Schema.decodeUnknownSync(
-  Schema.fromJsonString(
-    Schema.Struct({
-      ifMatch: Schema.Struct({
-        film: Schema.optional(Schema.String),
-        item: Schema.optional(Schema.String),
-      }),
-    }),
-  ),
+  Schema.fromJsonString(Schema.Struct({ ifMatch: IfMatch })),
 );
 
 const choices = {
@@ -69,6 +63,7 @@ const choices = {
 };
 
 interface Server {
+  missing?: boolean;
   item: ItemDetail;
   film: string | null;
   beforeRead?: () => Promise<void>;
@@ -76,6 +71,7 @@ interface Server {
 }
 
 async function editor(seen: string | null | undefined) {
+  const { api } = await import("../web/src/api.ts");
   const { Chat } = await import("../web/src/components/editor/chat.tsx");
   const { useVersionPart } = await import("../web/src/components/editor/version-part.tsx");
   const { itemStore } = await import("../web/src/lib/item-store.ts");
@@ -90,30 +86,27 @@ async function editor(seen: string | null | undefined) {
   const { session } = opened;
   const applied = mock(noop);
   session.set("media", raw.name);
-  renderEnglish(
-    createElement(
-      EditorContext,
-      { value: session },
-      createElement(Chat, {
-        item,
-        film: undefined,
-        media: raw,
-        run: session.getRun(),
-        agent: "claude",
-        statuses: undefined,
-        picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
-        reuse: { current: null },
-        inputRef: { current: null },
-        onAgent: noop,
-        onRun: noop,
-        onShow: noop,
-        onRetarget: noop,
-        onCompare: noop,
-        onApplied: applied,
-      }),
-    ),
-  );
-  const actions = card.mock.calls.at(-1)![0].actions;
+
+  const chat = createElement(Chat, {
+    item,
+    film: undefined,
+    media: raw,
+    run: session.getRun(),
+    agent: "claude",
+    statuses: undefined,
+    picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
+    reuse: { current: null },
+    inputRef: { current: null },
+    onAgent: noop,
+    onRun: noop,
+    onShow: noop,
+    onRetarget: noop,
+    onCompare: noop,
+    onApplied: applied,
+  });
+
+  renderEnglish(createElement(EditorContext, { value: session }, chat));
+  const { actions, onResolve } = card.mock.calls.at(-1)![0];
   const writes: Request[] = [];
   const server: Server = { item, film: seen === undefined ? "rev-1" : seen };
 
@@ -128,28 +121,28 @@ async function editor(seen: string | null | undefined) {
 
     if (url.pathname === "/api/item/edit/merge/preview") return Response.json(await server.preview);
 
+    if (server.missing) return Response.json({ error: itemNotFoundMessage(id) }, { status: 404 });
+
     if (!init?.method) return Response.json(server.item);
     const write = new Request(url, init);
     writes.push(write);
 
     const { ifMatch } = decodeWrite(await write.clone().text());
-    const current = server.film ?? NO_REVISION;
 
-    if (ifMatch.item !== undefined && ifMatch.item !== server.item.revisions.item)
-      return Response.json(
-        { error: "Changed", stale: { part: "item", current: server.item.revisions.item } },
-        { status: 409 },
-      );
+    for (const part of ["item", "film"] as const) {
+      const current = part === "film" ? (server.film ?? NO_REVISION) : server.item.revisions.item;
 
-    if (ifMatch.film !== undefined && ifMatch.film !== current)
-      return Response.json(
-        { error: "The composition changed.", stale: { part: "film", current } },
-        { status: 409 },
-      );
+      if (ifMatch[part] !== undefined && ifMatch[part] !== current)
+        return Response.json({ error: "Changed", stale: { part, current } }, { status: 409 });
+    }
 
     server.film = "saved";
 
-    return Response.json({ ...item, revisions: { ...item.revisions, item: "decided" } });
+    return Response.json({
+      ...item,
+      media: [],
+      revisions: { ...item.revisions, item: "decided", history: "finished", planning: "finished" },
+    });
   };
 
   const network = spyOn(globalThis, "fetch").mockImplementation(
@@ -169,6 +162,8 @@ async function editor(seen: string | null | undefined) {
   }
 
   return {
+    api,
+    onResolve,
     store,
     films,
     session,
@@ -376,7 +371,7 @@ test("changing a choice and splitting keeps the film shown before the store's fi
   expect(errors.mock.calls.map(([message]) => message)).toEqual([en.item.staleWrite]);
 });
 
-for (const part of ["film", "item"]) {
+for (const part of ["film", "item", "film matching preview"]) {
   test(`an interactive merge reports one stale ${part} notice and settles its preview`, async () => {
     await using view = await editor("variant-rev");
     using errors = spyOn(toast, "error").mockReturnValue("");
@@ -385,17 +380,17 @@ for (const part of ["film", "item"]) {
     await settle(() => view.part().take(version));
     expect(view.part().state.status).toBe("choosing");
 
-    if (part === "film") view.server.film = "agent";
+    if (part !== "item") view.server.film = part === "film" ? "agent" : "merged";
     else {
       const { item } = view.server;
       view.server.item = { ...item, revisions: { ...item.revisions, item: "newer" } };
     }
 
-    await settle(() => (part === "film" ? view.part().apply() : view.part().split()));
+    await settle(() => (part !== "item" ? view.part().apply() : view.part().split()));
     expect(errors.mock.calls.map(([message]) => message)).toEqual([en.item.staleWrite]);
     expect(view.applied).not.toHaveBeenCalled();
 
-    if (part === "film") {
+    if (part !== "item") {
       expect(view.session.get("mergeFilm")).toBeUndefined();
       expect(view.part().state.status).toBe("idle");
     } else {
@@ -410,3 +405,93 @@ for (const part of ["film", "item"]) {
     }
   });
 }
+
+test("Done as is carries the finished history, media, planning and film into the editor", async () => {
+  await using view = await editor("original");
+  view.onResolve(feedback);
+  await flush();
+  expect({ item: view.store.data, film: view.films.data?.revision }).toMatchObject({
+    item: { revisions: { item: "decided", history: "finished", planning: "finished" }, media: [] },
+    film: "saved",
+  });
+});
+
+const input = { body: "Cut here", agent: "claude", timecode: 0 } as const;
+
+const receipt = { feedbackId: feedback.id, warnings: [], sent: "claude" } as const;
+
+test("a pending send uses settled feedback and media for tracking and stale retry", async () => {
+  const { StaleRevisionError } = await import("../web/src/api/client.ts");
+  const { sendRequest } = await import("../web/src/components/editor/request-send.ts");
+  await using view = await editor("original");
+  const { item } = view.server;
+  const extra = request("extra", 2);
+  const doc = { ...item.doc, feedback: [feedback, extra] };
+  view.server.item = { ...item, doc, media: [{ ...raw, size: 2 }] };
+
+  using post = spyOn(view.api, "requestEdit");
+  const stale = new StaleRevisionError({ part: "item", current: "new", message: "Changed" });
+  post.mockRejectedValueOnce(stale);
+  post.mockResolvedValue({ ...receipt, item: view.server.item });
+
+  view.store.reload();
+  let before: readonly string[] | undefined;
+
+  const result = await sendRequest(item, input, undefined, view.session.setRun, async () => {
+    before = view.session.getRun().sending?.before;
+
+    return { media: raw.name, revision: "original" };
+  }).catch((error: Error) => error.name);
+
+  expect({ before, result }).toEqual({ before: [feedback.id, extra.id], result: "item" });
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+for (const phase of ["prepare", "post", "throw", "replacement"]) {
+  test(`a missing item releases only its own sending indicator: ${phase}`, async () => {
+    const { sendRequest } = await import("../web/src/components/editor/request-send.ts");
+    await using view = await editor("original");
+    const { item } = view.server;
+    view.server.missing = true;
+
+    using post = spyOn(view.api, "requestEdit");
+    post.mockImplementation(() => view.store.refresh().then(() => ({ ...receipt, item })));
+
+    const next = { agent: "codex", before: [] } as const;
+
+    const result = sendRequest(item, input, undefined, view.session.setRun, async () => {
+      if (phase !== "post") await view.store.refresh();
+
+      if (phase === "throw") throw new Error("Preparation failed");
+
+      if (phase === "replacement") {
+        view.session.rememberItem({ ...item, doc: { ...item.doc, created: "2026-12-23" } });
+        view.session.setRun({ ...view.session.getRun(), sending: next });
+      }
+
+      return { media: raw.name, revision: "original" };
+    });
+
+    if (phase === "throw") await expect(result).rejects.toThrow("Preparation failed");
+    else expect(await result).toBe("kept");
+    expect(post).toHaveBeenCalledTimes(phase === "post" ? 1 : 0);
+    expect(view.session.getRun().sending).toBe(phase === "replacement" ? next : undefined);
+  });
+}
+
+test("a stale send refreshes the live revision before returning control to the composer", async () => {
+  const { StaleRevisionError } = await import("../web/src/api/client.ts");
+  const { StaleWrite } = await import("../web/src/lib/item-store.ts");
+  const { postRequest } = await import("../web/src/components/editor/request-send.ts");
+  await using view = await editor("original");
+  view.server.film = "agent";
+
+  using post = spyOn(view.api, "requestEdit").mockRejectedValue(
+    new StaleRevisionError({ part: "film", current: "agent", message: "Changed" }),
+  );
+
+  const pending = postRequest(view.server.item, { ...input, revision: "original" });
+  await expect(pending).rejects.toBeInstanceOf(StaleWrite);
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(view.films.data?.revision).toBe("agent");
+});

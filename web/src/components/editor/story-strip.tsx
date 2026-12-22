@@ -152,6 +152,7 @@ function StoryStripView({
   onCompare: (cut: CompareCut) => void;
 }) {
   const t = useMessages().strip;
+  const comparingBlocked = merging || previewing;
 
   const drag = useStripDrag(item, player, live.revision, {
     output: filmError ? undefined : film.output,
@@ -192,7 +193,7 @@ function StoryStripView({
   }, [player, segments]);
 
   const onKey = useEffectEvent((event: KeyboardEvent) => {
-    if (event.code !== "KeyB" || event.repeat) return;
+    if (comparingBlocked || event.code !== "KeyB" || event.repeat) return;
 
     if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
 
@@ -256,7 +257,7 @@ function StoryStripView({
   }
 
   function compareSegment(segment: CutMapSegment) {
-    if (segment.kind === "extra" || segment.shot.id === undefined) return;
+    if (comparingBlocked || segment.kind === "extra" || segment.shot.id === undefined) return;
 
     if (segment.shot.frame === undefined) return;
 
@@ -301,7 +302,8 @@ function StoryStripView({
             </span>
           ))}
         </div>
-        {selected !== undefined &&
+        {!comparingBlocked &&
+        selected !== undefined &&
         selected.kind !== "extra" &&
         selected.shot.frame !== undefined ? (
           <StripCompareButton number={selected.number} compare={() => compareSegment(selected)} />

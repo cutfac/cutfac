@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { sendOnEnter } from "@/lib/utils";
 
 import { type Caption, type LiveComposition, secondsAt } from "../../../../src/core/composition.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -155,19 +156,25 @@ export function CaptionEditor({
 
   async function apply() {
     if (blocked) return;
-    setEdit({ ...edit, pending: true });
+    const saving = { ...edit, pending: true };
+    setEdit(saving);
 
     try {
       const saved = await saveCommand(base, captionCommand(edit), edit.source);
 
-      if (!saved) return;
+      if (!saved) {
+        setEdit((current) => (current === saving ? edit : current));
+
+        return;
+      }
 
       onFilm(saved);
-      setEdit(undefined);
+      setEdit((current) => (current === saving ? undefined : current));
     } catch (error) {
-      if (error instanceof StaleWrite) setEdit({ ...edit, conflict: true });
+      if (error instanceof StaleWrite)
+        setEdit((current) => (current === saving ? { ...edit, conflict: true } : current));
       else {
-        setEdit(edit);
+        setEdit((current) => (current === saving ? edit : current));
         sendFailed(error);
       }
     }
@@ -187,20 +194,15 @@ export function CaptionEditor({
           value={caption.text}
           className="max-h-24 min-h-8 min-w-24 flex-1"
           onChange={(event) => change({ text: event.target.value })}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return;
-
-            if (event.key === "Escape") {
+          onKeyDown={sendOnEnter({
+            onEnter: () => {
+              if (!remove) void apply();
+            },
+            onEscape: (event) => {
               event.stopPropagation();
               cancel();
-            }
-
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-
-              if (!remove) void apply();
-            }
-          }}
+            },
+          })}
         />
         <input
           type="color"

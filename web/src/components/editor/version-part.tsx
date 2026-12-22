@@ -257,6 +257,15 @@ export function useVersionPart(
       if (!isCurrent(turn)) return;
 
       if (error instanceof StaleWrite) {
+        if (
+          error.part === "film" ||
+          (trial.seenFilm !== undefined && seenFilmOf(session) !== trial.seenFilm)
+        ) {
+          settleIdle();
+
+          return;
+        }
+
         setState({ ...trial, busy: false });
 
         return;

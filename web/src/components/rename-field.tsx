@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { cn } from "@/lib/utils";
+import { cn, composing } from "@/lib/utils";
 
 import type { ItemDetail, ItemSummary } from "../api.ts";
 import { useMessages } from "../i18n/index.ts";
@@ -97,7 +97,7 @@ export function RenameField({ item, className }: { item: ItemSummary; className?
       onKeyDown={(event) => {
         event.stopPropagation();
 
-        if (event.nativeEvent.isComposing) return;
+        if (composing(event)) return;
 
         if (event.key === "Enter") end(true);
         else if (event.key === "Escape") end(false);

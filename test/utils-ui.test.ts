@@ -1,9 +1,13 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 
-import type { KeyboardEvent } from "react";
+import { act, createElement, type KeyboardEvent } from "react";
 
 import type { Delivery } from "../web/src/api.ts";
 import { composing, sendEditOnEnter, sendOnEnter } from "../web/src/lib/utils.ts";
+import { board, type FakeElement, installFakeWindow, main } from "./canvasWindowDom.ts";
+import { episode } from "./editorTabsSupport.ts";
+
+installFakeWindow();
 
 interface Press {
   readonly key: string;
@@ -103,3 +107,127 @@ test("an Enter replay after Windows Chromium's Process key confirms without send
   expect(outcome({ key: "Process", keyCode: 229, timeStamp })).toEqual([]);
   expect(outcome({ key: "Enter", keyCode: 13, timeStamp })).toEqual(["prevented"]);
 });
+
+for (const field of ["details", "rename", "canvas"]) {
+  test(`${field} title stays in edit mode through Korean IME Enter replay`, async () => {
+    const { Details } = await import("../web/src/components/editor/details.tsx");
+
+    const { RenameField, startRename, useRenaming } =
+      await import("../web/src/components/rename-field.tsx");
+
+    const { CanvasRowHeader } = await import("../web/src/components/editor/canvas-row-header.tsx");
+    const { requestTitleEdit } = await import("../web/src/components/editor/canvas-title-edit.ts");
+    const item = episode("title");
+    const { render, unmount } = await board(item);
+    const host = main.document.body.children.at(-1)!;
+    const inputs: FakeElement[] = [];
+    const blur = mock(() => {});
+    const create = main.document.createElement.bind(main.document);
+
+    using mocks = new DisposableStack();
+    mocks.use(spyOn(main.document, "createElement")).mockImplementation((tag) => {
+      const element = Object.assign(create(tag), { blur, select() {} });
+
+      if (tag === "input") inputs.push(element);
+
+      return element;
+    });
+
+    mocks.use(spyOn(globalThis, "fetch")).mockResolvedValue(Response.json([]));
+
+    function Rename() {
+      return useRenaming(item.id, "board")
+        ? createElement(RenameField, {
+            item: {
+              ...item,
+              title: item.doc.title,
+              status: item.doc.status,
+              revision: "original",
+              requests: [],
+              approvals: 0,
+              questions: 0,
+              openFeedback: 0,
+            },
+          })
+        : null;
+    }
+
+    try {
+      if (field === "details") await render(createElement(Details, { item }));
+      else if (field === "rename") {
+        startRename(item.id, "board");
+        await render(createElement(Rename));
+      } else {
+        Object.assign(main, { requestAnimationFrame: () => 0, cancelAnimationFrame() {} });
+        await render(
+          createElement(CanvasRowHeader, {
+            kind: "temp",
+            row: undefined,
+            title: "Row",
+            rename: { value: "Row", commit() {} },
+            detailed: false,
+            painted: 0,
+            titleFont: 14,
+            titleScaled: false,
+            canDrag: false,
+            rowActions: true,
+            working: false,
+            viewing: false,
+            versionLabel: undefined,
+            originBadge: undefined,
+            total: 0,
+            shotCount: 0,
+            missing: undefined,
+            controls: null,
+            changed: 0,
+            applying: undefined,
+            actionsDisabled: false,
+            onBringOver() {},
+            onSelectWorking: undefined,
+            onApply: undefined,
+            layout: {
+              controls: "header",
+              extras: "toolbar",
+              stats: false,
+              badges: false,
+              compactPrimary: false,
+            },
+          }),
+        );
+        await act(requestTitleEdit);
+      }
+
+      const target = inputs[0]!;
+      const stamp = performance.now();
+
+      const enter = async (keyCode: number, timeStamp: number) => {
+        const event = Object.assign(new Event("keydown", { bubbles: true }), {
+          key: "Enter",
+          keyCode,
+          isComposing: keyCode === 229,
+        });
+
+        Object.defineProperties(event, {
+          target: { value: target },
+          timeStamp: { value: timeStamp },
+        });
+        await act(async () => {
+          host.dispatchEvent(event);
+        });
+      };
+
+      await enter(229, stamp);
+      await enter(13, stamp);
+      expect(target.isConnected && blur.mock.calls.length === 0).toBeTrue();
+      await enter(13, stamp + 1);
+      expect(target.isConnected && blur.mock.calls.length === 0).toBeFalse();
+    } finally {
+      await unmount();
+
+      if (field === "canvas") {
+        Reflect.deleteProperty(main, "requestAnimationFrame");
+        Reflect.deleteProperty(main, "cancelAnimationFrame");
+      }
+    }
+  });
+}

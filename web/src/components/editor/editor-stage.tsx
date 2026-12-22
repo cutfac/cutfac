@@ -178,12 +178,17 @@ export function EditorStage({
   useEffect(() => {
     if (
       compare !== undefined &&
-      (compare.media !== mediaName || compare.cut.production !== production)
+      (merging ||
+        preview !== undefined ||
+        compare.media !== mediaName ||
+        compare.cut.production !== production)
     )
       startTransition(() => setCompare(undefined));
-  }, [compare, mediaName, production]);
+  }, [compare, mediaName, merging, preview, production]);
 
   const comparing =
+    !merging &&
+    preview === undefined &&
     compare !== undefined &&
     live?.film !== undefined &&
     compare.media === mediaName &&

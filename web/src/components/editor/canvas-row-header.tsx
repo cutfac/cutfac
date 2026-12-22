@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { cn } from "@/lib/utils";
+import { cn, composing } from "@/lib/utils";
 
 import type { CanvasRow } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -78,8 +78,9 @@ function EditableTitle({
         if (value !== defaultValue) rename.commit(value);
       }}
       onKeyDown={(event) => {
-        if (event.nativeEvent.isComposing || (event.key !== "Escape" && event.key !== "Enter"))
-          return;
+        if (composing(event)) return;
+
+        if (event.key !== "Escape" && event.key !== "Enter") return;
         event.preventDefault();
 
         if (event.key === "Escape") event.currentTarget.value = event.currentTarget.defaultValue;

@@ -44,6 +44,7 @@ import {
   StaleWrite,
   StoreUncertain,
   writeItem,
+  type Group,
 } from "../../lib/item-store.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -128,11 +129,12 @@ export function Chat({
   function changeFeedback(
     send: (match: IfMatch) => Promise<ItemDetail>,
     onStale: (entries: readonly Feedback[]) => "retry" | "drop" | "notify",
+    owns: readonly Group[] = ["item"],
   ) {
     let match = ifMatchOf(item, ["item"]);
 
     return writeItem(item.id, {
-      owns: ["item"],
+      owns,
       send: () => send(match),
       onStale: (fresh) => {
         match = ifMatchOf(fresh, ["item"]);
@@ -151,7 +153,12 @@ export function Chat({
         )
           ? "retry"
           : "drop",
-    ).catch(sendFailed);
+      ["item", "history", "files", "planning"],
+    )
+      .then((next) => {
+        if (next) filmStore(item.id).reload();
+      })
+      .catch(sendFailed);
   };
 
   function cancel(feedback?: Feedback) {
@@ -389,11 +396,6 @@ type ChatComposerProps = Omit<ComposerProps, "running" | "prompt" | "onStop"> & 
   run: LiveRun;
 };
 
-/**
- * The composer under the item's panel, on every tab, so a request can go out from wherever the
- * user is looking. It offers to stop a run, and takes what the user writes as the answer when the
- * agent asked something.
- */
 export function ChatComposer({ run, ...props }: ChatComposerProps) {
   const { item } = props;
   const t = useMessages();
@@ -446,10 +448,6 @@ export function Welcome({ hasMedia, scene = false }: { hasMedia: boolean; scene?
   );
 }
 
-/**
- * The chat panel's tabs, with the grip that moves the panel. Details opens once there is a video
- * to show them for.
- */
 export function ChatTabs({ details, grip }: { details: boolean; grip: boolean }) {
   const t = useMessages();
 

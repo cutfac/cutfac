@@ -20,14 +20,15 @@ import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
-import { itemStore, writeItem, type Group } from "../../lib/item-store.ts";
+import { filmStore } from "../../lib/film-store.ts";
+import { itemStore, StaleWrite, writeItem, type Group } from "../../lib/item-store.ts";
 import { errorText } from "../../lib/notify.ts";
 import { inPlanningLane } from "../../lib/planning-lane.ts";
 import { pointerTokens, requestPointers } from "../../lib/pointer-draft.ts";
 import { FRAME_WAIT_MS, frameToken, pinFrames, releaseFrame } from "../../lib/pointer-frames.ts";
 import { requestKeys } from "../../lib/pointer-handoff.ts";
 import { requestNumber } from "../../lib/requests.ts";
-import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
+import { sendingRun, sentRun, settledRun, type LiveRun, type OnRun } from "../../lib/run.ts";
 import { cutRef, type Target } from "../../lib/target.ts";
 import { releaseRequestKey, requestFingerprint, requestKeyFor } from "./canvas-data.ts";
 import { checkpointed } from "./pick-identity.ts";
@@ -118,23 +119,38 @@ export async function sendRequest(
   const unpin = pinFrames(input.pointers ?? []);
   const store = itemStore(item.id, item);
   const ticket = store.ticket();
+  let pending: LiveRun["sending"];
+
+  const clearSending = () => {
+    if (pending === undefined) return;
+    const mine = pending;
+    pending = undefined;
+    onRun((run) => (run.sending === mine ? settledRun(run) : run));
+  };
 
   try {
     if (store.dirty) await store.settled();
 
-    if (!store.current(ticket) || store.data?.doc.created !== item.doc.created) return "kept";
-    onRun((run) => sendingRun(run, item, input));
+    const settled = store.data ?? item;
+
+    if (!store.current(ticket) || settled.doc.created !== item.doc.created) return "kept";
+    onRun((run) => {
+      const next = sendingRun(run, settled, input);
+
+      if (next !== run) pending = next.sending;
+
+      return next;
+    });
     const selected = input.timecode !== undefined || input.region !== undefined;
     const prepared = prepare && selected ? await prepare() : undefined;
     const ready: EditInput = prepared ? { ...input, ...prepared } : input;
 
-    if (!store.current(ticket)) return "kept";
-    const receipt = await postRequest(item, ready, undefined, canSend);
+    const receipt = store.current(ticket)
+      ? await postRequest(settled, ready, undefined, canSend)
+      : undefined;
 
-    if (!store.current(ticket)) return "kept";
-
-    if (!receipt) {
-      onRun(settledRun);
+    if (!store.current(ticket) || !receipt) {
+      clearSending();
 
       return "kept";
     }
@@ -145,7 +161,7 @@ export async function sendRequest(
 
     return "item";
   } catch (cause) {
-    if (store.current(ticket)) onRun(settledRun);
+    clearSending();
     throw cause;
   } finally {
     unpin();
@@ -265,67 +281,80 @@ export async function postRequest(
     }
 
     let ready = initial;
+    let staleFilm = false;
 
-    return writeItem(item.id, {
-      owns,
-      send: async (match) => {
-        signal?.throwIfAborted();
+    try {
+      return await writeItem(item.id, {
+        owns,
+        send: async (match) => {
+          signal?.throwIfAborted();
 
-        if (canSend && !canSend()) return;
+          if (canSend && !canSend()) return;
 
-        const receipt = await api.requestEdit(
-          item.id,
-          {
-            ...ready,
-            ifMatch: {
-              owner: item.doc.created ?? "",
-              ...(planned && { planning: match.planning }),
+          const receipt = await api.requestEdit(
+            item.id,
+            {
+              ...ready,
+              ifMatch: {
+                owner: item.doc.created ?? "",
+                ...(planned && { planning: match.planning }),
+              },
             },
-          },
-          signal,
-        );
+            signal,
+          );
 
-        signal?.throwIfAborted();
+          signal?.throwIfAborted();
 
-        return receipt;
-      },
-      accept: (result) => {
-        if (result && checkpointed(result.item, result.feedbackId, base)) owns[2] = "planning";
+          return receipt;
+        },
+        accept: (result) => {
+          if (result && checkpointed(result.item, result.feedbackId, base)) owns[2] = "planning";
 
-        return result?.item;
-      },
-      onStale: (fresh, error) => {
-        if (signal?.aborted) return "drop";
+          return result?.item;
+        },
+        onStale: (fresh, error) => {
+          if (signal?.aborted) return "drop";
 
-        if (error.part === "film") return "notify";
+          if (error.part === "film") {
+            staleFilm = true;
 
-        if (planned) {
-          const retry = prepare(fresh);
-
-          if (!retry) {
-            selectionChanged();
-
-            return "drop";
+            return "notify";
           }
 
-          ready = retry;
-        }
+          if (planned) {
+            const retry = prepare(fresh);
 
-        const media = item.media.find((file) => file.name === input.media);
-        const current = fresh.media.find((file) => file.name === input.media);
+            if (!retry) {
+              selectionChanged();
 
-        if (media?.size !== current?.size || media?.mtime !== current?.mtime) return "notify";
+              return "drop";
+            }
 
-        for (const path of input.attachments ?? []) {
-          const seen = item.references.find((reference) => reference.path === path);
-          const file = fresh.references.find((reference) => reference.path === path);
+            ready = retry;
+          }
 
-          if (!seen || file?.size !== seen.size || file.mtime !== seen.mtime) return "notify";
-        }
+          const media = item.media.find((file) => file.name === input.media);
+          const current = fresh.media.find((file) => file.name === input.media);
 
-        return "retry";
-      },
-    });
+          if (media?.size !== current?.size || media?.mtime !== current?.mtime) return "notify";
+
+          for (const path of input.attachments ?? []) {
+            const seen = item.references.find((reference) => reference.path === path);
+            const file = fresh.references.find((reference) => reference.path === path);
+
+            if (!seen || file?.size !== seen.size || file.mtime !== seen.mtime) return "notify";
+          }
+
+          return "retry";
+        },
+      });
+    } catch (cause) {
+      if (cause instanceof StaleWrite && staleFilm)
+        await filmStore(item.id)
+          .refresh()
+          .catch(() => undefined);
+      throw cause;
+    }
   };
 
   const receipt = planned ? await inPlanningLane(item.id, write) : await write();
