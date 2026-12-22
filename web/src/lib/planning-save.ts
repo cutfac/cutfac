@@ -38,7 +38,7 @@ function createWriter(key: string, session: EditorSession, item: ItemDetail, bas
   const owner = store.ticket();
   let generation = 0;
   let pending: { value: DraftValue; generation: number } | undefined;
-  let inFlight: Promise<void> | undefined;
+  let inFlight: Promise<string | null | undefined> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let state: Status = "idle";
   const listeners = new Set<() => void>();
@@ -72,27 +72,31 @@ function createWriter(key: string, session: EditorSession, item: ItemDetail, bas
   }
 
   async function drain() {
+    let savedToken: string | null | undefined;
+
     while (pending && current()) {
       const sent = pending;
       const old = remote();
+      const unchanged = old && same(old.value, sent.value);
 
-      const book =
-        old && same(old.value, sent.value)
-          ? store.data?.planning
-          : await changePlanning(
-              item,
-              {
-                kind: "draft",
-                base,
-                expected: expected(),
-                value: sent.value,
-              },
-              { matches },
-            );
+      const book = unchanged
+        ? store.data?.planning
+        : await changePlanning(
+            item,
+            {
+              kind: "draft",
+              base,
+              expected: expected(),
+              value: sent.value,
+            },
+            { matches },
+          );
 
       if (!current()) return;
 
       if (!book) throw new StaleWrite();
+
+      if (!unchanged) savedToken = remote(book)?.token ?? null;
 
       if (generation === sent.generation) clear(sent.generation);
       else if (pending)
@@ -100,6 +104,8 @@ function createWriter(key: string, session: EditorSession, item: ItemDetail, bas
     }
 
     status("saved");
+
+    return savedToken;
   }
 
   function flush() {
@@ -108,7 +114,7 @@ function createWriter(key: string, session: EditorSession, item: ItemDetail, bas
 
     if (inFlight) return inFlight;
 
-    if (!pending) return Promise.resolve();
+    if (!pending) return Promise.resolve(undefined);
     status("saving");
     inFlight = drain()
       .catch((error) => {

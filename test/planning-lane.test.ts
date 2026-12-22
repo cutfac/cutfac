@@ -174,6 +174,65 @@ test("checkpoint uses the draft token saved by its own flush", async () => {
   }
 });
 
+for (const kind of ["discard", "select"] as const) {
+  test(`${kind} keeps the precondition shown before a pending reload`, async () => {
+    const versions = ["v1", "v2", "v3"].map((id) => version(id));
+    const editor = await planningEditor(`pending ${kind}`, { ...saved("A").planning, versions });
+    const read = Promise.withResolvers<ItemDetail>();
+    editor.reads.mockReturnValueOnce(read.promise);
+    const next = { ...saved("B").planning, versions, current: "v2" };
+    editor.serve(next, "remote");
+
+    using save = spyOn(editor.api, "changePlanning").mockImplementation(async (_, change) => {
+      if (change.kind === "discard" && change.expected === "B")
+        return editor.serve({ ...next, drafts: [] }, "discarded");
+
+      if (change.kind === "select" && change.expected === "v2")
+        return editor.serve({ ...next, current: change.base }, "selected");
+      throw new Error("Conflict");
+    });
+
+    try {
+      await act(async () => {
+        editor.store.reload();
+        const action = editor.canvas().select(kind, kind === "discard" ? "v1" : "v3");
+        await flushPromises();
+        read.resolve(editor.disk());
+        await action;
+      });
+      expect(save.mock.calls[0]?.[1]).toMatchObject({
+        kind,
+        expected: kind === "discard" ? "A" : "v1",
+      });
+      expect(editor.disk().planning).toEqual(next);
+    } finally {
+      await editor.close();
+    }
+  });
+}
+
+test("discarding the draft a dialog asked about leaves a newer one alone", async () => {
+  const editor = await planningEditor("pinned discard", saved("A").planning);
+  const next = saved("B").planning;
+
+  using save = spyOn(editor.api, "changePlanning").mockImplementation(async (_, change) => {
+    if (change.kind === "discard" && change.expected === "B")
+      return editor.serve({ ...next, drafts: [] }, "discarded");
+    throw new Error("Conflict");
+  });
+
+  try {
+    editor.serve(next, "remote");
+    await editor.reload();
+    expect(editor.canvas().page.saved?.token).toBe("B");
+    await act(() => editor.canvas().select("discard", page.key, "A"));
+    expect(save.mock.calls[0]?.[1]).toMatchObject({ kind: "discard", expected: "A" });
+    expect(editor.disk().planning?.drafts).toEqual(next.drafts);
+  } finally {
+    await editor.close();
+  }
+});
+
 const source = { id: "source", kind: "row", version: "v1", x: 0, y: 0 } as const;
 
 const low = { ...note("low"), y: 600 };
@@ -246,7 +305,7 @@ for (const scenario of ["before", "during", "stale"] as const) {
       }
 
       let row = Promise.resolve();
-      let flush = Promise.resolve();
+      let flush: Promise<string | null | undefined> = Promise.resolve(undefined);
       act(() => {
         if (scenario === "during") {
           canvas().change(draft("draft"));

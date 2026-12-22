@@ -70,7 +70,7 @@ async function requests(overrides: Partial<PlanningRequestDeps>) {
     settings: {},
     attachments: [],
     disabled: false,
-    writer: { flush: async () => {} },
+    writer: { flush: async () => undefined },
     onRun: session.setRun,
     ...overrides,
   });
@@ -88,6 +88,8 @@ async function saveBoard(value: BoardPage["plan"]) {
     },
     revision: "saved",
   });
+
+  return "saved";
 }
 
 test("a cut request sent right after drawing carries the figure the flush saved", async () => {
@@ -98,7 +100,8 @@ test("a cut request sent right after drawing carries the figure the flush saved"
     writer: {
       flush: async () => {
         await Promise.resolve();
-        await saveBoard(drawn);
+
+        return saveBoard(drawn);
       },
     },
   });
@@ -135,13 +138,15 @@ test("a request stops and keeps its draft when a canvas write it waited for was 
 
 test("a board chat carries the plan as it is once the canvas writes before it landed", async () => {
   const typed = { ...plan, title: "Door, opened" };
+  let pending: BoardPage["plan"] | undefined;
 
   const { post, chat } = await requests({
     settledOps: async () => {
-      await saveBoard(typed);
+      pending = typed;
 
       return true;
     },
+    writer: { flush: async () => pending && saveBoard(pending) },
   });
 
   try {

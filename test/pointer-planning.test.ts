@@ -1,4 +1,4 @@
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 
 import { Option } from "effect";
 import { act } from "react";
@@ -37,6 +37,11 @@ const frameUploads = await import("../web/src/api/pointer-frames.ts");
 
 const { frameUrl, holdFrame, releaseFrame } = await import("../web/src/lib/pointer-frames.ts");
 
+const { resetItemStores } = await import("../web/src/lib/item-store.ts");
+
+// Every test here shares one item id, and a row placed by one must not be the board the next shows.
+beforeEach(resetItemStores);
+
 afterAll(() => {
   for (const [key, descriptor] of globals) {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor);
@@ -64,7 +69,7 @@ const page: BoardPage = {
   kind: "board",
   key: "original",
   feedback: { id: "source", at: "1", author: "user", status: "resolved", body: "Plan" },
-  book: { version: 1, created: "1", versions: [], drafts: [] },
+  book: item.planning,
   parent: undefined,
   saved: undefined,
   version: undefined,
@@ -109,7 +114,7 @@ const receipt: EditReceipt = { item, sent: "claude", feedbackId: "new", warnings
 function planning(
   session: EditorSession,
   board: CreativePage = page,
-  writer = { flush: async () => {} },
+  writer = { flush: async () => undefined },
 ) {
   return planningRequests({
     page: board,
@@ -285,13 +290,13 @@ test("only a retry of a waiting planning request goes with its own videos instea
 test("a part taken off while a planning request waits for the board to save still goes with its frame", async () => {
   const part = heldPart("flushed");
   const session = attached(part, "attached");
-  const saving = Promise.withResolvers<void>();
+  const saving = Promise.withResolvers<undefined>();
   using post = spyOn(api, "requestEdit").mockResolvedValue(receipt);
   using upload = spyOn(frameUploads, "uploadPointerFrame").mockResolvedValue(staged);
 
   const sending = planning(session, page, { flush: () => saving.promise }).chat("Like this part");
   takeOff(session, part);
-  saving.resolve();
+  saving.resolve(undefined);
 
   expect(await sending).toBeTrue();
   expect([post.mock.calls[0]?.[1].pointers, upload.mock.calls.length]).toEqual([

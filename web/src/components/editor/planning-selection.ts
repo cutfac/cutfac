@@ -1,8 +1,10 @@
 import { Option, Schema } from "effect";
 import { toast } from "sonner";
 
+import { resolvedFigure } from "../../../../src/core/canvasFigureEdit.ts";
+import { canvasLookup } from "../../../../src/core/canvasLayout.ts";
 import { DraftValue, PlanVersion, type Planning } from "../../../../src/core/planning.ts";
-import { canvasOf } from "../../../../src/core/planningCanvas.ts";
+import { canvasOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import { Concept, Shot } from "../../../../src/core/storyboard.ts";
 import type { EditInput, ItemDetail } from "../../api.ts";
 import { messages } from "../../i18n/index.ts";
@@ -10,6 +12,7 @@ import { STALE_WRITE_TOAST } from "../../lib/notify.ts";
 import { bookOf } from "../../lib/planning-lane.ts";
 import { followShots } from "../../lib/storyboard.ts";
 import { rowPlan } from "./canvas-data.ts";
+import { sameCanvasItems } from "./canvas-guards.ts";
 import { sameContent } from "./canvas-history.ts";
 
 export function selectionChanged() {
@@ -18,7 +21,88 @@ export function selectionChanged() {
 
 const sameShot = Schema.toEquivalence(Shot);
 
-const samePlan = Schema.toEquivalence(Concept);
+export const samePlan = Schema.toEquivalence(Concept);
+
+export function sameSelectedShots(
+  before: Concept,
+  selected: readonly number[],
+  after: Concept,
+  matched: readonly number[],
+) {
+  const shots = matched.map((n) => after.shots[n - 1]);
+
+  return (
+    selected.length === matched.length &&
+    selected.every((n) => {
+      const old = before.shots[n - 1];
+
+      return old && shots.some((shot) => shot && sameShot(old, shot));
+    })
+  );
+}
+
+export interface ShownBoard {
+  readonly key: string;
+  readonly plan: Concept;
+  readonly book: Planning;
+}
+
+/** The book as the page showed it: the row it is on shows the plan on screen, saved or not. */
+function shownBook({ key, plan, book }: ShownBoard): Planning {
+  return {
+    ...book,
+    drafts: [
+      ...book.drafts.filter((entry) => entry.base !== key),
+      { base: key, token: "shown", value: { kind: "board", plan } },
+    ],
+  };
+}
+
+/** The named arrows as `book` draws them: a bound end keeps its point only as a fallback. */
+function asDrawn(named: ReadonlySet<string>, canvas: PlanningCanvas, book: Planning) {
+  const lookup = canvasLookup(canvas.items, book);
+
+  return {
+    ...canvas,
+    items: canvas.items.map((item) =>
+      item.kind === "arrow" && named.has(item.id)
+        ? { ...item, ...resolvedFigure(item, lookup) }
+        : item,
+    ),
+  };
+}
+
+/**
+ * Whether the canvas a request names is still the one the page showed: the same items, drawn the
+ * same way, over the same plan in every row it names. `superseded` says the page's own save wrote
+ * the row it is on, which is not a change someone else made.
+ */
+export function sameShownBoard(
+  shown: ShownBoard,
+  ids: Iterable<string>,
+  seen: PlanningCanvas,
+  book: Planning,
+  superseded: boolean,
+): boolean {
+  const named = new Set(ids);
+  const canvas = canvasOf(book);
+
+  if (!sameCanvasItems(named, asDrawn(named, seen, shownBook(shown)), asDrawn(named, canvas, book)))
+    return false;
+
+  for (const item of canvas.items) {
+    if (item.kind !== "row" || !named.has(item.id)) continue;
+    const own = item.version === shown.key;
+
+    if (own && superseded) continue;
+    const before = own ? shown.plan : rowPlan(shown.book, item.version);
+    const after = rowPlan(book, item.version);
+
+    if (before && after ? !samePlan(before, after) : before !== after) return false;
+  }
+
+  return true;
+}
 
 const sameValue = Schema.toEquivalence(DraftValue);
 
@@ -82,13 +166,9 @@ export function planningSelection(
   const selected = followShots(plan.shots, storyboard);
 
   if (Option.isNone(selected)) return;
-  const shots = selected.value.selected.map((n) => plan.shots[n - 1]);
 
-  for (const n of storyboard.selected) {
-    const old = storyboard.plan.shots[n - 1];
-
-    if (!old || !shots.some((shot) => shot && sameShot(old, shot))) return;
-  }
+  if (!sameSelectedShots(storyboard.plan, storyboard.selected, plan, selected.value.selected))
+    return;
 
   return { ...input, storyboard: { ...storyboard, ...selected.value, plan } };
 }

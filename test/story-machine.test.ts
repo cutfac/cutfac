@@ -39,7 +39,7 @@ const page: BoardPage = {
   kind: "board",
   key: "original",
   feedback: { id: "source", at: "1", author: "user", status: "resolved", body: "Plan" },
-  book: { version: 1, created: "1", versions: [], drafts: [] },
+  book: { version: 1, created: "1", versions: [], drafts: [], canvas },
   parent: undefined,
   saved: undefined,
   version: undefined,
@@ -175,7 +175,7 @@ async function requests(session: EditorSession, shots = plan.shots) {
 
   const { revise } = planningRequests({
     page: { ...page, plan: { ...plan, shots } },
-    item: { ...item, planning: { ...page.book, canvas } },
+    item: { ...item, planning: page.book },
     settledOps: async () => true,
     session,
     story: en.story,
@@ -183,7 +183,7 @@ async function requests(session: EditorSession, shots = plan.shots) {
     settings: {},
     attachments: session.get("attachments"),
     disabled: false,
-    writer: { flush: async () => {} },
+    writer: { flush: async () => undefined },
     onRun: session.setRun,
   });
 

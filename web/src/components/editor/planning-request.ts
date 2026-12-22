@@ -1,5 +1,6 @@
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 
+import { Outline, Pitch } from "../../../../src/core/creative.ts";
 import type { Planning } from "../../../../src/core/planning.ts";
 import { canvasOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import type { AgentChoice, ItemDetail, ModelSettings } from "../../api.ts";
@@ -28,7 +29,13 @@ import { filterCanvasIds, rowPlan, type Payload } from "./canvas-data.ts";
 import type { BoardPage, CreativePage } from "./creative-page.ts";
 import { landResult } from "./open-editor.ts";
 import { checkpointed, pageSelection, pinned, versionPick } from "./pick-identity.ts";
-import { selectionChanged } from "./planning-selection.ts";
+import {
+  sameSelectedShots,
+  sameShownBoard,
+  samePlan,
+  selectionChanged,
+  type ShownBoard,
+} from "./planning-selection.ts";
 import { sendRequest } from "./request-send.ts";
 
 export interface PlanningRequestDeps {
@@ -39,7 +46,8 @@ export interface PlanningRequestDeps {
   readonly attachments: readonly string[];
   readonly disabled: boolean;
   readonly session: EditorSession;
-  readonly writer: { flush: () => Promise<void> };
+  readonly writer: { flush: () => Promise<string | null | undefined> };
+  readonly shownCanvas?: () => PlanningCanvas;
   readonly story: Messages["story"];
   /** Waits for queued canvas writes; true when none of them was refused. */
   readonly settledOps: () => Promise<boolean>;
@@ -57,6 +65,12 @@ export interface SubmitOptions {
   /** The videos attached when the request was asked for, rather than when it goes out. */
   readonly pointers?: PointerDraft | undefined;
 }
+
+const sameIdea = Schema.toEquivalence(Pitch);
+
+const sameOutline = Schema.toEquivalence(Outline);
+
+type Flushed = string | null | undefined;
 
 type SelectionPayload =
   | { readonly kind: "empty" }
@@ -117,6 +131,31 @@ function currentPlan(board: BoardPage, book: Planning) {
   return rowPlan(book, board.key) ?? (board.version === undefined ? board.plan : undefined);
 }
 
+function matchesFlush(book: Planning, key: string, flushed: string | null) {
+  return book.drafts.find((entry) => entry.base === key)?.token === flushed;
+}
+
+function submittedPlan(board: BoardPage, book: Planning, seen: Concept, flushed: Flushed) {
+  const plan = currentPlan(board, book);
+
+  if (!plan) return;
+
+  const matches =
+    flushed === undefined ? samePlan(plan, seen) : matchesFlush(book, board.key, flushed);
+
+  return matches ? plan : undefined;
+}
+
+const shownOf = (board: BoardPage): ShownBoard => ({
+  key: board.key,
+  plan: board.plan,
+  book: board.book,
+});
+
+/** Whether the page's own save, rather than anyone else, wrote the draft the request found. */
+const superseded = (book: Planning, key: string, flushed: Flushed) =>
+  flushed !== undefined && matchesFlush(book, key, flushed);
+
 export function planningRequests({
   page,
   item,
@@ -128,6 +167,7 @@ export function planningRequests({
   writer,
   story,
   settledOps,
+  shownCanvas,
   onRun,
   isDetached = () => false,
 }: PlanningRequestDeps) {
@@ -136,18 +176,18 @@ export function planningRequests({
   function submit(body: string, payload: Payload, options: SubmitOptions = {}) {
     return send(
       body,
-      (book) => {
+      (book, flushed) => {
         if (!("creative" in payload) || page.kind === "waiting") return Option.some(payload);
         const { creative } = payload;
 
-        if (
-          creative.row &&
-          !canvasOf(book).items.some((entry) => entry.kind === "row" && entry.id === creative.row)
-        )
-          return Option.none();
+        if (creative.row) {
+          const row = canvasOf(book).items.find((entry) => entry.id === creative.row);
+
+          if (row?.kind !== "row" || row.version !== page.key) return Option.none();
+        }
 
         if (page.kind === "board" && creative.plan) {
-          const plan = currentPlan(page, book);
+          const plan = submittedPlan(page, book, creative.plan, flushed);
 
           if (
             !plan ||
@@ -164,7 +204,13 @@ export function planningRequests({
         if (page.kind === "outline" && creative.outline) {
           const value = draft ?? source;
 
-          if (value?.kind !== "outline") return Option.none();
+          if (
+            value?.kind !== "outline" ||
+            (flushed === undefined
+              ? !sameOutline(value.outline, creative.outline)
+              : !matchesFlush(book, page.key, flushed))
+          )
+            return Option.none();
 
           return Option.some({ ...payload, creative: { ...creative, outline: value.outline } });
         }
@@ -174,7 +220,10 @@ export function planningRequests({
           const selected = draft?.kind === "ideas" ? draft.selected : [];
           const ideas = source.ideas.filter((_, index) => selected.includes(index));
 
-          if (ideas.length !== creative.ideas.length) return Option.none();
+          const seen = creative.ideas;
+
+          if (ideas.length !== seen.length || !ideas.every((idea, i) => sameIdea(idea, seen[i]!)))
+            return Option.none();
 
           return Option.some({ ...payload, creative: { ...creative, ideas } });
         }
@@ -188,7 +237,7 @@ export function planningRequests({
   /** `request` builds the payload once queued writes and the draft are saved; none sends nothing. */
   async function send(
     body: string,
-    request: (book: Planning) => Option.Option<Payload>,
+    request: (book: Planning, flushed: Flushed) => Option.Option<Payload>,
     options: SubmitOptions = {},
   ) {
     if (disabled || session.get("sending")) return false;
@@ -215,14 +264,14 @@ export function planningRequests({
       const started = startPlanningSend();
 
       if (!(await settledOps()) || (before && (await before()) === false)) return false;
-      await writer.flush();
+      const flushed = await writer.flush();
       await store.settled();
       const current = store.data;
 
       if (!store.current(ticket) || !current || current.doc.created !== item.doc.created)
         return false;
       notePlanningFlushed(started);
-      const built = request(bookOf(current));
+      const built = request(bookOf(current), flushed);
 
       if (Option.isNone(built)) {
         selectionChanged();
@@ -333,13 +382,31 @@ export function planningRequests({
 
     if (!board || (target === undefined && items.length === 0)) return Promise.resolve(false);
 
-    const request = (book: Planning) => {
+    const seen = shownCanvas?.() ?? canvasOf(board.book);
+
+    const request = (book: Planning, flushed: Flushed) => {
       const plan = currentPlan(board, book);
+      const canvas = canvasOf(book);
+      const mine = superseded(book, board.key, flushed);
 
-      if (!plan && target) return Option.none();
-      const built = selectionPayload(board, plan ?? board.plan, canvasOf(book), selection);
+      if ((!plan && target) || !sameShownBoard(shownOf(board), items, seen, book, mine))
+        return Option.none();
+      const built = selectionPayload(board, plan ?? board.plan, canvas, selection);
 
-      return built.kind === "ready" ? Option.some(built.payload) : Option.none();
+      if (built.kind !== "ready") return Option.none();
+
+      if (target && "storyboard" in built.payload) {
+        const { storyboard } = built.payload;
+
+        if (
+          flushed === undefined
+            ? !sameSelectedShots(board.plan, target.selected, storyboard.plan, storyboard.selected)
+            : !matchesFlush(book, board.key, flushed)
+        )
+          return Option.none();
+      }
+
+      return Option.some(built.payload);
     };
 
     return send(target !== undefined ? body.trim() || story.colorBody : body.trim(), request, {
@@ -355,16 +422,23 @@ export function planningRequests({
   function chat(body: string) {
     if (page.kind !== "board") return submit(body, { creative: chatAction(page.creative, body) });
     const board = page;
+    const seen = shownCanvas?.() ?? canvasOf(board.book);
 
-    const request = (book: Planning) => {
-      const plan = currentPlan(board, book);
+    const request = (book: Planning, flushed: Flushed) => {
+      const plan = submittedPlan(board, book, board.plan, flushed);
 
       if (!plan) return Option.none();
       const creative = chatAction({ ...board.creative, plan }, body);
 
-      return Option.some<Payload>(
-        creative.kind === "produce" ? { creative } : { creative, canvas: { selected: [] } },
-      );
+      if (creative.kind === "produce") return Option.some<Payload>({ creative });
+
+      // An empty selection asks about the whole board, so every item on it has to be the one shown.
+      const whole = [...seen.items, ...canvasOf(book).items].map((entry) => entry.id);
+      const mine = superseded(book, board.key, flushed);
+
+      if (!sameShownBoard(shownOf(board), whole, seen, book, mine)) return Option.none();
+
+      return Option.some<Payload>({ creative, canvas: { selected: [] } });
     };
 
     return send(body, request);

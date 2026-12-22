@@ -3,20 +3,24 @@ import type { ItemDetail } from "../../api.ts";
 import type { EditorSession } from "../../lib/editor-session.ts";
 import { itemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
-import { changePlanning, planningBook } from "../../lib/planning-lane.ts";
+import { changePlanning } from "../../lib/planning-lane.ts";
 import type { CreativePage } from "./creative-page.ts";
 import { landResult } from "./open-editor.ts";
 import { versionPick } from "./pick-identity.ts";
 
 interface VersionWriter {
-  readonly flush: () => Promise<void>;
+  readonly flush: () => Promise<string | null | undefined>;
   readonly generation: () => number;
   readonly clear: (generation: number) => void;
 }
 
 export type VersionAction = "select" | "checkpoint" | "discard" | "fork";
 
-/** Opening a version, and choosing, checkpointing, discarding or copying the one on the page. */
+/**
+ * Opening a version, and choosing, checkpointing, discarding or copying the one on the page.
+ * A confirmed action names the draft it was asked about as `shown`, so one that arrives while the
+ * dialog is open is not the one it removes.
+ */
 export function planningVersions({
   page,
   item,
@@ -32,7 +36,7 @@ export function planningVersions({
     session.set("storyPick", versionPick(version));
   }
 
-  async function select(kind: VersionAction, target = page.key) {
+  async function select(kind: VersionAction, target = page.key, shown?: string | null) {
     if (!page.version || session.get("sending")) return;
 
     if (kind === "select") session.navigation.pick();
@@ -76,20 +80,24 @@ export function planningVersions({
         return;
       }
 
-      await writer.flush();
+      const seenCurrent = page.book.current ?? null;
+      const saved = page.book.drafts.find((d) => d.base === target)?.token ?? null;
+      const seenDraft = shown === undefined ? saved : shown;
+      const flushed = await writer.flush();
       await store.settled();
 
       if (!store.current(ticket) || writer.generation() !== started) return;
-      const book = planningBook(item);
-      const draft = book.drafts.find((d) => d.base === target);
+
+      const expected =
+        kind === "select"
+          ? seenCurrent
+          : target === page.key && flushed !== undefined
+            ? flushed
+            : seenDraft;
 
       const latest = await changePlanning(
         item,
-        {
-          kind,
-          base: target,
-          expected: kind === "select" ? (book.current ?? null) : (draft?.token ?? null),
-        },
+        { kind, base: target, expected },
         {
           matches: (answer, current) => answer.current === current.current,
         },

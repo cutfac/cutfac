@@ -37,6 +37,8 @@ interface Making {
   readonly adoption?: Adoption;
   readonly pointers?: PointerDraft;
   readonly mayOpenRow?: () => boolean;
+  /** The page the user asked about, for a request that places or saves a row before it goes out. */
+  readonly shown?: CreativePage;
 }
 
 export interface PlanningProps {
@@ -131,6 +133,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     writer,
     story,
     settledOps: board.settledOps,
+    shownCanvas: board.shownCanvas,
     onRun,
     ...(detach && { isDetached: detach.isDetached }),
   });
@@ -254,8 +257,8 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
   }
 
   function act(kind: CreativeRequest["kind"], body: string, made: Making = {}) {
-    const { row, adoption, pointers, mayOpenRow } = made;
-    const current = pageRef.current;
+    const { row, adoption, pointers, mayOpenRow, shown } = made;
+    const current = shown ?? pageRef.current;
 
     const avoid =
       kind === "ideas"
@@ -313,6 +316,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     const pointers = session.get("pointers");
     const unpin = pinFrames(requestPointers(pointers));
     const { mayOpenRow } = session.navigation.capture(detach?.isDetached);
+    const shown = pageRef.current;
     makingRef.current = true;
     setMaking(true);
 
@@ -324,7 +328,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
       return await act(
         "produce",
         instruction?.trim() ? c.makeBody + "\n" + instruction.trim() : c.makeBody,
-        { ...placed, pointers, mayOpenRow },
+        { ...placed, pointers, mayOpenRow, shown },
       );
     } finally {
       unpin();
@@ -339,6 +343,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     const pointers = session.get("pointers");
     const unpin = pinFrames(requestPointers(pointers));
     const { mayOpenRow } = session.navigation.capture(detach?.isDetached);
+    const shown = pageRef.current;
     makingRef.current = true;
     setMaking(true);
 
@@ -350,8 +355,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
       const placed = await placeActiveRow();
 
       if (placed === false || !canSubmitApply()) return false;
-      const current = pageRef.current;
-      const planShots = current.kind === "board" ? current.plan.shots : [];
+      const planShots = shown.kind === "board" ? shown.plan.shots : [];
       const adoption: Adoption = { shots: [first, ...rest], revision };
 
       return await act("produce", adoptBody(planShots, shots, adoptText), {
@@ -359,6 +363,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
         adoption,
         pointers,
         mayOpenRow,
+        shown,
       });
     } finally {
       unpin();

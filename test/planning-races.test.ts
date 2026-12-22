@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 
 import { act } from "react";
 
+import type { Planning } from "../src/core/planning.ts";
 import type { ItemDetail, PlanningResult } from "../web/src/api.ts";
 import { selectionDraftKey } from "../web/src/lib/story-machine.ts";
 import { shotOf } from "./adoptionFixtures.ts";
@@ -17,6 +18,72 @@ const cut = { selected: [1] as const, shotIds: ["door"] };
 const added = { ...note("added"), rev: 8 };
 
 const changed = { ...note("added", 0, "theirs"), rev: 8 };
+
+for (const scenario of ["shot", "note", "chat", "produce"] as const) {
+  test(`a GET changing the ${scenario} content before the first POST keeps the prompt`, async () => {
+    const { toast } = await import("sonner");
+    const { messages } = await import("../web/src/i18n/index.ts");
+    const book = savedAt(8, [added]);
+    const editor = await planningEditor(`changed ${scenario}`, book);
+    const { session, canvas } = editor;
+
+    const selection = {
+      target: scenario === "shot" ? cut : undefined,
+      items: scenario === "note" ? ["added"] : [],
+    };
+
+    const key = selectionDraftKey(selection.target, selection.items);
+    session.rememberPromptDrafts(page.key, new Map([[key, "Warmer"]]));
+    const plan = { ...page.plan, shots: [{ ...shotOf("door", 1), visual: "Shut" }] };
+
+    const remote: Planning = {
+      ...savedAt(9, [added]),
+      drafts: [{ base: page.key, token: "new", value: { kind: "board", plan } }],
+    };
+
+    const updates = {
+      note: savedAt(9, [changed]),
+      shot: remote,
+      chat: remote,
+      produce: remote,
+    };
+
+    const send = {
+      chat: () => canvas().chat("Warmer"),
+      produce: () => canvas().act("produce", "Warmer"),
+      shot: () => canvas().ask("Warmer", selection),
+      note: () => canvas().ask("Warmer", selection),
+    };
+
+    editor.serve(updates[scenario], "new");
+    const read = Promise.withResolvers<ItemDetail>();
+    editor.reads.mockReturnValueOnce(read.promise);
+    using errors = spyOn(toast, "error").mockReturnValue("");
+
+    using post = spyOn(editor.api, "requestEdit").mockResolvedValue({
+      item: editor.disk(),
+      sent: "claude",
+      feedbackId: "ask",
+      warnings: [],
+    });
+
+    try {
+      await act(async () => {
+        editor.store.reload();
+
+        const sent = send[scenario]();
+
+        read.resolve(editor.disk());
+        await sent;
+      });
+      expect(post).not.toHaveBeenCalled();
+      expect(errors.mock.calls[0]?.[0]).toBe(messages().creative.selectionChanged);
+      expect(session.get("storyPromptDrafts").get(page.key)?.get(key)).toBe("Warmer");
+    } finally {
+      await editor.close();
+    }
+  });
+}
 
 test("a locally refused canvas change shows the board conflict in Korean", async () => {
   const { toast } = await import("sonner");

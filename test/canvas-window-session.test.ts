@@ -100,7 +100,7 @@ test("a planning version action releases sending after the same item returns", a
   const { planningVersions } = await import("../web/src/components/editor/planning-versions.ts");
   const editor = await editors(item);
   const { session, latest, unmount } = editor;
-  const gate = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<undefined>();
 
   const versions = planningVersions({
     session,
@@ -117,7 +117,7 @@ test("a planning version action releases sending after the same item returns", a
     expect(session.get("sending")).toBe(true);
     await missing(editor);
     await act(() => latest().reload());
-    gate.resolve();
+    gate.resolve(undefined);
     await act(() => done);
     expect(session.get("sending")).toBe(false);
   } finally {

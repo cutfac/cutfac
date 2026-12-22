@@ -165,7 +165,8 @@ function DiscardDraft({
   labelClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const { writer, select, disabled } = usePlanning()!;
+  const [asked, setAsked] = useState<string | null>(null);
+  const { page, writer, select, disabled } = usePlanning()!;
   const view = useCanvasWindow();
   const t = useMessages().creative;
 
@@ -173,11 +174,17 @@ function DiscardDraft({
     setOpen(false);
 
     if (local) void writer.refresh().catch(sendFailed);
-    else void select("discard");
+    else void select("discard", page.key, asked);
   }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (next) setAsked(page.saved?.token ?? null);
+        setOpen(next);
+      }}
+    >
       <DialogTrigger
         disabled={disabled}
         title={local ? t.reload : t.discardEdits}

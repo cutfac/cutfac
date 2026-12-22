@@ -127,6 +127,8 @@ export function usePlanningCanvas(deps: PlanningCanvasDeps) {
 
   return {
     canvas,
+    shownCanvas: () =>
+      optimisticCanvas(canvasOf(page.book), transactions.pending(), page.book.versions),
     commitCanvas,
     sendOps,
     waitForOps: transactions.wait,
