@@ -4,6 +4,7 @@ import type { EditorMessages } from "./editor-en.tsx";
 export const editorKo: EditorMessages = {
   item: {
     staleWrite: "다른 창이나 에이전트가 이 부분을 바꿨어요. 확인하고 다시 시도해 주세요.",
+    writeTimedOut: "요청 시간이 초과됐어요. 최신 변경 사항을 확인하고 다시 시도해 주세요.",
     uncertain: "최신 변경 사항을 확인하지 못했어요. 다시 시도해 주세요.",
     sessionError:
       "이 기기에서 편집 상태를 저장하거나 불러올 수 없어요. 앱을 닫기 전에 초안을 따로 복사해 주세요.",

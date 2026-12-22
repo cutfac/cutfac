@@ -1,5 +1,6 @@
 export const canvasChangeEn = {
   request: "Canvas",
+  changedOnBoard: "That item changed on the board.",
   changed: (count: number) =>
     count === 1 ? "The agent changed 1 canvas item" : `The agent changed ${count} canvas items`,
   skipped: (count: number) =>

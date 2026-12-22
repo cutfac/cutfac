@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import type { CanvasOp, PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
 import { fileUrl, type Reference } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import {
   NOTE_FONT,
   NOTE_LABEL_FONT,
@@ -48,12 +49,18 @@ function NoteBody({
   noteFocused: (id: string) => boolean;
 }) {
   const t = useMessages().canvas;
-  const [value, setValue] = useState(item.text);
-  const current = useRef(item);
+  const itemId = usePlanning()!.item.id;
+  const [draft, setDraft] = useState<string>();
 
-  const pending = useRef<{ before: CanvasNote; text: string; save: SendOps } | undefined>(
-    undefined,
-  );
+  const pending = useRef<
+    | {
+        before: CanvasNote;
+        text: string;
+        save: SendOps;
+        state: "editing" | "saving" | "refused";
+      }
+    | undefined
+  >(undefined);
 
   const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -74,32 +81,46 @@ function NoteBody({
     element.setSelectionRange(element.value.length, element.value.length);
   }, [focusNote, item.id, noteFocused]);
 
-  useEffect(() => {
-    current.current = item;
-
-    if (!pending.current) setValue(item.text);
-  }, [item]);
-
   const flush = useCallback(() => {
     clearTimeout(debounce.current);
+    const sent = pending.current;
 
-    if (!pending.current) return;
-    const { before, text, save } = pending.current;
-    pending.current = undefined;
+    if (!sent || sent.state === "saving") return;
+    const { before, text, save } = sent;
+    sent.state = "saving";
 
     void save([{ op: "write", id: before.id, text }], { items: [before] }).then((ok) => {
-      if (!ok && !pending.current) setValue(current.current.text);
+      if (pending.current !== sent) return;
+
+      if (ok) {
+        pending.current = undefined;
+        setDraft(undefined);
+
+        return;
+      }
+
+      const fresh = itemStore(itemId).data?.planning?.canvas?.items.find((n) => n.id === before.id);
+
+      if (fresh?.kind === "note") sent.before = fresh;
+      sent.state = "refused";
     });
-  }, []);
+  }, [itemId]);
 
   function edit(next: string) {
-    setValue(next);
-    pending.current = { before: pending.current?.before ?? item, text: next, save: sendOps };
+    setDraft(next);
+    const previous = pending.current;
+    const before = previous && previous.state !== "saving" ? previous.before : item;
+    pending.current = { before, text: next, save: sendOps, state: "editing" };
     clearTimeout(debounce.current);
     debounce.current = setTimeout(flush, 500);
   }
 
-  useEffect(() => flush, [flush]);
+  useEffect(
+    () => () => {
+      if (pending.current?.state === "editing") flush();
+    },
+    [flush],
+  );
 
   return (
     <div
@@ -111,7 +132,7 @@ function NoteBody({
     >
       <Textarea
         ref={input}
-        value={value}
+        value={draft ?? item.text}
         aria-label={t.note}
         placeholder={t.noteHint}
         rows={1}

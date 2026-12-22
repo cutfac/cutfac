@@ -1,6 +1,7 @@
 import { Option, Schema } from "effect";
 
 import type { CanvasItem, CanvasOp, PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
+import { canvasChangeEn } from "../../i18n/canvas-change-en.ts";
 import {
   firstOps,
   guardOps,
@@ -101,7 +102,9 @@ function bounded<A>(timer: CanvasTimer, run: (signal: AbortSignal) => Promise<A>
   });
 }
 
-const changedOnBoard = "That item changed on the board.";
+export class CanvasItemChanged extends Error {
+  override message = canvasChangeEn.changedOnBoard;
+}
 
 interface ShownItem {
   readonly item: CanvasItem;
@@ -236,7 +239,7 @@ export function canvasTransactions(initial: CanvasTransactionDeps, timer = realT
     const touched = [...ops, ...built];
 
     if (Option.isNone(guarded) || (!prepare && drawn && !sameTouched(built, drawn, before)))
-      return refuse(touched, new Error(changedOnBoard));
+      return refuse(touched, new CanvasItemChanged());
     const [first, ...rest] = guarded.value;
 
     if (first === undefined) return true;

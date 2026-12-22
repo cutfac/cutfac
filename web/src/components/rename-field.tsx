@@ -2,9 +2,10 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { cn } from "@/lib/utils";
 
-import type { ItemSummary } from "../api.ts";
+import type { ItemDetail, ItemSummary } from "../api.ts";
 import { useMessages } from "../i18n/index.ts";
 import { saveDetails } from "../lib/item-details.ts";
+import { itemStore, StaleWrite } from "../lib/item-store.ts";
 import { sendFailed } from "../lib/notify.ts";
 
 /** Where a video's title can turn into a field: its sidebar row, or its card on the board. */
@@ -47,7 +48,7 @@ export const useRenaming = (id: string, place: RenamePlace) =>
  */
 export function RenameField({ item, className }: { item: ItemSummary; className?: string }) {
   const t = useMessages();
-  const [original] = useState(item);
+  const [original, setOriginal] = useState<ItemSummary | ItemDetail>(item);
   const [started] = useState(renaming);
   const [title, setTitle] = useState(item.title);
   const field = useRef<HTMLInputElement>(null);
@@ -67,10 +68,18 @@ export function RenameField({ item, className }: { item: ItemSummary; className?
 
     ended.current = true;
     const name = title.trim();
+    const before = "doc" in original ? original.doc : original;
 
-    if (keep && name !== "" && name !== original.title) {
+    if (keep && name !== "" && name !== before.title) {
       void saveDetails(original, { title: name }).then(finish, (cause) => {
         ended.current = false;
+
+        if (cause instanceof StaleWrite) {
+          const fresh = itemStore(item.id).data;
+
+          if (fresh && fresh.doc.created === before.created) setOriginal(fresh);
+        }
+
         sendFailed(cause);
       });
     } else {

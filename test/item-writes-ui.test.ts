@@ -12,7 +12,7 @@ import { request } from "./boardRequests.ts";
 import { live } from "./canvasWindowFilmRow.ts";
 import { restoreEditorDragHost, setupEditorDragHost } from "./editorDragSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
-import { Host, mount, noop, pointer } from "./itemPointerDragSupport.ts";
+import { Host, mount, noop, pointer, video } from "./itemPointerDragSupport.ts";
 import "./renderEnglish.ts";
 
 class Feed extends EventTarget {
@@ -89,6 +89,7 @@ async function editor(id: string, queue: string[] = []) {
   );
 
   const { Details } = await import("../web/src/components/editor/details.tsx");
+  const { RenameField } = await import("../web/src/components/rename-field.tsx");
   const { Toolbar } = await import("../web/src/components/editor/item-toolbar.tsx");
   const { useKeptChange } = await import("../web/src/components/editor/kept-chips.tsx");
 
@@ -121,6 +122,7 @@ async function editor(id: string, queue: string[] = []) {
   let begin: () => void;
   const board = await mount();
   const { host } = board;
+  const sidebar = id.startsWith("sidebar-title");
 
   function Editor() {
     const { data: item } = useItemStore(id, session);
@@ -195,6 +197,17 @@ async function editor(id: string, queue: string[] = []) {
       });
     }
 
+    if (sidebar)
+      return createElement(RenameField, {
+        item: {
+          ...video,
+          id,
+          title: item.doc.title,
+          created: item.doc.created!,
+          revision: item.revisions.item,
+        },
+      });
+
     return createElement(Details, { item });
   }
 
@@ -208,7 +221,9 @@ async function editor(id: string, queue: string[] = []) {
   }
 
   await board.show(createElement(EditorContext, { value: session }, createElement(Editor)));
-  const field = () => host.querySelector('[id="item-title"]')!;
+
+  const field = () =>
+    host.querySelector(sidebar ? `[aria-label="${en.item.title}"]` : '[id="item-title"]')!;
 
   const click = (label: string) =>
     host.dispatch(
@@ -304,7 +319,7 @@ test("reword keeps the body seen at edit start and the draft when that waiting r
     doc: { ...initial.doc, feedback: [changed] },
     revisions: { ...initial.revisions, item: "i2" },
   });
-  const before = toast.getHistory().length;
+  using errors = spyOn(toast, "error").mockReturnValue("");
   await view.button(en.chat.save);
   await view.answer(stale());
   expect(view.writes.map(({ body }) => body)).toEqual([
@@ -316,7 +331,7 @@ test("reword keeps the body seen at edit start and the draft when that waiting r
     }),
   ]);
   expect(view.message()?.value).toBe("My draft");
-  expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.item.staleWrite }]);
+  expect(errors.mock.calls.map(([message]) => message)).toEqual([en.item.staleWrite]);
 });
 
 test("cancel-all retries only requests still waiting from the line the user saw", async () => {
@@ -392,28 +407,45 @@ test("details retries an unchanged field once using the read after rejection", a
   );
 });
 
-for (const early of [true, false]) {
-  test(`a title changed ${early ? "before blur" : "on stale"} keeps the draft and notifies once`, async () => {
-    await using view = await editor(`conflicting-title-${early}`);
-    const { initial } = view;
-    const before = toast.getHistory().length;
-    await view.type();
-    await view.changed(
-      {
+for (const field of ["details", "sidebar"]) {
+  for (const early of [true, false]) {
+    test(`${field} title changed ${early ? "before blur" : "on stale"} keeps the draft and saves on the next blur`, async () => {
+      await using view = await editor(`${field}-title-${early}`);
+      const { initial } = view;
+      using errors = spyOn(toast, "error").mockReturnValue("");
+      await view.type();
+      await view.changed(
+        {
+          ...initial,
+          doc: { ...initial.doc, title: "Their title" },
+          revisions: { ...initial.revisions, item: "i2" },
+        },
+        early,
+      );
+      await view.blur();
+
+      if (!early) await view.answer(stale());
+      expect(view.writes).toHaveLength(early ? 0 : 1);
+      expect(view.field().value).toBe("My draft");
+      expect(errors.mock.calls.map(([message]) => message)).toEqual([en.item.staleWrite]);
+
+      const saved = {
         ...initial,
-        doc: { ...initial.doc, title: "Their title" },
-        revisions: { ...initial.revisions, item: "i2" },
-      },
-      early,
-    );
-    await view.blur();
-    await view.answer(stale());
-    expect(view.writes).toHaveLength(early ? 0 : 1);
-    expect(view.field().value).toBe("My draft");
-    expect(toast.getHistory().slice(before)).toMatchObject([
-      { type: "error", title: en.item.staleWrite },
-    ]);
-  });
+        doc: { ...initial.doc, title: "My draft" },
+        revisions: { ...initial.revisions, item: "i3" },
+      };
+
+      await view.changed(saved, false);
+      await view.blur();
+
+      if (early) await view.answer(Response.json(saved));
+      expect(view.writes.at(-1)?.body).toBe(
+        JSON.stringify({ title: "My draft", ifMatch: { owner: initial.doc.created, item: "i2" } }),
+      );
+      expect(view.shown()?.doc.title).toBe("My draft");
+      expect(errors).toHaveBeenCalledTimes(1);
+    });
+  }
 }
 
 test("removing a source on stale keeps sources added meanwhile", async () => {

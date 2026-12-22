@@ -24,7 +24,7 @@ import {
 import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { StaleWrite } from "../../lib/item-store.ts";
-import { sendFailed } from "../../lib/notify.ts";
+import { sendFailed, STALE_WRITE_TOAST } from "../../lib/notify.ts";
 import { cancelCause, markCause } from "../../lib/paint-timing.ts";
 import { NO_TARGET, projectTarget, type Target } from "../../lib/target.ts";
 import { clipLock } from "./video-lock.ts";
@@ -190,7 +190,7 @@ export function useClipEditing(
         player.seekOnLoad(time);
       }
 
-      if (error instanceof StaleWrite) toast.warning(t.stale);
+      if (error instanceof StaleWrite) toast.warning(t.stale, STALE_WRITE_TOAST);
       else sendFailed(error);
     } finally {
       lock.set(false);

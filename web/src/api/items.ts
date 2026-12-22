@@ -251,8 +251,8 @@ export const itemApi = {
       ifMatch,
       ...(resolution !== undefined && { resolution }),
     }),
-  requestEdit: (id: string, input: EditInput) =>
-    send(EditReceipt, "POST", `/api/item/edit${q(id)}`, input),
+  requestEdit: (id: string, input: EditInput, signal?: AbortSignal) =>
+    send(EditReceipt, "POST", `/api/item/edit${q(id)}`, input, signal),
   runEdit: (id: string, feedbackId: string, agent: AgentName, settings: ModelSettings) =>
     send(Ok, "POST", `/api/item/edit/run${q(id)}`, { feedbackId, agent, ...settings }),
   continueEdits: (id: string) => send(Ok, "POST", `/api/item/edit/continue${q(id)}`, {}),

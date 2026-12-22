@@ -145,8 +145,7 @@ export async function sendRequest(
 
     return "item";
   } catch (cause) {
-    if (!store.current(ticket)) return "kept";
-    onRun(settledRun);
+    if (store.current(ticket)) onRun(settledRun);
     throw cause;
   } finally {
     unpin();
@@ -242,9 +241,9 @@ export async function postRequest(
 
   if (!store.current(ticket)) return undefined;
 
-  const write = async () => {
-    if (planned && store.dirty) await store.settled();
+  if (planned && store.dirty) await store.settled();
 
+  const write = async (signal?: AbortSignal) => {
     if (!store.current(ticket) || (planned && store.data?.doc.created !== item.doc.created)) return;
     const owns: Group[] = ["item", "run"];
 
@@ -270,15 +269,25 @@ export async function postRequest(
     return writeItem(item.id, {
       owns,
       send: async (match) => {
+        signal?.throwIfAborted();
+
         if (canSend && !canSend()) return;
 
-        return api.requestEdit(item.id, {
-          ...ready,
-          ifMatch: {
-            owner: item.doc.created ?? "",
-            ...(planned && { planning: match.planning }),
+        const receipt = await api.requestEdit(
+          item.id,
+          {
+            ...ready,
+            ifMatch: {
+              owner: item.doc.created ?? "",
+              ...(planned && { planning: match.planning }),
+            },
           },
-        });
+          signal,
+        );
+
+        signal?.throwIfAborted();
+
+        return receipt;
       },
       accept: (result) => {
         if (result && checkpointed(result.item, result.feedbackId, base)) owns[2] = "planning";
@@ -286,6 +295,8 @@ export async function postRequest(
         return result?.item;
       },
       onStale: (fresh, error) => {
+        if (signal?.aborted) return "drop";
+
         if (error.part === "film") return "notify";
 
         if (planned) {
@@ -317,7 +328,7 @@ export async function postRequest(
     });
   };
 
-  const receipt = base ? await inPlanningLane(item.id, write) : await write();
+  const receipt = planned ? await inPlanningLane(item.id, write) : await write();
 
   if (!receipt || !store.current(ticket)) return undefined;
 

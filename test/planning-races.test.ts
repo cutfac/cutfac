@@ -18,6 +18,28 @@ const added = { ...note("added"), rev: 8 };
 
 const changed = { ...note("added", 0, "theirs"), rev: 8 };
 
+test("a locally refused canvas change shows the board conflict in Korean", async () => {
+  const { toast } = await import("sonner");
+  const { currentLocale, setLocale } = await import("../web/src/i18n/index.ts");
+  const editor = await planningEditor("local conflict language", savedAt(8, [added]));
+  const previous = currentLocale();
+  const commit = editor.canvas().commitCanvas;
+  using errors = spyOn(toast, "error").mockReturnValue("");
+
+  try {
+    editor.serve(savedAt(9, [changed]), "changed");
+    await editor.reload();
+    await act(async () => setLocale("ko"));
+    await act(() => commit([{ op: "move", id: added.id, x: 100, y: 0 }]));
+    expect(errors.mock.calls.map(([message]) => message)).toEqual([
+      "캔버스에서 이 항목이 바뀌었어요.",
+    ]);
+  } finally {
+    await act(async () => setLocale(previous));
+    await editor.close();
+  }
+});
+
 test("agent Undo cannot overwrite a different note restored under the same rev and record", async () => {
   const { undoAgentCanvas } = await import("../web/src/components/editor/canvas-ops.ts");
   const { StaleWrite } = await import("../web/src/lib/item-store.ts");

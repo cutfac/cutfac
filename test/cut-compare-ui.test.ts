@@ -20,6 +20,58 @@ const check = (frame: number) => ({
   saved: null,
 });
 
+test("a missing or still loading style check cannot save an unchecked representative frame", async () => {
+  const { CutCompare } = await import("../web/src/components/editor/cut-compare.tsx");
+  const item = episode("unavailable-check");
+  const { session, render, unmount } = await board(item);
+  const loading = Promise.withResolvers<Response>();
+
+  const network = spyOn(globalThis, "fetch")
+    .mockReturnValueOnce(loading.promise)
+    .mockResolvedValue(Response.json(check(0)));
+
+  try {
+    await render(
+      createElement(CutCompare, {
+        item,
+        player: session.player,
+        film: live.film,
+        revision: live.revision,
+        production: "made",
+        shot: shotOf("door", 1),
+        number: 1,
+        onClose: noop,
+      }),
+    );
+    const host = main.document.body.children.at(-1)!;
+
+    const button = fields(host).find(
+      (node) => node.localName === "button" && node.textContent === en.strip.setRepresentative,
+    )!;
+
+    const click = async () => {
+      const event = new Event("click", { bubbles: true });
+      Object.defineProperty(event, "target", { value: button });
+      await act(async () => {
+        host.dispatchEvent(event);
+      });
+    };
+
+    expect(button.hasAttribute("disabled")).toBeTrue();
+    await click();
+    await act(async () => loading.resolve(new Response(null, { status: 503 })));
+    const disabled = button.hasAttribute("disabled");
+    await click();
+    expect({
+      disabled,
+      posts: network.mock.calls.filter(([, init]) => init?.method === "POST").length,
+    }).toEqual({ disabled: true, posts: 0 });
+  } finally {
+    network.mockRestore();
+    await unmount();
+  }
+});
+
 test("a delayed first frame choice cannot replace the second representative frame", async () => {
   const { CutCompare } = await import("../web/src/components/editor/cut-compare.tsx");
   const item = episode("poster-frame");

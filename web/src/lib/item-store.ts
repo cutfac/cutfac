@@ -316,9 +316,9 @@ export async function writeItem<A>(
 
       return store.current(ticket) ? result : undefined;
     } catch (cause) {
-      if (!store.current(ticket)) return undefined;
-
       if (!(cause instanceof StaleRevisionError)) throw cause;
+
+      if (!store.current(ticket)) return undefined;
       await store.refresh();
 
       if (!store.current(ticket) || cause.part === "owner" || !store.data) return undefined;

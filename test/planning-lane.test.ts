@@ -1,10 +1,13 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 
 import { act } from "react";
 
 import type { Planning } from "../src/core/planning.ts";
 import type { ItemDetail, PlanningResult } from "../web/src/api.ts";
+import { CANVAS_WRITE_TIMEOUT_MS } from "../web/src/components/editor/canvas-transactions.ts";
+import { selectionDraftKey } from "../web/src/lib/story-machine.ts";
 import { note } from "./canvasHistorySupport.ts";
+import { flush as flushPromises } from "./canvasReloadSupport.ts";
 import { installFakeWindow } from "./canvasWindowDom.ts";
 import { fakeServer } from "./canvasWindowFilmRow.ts";
 import { page, savedAt, settle, version } from "./canvasWindowPlanning.ts";
@@ -18,6 +21,75 @@ const saved = (title: string): PlanningResult => ({
   planning: { ...savedAt(2), drafts: [{ base: "v1", token: title, value: draft(title) }] },
   revision: title,
 });
+
+for (const operation of ["draft", "request"]) {
+  test(`a hung planning ${operation} times out, keeps the draft and releases the lane for a canvas save`, async () => {
+    const editor = await planningEditor(`hung ${operation}`, savedAt(1));
+    const { session, canvas } = editor;
+    const cut = { selected: [1] as const, shotIds: ["door"] };
+    const key = selectionDraftKey(cut, []);
+    const held = Promise.withResolvers<Response>();
+    const added = note("new");
+    const result = { planning: savedAt(2, [added]), revision: "added" };
+    const receipt = { item: editor.disk(), sent: "claude", feedbackId: "ask", warnings: [] };
+
+    using network = spyOn(globalThis, "fetch")
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValueOnce(Response.json(result))
+      .mockResolvedValueOnce(Response.json(receipt));
+
+    let failure: unknown;
+
+    try {
+      jest.useFakeTimers();
+      await act(async () => {
+        if (operation === "request")
+          session.rememberPromptDrafts(page.key, new Map([[key, "Warmer"]]));
+        else canvas().change(draft("Warmer"));
+
+        const pending =
+          operation === "request" ? canvas().revise("Warmer", cut) : canvas().writer.flush();
+
+        void pending.catch((error) => {
+          failure = error;
+        });
+        await flushPromises();
+      });
+      expect(network).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(CANVAS_WRITE_TIMEOUT_MS);
+        await flushPromises();
+      });
+      expect(failure).toBeInstanceOf(Error);
+      expect(String(failure)).toMatch(/timed out/i);
+      expect(network.mock.calls[0]?.[1]?.signal?.aborted).toBeTrue();
+      expect(session.get("sending")).toBeFalse();
+
+      if (operation === "request")
+        expect(session.get("storyPromptDrafts").get(page.key)?.get(key)).toBe("Warmer");
+      else expect(session.get("storyDrafts").get(page.key)?.title).toBe("Warmer");
+
+      editor.serve(result.planning, result.revision);
+      expect(await act(() => canvas().sendOps([{ op: "add", item: added }]))).toBeTrue();
+      expect(editor.store.data?.revisions.planning).toBe("added");
+
+      if (operation === "request") {
+        expect(await act(() => canvas().revise("Warmer", cut))).toBeTrue();
+        const body = (index: number) => JSON.parse(String(network.mock.calls[index]?.[1]?.body));
+        expect(body(0).requestKey).toBeString();
+        expect(body(2).requestKey).toBe(body(0).requestKey);
+      } else await act(() => canvas().writer.refresh());
+
+      await act(async () =>
+        held.resolve(Response.json(operation === "request" ? receipt : saved("Warmer"))),
+      );
+      expect(editor.store.data?.revisions.planning).toBe("added");
+    } finally {
+      jest.useRealTimers();
+      await editor.close();
+    }
+  });
+}
 
 test("a draft save across remount hands its token to the next edit without clearing it", async () => {
   const editor = await planningEditor("draft remount", savedAt(1));

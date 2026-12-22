@@ -30,6 +30,8 @@ class EditorNode extends Host {
     Object.assign(document, { activeElement: this });
   }
 
+  select() {}
+
   getRootNode() {
     return this.ownerDocument;
   }

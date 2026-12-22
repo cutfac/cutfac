@@ -6,13 +6,14 @@ import { canvasOf } from "../../../../src/core/planningCanvas.ts";
 import { Concept, Shot } from "../../../../src/core/storyboard.ts";
 import type { EditInput, ItemDetail } from "../../api.ts";
 import { messages } from "../../i18n/index.ts";
+import { STALE_WRITE_TOAST } from "../../lib/notify.ts";
 import { bookOf } from "../../lib/planning-lane.ts";
 import { followShots } from "../../lib/storyboard.ts";
 import { rowPlan } from "./canvas-data.ts";
 import { sameContent } from "./canvas-history.ts";
 
 export function selectionChanged() {
-  toast.error(messages().creative.selectionChanged);
+  toast.error(messages().creative.selectionChanged, STALE_WRITE_TOAST);
 }
 
 const sameShot = Schema.toEquivalence(Shot);

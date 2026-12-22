@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, jest, spyOn, test } from "bun:test";
 
 import type { ItemDetail } from "../web/src/api.ts";
+import { FreeLimitReached } from "../web/src/api/errors.ts";
 import { flush, stubBrowser } from "./canvasReloadSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
 
@@ -155,6 +156,42 @@ test("replacing the owner drops the old answer and the write's callback", async 
   expect(await write).toBeUndefined();
   expect(called).toBe(false);
   expect(store.data?.doc.created).toBe("other");
+});
+
+test("replacing the owner does not swallow a free-limit refusal", async () => {
+  using view = setup("owner-limit");
+  const { initial, store } = view;
+
+  const write = stores.writeItem(initial.id, {
+    owns: ["item", "run"],
+    send: () => client.api.requestEdit(initial.id, { body: "Try blue", agent: "claude" }),
+  });
+
+  const reading = store.refresh();
+  await view.reply(1, episode(initial.id, "other"));
+  await reading;
+  view.requests[0]!.resolve(Response.json({ error: "Limit reached" }, { status: 402 }));
+  await expect(write).rejects.toBeInstanceOf(FreeLimitReached);
+  expect(store.data?.doc.created).toBe("other");
+});
+
+test("a late chat failure reaches the caller without updating the replacement owner's run", async () => {
+  const { sendRequest } = await import("../web/src/components/editor/request-send.ts");
+  using view = setup("owner-chat");
+  let updates = 0;
+
+  const write = sendRequest(view.initial, { body: "Try blue", agent: "claude" }, undefined, () => {
+    updates++;
+  });
+
+  await flush();
+  const reading = view.store.refresh();
+  await view.reply(1, episode(view.initial.id, "other"));
+  await reading;
+  const before = updates;
+  view.requests[0]!.reject(new Error("offline"));
+  await expect(write).rejects.toThrow("offline");
+  expect(updates).toBe(before);
 });
 
 test("a read skipped by a write stays dirty and converges through one serial trailing GET", async () => {

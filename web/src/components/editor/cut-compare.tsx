@@ -133,11 +133,18 @@ export function CutCompare({
 }: CutCompareProps) {
   const t = useMessages().strip;
   const shotId = shot.id ?? "";
-  const [view, setView] = useState<StyleCheckView | null | undefined>(undefined);
   const [frame, setFrame] = useState<number | undefined>(undefined);
   const [savingFrame, setSavingFrame] = useState<number>();
   const saving = frame !== undefined && savingFrame === frame;
   const [reload, setReload] = useState(0);
+
+  const checkFor = useMemo(
+    () => ({ id: item.id, owner: item.doc.created ?? "", production, revision, reload }),
+    [item.id, item.doc.created, production, revision, reload],
+  );
+
+  const [check, setCheck] = useState<{ key: typeof checkFor; view: StyleCheckView | null }>();
+  const view = check?.key === checkFor ? check.view : undefined;
   const latest = useRef<{ revision: string } | undefined>(undefined);
   const started = useRef(false);
   const runs = useMemo(() => presentFrames(film, shotId), [film, shotId]);
@@ -174,24 +181,23 @@ export function CutCompare({
 
   useEffect(() => {
     const initial = !started.current;
-    const requested = { revision, reload };
+    const requested = { revision: checkFor.revision };
     latest.current = requested;
-
     started.current = true;
 
     const show = (next: StyleCheckView | null) => {
       if (requested !== latest.current) return;
       setSavingFrame(undefined);
-      setView(next);
+      setCheck({ key: checkFor, view: next });
       openAt(next, initial);
     };
 
-    getStyleCheck(item.id, production).then(show, () => show(null));
+    getStyleCheck(checkFor.id, checkFor.production).then(show, () => show(null));
 
     return () => {
       latest.current = undefined;
     };
-  }, [item.id, production, revision, reload]);
+  }, [checkFor]);
 
   const onEscape = useEffectEvent((event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
@@ -280,21 +286,18 @@ export function CutCompare({
   const ratio = picture === undefined ? 15 / 8 : picture.width / picture.height;
 
   async function save() {
-    if (frame === undefined || shot.id === undefined || saving) return;
+    if (!view?.revision || frame === undefined || shot.id === undefined || saving) return;
     const requested = { revision, frame };
     latest.current = requested;
     setSavingFrame(frame);
 
     try {
-      const ifMatch =
-        view === null || view === undefined
-          ? undefined
-          : { owner: item.doc.created ?? "", style: view.revision, film: revision };
+      const ifMatch = { owner: checkFor.owner, style: view.revision, film: revision };
 
       const next = await chooseStyleFrame(item.id, { production, shot: shot.id, frame }, ifMatch);
       itemStore(item.id, item).reload();
 
-      if (requested === latest.current) setView(next);
+      if (requested === latest.current) setCheck({ key: checkFor, view: next });
     } catch (cause) {
       if (requested !== latest.current) return;
 
@@ -365,7 +368,7 @@ export function CutCompare({
             size="xs"
             variant="outline"
             className="ml-auto shrink-0"
-            disabled={saving || loading || frame === undefined || shot.id === undefined}
+            disabled={saving || !view?.revision || frame === undefined || shot.id === undefined}
             onClick={() => void save()}
           >
             {saving ? t.saving : t.setRepresentative}

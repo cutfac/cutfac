@@ -11,19 +11,18 @@ import { api, type ItemDetail } from "../../api.ts";
 import { href, useLive } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { saveDetails } from "../../lib/item-details.ts";
+import { itemStore, StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { Sources } from "./sources.tsx";
 
 interface TextFieldProps {
-  id: string;
+  item: ItemDetail;
+  field: "title" | "hook" | "notes";
   label: string;
-  /** What the item has saved. */
-  value: string;
   placeholder?: string;
   multiline?: boolean;
   /** Shown instead of saving an empty value. */
   required?: string;
-  onSave: (value: string) => Promise<ItemDetail | undefined>;
 }
 
 /**
@@ -31,20 +30,21 @@ interface TextFieldProps {
  * one, and Escape puts back what was saved.
  */
 function TextField({
-  id,
+  item,
+  field,
   label,
-  value,
   placeholder,
   multiline = false,
   required,
-  onSave,
 }: TextFieldProps) {
-  const [draft, setDraft] = useState<{ text: string; save: TextFieldProps["onSave"] }>();
+  const id = `item-${field}`;
+  const value = item.doc[field] ?? "";
+  const [draft, setDraft] = useState<{ text: string; original: ItemDetail }>();
   const [emptied, setEmptied] = useState(false);
   const discard = useRef(false);
 
   function edit(text: string) {
-    setDraft({ text, save: draft?.save ?? onSave });
+    setDraft({ text, original: draft?.original ?? item });
     setEmptied(false);
   }
 
@@ -67,9 +67,23 @@ function TextField({
     }
 
     // The draft stays up until the saved item replaces it, unless typing went on meanwhile.
-    sent.save(next).then((saved) => {
-      if (saved) setDraft((current) => (current === sent ? undefined : current));
-    }, sendFailed);
+    saveDetails(sent.original, { [field]: next }).then(
+      (saved) => {
+        if (saved) setDraft((current) => (current === sent ? undefined : current));
+      },
+      (cause) => {
+        if (cause instanceof StaleWrite) {
+          const fresh = itemStore(item.id).data;
+
+          if (fresh && fresh.doc.created === sent.original.doc.created)
+            setDraft((current) =>
+              current?.original === sent.original ? { ...current, original: fresh } : current,
+            );
+        }
+
+        sendFailed(cause);
+      },
+    );
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) {
@@ -145,28 +159,20 @@ export function Details({ item }: { item: ItemDetail }) {
   return (
     <div className="flex flex-col gap-6">
       <FieldGroup>
+        <TextField item={item} field="title" label={t.item.title} required={t.item.titleRequired} />
         <TextField
-          id="item-title"
-          label={t.item.title}
-          value={doc.title}
-          required={t.item.titleRequired}
-          onSave={(title) => saveDetails(item, { title })}
-        />
-        <TextField
-          id="item-hook"
+          item={item}
+          field="hook"
           label={t.item.hook}
-          value={doc.hook ?? ""}
           placeholder={t.item.hookPlaceholder}
           multiline
-          onSave={(hook) => saveDetails(item, { hook })}
         />
         <TextField
-          id="item-notes"
+          item={item}
+          field="notes"
           label={t.item.notes}
-          value={doc.notes ?? ""}
           placeholder={t.item.notesPlaceholder}
           multiline
-          onSave={(notes) => saveDetails(item, { notes })}
         />
         <Sources item={item} />
       </FieldGroup>

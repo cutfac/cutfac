@@ -112,9 +112,7 @@ async function save(
 
   if (!items.current(owner)) return;
 
-  if (current?.revision !== saved.revision) throw new StaleWrite();
-
-  return current;
+  return current ?? saved;
 }
 
 export function startFilm(base: LiveFilm, source: string) {

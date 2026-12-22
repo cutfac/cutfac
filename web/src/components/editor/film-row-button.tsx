@@ -22,7 +22,7 @@ import { productionFor, type Production } from "../../lib/cut-lineage.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { filmRowShots } from "../../lib/film-row.ts";
 import { itemStore } from "../../lib/item-store.ts";
-import { sendFailed } from "../../lib/notify.ts";
+import { sendFailed, STALE_WRITE_TOAST } from "../../lib/notify.ts";
 import { writePlanning } from "../../lib/planning-lane.ts";
 import {
   duplicatePlace,
@@ -160,19 +160,23 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
 
       const saved = await writePlanning(
         item,
-        (book, ifMatch) => {
+        (book, ifMatch, signal) => {
           const { place, moves } = placeRow(book, canvasOf(book), content);
 
-          return deriveFilmRow(item.id, {
-            production: content.feedback.id,
-            revision,
-            ifMatch,
-            row: { id: rowId, x: place.x, y: place.y },
-            ...(moves.length > 0 && { moves: moves.map(({ id, x, y }) => ({ id, x, y })) }),
-            title: labels.filmRowName,
-            why: labels.filmRowWhyText,
-            shots,
-          });
+          return deriveFilmRow(
+            item.id,
+            {
+              production: content.feedback.id,
+              revision,
+              ifMatch,
+              row: { id: rowId, x: place.x, y: place.y },
+              ...(moves.length > 0 && { moves: moves.map(({ id, x, y }) => ({ id, x, y })) }),
+              title: labels.filmRowName,
+              why: labels.filmRowWhyText,
+              shots,
+            },
+            signal,
+          );
         },
         { canSend: () => !videoLock(session) },
       );
@@ -203,7 +207,7 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
         retryRows.current.delete(key);
         setConflict(revision);
         composition.reload();
-        toast.error(labels.filmRowChanged);
+        toast.error(labels.filmRowChanged, STALE_WRITE_TOAST);
 
         return;
       }

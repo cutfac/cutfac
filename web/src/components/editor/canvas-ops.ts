@@ -8,10 +8,11 @@ import { canvasOf, type PlanningCanvas } from "../../../../src/core/planningCanv
 import { api, type ItemDetail } from "../../api.ts";
 import { messages } from "../../i18n/index.ts";
 import { itemStore, StaleWrite } from "../../lib/item-store.ts";
-import { sendFailed } from "../../lib/notify.ts";
+import { sendFailed, STALE_WRITE_TOAST } from "../../lib/notify.ts";
 import { bookOf, writePlanning } from "../../lib/planning-lane.ts";
 import { reGuard, sameCanvasItems, sameTouched } from "./canvas-guards.ts";
 import {
+  CanvasItemChanged,
   CanvasWriteTimedOut,
   itemTransactions,
   type CanvasTransactionDeps,
@@ -112,7 +113,7 @@ export async function undoAgentCanvas(item: ItemDetail, feedback: string) {
   const original = bookOf(item);
   const seen = record(original);
   await itemStore(item.id, item).settled();
-  await writePlanning(item, (book, ifMatch) => {
+  await writePlanning(item, (book, ifMatch, signal) => {
     const current = record(book);
 
     if (
@@ -127,7 +128,7 @@ export async function undoAgentCanvas(item: ItemDetail, feedback: string) {
     )
       throw new StaleWrite();
 
-    return api.changePlanning(item.id, { kind: "canvas-undo", feedback }, undefined, ifMatch);
+    return api.changePlanning(item.id, { kind: "canvas-undo", feedback }, signal, ifMatch);
   });
 }
 
@@ -175,6 +176,8 @@ export function useCanvasOps(
     refused: async (error) => {
       if (error instanceof CanvasWriteTimedOut)
         showSyncToast(messages().canvasChange.writeTimedOut, () => ({}));
+      else if (error instanceof CanvasItemChanged)
+        toast.error(messages().canvasChange.changedOnBoard, STALE_WRITE_TOAST);
       else sendFailed(error);
 
       if (!(error instanceof StaleWrite)) await reload();

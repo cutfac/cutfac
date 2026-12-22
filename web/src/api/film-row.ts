@@ -12,11 +12,13 @@ export class FilmRowConflict extends Schema.TaggedError<FilmRowConflict>()("Film
 export async function deriveFilmRow(
   id: string,
   request: FilmRowRequest & { ifMatch: IfMatch },
+  signal?: AbortSignal,
 ): Promise<PlanningResult> {
   const res = await fetch(apiUrl(`/api/item/film-row${q(id)}`), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
+    ...(signal && { signal }),
   });
 
   if (!res.ok) {

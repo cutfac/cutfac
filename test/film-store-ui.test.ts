@@ -168,6 +168,7 @@ async function editor(id: string) {
 
 test("a late split answer after an agent edit waits for a fresh read without reverting the film", async () => {
   await using ui = await editor("late-split");
+  const before = toast.getHistory();
   await ui.split();
   expect(await ui.writes[0]!.json()).toMatchObject({ revision: "r1" });
   ui.server.film = { ...live, revision: "agent" };
@@ -185,6 +186,7 @@ test("a late split answer after an agent edit waits for a fresh read without rev
     now: "latest",
   });
   expect(ui.session.composition?.revision).toBe("latest");
+  expect(toast.getHistory().filter((notice) => !before.includes(notice))).toEqual([]);
 });
 
 test("a delayed composition event cannot replace a saved split in the editor or the canvas", async () => {
@@ -217,7 +219,7 @@ test("an old split cannot install its film on a replacement item with the same i
 
 test("a film stale split refreshes and warns without replay", async () => {
   await using ui = await editor("stale-split-film");
-  const before = toast.getHistory().length;
+  using warnings = spyOn(toast, "warning").mockReturnValue("");
   await ui.split();
   ui.server.film = { ...live, revision: "agent" };
   await ui.reply(
@@ -225,7 +227,7 @@ test("a film stale split refreshes and warns without replay", async () => {
   );
   expect(ui.writes).toHaveLength(1);
   expect(ui.view().live?.revision).toBe("agent");
-  expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.render.stale }]);
+  expect(warnings.mock.calls.map(([message]) => message)).toEqual([en.render.stale]);
 });
 
 test("a plain 409 split surfaces its message and still reloads both stores", async () => {
@@ -289,9 +291,57 @@ test("a synchronous pause failure during footage preparation releases the edit h
   }
 });
 
+test("preparing raw footage switches to the live film even if an agent edited after the save", async () => {
+  const { useClipEditing } = await import("../web/src/components/editor/use-clip-editing.ts");
+  const { filmStore } = await import("../web/src/lib/film-store.ts");
+  const item = episode("late-footage");
+  const { session, render, unmount } = await board(item);
+  const file = { id: item.id, dir: item.dir, stamp: "1", name: "raw.mp4" };
+  session.set("media", file.name);
+  session.set("target", { start: 0 });
+  const answer = Promise.withResolvers<Response>();
+
+  const server = async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") return answer.promise;
+
+    if (String(input).includes("/api/item?")) return Response.json(item);
+
+    return Response.json(String(input).includes("/source") ? live : { ...live, revision: "agent" });
+  };
+
+  using network = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(server, { preconnect: fetch.preconnect }),
+  );
+
+  const seen: ReturnType<typeof useClipEditing>[] = [];
+
+  function Editor() {
+    seen.push(useClipEditing(item, undefined, file, false, noop));
+
+    return null;
+  }
+
+  try {
+    await render(createElement(Editor));
+    let prepared: Promise<{ media: string; revision: string }>;
+    await act(async () => {
+      prepared = seen.at(-1)!.prepare!();
+    });
+    expect(network.mock.calls.at(-1)?.[1]?.method).toBe("POST");
+    await filmStore(item.id).refresh();
+    await act(async () => {
+      answer.resolve(Response.json({ ...live, revision: "saved" }));
+      expect(await prepared).toEqual({ media: live.film.output, revision: "agent" });
+    });
+    expect(session.get("media")).toBe(live.film.output);
+  } finally {
+    await unmount();
+  }
+});
+
 test("double Undo sends the seen entry once; a stale answer refreshes both stores and only notifies", async () => {
   await using ui = await editor("stale-undo");
-  const before = toast.getHistory().length;
+  using errors = spyOn(toast, "error").mockReturnValue("");
   await act(async () => {
     ui.view().history.step("undo", ui.original.id);
     ui.view().history.step("undo", ui.original.id);
@@ -309,7 +359,7 @@ test("double Undo sends the seen entry once; a stale answer refreshes both store
   ]);
   expect(ui.view().data?.revisions.history).toBe("h2");
   expect(ui.view().live?.revision).toBe("newer");
-  expect(toast.getHistory().slice(before)).toMatchObject([{ title: en.item.staleWrite }]);
+  expect(errors.mock.calls.map(([message]) => message)).toEqual([en.item.staleWrite]);
 });
 
 test("a delayed video Undo moves history but leaves a newer canvas save in the editor and session", async () => {
