@@ -268,7 +268,7 @@ export async function editors(
 
   type Seen = ReturnType<typeof useItemCanvas> & {
     readonly shown: ItemDetail | undefined;
-    readonly setData: (item: ItemDetail) => Promise<ItemDetail | undefined>;
+    readonly setData: (item: ItemDetail) => Promise<boolean>;
     readonly reload: () => Promise<void>;
   };
 

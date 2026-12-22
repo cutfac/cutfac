@@ -84,9 +84,8 @@ async function save(
   if (!response.ok) {
     const error = await failure(response);
 
-    if (!items.current(owner)) return;
-
     if (error instanceof StaleRevisionError && error.part === "film") {
+      if (!items.current(owner)) return;
       items.reload();
       await store.refresh();
 
@@ -94,7 +93,7 @@ async function save(
       throw new StaleWrite();
     }
 
-    if (response.status === 409) {
+    if (response.status === 409 && items.current(owner)) {
       items.reload();
       store.reload();
     }

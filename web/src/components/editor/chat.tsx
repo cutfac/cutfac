@@ -38,7 +38,7 @@ import { useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { filmStore } from "../../lib/film-store.ts";
-import { ifMatchOf, writeItem } from "../../lib/item-store.ts";
+import { ifMatchOf, StaleWrite, StoreUncertain, writeItem } from "../../lib/item-store.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { trackLocalSave } from "../../lib/paint-timing.ts";
@@ -60,7 +60,6 @@ import { Request } from "./request.tsx";
 
 interface ChatProps {
   film: Composition | undefined;
-  filmRevision: string | undefined;
   item: ItemDetail;
   media: Media | undefined;
   run: LiveRun;
@@ -85,7 +84,6 @@ interface ChatProps {
 /** The conversation with the agent about this item: each request, its run, and its result. */
 export function Chat({
   film,
-  filmRevision,
   item,
   media,
   run,
@@ -169,11 +167,35 @@ export function Chat({
     ).catch(sendFailed);
   }
 
-  const decide = (send: (match: IfMatch) => Promise<ItemDetail>, revision = filmRevision) =>
-    writeItem(item.id, {
-      owns: ["item", "history", "files"],
-      send: () => send({ ...ifMatchOf(item, ["item"]), film: revision ?? NO_REVISION }),
-    });
+  async function decide(
+    send: (match: IfMatch) => Promise<ItemDetail>,
+    { part = "item", revision }: { part?: "item" | "history"; revision?: string } = {},
+  ) {
+    const films = filmStore(item.id);
+
+    try {
+      const next = await writeItem(item.id, {
+        owns: ["item", "history", "files"],
+        send: async () => {
+          if (revision === undefined && (films.data === undefined || films.dirty))
+            await films.refresh();
+          const current = films.data;
+          const token = revision ?? (current === null ? NO_REVISION : current?.revision);
+
+          if (token === undefined) throw new StoreUncertain();
+
+          return send({ ...ifMatchOf(item, [part]), film: token });
+        },
+      });
+
+      if (next) films.reload();
+
+      return next;
+    } catch (cause) {
+      if (cause instanceof StaleWrite) films.reload();
+      throw cause;
+    }
+  }
 
   const actions: RequestActions = {
     film,
@@ -264,25 +286,16 @@ export function Chat({
               },
               match,
             ),
-          options.revision,
+          { revision: options.revision },
         ).then((next) => {
           if (next) onApplied(feedback);
         }),
       ),
     backTo: (feedback, version) =>
       trackLocalSave(
-        writeItem(item.id, {
-          owns: ["item", "history", "files"],
-          send: () =>
-            api.restoreVersion(item.id, version.id, {
-              ...ifMatchOf(item, ["history"]),
-              film: filmRevision ?? NO_REVISION,
-            }),
-        })
+        decide((match) => api.restoreVersion(item.id, version.id, match), { part: "history" })
           .then((next) => {
-            if (!next) return;
-            filmStore(item.id).reload();
-            onApplied(feedback);
+            if (next) onApplied(feedback);
           })
           .catch(sendFailed),
       ),

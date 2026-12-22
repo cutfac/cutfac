@@ -12,6 +12,7 @@ import {
 } from "../api.ts";
 import { StaleRevisionError } from "../api/client.ts";
 import type { EditorSession } from "./editor-session.ts";
+import { filmStore } from "./film-store.ts";
 import { failedAfter, LiveState, shownOf } from "./live.ts";
 import { SerialReads, StoreUncertain } from "./serial-reads.ts";
 
@@ -91,7 +92,17 @@ export class ItemStore {
   get missing() {
     return this.#missing;
   }
+  get #owner() {
+    return this.data ? (this.data.doc.created ?? "") : this.#summary?.owner;
+  }
   getSnapshot = () => this.#state;
+
+  seed(item: ItemDetail) {
+    if (this.#missing || !this.data || this.data.doc.created !== item.doc.created)
+      this.#generation++;
+    filmStore(this.id).reset(item.doc.created ?? "");
+    this.#install(item, false);
+  }
 
   expire() {
     if (this.active) return;
@@ -110,6 +121,14 @@ export class ItemStore {
     this.#publish({ state, data: Option.getOrUndefined(shownOf(state)), dirty: this.dirty });
   }
 
+  #install(data: ItemDetail, dirty: boolean) {
+    this.#missing = false;
+    this.#summary = undefined;
+
+    for (const group of groups) this.#counts[group]++;
+    this.#publish({ state: LiveState.Loaded({ data }), data, dirty });
+  }
+
   readonly #reads = new SerialReads(
     async (signal) => {
       const ticket = this.ticket();
@@ -117,21 +136,20 @@ export class ItemStore {
       try {
         const next = await api.item(this.id, signal);
         signal.throwIfAborted();
-        const owner = this.data ? (this.data.doc.created ?? "") : this.#summary?.owner;
 
-        if (!this.data || owner !== (next.doc.created ?? "")) {
-          if (owner !== undefined && owner !== (next.doc.created ?? "")) this.#generation++;
-          this.#missing = false;
-          this.#summary = undefined;
+        if (ticket.generation !== this.#generation) return true;
+        const replaced = this.#owner !== undefined && this.#owner !== (next.doc.created ?? "");
 
-          for (const group of groups) this.#counts[group]++;
-          this.#show(LiveState.Loaded({ data: next }));
+        if (!this.data || replaced) {
+          if (this.#missing || replaced) this.#generation++;
+          this.#install(next, this.dirty);
 
           return true;
         }
 
         return this.#apply(ticket, next, groups);
       } catch (cause) {
+        if (ticket.generation !== this.#generation) return true;
         const error = cause instanceof Error ? cause.message : String(cause);
 
         if (error === itemNotFoundMessage(this.id)) {
@@ -195,7 +213,27 @@ export class ItemStore {
   }
 
   #apply(ticket: Ticket, delta: Partial<ItemDetail>, owns: readonly Group[]) {
-    if (!this.data) return true;
+    if (!this.data) {
+      if (
+        this.active ||
+        this.dirty ||
+        !this.#summary ||
+        !delta.doc ||
+        !delta.revisions ||
+        owns.some((group) => ticket.counts[group] !== this.#counts[group])
+      )
+        return false;
+
+      for (const group of owns) {
+        this.#counts[group]++;
+
+        if (group !== "files" && group !== "run")
+          this.#summary = { ...this.#summary, [group]: delta.revisions[group] };
+      }
+
+      return true;
+    }
+
     const revisions = { ...this.data.revisions };
     const next = { ...this.data, revisions };
     let skipped = false;
@@ -223,17 +261,17 @@ export class ItemStore {
   }
 
   async accept(ticket: Ticket, delta: Partial<ItemDetail>, owns: readonly Group[]) {
-    if (!this.current(ticket)) return undefined;
+    if (!this.current(ticket)) return false;
 
-    if (delta.doc && this.data && delta.doc.created !== this.data.doc.created) {
+    if (delta.doc && this.#owner !== undefined && (delta.doc.created ?? "") !== this.#owner) {
       this.reload();
 
-      return undefined;
+      return false;
     }
 
     if (!this.#apply(ticket, delta, owns)) await this.refresh();
 
-    return this.current(ticket) ? this.data : undefined;
+    return this.current(ticket);
   }
 
   acceptPlanning(ticket: Ticket, { planning, revision }: PlanningResult) {
@@ -312,7 +350,7 @@ export async function writeItem<A>(
       if (!store.current(ticket)) return undefined;
       const delta = accept ? accept(result) : isDetail(result) ? result : undefined;
 
-      if (delta) await store.accept(ticket, delta, owns);
+      if (delta && !(await store.accept(ticket, delta, owns))) return undefined;
 
       return store.current(ticket) ? result : undefined;
     } catch (cause) {

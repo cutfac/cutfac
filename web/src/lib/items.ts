@@ -40,15 +40,11 @@ export function moveItems(
   });
 }
 
-/** Archive videos, with a toast that puts them back where they were. */
-export async function archiveItems(items: readonly ItemSummary[], t: Messages) {
-  const results = await Promise.allSettled(
-    items.map(async (item) => ({ item, saved: await saveDetails(item, { status: "archived" }) })),
-  );
-
+async function saveAll<A>(writes: readonly Promise<A>[]) {
+  const results = await Promise.allSettled(writes);
   let stale: StaleWrite | undefined;
 
-  const archived = results.flatMap((result) => {
+  const saved = results.flatMap((result) => {
     if (result.status === "rejected") {
       if (result.reason instanceof StaleWrite) stale = result.reason;
       else sendFailed(result.reason);
@@ -56,21 +52,32 @@ export async function archiveItems(items: readonly ItemSummary[], t: Messages) {
       return [];
     }
 
-    const { item, saved } = result.value;
-
-    return saved?.doc.status === "archived" ? [{ item, saved }] : [];
+    return [result.value];
   });
 
   if (stale) sendFailed(stale);
+
+  return saved;
+}
+
+/** Archive videos, with a toast that puts them back where they were. */
+export async function archiveItems(items: readonly ItemSummary[], t: Messages) {
+  const results = await saveAll(
+    items.map(async (item) => ({ item, saved: await saveDetails(item, { status: "archived" }) })),
+  );
+
+  const archived = results.flatMap(({ item, saved }) =>
+    saved?.doc.status === "archived" ? [{ item, saved }] : [],
+  );
 
   if (!archived.length) return;
   toast.success(t.itemActions.archived(archived.map(({ item }) => item.title)), {
     action: {
       label: t.itemActions.undo,
       onClick: () =>
-        void Promise.all(
+        void saveAll(
           archived.map(({ item, saved }) => saveDetails(saved, { status: item.status })),
-        ).catch(sendFailed),
+        ),
     },
   });
 }

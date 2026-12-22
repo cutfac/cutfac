@@ -3,11 +3,13 @@ import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import { LiveComposition } from "../../../src/core/composition.ts";
-import { fileUrl, q, request, send } from "../api/client.ts";
+import { fileUrl, q, request, send, StaleRevisionError } from "../api/client.ts";
 import { desktop } from "../desktop.ts";
 import { messages } from "../i18n/index.ts";
 import { deliver, type ExportSource } from "./deliver.ts";
 import { createExportQueue, type ExportTarget } from "./exportQueue.ts";
+import { filmStore } from "./film-store.ts";
+import { itemStore, StaleWrite } from "./item-store.ts";
 import { sendFailed } from "./notify.ts";
 
 const Delivery = Schema.Struct({ file: Schema.NullOr(Schema.String) });
@@ -45,12 +47,19 @@ const queue = createExportQueue({
   load: (id) => request(LiveComposition, "/api/item/composition" + q(id)),
   current: (id) => request(Schema.NullOr(LiveComposition), "/api/item/composition" + q(id)),
   render: async (id, revision, focus) => {
-    const { file } = await send(Delivery, "POST", "/api/item/composition/download" + q(id), {
-      revision,
-      focus,
-    });
+    try {
+      const { file } = await send(Delivery, "POST", "/api/item/composition/download" + q(id), {
+        revision,
+        focus,
+      });
 
-    return file;
+      return file;
+    } catch (cause) {
+      if (!(cause instanceof StaleRevisionError)) throw cause;
+      filmStore(id).reload();
+      itemStore(id).reload();
+      throw new StaleWrite();
+    }
   },
   download: downloadFile,
 });

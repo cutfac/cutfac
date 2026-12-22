@@ -13,7 +13,7 @@ import { MAX_KEPT_POINTERS, type KeptChange } from "../../../../src/core/keptPoi
 import { videoId } from "../../../../src/core/sceneSchema.ts";
 import { api, type ItemDetail, type ItemPointer } from "../../api.ts";
 import { messages, useMessages } from "../../i18n/index.ts";
-import { itemStore, writeItem } from "../../lib/item-store.ts";
+import { ifMatchOf, itemStore, writeItem } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { releaseFrame } from "../../lib/pointer-frames.ts";
 
@@ -46,17 +46,13 @@ export function useKeptChange({ item }: KeptProps) {
 
   return async (change: KeptChange) => {
     const store = itemStore(id, item);
-    const latest = store.data;
+    const latest = store.data ?? item;
 
-    if (
-      !latest ||
-      latest.doc.created !== item.doc.created ||
-      ("add" in change && !canAdd(latest, change.add))
-    )
+    if (latest.doc.created !== item.doc.created || ("add" in change && !canAdd(latest, change.add)))
       return false;
 
     try {
-      let match = { owner: item.doc.created ?? "", kept: item.revisions.kept };
+      let match = ifMatchOf("add" in change ? latest : item, ["kept"]);
 
       const updated = await writeItem(id, {
         owns: ["kept"],

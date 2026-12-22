@@ -53,6 +53,7 @@ function video(id: string): ItemDetail {
 }
 
 async function editor(id: string) {
+  const { useDownload } = await import("../web/src/lib/download.ts");
   const { useEditorPlayback } = await import("../web/src/components/editor/use-editor-playback.ts");
   const { useItemHistory } = await import("../web/src/components/editor/use-item-history.ts");
   const { useComposition } = await import("../web/src/components/editor/composition.tsx");
@@ -127,7 +128,7 @@ async function editor(id: string) {
 
     const canvas = useComposition(id);
 
-    return { ...playback, history, canvas, data };
+    return { ...playback, history, canvas, data, download: useDownload(id) };
   }
 
   let view: ReturnType<typeof useView>;
@@ -215,6 +216,32 @@ test("an old split cannot install its film on a replacement item with the same i
   await ui.reply(Response.json({ ...live, revision: "split" }));
   expect(ui.view().live?.revision).toBe("replacement");
   expect(ui.session.composition?.revision).toBe("replacement");
+});
+
+test("replacing a video cannot hide a late free-limit refusal for a split", async () => {
+  await using ui = await editor("replaced-split-error");
+  using errors = spyOn(toast, "error").mockReturnValue("");
+  await ui.split();
+  ui.server.item = episode(ui.original.id, "2026-12-22");
+  await act(() => ui.store.refresh());
+  await ui.reply(Response.json({ error: "Limit reached" }, { status: 402 }));
+  expect(errors.mock.calls.map(([message]) => message)).toEqual([en.plan.limitReached]);
+});
+
+test("a stale download refreshes the item and film and shows the localized stale notice", async () => {
+  await using ui = await editor("stale-download");
+  using errors = spyOn(toast, "error").mockReturnValue("");
+  await act(async () => {
+    ui.view().download.start({ title: "Video", media: [], source: { doc: live, time: 0 } });
+  });
+  ui.server.item = { ...ui.original, doc: { ...ui.original.doc, title: "Renamed" } };
+  ui.server.film = { ...live, revision: "newer" };
+  await ui.reply(
+    Response.json({ error: "Changed", stale: { part: "film", current: "newer" } }, { status: 409 }),
+  );
+  expect(errors.mock.calls).toEqual([[en.item.staleWrite, { id: "stale-write" }]]);
+  expect(ui.view().data?.doc.title).toBe("Renamed");
+  expect(ui.view().live?.revision).toBe("newer");
 });
 
 test("a film stale split refreshes and warns without replay", async () => {

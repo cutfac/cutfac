@@ -113,7 +113,7 @@ async function makeVideo({
   let attempt: FirstDraft["attempt"];
 
   try {
-    itemStore(made.id, made);
+    itemStore(made.id).seed(made);
 
     const item =
       footage === undefined

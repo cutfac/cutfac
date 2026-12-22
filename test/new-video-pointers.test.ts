@@ -3,10 +3,13 @@ import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import { Option } from "effect";
 import { act, createElement } from "react";
 
+import { itemNotFoundMessage } from "../src/core/errors.ts";
 import type { ItemDetail, ItemPointer } from "../web/src/api.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { ko } from "../web/src/i18n/ko.tsx";
 import { clearHeldPointers, heldDraft, holdDraft } from "../web/src/lib/newVideo.ts";
+import { live } from "./canvasWindowFilmRow.ts";
+import { episode } from "./editorTabsSupport.ts";
 import {
   api,
   applyPointerRequestEnv,
@@ -40,6 +43,67 @@ beforeAll(applyPointerRequestEnv);
 afterEach(resetPointerRequests);
 
 afterAll(restorePointerRequestEnv);
+
+for (const prior of ["missing", "loaded"]) {
+  test(`reusing a ${prior} video ID sends footage, references and the first prompt as the new owner`, async () => {
+    const { startVideo } = await import("../web/src/views/new-video-start.ts");
+    const { itemStore } = await import("../web/src/lib/item-store.ts");
+    const { filmStore } = await import("../web/src/lib/film-store.ts");
+    const id = `intro-${prior}`;
+    const old = episode(id, "t1");
+    const store = itemStore(id, old);
+    const films = filmStore(id, live);
+    using reads = spyOn(api, "item").mockRejectedValue(new Error(itemNotFoundMessage(id)));
+
+    if (prior === "missing") await store.refresh();
+    const late = Promise.withResolvers<ItemDetail>();
+    reads.mockReturnValueOnce(late.promise);
+    const reading = store.refresh();
+    const ticket = store.ticket();
+    const current = episode(id, "t2");
+    const footage = new File(["clip"], "raw.mp4");
+    const file = new File(["notes"], "notes.txt");
+    const clip = { kind: "video", name: footage.name, size: footage.size, mtime: 1 } as const;
+    const filmed = { ...current, media: [clip] };
+    using create = spyOn(api, "createItem");
+    create.mockResolvedValue(current);
+    using upload = spyOn(api, "uploadMedia").mockResolvedValue(filmed);
+
+    using references = spyOn(api, "uploadReferences").mockResolvedValue({
+      item: filmed,
+      added: ["references/notes.txt"],
+    });
+
+    using post = spyOn(api, "requestEdit").mockResolvedValue({ ...receipt, item: filmed });
+    await startVideo({
+      plan: { message: "Trim the intro", creative: undefined, planning: false },
+      title: Option.some("Intro"),
+      fallback: "Untitled",
+      agent: "claude",
+      settings: {},
+      versions: 1,
+      footage,
+      uploads: [{ file, path: file.name }],
+      pointers: [],
+    });
+
+    if (prior === "missing") late.reject(new Error(itemNotFoundMessage(id)));
+    else late.resolve(old);
+    await reading;
+    expect(upload).toHaveBeenCalledWith(id, footage);
+    expect(references).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]?.[1]).toMatchObject({
+      body: "Trim the intro",
+      ifMatch: { owner: "t2" },
+      media: footage.name,
+      attachments: ["references/notes.txt"],
+    });
+    expect(store.current(ticket)).toBe(false);
+    expect(store.data?.doc.created).toBe("t2");
+    expect(films.data?.revision).toBeUndefined();
+    expect(opened).toEqual([`#/item/${id}`]);
+  });
+}
 
 for (const [locale, messages] of [
   ["en", en],

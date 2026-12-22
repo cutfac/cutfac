@@ -12,11 +12,13 @@ import { sendOnEnter } from "@/lib/utils";
 import type { AgentStatus, Feedback, FollowUp, ItemDetail } from "../../api.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import { isPlanning } from "../../lib/creative.ts";
+import { itemStore, StaleWrite } from "../../lib/item-store.ts";
 import { agentTitle, answerer } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import {
   asksUser,
   hasResult,
+  isWaiting,
   materialState,
   runOffer,
   type MaterialState,
@@ -87,6 +89,23 @@ export function Request({
   const edit = () => setRewording((seen) => seen ?? feedback);
   const cancel = () => actions.cancel(feedback);
 
+  async function reword(seen: Feedback, body: string) {
+    try {
+      await actions.reword(seen, body);
+      setRewording(undefined);
+    } catch (cause) {
+      if (cause instanceof StaleWrite) {
+        const fresh = itemStore(item.id).data?.doc.feedback.find(
+          (entry) => entry.id === seen.id && isWaiting(entry),
+        );
+
+        setRewording((current) => (current === seen ? fresh : current));
+      }
+
+      sendFailed(cause);
+    }
+  }
+
   return (
     // As far apart as Aside sets a request and its reply.
     <div className="flex flex-col gap-8">
@@ -101,9 +120,7 @@ export function Request({
         {rewording && ahead !== undefined ? (
           <Reword
             body={rewording.body}
-            onSave={(body) =>
-              actions.reword(rewording, body).then(() => setRewording(undefined), sendFailed)
-            }
+            onSave={(body) => reword(rewording, body)}
             onCancel={() => setRewording(undefined)}
           />
         ) : null}

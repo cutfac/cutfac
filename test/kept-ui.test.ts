@@ -226,7 +226,7 @@ function undoButton() {
 test("Details removes a kept video immediately and offers five seconds to undo just once", async () => {
   await using view = await editor(kept, true);
   await view.show();
-  view.reply(empty);
+  view.reply({ ...empty, revisions: { ...empty.revisions, kept: "removed" } });
   await view.click(remove);
   expect(view.find(remove)).toBeNull();
   const undo = undoButton();
@@ -235,7 +235,7 @@ test("Details removes a kept video immediately and offers five seconds to undo j
   await undo();
   expect(view.network.mock.calls.map(([, init]) => init?.body)).toEqual([
     JSON.stringify({ remove: video.id, ifMatch }),
-    JSON.stringify({ add: pointer, ifMatch }),
+    JSON.stringify({ add: pointer, ifMatch: { ...ifMatch, kept: "removed" } }),
   ]);
   expect(view.find(remove)).not.toBeNull();
 });

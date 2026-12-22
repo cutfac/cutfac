@@ -4,6 +4,7 @@ import type { ItemDetail } from "../web/src/api.ts";
 import { FreeLimitReached } from "../web/src/api/errors.ts";
 import { flush, stubBrowser } from "./canvasReloadSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
+import { video } from "./itemPointerDragSupport.ts";
 
 let restore: () => void;
 
@@ -133,6 +134,72 @@ test("an expanded item-write answer never publishes planning", async () => {
   expect(store.data?.planning?.revision).toBe(2);
   expect(view.requests).toHaveLength(0);
 });
+
+test("a write landing as an expired tab reopens waits past the pre-write GET", async () => {
+  using view = setup("Old");
+  const { initial, store } = view;
+
+  const saved = {
+    ...initial,
+    doc: { ...initial.doc, title: "New" },
+    revisions: { ...initial.revisions, item: "new" },
+  };
+
+  const write = stores.writeItem(initial.id, {
+    owns: ["item"],
+    send: (match) => client.api.updateItem(initial.id, { title: "New" }, match),
+  });
+
+  store.expire();
+  const reading = store.refresh();
+  await view.reply(0, saved);
+  await view.reply(1, initial);
+  expect(store.dirty).toBe(true);
+  await view.reply(2, saved);
+  await Promise.all([reading, write]);
+  expect(store.data?.doc.title).toBe("New");
+  expect(store.dirty).toBe(false);
+});
+
+test("a board-only write advances the summary's owned revision without loading the editor", async () => {
+  const summary = { ...video, id: "summary-only" };
+  const store = stores.itemStore(summary.id, summary);
+  const item = episode(summary.id, summary.created);
+  using reads = spyOn(client.api, "item").mockResolvedValue(item);
+
+  const saved = await stores.writeItem(summary.id, {
+    owns: ["item"],
+    send: async () => item,
+  });
+
+  expect(saved?.id).toBe(summary.id);
+  expect(store.ifMatch(["item"])).toEqual({
+    owner: summary.created ?? "",
+    item: item.revisions.item,
+  });
+  expect(reads).not.toHaveBeenCalled();
+});
+
+for (const replaced of [true, false]) {
+  test(`an upload response for ${replaced ? "a replacement" : "an old owner"} cannot acknowledge the current owner's write`, async () => {
+    using view = setup(`upload-owner-${replaced}`);
+    const { initial, store } = view;
+    const other = episode(initial.id, replaced ? "2026-10-02" : "2026-09-30");
+    const current = replaced ? other : initial;
+    const before = store.ticket();
+
+    const result = await stores.writeItem(initial.id, {
+      owns: ["files"],
+      send: async () => ({ item: other, added: ["references/logo.png"] }),
+      accept: (upload) => upload.item,
+    });
+
+    if (replaced || view.requests.length) await view.reply(0, current);
+    expect(result).toBeUndefined();
+    expect(store.data?.doc.created).toBe(current.doc.created);
+    expect(store.current(before)).toBe(!replaced);
+  });
+}
 
 test("replacing the owner drops the old answer and the write's callback", async () => {
   using view = setup("new-owner");

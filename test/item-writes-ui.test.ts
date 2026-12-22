@@ -9,7 +9,6 @@ import { en } from "../web/src/i18n/en.tsx";
 import { EditorContext } from "../web/src/lib/editor-context.ts";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { request } from "./boardRequests.ts";
-import { live } from "./canvasWindowFilmRow.ts";
 import { restoreEditorDragHost, setupEditorDragHost } from "./editorDragSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
 import { Host, mount, noop, pointer, video } from "./itemPointerDragSupport.ts";
@@ -108,8 +107,6 @@ async function editor(id: string, queue: string[] = []) {
   const answer = Promise.withResolvers<Response>();
 
   const fetchItem = async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).includes("/api/item/composition?")) return Response.json(live);
-
     if (!init?.method) return Response.json(String(input).includes("/api/item?") ? server : []);
     writes.push(init);
 
@@ -153,7 +150,6 @@ async function editor(id: string, queue: string[] = []) {
       return createElement(Chat, {
         item,
         film: undefined,
-        filmRevision: undefined,
         media: undefined,
         run: session.getRun(),
         agent: "claude",
@@ -286,29 +282,7 @@ async function editor(id: string, queue: string[] = []) {
   };
 }
 
-test("Back to in chat refreshes the editor's live video without waiting for a workspace event", async () => {
-  const { filmStore } = await import("../web/src/lib/film-store.ts");
-  const cards = await import("../web/src/components/editor/request.tsx");
-  using card = spyOn(cards, "Request").mockImplementation(() => createElement(Fragment));
-  await using view = await editor("chat-back-to", ["past"]);
-  const store = filmStore(view.initial.id, { ...live, revision: "later" });
-  const { actions, feedback } = card.mock.calls.at(-1)![0];
-  await act(async () => {
-    const done = actions.backTo(feedback, {
-      id: "before",
-      media: live.film.output,
-      file: "edits/before.mp4",
-      at: feedback.at,
-      size: 1,
-    });
-
-    await view.answer(Response.json(view.initial));
-    await done;
-  });
-  expect(store.data?.revision).toBe(live.revision);
-});
-
-test("reword keeps the body seen at edit start and the draft when that waiting request changes", async () => {
+test("reword keeps the draft on stale and resubmits against the changed waiting body", async () => {
   await using view = await editor("reword", ["a"]);
   const { initial } = view;
   await view.button(en.chat.reword);
@@ -332,6 +306,24 @@ test("reword keeps the body seen at edit start and the draft when that waiting r
   ]);
   expect(view.message()?.value).toBe("My draft");
   expect(errors.mock.calls.map(([message]) => message)).toEqual([en.item.staleWrite]);
+  await view.changed(
+    {
+      ...initial,
+      doc: { ...initial.doc, feedback: [{ ...changed, body: "My draft" }] },
+      revisions: { ...initial.revisions, item: "i3" },
+    },
+    false,
+  );
+  await view.button(en.chat.save);
+  expect(view.writes[1]?.body).toBe(
+    JSON.stringify({
+      feedbackId: "a",
+      body: "My draft",
+      seenBody: "Their edit",
+      ifMatch: { owner: initial.doc.created, item: "i2" },
+    }),
+  );
+  expect(view.message()).toBeNull();
 });
 
 test("cancel-all retries only requests still waiting from the line the user saw", async () => {

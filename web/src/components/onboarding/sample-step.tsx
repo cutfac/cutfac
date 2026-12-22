@@ -11,6 +11,7 @@ import { api, type Sample, samplePreviewUrl } from "../../api.ts";
 import { href } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
 import { openFirstVideo } from "../../lib/firstVideo.ts";
+import { itemStore } from "../../lib/item-store.ts";
 import { errorText } from "../../lib/notify.ts";
 import { saveGuide } from "../../lib/sampleGuide.ts";
 import { StepHeader } from "./frame.tsx";
@@ -56,6 +57,7 @@ export function SampleStep() {
     setError(undefined);
     api.addSample({ id: sample.id, lang, title: t.videoTitle(sample.title) }).then(
       (item) => {
+        itemStore(item.id).seed(item);
         saveGuide({ item: item.id, step: "play" });
         location.hash = href("item", item.id);
       },

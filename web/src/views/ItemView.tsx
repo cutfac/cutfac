@@ -388,7 +388,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                             picks={picks}
                             onAgent={(runner) => pickModel(runner, picks[runner])}
                             inputRef={inputRef}
-                            filmRevision={live?.revision}
                             onRun={session.setRun}
                             film={film}
                             onShow={show}

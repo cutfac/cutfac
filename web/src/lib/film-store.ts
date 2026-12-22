@@ -48,6 +48,14 @@ export class FilmStore {
     return this.#applied;
   }
 
+  reset(owner: string) {
+    this.#owner = owner;
+    this.#applied++;
+    this.#show(LiveState.Loading());
+
+    if (this.#listeners.size) this.reload();
+  }
+
   #apply(ticket: number, data: Film) {
     if (ticket !== this.#applied) return false;
     this.#applied++;
@@ -101,13 +109,9 @@ export class FilmStore {
     const ownerChanged = () => {
       if (session.item?.id !== this.id) return;
       const owner = session.item.doc.created ?? "";
-      const replaced = this.#owner !== undefined && this.#owner !== owner;
-      this.#owner = owner;
 
-      if (!replaced) return;
-      this.#applied++;
-      this.#show(LiveState.Loading());
-      this.reload();
+      if (this.#owner !== undefined && this.#owner !== owner) this.reset(owner);
+      else this.#owner = owner;
     };
 
     const show = () => {

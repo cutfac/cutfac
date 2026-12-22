@@ -14,7 +14,7 @@ const summary = (id: string) => ({ ...video, id, title: id });
 
 const changed = (id: string) => episode(id, video.created);
 
-test("bulk archive offers Undo only for the two successful items alongside one stale notice", async () => {
+test("bulk archive offers Undo only for successes and reports both stale and offline Undo failures", async () => {
   const { archiveItems } = await import("../web/src/lib/items.ts");
   const { api } = await import("../web/src/api.ts");
   const { StaleRevisionError } = await import("../web/src/api/client.ts");
@@ -44,6 +44,11 @@ test("bulk archive offers Undo only for the two successful items alongside one s
 
   if (!(action instanceof Object) || !("onClick" in action)) throw new Error("No Undo action");
   expect(action.label).toBe(en.itemActions.undo);
+  writes
+    .mockRejectedValueOnce(new Error("Offline"))
+    .mockRejectedValueOnce(
+      new StaleRevisionError({ part: "item", current: "moved", message: "Changed" }),
+    );
   // SAFETY: The toast's Undo handler does not read the event.
   action.onClick({} as never);
   await flush();
@@ -54,6 +59,12 @@ test("bulk archive offers Undo only for the two successful items alongside one s
       { owner: video.created!, item: `saved-${id}` },
     ]),
   );
+  expect(
+    errors.mock.calls
+      .slice(1)
+      .map(([message]) => message)
+      .toSorted(),
+  ).toEqual(["Offline", en.item.staleWrite].toSorted());
 });
 
 test("concurrent stale moves update one visible notice", async () => {
