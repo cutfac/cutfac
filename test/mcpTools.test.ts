@@ -20,7 +20,9 @@ const Created = Schema.Struct({ id: Schema.String });
 
 const Updated = Schema.Struct({ status: Schema.String });
 
-const Revisions = Schema.Struct({ revisions: Schema.Struct({ item: Schema.String }) });
+const Revisions = Schema.Struct({
+  revisions: Schema.Struct({ item: Schema.String, film: Schema.optionalKey(Schema.String) }),
+});
 
 const FreeVersion = Schema.Struct({ freeVersion: Schema.optional(Schema.String) });
 
@@ -83,6 +85,7 @@ describe("the MCP server's tools", () => {
         expect(created.id).toBe("demo/first-post");
 
         const { revisions } = yield* server.call("get_item", { id: created.id }, Revisions);
+        expect(revisions.film).toBe("none");
 
         const updated = yield* server.call(
           "update_item",
@@ -112,8 +115,8 @@ describe("the MCP server's tools", () => {
         yield* updateDetails(item.id, { notes: "The user's words" });
         const text = yield* ws.readText(`${item.dir}/item.yaml`);
 
-        const unread = yield* Effect.flip(
-          server.call("update_item", { id: item.id, notes: "Mine" }, Updated),
+        const unread = yield* Effect.forEach([{}, { revision: "" }, { revision: "  " }], (base) =>
+          Effect.flip(server.call("update_item", { id: item.id, notes: "Mine", ...base }, Updated)),
         );
 
         const stale = yield* Effect.flip(
@@ -124,7 +127,10 @@ describe("the MCP server's tools", () => {
           ),
         );
 
-        expect(unread.message).toContain("revision");
+        for (const error of unread)
+          expect(error.message).toBe(
+            "Pass the item's revision: call get_item and send its revisions.item as revision, then retry.",
+          );
         expect(stale.message).toBe(
           "This video's details changed since they were read. Read them again and retry.",
         );

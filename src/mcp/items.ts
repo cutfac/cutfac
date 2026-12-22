@@ -7,7 +7,7 @@ import { awaitsDecision } from "../core/editVariants.ts";
 import { InvalidRequest } from "../core/errors.ts";
 import { updateDetails } from "../core/history.ts";
 import { loadHistory } from "../core/historyStore.ts";
-import { ownerOf } from "../core/itemRevision.ts";
+import { NO_REVISION, ownerOf } from "../core/itemRevision.ts";
 import { getItem, listItems } from "../core/items.ts";
 import { asAttached, loadKept } from "../core/keptStore.ts";
 import { addLinkedVideo } from "../core/linkedVideos.ts";
@@ -102,9 +102,7 @@ const ItemDetail = Schema.Struct({
     planning: Schema.String,
     history: Schema.String,
     kept: Schema.String,
-    film: Schema.optionalKey(
-      Schema.String.annotate(describe("the composition's revision, when there is one")),
-    ),
+    film: Schema.String.annotate(describe("the composition's revision, or 'none' without one")),
   }).annotate(
     describe(
       "tokens of the item's files as this call read them; a write that sends one saves nothing if its file changed since",
@@ -184,9 +182,11 @@ const UpdateItem = tool("update_item", {
     "is never overwritten. Use add_video_reference to download a video link and resolve_feedback to close a request.",
   parameters: Schema.Struct({
     id: Id,
-    revision: Schema.String.annotate(
-      describe(
-        "revisions.item from get_item, the item as you read it; if it changed since, nothing is saved: call get_item again and retry",
+    revision: Schema.optionalKey(
+      Schema.String.annotate(
+        describe(
+          "required: revisions.item from get_item; if it changed since, nothing is saved: call get_item again and retry",
+        ),
       ),
     ),
     ...ItemPatch.fields,
@@ -312,7 +312,7 @@ export const itemsHandlers = ItemsToolkit.toLayer(
                 planning: read.revision,
                 history: history.revision,
                 kept: keptRead.revision,
-                ...(Option.isSome(film) && { film: film.value.revision }),
+                film: Option.isSome(film) ? film.value.revision : NO_REVISION,
               },
             };
           }),
@@ -338,7 +338,8 @@ export const itemsHandlers = ItemsToolkit.toLayer(
 
             yield* guardRun();
 
-            if (revision.trim() === "") return yield* new InvalidRequest({ message: READ_FIRST });
+            if (revision === undefined || revision.trim() === "")
+              return yield* new InvalidRequest({ message: READ_FIRST });
             const located = yield* getItem(id);
 
             const item = yield* updateDetails(id, patch, {
