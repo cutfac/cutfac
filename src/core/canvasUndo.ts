@@ -2,7 +2,7 @@ import { Result } from "effect";
 
 import type { CanvasChangeRecord, CanvasSkip } from "./canvasChange.ts";
 import { frozenArrows } from "./canvasFigureEdit.ts";
-import { canvasFingerprint } from "./canvasFingerprint.ts";
+import { blockedRemovals, canvasFingerprint } from "./canvasFingerprint.ts";
 import { canvasLookup } from "./canvasLayout.ts";
 import type { Planning } from "./planning.ts";
 import {
@@ -41,13 +41,15 @@ export function undoCanvasEdit(
     item.rev === record.revision &&
     (left === undefined || left[item.id] === canvasFingerprint(item));
 
+  const blocked = blockedRemovals(canvas.items, (arrow) => !asLeft(arrow));
+
   for (const entry of record.entries) {
     const index = items.findIndex((item) => item.id === entry.id);
 
     if (entry.change === "added") {
       const item = items[index];
 
-      if (asLeft(item)) {
+      if (asLeft(item) && !blocked.has(item.id)) {
         removed.push(item.id);
         items = items.toSpliced(index, 1);
       } else {

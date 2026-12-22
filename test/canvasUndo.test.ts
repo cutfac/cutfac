@@ -77,7 +77,7 @@ test("undoing a row move does not roll back a later storyboard revision", () => 
   expect(undone.canvas.items).toEqual([{ ...row, version: "v2", rev: 3 }]);
 });
 
-it.effect("undo freezes an arrow at the removed note using the other cut's current position", () =>
+it.effect("undo keeps a newly bound note that a fresh request can remove", () =>
   Effect.gen(function* () {
     const item = yield* openBoard();
     const [version] = (yield* readPlanning(item)).versions;
@@ -94,7 +94,7 @@ it.effect("undo freezes an arrow at the removed note using the other cut's curre
       ops: [{ op: "add", note: { text: "Opening", x: -400, y: 332 } }],
     });
 
-    yield* changePlanning(item.id, {
+    const later = yield* changePlanning(item.id, {
       kind: "canvas",
       ops: [
         {
@@ -113,7 +113,20 @@ it.effect("undo freezes an arrow at the removed note using the other cut's curre
     });
 
     const undone = yield* changePlanning(item.id, { kind: "canvas-undo", feedback: feedback.id });
-    const arrow = undone.canvas?.items.find((entry) => entry.kind === "arrow");
+    expect(undone.canvas).toEqual(later.canvas);
+    expect(undone.canvasChanges?.at(-1)?.undone?.skipped).toEqual([
+      { id: added[0]!, reason: "changed after the agent's change" },
+    ]);
+
+    const fresh = yield* requestEdit(item.id, {
+      body: "Remove the opening label",
+      canvas: { selected: added },
+    });
+
+    yield* applyAgentCanvas(item.id, fresh.feedback.id, fresh.feedback.canvas!, {
+      ops: [{ op: "remove", id: added[0]! }],
+    });
+    const arrow = (yield* readPlanning(item)).canvas?.items.find((entry) => entry.kind === "arrow");
 
     expect(arrow).toMatchObject({ x: -154.5, y: 420, end: { x: 165, y: 0, bind: { to } } });
     expect(arrow?.start).toEqual({ x: 0, y: 0 });

@@ -103,27 +103,27 @@ test("an item only rebuilt in another field order still takes the agent's change
   expect(result).toMatchObject({ changed: ["a"], skipped: [] });
 });
 
-// Regression: moving a note redrew the arrow bound to it without a new stamp, and the agent's
-// change to that arrow was skipped as if the user had changed it.
+const free = {
+  id: "free",
+  kind: "arrow",
+  x: 0,
+  y: 0,
+  start: { x: 0, y: 0 },
+  end: { x: 100, y: 0 },
+  rev: 1,
+} as const;
+
+const pointer = (id: string, to: string) => ({ ...free, id, start: { x: 0, y: 0, bind: { to } } });
+
 test("an arrow redrawn for the note it is bound to still takes the agent's change", () => {
   const target = note("n1", "Target", 1);
-
-  const drawn: CanvasItem = {
-    id: "arrow",
-    kind: "arrow",
-    x: 0,
-    y: 0,
-    start: { x: 0, y: 0, bind: { to: "n1" } },
-    end: { x: 100, y: 0 },
-    rev: 1,
-  };
+  const drawn = pointer("arrow", "n1");
 
   const redrawn: CanvasItem = {
     ...drawn,
     x: 10,
     y: -5,
-    start: { x: 0, y: 5, bind: { to: "n1" } },
-    end: { x: 90, y: 0 },
+    end: { x: 90, y: 5 },
   };
 
   const result = applied({ items: [target, redrawn] }, asked(drawn), {
@@ -133,4 +133,73 @@ test("an arrow redrawn for the note it is bound to still takes the agent's chang
   });
 
   expect(result).toMatchObject({ changed: ["arrow"], skipped: [] });
+});
+
+test("after a restore, connect skips changed free ends but still edits a layout-shifted arrow", () => {
+  const half = pointer("half", "n");
+  const shifted = { ...free, id: "shifted" };
+  const n = note("n", "Target", 1);
+
+  const changed = [
+    { ...free, start: { x: 0, y: 10 }, rev: 3 },
+    { ...half, x: 10, y: -5, start: { ...half.start, y: 5 }, end: { x: 90, y: 0 }, rev: 3 },
+  ];
+
+  const result = Result.getOrThrow(
+    applyCanvasEdit({
+      canvas: { items: [n, ...changed, { ...shifted, y: 440 }] },
+      request: {
+        selected: [],
+        revision: 8,
+        fingerprints: canvasFingerprints([n, free, half, shifted], []),
+      },
+      edit: edit([
+        { op: "connect", id: "free", start: { x: 0, y: 50 } },
+        { op: "connect", id: "half", end: { x: 100, y: 50 } },
+        { op: "connect", id: "shifted", end: { x: 100, y: 490 } },
+      ]),
+      feedback: "fb",
+      stamp: 4,
+      at: "t4",
+    }),
+  );
+
+  expect(result.applied.changed).toEqual(["shifted"]);
+  expect(result.canvas.items.slice(1, 3)).toEqual(changed);
+  expect(result.applied.skipped).toEqual([
+    { id: "free", reason: "changed on the board after the request" },
+    { id: "half", reason: "changed on the board after the request" },
+  ]);
+});
+
+test("removing a selected note skips new or changed arrow bindings without partially unbinding", () => {
+  const selected = ["a", "b", "c"];
+  const notes = selected.map((id) => note(id, id, 1));
+  const a = pointer("first", "a");
+  const b = pointer("changed", "b");
+  const c = pointer("unchanged", "c");
+  const arrows = [a, { ...pointer("later", "a"), rev: 3 }, { ...b, text: "Mine", rev: 3 }];
+
+  const result = Result.getOrThrow(
+    applyCanvasEdit({
+      canvas: { items: [...notes, ...arrows, c] },
+      request: {
+        selected,
+        revision: 8,
+        fingerprints: canvasFingerprints([...notes, a, b, c], selected),
+      },
+      edit: edit(selected.map((id) => ({ op: "remove", id }))),
+      feedback: "fb",
+      stamp: 4,
+      at: "t4",
+    }),
+  );
+
+  expect(result.applied.removed).toEqual(["c"]);
+  expect(result.applied.changed).toEqual(["unchanged"]);
+  expect(result.applied.skipped).toEqual([
+    { id: "a", reason: "changed on the board after the request" },
+    { id: "b", reason: "changed on the board after the request" },
+  ]);
+  expect(result.canvas.items.slice(0, -1)).toEqual([...notes.slice(0, 2), ...arrows]);
 });

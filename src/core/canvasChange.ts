@@ -10,7 +10,7 @@ import {
   resolvedFigure,
   syncRowBindings,
 } from "./canvasFigureEdit.ts";
-import { canvasFingerprint } from "./canvasFingerprint.ts";
+import { blockedRemovals, canvasFingerprint } from "./canvasFingerprint.ts";
 import { canvasLookup, NOTE_HEIGHT, NOTE_WIDTH } from "./canvasLayout.ts";
 import type { BindLookup } from "./figureModel.ts";
 import { slugify } from "./fileName.ts";
@@ -206,9 +206,14 @@ export function applyCanvasEdit(
 
   const gone = (id: string) => seen?.[id] !== undefined && !byId.has(id);
 
+  const blocked = blockedRemovals(canvas.items, (arrow) => stale(arrow.id));
+
+  const staleOp = (op: Exclude<CanvasEditOp, { op: "add" }>) =>
+    stale(op.id) || (op.op === "remove" && blocked.has(op.id));
+
   const removedNotes = new Set(
     edit.ops.flatMap((op) =>
-      op.op === "remove" && !stale(op.id) && byId.get(op.id)?.kind === "note" ? [op.id] : [],
+      op.op === "remove" && !staleOp(op) && byId.get(op.id)?.kind === "note" ? [op.id] : [],
     ),
   );
 
@@ -323,7 +328,7 @@ export function applyCanvasEdit(
         `Only change the selected items (${request.selected.join(", ")}). Add a note instead of changing ${op.id}.`,
       );
 
-    if (stale(op.id)) {
+    if (staleOp(op)) {
       skipStale(op.id);
       continue;
     }

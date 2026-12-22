@@ -195,20 +195,50 @@ test("removal freezes a bound end at the visible outline, and one undo restores 
   ]);
 });
 
-test("undoing an addition freezes an arrow the user drew to it later", () => {
+test("only legacy undo freezes an unseen arrow with the agent's revision after a restore", () => {
   const result = Result.getOrThrow(apply([], [{ op: "add", figure: box }]));
 
   const later = {
     ...arrow,
     y: 100,
     end: { x: 20, y: 0, bind: { to: "subject" } },
-    rev: 3,
+    rev: 2,
   };
 
   const after = { items: [...result.canvas.items, later] };
-  const undone = Result.getOrThrow(undoCanvasEdit(after, result.record, 4, "t4"));
+  const { fingerprints: _, ...legacy } = result.record;
+  const frozen = Result.getOrThrow(undoCanvasEdit(after, legacy, 4, "t4"));
+  expect(frozen.canvas.items).toEqual([{ ...later, end: { x: 253.75, y: 0 }, rev: 4 }]);
 
-  expect(undone.canvas.items).toEqual([{ ...later, end: { x: 253.75, y: 0 }, rev: 4 }]);
+  const undone = Result.getOrThrow(undoCanvasEdit(after, result.record, 4, "t4"));
+  expect(undone.canvas).toEqual(after);
+  expect(undone.record.undone?.skipped).toEqual([
+    { id: "subject", reason: "changed after the agent's change" },
+  ]);
+});
+
+test("undo leaves the target of a changed agent arrow but removes the other additions", () => {
+  const result = Result.getOrThrow(
+    apply(
+      [],
+      [
+        { op: "add", figure: box },
+        {
+          op: "add",
+          figure: { kind: "arrow", id: "pan", start: { x: 0, y: 0 }, end: { to: box.id } },
+        },
+        { op: "add", note: { x: 0, y: 200, text: "Extra" } },
+      ],
+    ),
+  );
+
+  const changed = result.canvas.items.map((item) =>
+    item.kind === "arrow" ? { ...item, text: "Mine" } : item,
+  );
+
+  const undone = Result.getOrThrow(undoCanvasEdit({ items: changed }, result.record, 3, "t3"));
+  expect(undone.canvas.items).toEqual(changed.slice(0, 2));
+  expect(undone.record.undone?.skipped.map(({ id }) => id)).toEqual(["subject", "pan"]);
 });
 
 test("a missing, removed or connector target cannot leave a dangling binding", () => {

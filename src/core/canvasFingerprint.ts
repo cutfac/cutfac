@@ -1,6 +1,6 @@
 import { Option, Schema } from "effect";
 
-import type { Terminal } from "./canvasFigure.ts";
+import type { CanvasArrow, Terminal } from "./canvasFigure.ts";
 import { fnv1a } from "./fileName.ts";
 import { CanvasItem } from "./planningCanvas.ts";
 
@@ -8,7 +8,15 @@ import { CanvasItem } from "./planningCanvas.ts";
 const ordered = (item: CanvasItem): CanvasItem =>
   Option.getOrElse(Schema.encodeOption(CanvasItem)(item), () => item);
 
-const bound = ({ bind }: Terminal) => ({ bind });
+const isItemId = Schema.is(Schema.String);
+
+const targets = (arrow: CanvasArrow) => [arrow.start.bind?.to, arrow.end.bind?.to].filter(isItemId);
+
+/** An arrow the edit can't touch must keep both of its targets, too. */
+export const blockedRemovals = (
+  items: ReadonlyArray<CanvasItem>,
+  stale: (arrow: CanvasArrow) => boolean,
+) => new Set(items.flatMap((item) => (item.kind === "arrow" && stale(item) ? targets(item) : [])));
 
 /**
  * What someone wrote on an item, apart from where it sits. Laying out alternatives moves items,
@@ -16,7 +24,7 @@ const bound = ({ bind }: Terminal) => ({ bind });
  * without a new revision stamp; a move someone makes still shows in the stamp.
  */
 const written = (item: CanvasItem) => {
-  const { rev: _rev, x: _x, y: _y, ...content } = ordered(item);
+  const { rev: _rev, x, y, ...content } = ordered(item);
 
   if (content.kind === "row") {
     const { version: _version, ...row } = content;
@@ -24,9 +32,17 @@ const written = (item: CanvasItem) => {
     return row;
   }
 
-  if (content.kind !== "arrow") return content;
+  if (
+    content.kind !== "arrow" ||
+    (content.start.bind === undefined && content.end.bind === undefined)
+  )
+    return content;
 
-  return { ...content, start: bound(content.start), end: bound(content.end) };
+  // Redrawing a bound end can move the origin and rebase the opposite free end.
+  const terminal = (end: Terminal) =>
+    end.bind === undefined ? { x: x + end.x, y: y + end.y } : { bind: end.bind };
+
+  return { ...content, start: terminal(content.start), end: terminal(content.end) };
 };
 
 /**
@@ -43,8 +59,13 @@ export const canvasFingerprints = (
   const chosen = new Set(selected);
 
   return Object.fromEntries(
-    items.flatMap((item) =>
-      chosen.size === 0 || chosen.has(item.id) ? [[item.id, canvasFingerprint(item)]] : [],
-    ),
+    items.flatMap((item) => {
+      const included =
+        chosen.size === 0 ||
+        chosen.has(item.id) ||
+        (item.kind === "arrow" && targets(item).some((id) => chosen.has(id)));
+
+      return included ? [[item.id, canvasFingerprint(item)]] : [];
+    }),
   );
 };
