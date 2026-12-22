@@ -369,7 +369,6 @@ export const pruneVersions = Effect.fn("edits.pruneVersions")(function* (
   id: string,
   ifMatch?: IfMatch,
 ) {
-  const ws = yield* Workspace;
   const folders = yield* Ref.make<ReadonlyArray<string>>([]);
 
   const prune = mutateItem(
@@ -394,6 +393,7 @@ export const pruneVersions = Effect.fn("edits.pruneVersions")(function* (
     },
     (save) =>
       Effect.gen(function* () {
+        const ws = yield* Workspace;
         yield* save;
 
         for (const dir of yield* Ref.get(folders)) yield* ws.remove(dir);

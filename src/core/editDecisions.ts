@@ -89,8 +89,6 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
   feedbackId: string,
   ifMatch?: IfMatch,
 ) {
-  const ws = yield* Workspace;
-
   return yield* decide(id, feedbackId, ifMatch, ({ entry }) =>
     Effect.gen(function* () {
       // Versions not picked from, or a pick undone, already left the media as it was.
@@ -121,6 +119,7 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
       } else if (!asItWas) {
         if (media === undefined || before === undefined) return yield* noBefore;
 
+        const ws = yield* Workspace;
         yield* ws.copy(`${item.dir}/${before}`, `${item.dir}/${media}`);
         yield* restoreComposition(item, media);
         yield* recordMedia(item, [{ media, file: before }], { cause: "restore", feedbackId });
@@ -181,8 +180,6 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
   ifMatch?: IfMatch,
   take?: SeenTake,
 ) {
-  const ws = yield* Workspace;
-
   return yield* decide(id, feedbackId, ifMatch, ({ item: read, entry, film }) =>
     Effect.gen(function* () {
       const { variants, chosen } = yield* chosenTake(entry, variantId, take);
@@ -200,6 +197,7 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
 
       const item = yield* snapshotAfterInLock(id, feedbackId);
       const { media } = variants;
+      const ws = yield* Workspace;
 
       if (chosen.revision !== undefined) {
         let master: string | undefined;

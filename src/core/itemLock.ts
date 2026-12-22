@@ -45,29 +45,36 @@ const mapLockErrors = <A, E, R>(effect: Effect.Effect<A, E, R>, kind: Kind) =>
     ),
   );
 
+const withLease = Effect.fnUntraced(function* <A, E, R>(
+  kind: Kind,
+  item: Pick<Item, "id">,
+  work: (lease: Lease) => Effect.Effect<A, E, R>,
+  wait = WAITS[kind],
+) {
+  const ws = yield* Workspace;
+  const name = yield* lockName(item.id);
+
+  return yield* ws.exclusive(
+    kind + ":" + name,
+    Effect.scoped(
+      Effect.gen(function* () {
+        const lease = yield* acquireLock(lockPath(kind, name), wait).pipe(
+          Effect.catchTag("LockBusy", () => Effect.fail(conflictFor(kind))),
+        );
+
+        return yield* mapLockErrors(work(lease), kind);
+      }),
+    ),
+  );
+});
+
 /** The lease is named by `lockName`, in this process and in the lock file. */
 export function withItemLease<A, E, R>(
   kind: Kind,
   item: Pick<Item, "id">,
   work: (lease: Lease) => Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E | Conflict | WorkspaceError, R | Workspace> {
-  return Effect.gen(function* () {
-    const ws = yield* Workspace;
-    const name = yield* lockName(item.id);
-
-    return yield* ws.exclusive(
-      kind + ":" + name,
-      Effect.scoped(
-        Effect.gen(function* () {
-          const lease = yield* acquireLock(lockPath(kind, name), WAITS[kind]).pipe(
-            Effect.catchTag("LockBusy", () => Effect.fail(conflictFor(kind))),
-          );
-
-          return yield* mapLockErrors(work(lease), kind);
-        }),
-      ),
-    );
-  });
+  return withLease(kind, item, work);
 }
 
 /**
@@ -104,8 +111,18 @@ const fenced = Effect.fnUntraced(function* <A, E, R>(lease: Lease, work: Effect.
   );
 });
 
-const guarded = <A, E, R>(kind: Kind, item: Pick<Item, "id">, work: Effect.Effect<A, E, R>) =>
-  withItemLease(kind, item, (lease) => fenced(lease, work));
+const guarded = <A, E, R>(
+  kind: Kind,
+  item: Pick<Item, "id">,
+  work: Effect.Effect<A, E, R>,
+  wait?: LockOptions,
+) => withLease(kind, item, (lease) => fenced(lease, work), wait);
+
+/** Wait up to a minute for another process's style check or publish. Never replay the work. */
+export const withFilmLockWaiting = <A, E, R>(
+  item: Pick<Item, "id">,
+  work: Effect.Effect<A, E, R>,
+) => guarded("composition", item, work, { timeoutMs: 60_000, maxDelayMs: 100 });
 
 export const planFile = (item: Pick<Item, "dir">) => `${item.dir}/planning.json`;
 

@@ -4,7 +4,7 @@ import { editDir } from "./editFiles.ts";
 import { saveBefore } from "./editSnapshots.ts";
 import { InvalidRequest, type NotFound, type StaleRevision } from "./errors.ts";
 import { type IfMatch, staleRevision } from "./itemRevision.ts";
-import { findFeedback, getItem, type Item, mutateItem, updateFeedback } from "./items.ts";
+import { findFeedback, getItem, mutateItem, updateFeedback } from "./items.ts";
 import type { AgentName, AgentPick, Feedback, ItemDoc } from "./schema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
@@ -64,22 +64,6 @@ export const beginEdit = Effect.fn("edits.beginEdit")(function* (id: string, fee
   );
 
   return { item: next, feedback: yield* findFeedback(next, feedbackId) };
-});
-
-/**
- * `item` as the run started for the request will save it: out of the waiting line. For display
- * only: `revision` stays the token of the bytes `item` was read from, which this doc no longer is.
- */
-export const leftLine = (item: Item, feedbackId: string): Item => ({
-  ...item,
-  doc: {
-    ...item.doc,
-    feedback: item.doc.feedback.map((entry) =>
-      entry.id === feedbackId
-        ? { ...entry, waiting: undefined, model: undefined, effort: undefined }
-        : entry,
-    ),
-  },
 });
 
 /**

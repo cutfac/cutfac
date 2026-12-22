@@ -299,7 +299,9 @@ export const exportComposition = Effect.fn("composition.export")(
     const delivered = yield* withFilmLock(
       item,
       Effect.gen(function* () {
-        if (yield* ws.exists(stopPath(item.id))) return yield* new ExportStopped();
+        const lockedWs = yield* Workspace;
+
+        if (yield* lockedWs.exists(stopPath(item.id))) return yield* new ExportStopped();
 
         const result = Option.orElse(built, () =>
           Option.map(before, ({ digest }) => ({ digest, file: dest })),
@@ -322,10 +324,10 @@ export const exportComposition = Effect.fn("composition.export")(
 
         yield* checkRevision(item, doc, assets);
 
-        if (yield* ws.exists(stopPath(item.id))) return yield* new ExportStopped();
+        if (yield* lockedWs.exists(stopPath(item.id))) return yield* new ExportStopped();
 
         if (!whole) {
-          yield* ws.publish(Option.getOrThrow(built).file, dest);
+          yield* lockedWs.publish(Option.getOrThrow(built).file, dest);
 
           return Option.none<{ digest: string; output: string }>();
         }

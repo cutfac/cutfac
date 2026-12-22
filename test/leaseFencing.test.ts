@@ -1,9 +1,11 @@
 import { expect } from "bun:test";
 
-import { Context, Deferred, Effect, Fiber, Layer, Option, Result } from "effect";
+import { Context, Deferred, Effect, Fiber, Layer, Option, Ref, Result } from "effect";
 
-import { loadFilm, saveFilm } from "../src/core/compositionStore.ts";
-import { requestEdit } from "../src/core/edits.ts";
+import { withFilmLockWaiting } from "../src/core/compositionEdits.ts";
+import { loadFilm, saveFilm, withFilmLock } from "../src/core/compositionStore.ts";
+import { pickVariant, requestEdit } from "../src/core/edits.ts";
+import { saveVariant } from "../src/core/editVariants.ts";
 import { Conflict, WorkspaceError } from "../src/core/errors.ts";
 import { staleRevision } from "../src/core/itemRevision.ts";
 import { addFeedback, createItem, getItem } from "../src/core/items.ts";
@@ -143,6 +145,64 @@ it.live("an expired film writer cannot replace a newer film or roll its review b
     );
     expect(yield* loadFilm(item)).toEqual(newer);
     expect(yield* itemFiles(item.id)).toEqual(yield* Deferred.await(saved));
+  }),
+);
+
+it.live("a waiting film lock reports a lost lease as Conflict without replaying the work", () =>
+  Effect.gen(function* () {
+    const item = yield* createItem({ title: "Waiting" });
+    const runs = yield* Ref.make(0);
+    const file = `${item.dir}/notes.txt`;
+    const write = (text: string) => Effect.flatMap(Workspace, (ws) => ws.writeText(file, text));
+
+    yield* takeover(
+      "compositions",
+      withFilmLockWaiting(
+        item,
+        Effect.gen(function* () {
+          yield* Ref.update(runs, (n) => n + 1);
+          yield* write("started");
+          yield* write("finished");
+        }),
+      ),
+      (ws, pause) => ({
+        writeText: (path, text) =>
+          Effect.andThen(ws.writeText(path, text), path === file ? pause : Effect.void),
+      }),
+      withFilmLock(item, write("newer")),
+    );
+    expect(yield* Ref.get(runs)).toBe(1);
+  }),
+);
+
+it.live("a pick that loses the film lease cannot overwrite the newer pick's media", () =>
+  Effect.gen(function* () {
+    const ws = yield* Workspace;
+    const { id, dir } = yield* createItem({ title: "Pick" });
+    const media = `${dir}/clip.mp4`;
+    yield* ws.writeText(media, "original");
+
+    const { feedback } = yield* requestEdit(id, {
+      body: "Try two",
+      media: "clip.mp4",
+      variants: 2,
+    });
+
+    yield* ws.writeText(media, "old");
+    const { variant: old } = yield* saveVariant(id, feedback.id, "Old");
+    yield* ws.writeText(media, "newer");
+    const { variant: newer } = yield* saveVariant(id, feedback.id, "Newer");
+
+    yield* takeover(
+      "compositions",
+      pickVariant(id, feedback.id, old.id),
+      (first, pause) => ({
+        copy: (from, to) =>
+          Effect.andThen(first.copy(from, to), from === `${dir}/${old.file}` ? pause : Effect.void),
+      }),
+      pickVariant(id, feedback.id, newer.id),
+    );
+    expect(yield* ws.readText(media)).toBe("newer");
   }),
 );
 
