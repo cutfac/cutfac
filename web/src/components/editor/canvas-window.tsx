@@ -11,7 +11,7 @@ import {
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 
-import { usePointerDrag, usePointerDragWindow } from "@/components/item-pointer-provider";
+import { usePointerDrag, usePointerDragWindow } from "@/components/pointer-drag-session";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 

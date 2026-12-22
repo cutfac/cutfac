@@ -12,6 +12,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 
+import { PointerDragSession, type DragOrigin } from "@/components/pointer-drag-session";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 import { videoId } from "../../../src/core/sceneSchema.ts";
@@ -22,7 +23,7 @@ import { pointerTarget, trackPointerDrag } from "../lib/drop-guard.ts";
 import { pointerKey, wholeVersion, type PointerInput } from "../lib/item-pointer.ts";
 import { LiveState } from "../lib/live.ts";
 import { clearHeldPointers } from "../lib/newVideo.ts";
-import { carriesPointer, readPointerDrag, writePointerDrag } from "../lib/pointer-drag.ts";
+import { carriesPointer, readPointerDrag } from "../lib/pointer-drag.ts";
 import { releaseFrame } from "../lib/pointer-frames.ts";
 import { clearHandedPointers, handPointer } from "../lib/pointer-handoff.ts";
 import { cn } from "../lib/utils.ts";
@@ -33,18 +34,6 @@ interface Catalog {
 }
 
 const Items = createContext<Catalog | null>(null);
-
-interface DragOrigin {
-  source: string;
-  tab: boolean;
-}
-
-const Session = createContext<{
-  id: string;
-  start: (origin: DragOrigin, from: Document) => void;
-  finish: () => void;
-  registerWindow: (view: Window) => () => void;
-} | null>(null);
 
 const Origin = createContext<DragOrigin | null>(null);
 
@@ -162,20 +151,15 @@ function DragTracker({ children }: { children: ReactNode }) {
   );
 
   return (
-    <Session value={session}>
+    <PointerDragSession value={session}>
       <Origin value={origin}>
         <Hover value={hover?.target ?? null}>{children}</Hover>
       </Origin>
-    </Session>
+    </PointerDragSession>
   );
 }
 
-export function usePointerDragWindow(view: Window | undefined) {
-  const session = useContext(Session);
-  useEffect(() => {
-    if (view && view !== window) return session?.registerWindow(view);
-  }, [view, session]);
-}
+export { usePointerDrag, usePointerDragWindow } from "@/components/pointer-drag-session";
 
 export function ItemPointerProvider(props: { children: ReactNode }): ReactNode {
   const live = useLive("items", api.items);
@@ -196,23 +180,6 @@ export function usePointerItems() {
   if (!catalog) throw new Error("Missing ItemPointerProvider");
 
   return catalog.live;
-}
-
-export function usePointerDrag(origin?: "tab") {
-  const session = useContext(Session);
-
-  return (event: ReactDragEvent, pointer: ItemPointer) => {
-    if (session === null) event.preventDefault();
-    else {
-      writePointerDrag(event.dataTransfer, session.id, pointer);
-
-      if (!event.defaultPrevented)
-        session.start(
-          { source: videoId(pointer.item.id), tab: origin === "tab" },
-          event.currentTarget.ownerDocument,
-        );
-    }
-  };
 }
 
 export interface PointerLabel {
@@ -239,7 +206,7 @@ export function usePointerLabels(): (pointer: ItemPointer, seen?: string) => Poi
 }
 
 export function usePointerDrop(onDrop: ((pointer: ItemPointer) => void) | undefined) {
-  const session = useContext(Session);
+  const session = useContext(PointerDragSession);
   const hover = useContext(Hover);
   const id = useId();
   const enabled = session !== null && onDrop !== undefined;
