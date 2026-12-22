@@ -187,7 +187,16 @@ const applied = Effect.fnUntraced(function* (
   if ("add" in change) {
     const entry = { ...change.add, added };
 
-    if (kept.some((other) => keptId(other) === keptId(entry))) return current;
+    const existing = kept.find((other) => keptId(other) === keptId(entry));
+
+    if (existing !== undefined) {
+      if (existing.pointer.item.created !== entry.pointer.item.created)
+        return yield* new Conflict({
+          message: "This video is already kept as an older version. Relink or remove it first.",
+        });
+
+      return current;
+    }
 
     if (kept.length >= MAX_KEPT_POINTERS) return yield* tooMany();
 
@@ -234,9 +243,16 @@ export const changeKept = Effect.fn("kept.change")(function* (
   yield* withItemLease("item", { id: owner }, (lease) =>
     Effect.gen(function* () {
       const item = yield* getItem(owner);
-      const stored = yield* keptBytes(owner);
-      yield* checkMatch(ifMatch, "kept", ownerOf(item), keptRevision(stored));
       const reset = "reset" in named;
+
+      const stored = !reset
+        ? yield* keptBytes(owner)
+        : ifMatch === undefined
+          ? Option.none<Uint8Array>()
+          : yield* keptBytes(owner).pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()));
+
+      if (ifMatch !== undefined)
+        yield* checkMatch(ifMatch, "kept", ownerOf(item), keptRevision(stored));
 
       const current = reset
         ? EMPTY

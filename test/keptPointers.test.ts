@@ -7,6 +7,7 @@ import { acceptEdit } from "../src/core/editAccept.ts";
 import { restoreCodeFrom, saveCodeTo } from "../src/core/editCode.ts";
 import { Conflict, InvalidRequest, type WorkspaceError } from "../src/core/errors.ts";
 import { withItemLease } from "../src/core/itemLock.ts";
+import { NO_REVISION, ownerOf } from "../src/core/itemRevision.ts";
 import { type Item, addFeedback, createItem, getItem } from "../src/core/items.ts";
 import type { KeptChange } from "../src/core/keptPointers.ts";
 import { changeKept, keptDetail, keptOrEmpty, readKept } from "../src/core/keptStore.ts";
@@ -76,6 +77,46 @@ const whileLeased = <A, E, R>(
   });
 
 describe("videos kept on a video", () => {
+  it.effect("reject an add for a newer video under an already kept id", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const owner = yield* createItem({ title: "Owner" });
+      const source = yield* createItem({ title: "Before" });
+      yield* changeKept(owner.id, { add: to(source.id) });
+      yield* ws.remove(source.dir);
+      yield* TestClock.adjust("1 minute");
+      const replacement = yield* createItem({ title: "After", id: source.id });
+      expect(
+        yield* refusal(owner.id, { add: to(source.id, replacement.doc.created) }),
+      ).toBeInstanceOf(Conflict);
+      expect((yield* readKept(owner.id)).kept[0]?.pointer).toEqual(
+        to(source.id, source.doc.created),
+      );
+    }),
+  );
+
+  it.effect.each([{ guarded: false }, { guarded: true }])(
+    "reset replaces a symlink without touching its destination (guarded: $guarded)",
+    ({ guarded }) =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+        const fs = yield* FileSystem.FileSystem;
+        const owner = yield* createItem({ title: "Owner" });
+        yield* ws.writeText("other.json", "untouched");
+        yield* fs.symlink(yield* ws.abs("other.json"), yield* ws.abs(`${owner.dir}/pointers.json`));
+        const match = guarded ? { owner: ownerOf(owner), kept: NO_REVISION } : undefined;
+        yield* changeKept(owner.id, { reset: true }, match);
+        expect(yield* ids(owner.id)).toEqual([]);
+        expect(yield* ws.readText("other.json")).toBe("untouched");
+
+        if (guarded) {
+          const stale = yield* Effect.flip(changeKept(owner.id, { reset: true }, match));
+          expect(stale._tag).toBe("StaleRevision");
+          expect(stale).toMatchObject({ part: "kept" });
+        }
+      }),
+  );
+
   it.effect("are kept whole, each once, up to five, in pointers.json beside item.yaml", () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;

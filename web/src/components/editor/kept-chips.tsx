@@ -21,6 +21,8 @@ export interface KeptProps {
   item: ItemDetail;
 }
 
+const sameId = (a: string, b: string) => a.normalize() === b.normalize();
+
 function canAdd(item: ItemDetail, pointer: ItemPointer) {
   const t = messages();
   const { part, item: source } = pointer;
@@ -29,11 +31,11 @@ function canAdd(item: ItemDetail, pointer: ItemPointer) {
   if (part) {
     releaseFrame(part.key);
     toast(t.kept.wholeOnly);
-  } else if (videoId(source.id) === item.id) toast(t.pointers.self);
+  } else if (sameId(videoId(source.id), item.id)) toast(t.pointers.self);
   else if (item.keptError !== undefined) toast.error(t.kept.error);
   else if (
     entries.length >= MAX_KEPT_POINTERS &&
-    !entries.some((entry) => entry.pointer.item.id === source.id)
+    !entries.some((entry) => sameId(entry.pointer.item.id, source.id))
   )
     toast(t.kept.limit(MAX_KEPT_POINTERS));
   else return true;
@@ -59,12 +61,22 @@ export function useKeptChange({ item }: KeptProps) {
         send: () => api.changeKept(id, change, match),
         onStale: (fresh) => {
           if ("reset" in change || "relink" in change || fresh.keptError) return "notify";
-          const target = "add" in change ? change.add.item.id : change.remove;
-          const entry = fresh.kept?.find(({ pointer }) => pointer.item.id === target);
-          const seen = item.kept?.find(({ pointer }) => pointer.item.id === target);
-          const expected = "add" in change ? change.add : seen?.pointer;
 
-          if (entry && entry.pointer.item.created !== expected?.item.created) return "notify";
+          if ("remove" in change) {
+            const entry = fresh.kept?.find(({ pointer }) => sameId(pointer.item.id, change.remove));
+
+            if (!entry) return "drop";
+            const seen = item.kept?.find(({ pointer }) => sameId(pointer.item.id, change.remove));
+
+            if (entry.pointer.item.created !== seen?.pointer.item.created) return "notify";
+          } else {
+            const entry = fresh.kept?.find(({ pointer }) =>
+              sameId(pointer.item.id, change.add.item.id),
+            );
+
+            if (entry && entry.pointer.item.created !== change.add.item.created) return "notify";
+          }
+
           match = { ...match, kept: fresh.revisions.kept };
 
           return "retry";
@@ -88,7 +100,15 @@ export function KeptChips(
   const t = useMessages();
   const label = usePointerLabels();
   const entries = item.kept ?? [];
-  const [picker, setPicker] = useState<{ owner: string; from?: string }>();
+
+  const [picker, setPicker] = useState<{
+    owner: string;
+    ownerCreated?: string | undefined;
+    from?: string;
+    fromCreated?: string | undefined;
+    revision?: string | undefined;
+  }>();
+
   const list = useRef<HTMLUListElement>(null);
   const removing = useRef(new Set<string>());
   const change = useKeptChange(props);
@@ -96,15 +116,32 @@ export function KeptChips(
   const add = (pointer: ItemPointer) => void change({ add: pointer });
   const target = usePointerDrop(videoId(item.id) === item.id && !error ? add : undefined);
 
-  if (
-    picker &&
-    (picker.owner !== item.id ||
+  if (picker) {
+    const { from } = picker;
+
+    if (
+      picker.owner !== item.id ||
+      picker.ownerCreated !== item.doc.created ||
       error ||
-      !entries.length ||
-      (picker.from !== undefined &&
-        !entries.some(({ pointer }) => pointer.item.id === picker.from)))
-  )
-    setPicker(undefined);
+      !entries.length
+    )
+      setPicker(undefined);
+    else if (from !== undefined) {
+      const entry = entries.find(({ pointer }) => sameId(pointer.item.id, from));
+
+      if (
+        !entry ||
+        entry.pointer.item.created !== picker.fromCreated ||
+        picker.revision !== item.revisions.kept
+      )
+        setPicker(undefined);
+      else {
+        const { state } = label(entry.pointer, entry.title);
+
+        if ((state === "loading" ? entry.state : state) === "available") setPicker(undefined);
+      }
+    }
+  }
 
   if (!target.drag && !error && !entries.length && (chat || !item.doc.sources.length)) return null;
 
@@ -212,7 +249,15 @@ export function KeptChips(
                     pill
                     size="xs"
                     aria-label={`${t.kept.relink}: ${title}`}
-                    onClick={() => setPicker({ owner: item.id, from: id })}
+                    onClick={() =>
+                      setPicker({
+                        owner: item.id,
+                        ownerCreated: item.doc.created,
+                        from: id,
+                        fromCreated: pointer.item.created,
+                        revision: item.revisions.kept,
+                      })
+                    }
                   >
                     {t.kept.relink}
                   </Button>
@@ -230,7 +275,7 @@ export function KeptChips(
               aria-label={t.pointers.choose}
               title={t.pointers.choose}
               disabled={entries.length >= MAX_KEPT_POINTERS}
-              onClick={() => setPicker({ owner: item.id })}
+              onClick={() => setPicker({ owner: item.id, ownerCreated: item.doc.created })}
             >
               <PlusIcon />
             </Button>
@@ -248,7 +293,10 @@ export function KeptChips(
           input={{
             ownerId: item.id,
             pointers: entries
-              .filter(({ pointer }) => pointer.item.id !== picker?.from)
+              .filter(
+                ({ pointer }) =>
+                  picker?.from === undefined || !sameId(pointer.item.id, picker.from),
+              )
               .map(({ pointer }) => pointer),
             onAdd: pick,
             onRemove: (id) => void change({ remove: id }),

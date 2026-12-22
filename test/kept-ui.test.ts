@@ -1,14 +1,7 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 
 import { Option } from "effect";
-import {
-  act,
-  cloneElement,
-  createElement,
-  useLayoutEffect,
-  useState,
-  type MouseEvent,
-} from "react";
+import { act, cloneElement, createElement, useLayoutEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { sceneId } from "../src/core/sceneSchema.ts";
@@ -20,20 +13,14 @@ import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { LiveState } from "../web/src/lib/live.ts";
 import { holdDraft } from "../web/src/lib/newVideo.ts";
 import { itemWith, request } from "./boardRequests.ts";
-import {
-  composerNode,
-  InlineDialog,
-  nativeDrag,
-  restoreEditorDragHost,
-  setupEditorDragHost,
-} from "./editorDragSupport.ts";
+import * as dragHost from "./editorDragSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
 import { Host, mount, noop, pointer, transfer, video } from "./itemPointerDragSupport.ts";
 import { renderEnglish } from "./renderEnglish.ts";
 
-beforeAll(setupEditorDragHost);
+beforeAll(dragHost.setupEditorDragHost);
 
-afterAll(restoreEditorDragHost);
+afterAll(dragHost.restoreEditorDragHost);
 
 const empty = { ...episode("opening"), kept: [] };
 
@@ -42,6 +29,14 @@ const ifMatch = { owner: empty.doc.created, kept: empty.revisions.kept };
 const entry = { pointer, title: "Before rename", added: "2026-11-01", state: "available" } as const;
 
 const kept = { ...empty, kept: [entry] };
+
+const clip = (id: string, created: string) => ({
+  ...entry,
+  state: "replaced" as const,
+  pointer: { ...pointer, item: { id, created } },
+});
+
+const replaced = clip(video.id, "old");
 
 const remove = en.composer.sources.remove(video.title);
 
@@ -58,7 +53,7 @@ const full = Array.from({ length: 5 }, (_, i) => ({
   pointer: { ...pointer, item: { id: `other-${i}` } },
 }));
 
-async function editor(initial: ItemDetail, details = false) {
+async function editor(initial: ItemDetail, details = false, drafts: readonly ItemPointer[] = []) {
   const client = await import("../web/src/api.ts");
   const { itemStore, useItemStore } = await import("../web/src/lib/item-store.ts");
   const read = spyOn(client.api, "item").mockResolvedValue(initial);
@@ -75,16 +70,19 @@ async function editor(initial: ItemDetail, details = false) {
   network.mockRejectedValue(new Error("Unexpected request"));
   const session = new EditorSession();
   session.rememberItem(initial);
+  session.set(
+    "pointers",
+    drafts.map((value, i) => ({ pointer: value, token: String(i) })),
+  );
   const board = await mount();
   const { host } = board;
-  const fire = nativeDrag(host);
-  const composer = await composerNode({ item: initial, target: {} });
+  const fire = dragHost.nativeDrag(host);
+  const composer = await dragHost.composerNode({ item: initial, target: {} });
   let refresh: (id: string) => void;
 
   function Panel() {
     const [id, show] = useState(initial.id);
     const { data: item } = useItemStore(id, session);
-
     useLayoutEffect(() => {
       refresh = show;
     }, []);
@@ -96,7 +94,12 @@ async function editor(initial: ItemDetail, details = false) {
 
   const find = (name: string) => host.querySelector(`[aria-label="${name}"]`);
 
-  return {
+  const view = {
+    stale(next: ItemDetail) {
+      read.mockResolvedValue({ ...next, revisions: { ...next.revisions, kept: "new" } });
+      const stale = { part: "kept", current: "new" };
+      network.mockResolvedValueOnce(Response.json({ error: "Changed", stale }, { status: 409 }));
+    },
     host,
     session,
     find,
@@ -110,19 +113,12 @@ async function editor(initial: ItemDetail, details = false) {
     options: () =>
       host.querySelectorAll('[role="option"]').map((node) => node.getAttribute("data-value")),
     reply: (item: ItemDetail) => network.mockResolvedValueOnce(Response.json(item)),
-    async show(source: ItemPointer = pointer) {
+    async show(source: ItemPointer) {
       const thumbnail = createElement(Thumbnail, { key: "source", item: video, pointer: source });
-
-      const panel = createElement(
-        EditorContext,
-        { key: "editor", value: session },
-        createElement(Panel),
-      );
-
+      const context = { key: "editor", value: session };
+      const panel = createElement(EditorContext, context, createElement(Panel));
       const scope = { children: [thumbnail, panel] };
-      await act(async () => {
-        await board.show(createElement(ItemPointerProvider, scope));
-      });
+      await act(async () => board.show(createElement(ItemPointerProvider, scope)));
     },
     async drag() {
       const drag = transfer();
@@ -151,12 +147,15 @@ async function editor(initial: ItemDetail, details = false) {
       await board[Symbol.asyncDispose]();
     },
   };
+
+  await view.show(pointer);
+
+  return view;
 }
 
 test("an empty chat offers a persistent drop only during a video drag, never for a scene", async () => {
   for (const initial of [empty, episode(sceneId(empty.id, "abcd1234", 1))]) {
     await using view = await editor(initial);
-    await view.show();
     expect(view.find("Always reference")).toBeNull();
     const drop = await view.drag();
     const row = view.find("Always reference");
@@ -220,12 +219,11 @@ function undoButton() {
   if (!(action instanceof Object && "onClick" in action)) throw new Error("No undo");
 
   // SAFETY: The toast action does not read the click event.
-  return () => act(async () => action.onClick({} as MouseEvent<HTMLButtonElement>));
+  return () => act(async () => action.onClick({} as React.MouseEvent<HTMLButtonElement>));
 }
 
 test("Details removes a kept video immediately and offers five seconds to undo just once", async () => {
   await using view = await editor(kept, true);
-  await view.show();
   view.reply({ ...empty, revisions: { ...empty.revisions, kept: "removed" } });
   await view.click(remove);
   expect(view.find(remove)).toBeNull();
@@ -242,7 +240,6 @@ test("Details removes a kept video immediately and offers five seconds to undo j
 
 test("a second click while removal is pending does not remove or notify twice", async () => {
   await using view = await editor(kept, true);
-  await view.show();
   const pending = Promise.withResolvers<Response>();
   view.network.mockReturnValueOnce(pending.promise);
   const before = toast.getHistory().length;
@@ -259,7 +256,6 @@ test("undo checks the refreshed list rather than adding to a full or unreadable 
     [{ ...empty, kept: full }, en.kept.limit(5)],
   ] as const) {
     await using view = await editor(kept);
-    await view.show();
     view.reply(empty);
     await view.click(remove);
     const undo = undoButton();
@@ -272,7 +268,6 @@ test("undo checks the refreshed list rather than adding to a full or unreadable 
 
 test("a late removal cannot replace another video's references", async () => {
   await using view = await editor(kept, true);
-  await view.show();
   const pending = Promise.withResolvers<Response>();
   view.network.mockReturnValueOnce(pending.promise);
   await view.click(remove);
@@ -282,39 +277,58 @@ test("a late removal cannot replace another video's references", async () => {
 });
 
 test("missing and replaced videos can be removed without a broken undo action", async () => {
-  const replaced = {
-    ...entry,
-    state: "replaced" as const,
-    pointer: { ...pointer, item: { id: video.id, created: "old" } },
-  };
-
   for (const unavailable of [gone, replaced]) {
     await using view = await editor({ ...empty, kept: [unavailable] }, true);
-    await view.show();
     view.reply(empty);
     const before = toast.getHistory().length;
     await view.click(en.composer.sources.remove(unavailable.title));
     expect(view.network).toHaveBeenCalledTimes(1);
-    expect(
-      toast
-        .getHistory()
-        .slice(before)
-        .some((notice) => "action" in notice && !!notice.action),
-    ).toBe(false);
+    const notices = toast.getHistory().slice(before);
+    expect(notices.some((notice) => "action" in notice && !!notice.action)).toBe(false);
   }
 });
 
-test("a refetch that removes the relink target closes the picker for good", async () => {
-  const command = await import("../web/src/components/ui/command.tsx");
-  using dialog = spyOn(command, "CommandDialog");
-  dialog.mockImplementation(InlineDialog);
-  const original = { ...empty, kept: [entry, gone] };
-  await using view = await editor(original, true);
-  await view.show();
+test("a stale remove never offers undo for another writer's removal", async () => {
+  await using view = await editor(kept, true);
+  view.stale(empty);
+  view.reply(empty);
+  const before = toast.getHistory().length;
+  await view.click(remove);
+  expect(toast.getHistory().slice(before)).toEqual([]);
+  expect(view.network).toHaveBeenCalledTimes(1);
+});
 
-  for (const next of [kept, empty, { ...empty, keptError: "Unreadable" }]) {
-    await view.click(`Relink: ${gone.title}`);
-    expect(view.options()).toEqual([extra.id]);
+test("a stale remove warns instead of deleting a replacement under a Unicode alias", async () => {
+  await using view = await editor({ ...empty, kept: [clip("café", "old")] }, true);
+  view.stale({ ...empty, kept: [clip("café".normalize("NFD"), "new")] });
+  view.reply(empty);
+  await view.click(en.composer.sources.remove(replaced.title));
+  expect(view.network).toHaveBeenCalledTimes(1);
+  expect(toast.getHistory().at(-1)).toMatchObject({ title: en.item.staleWrite });
+});
+
+async function pickerDialog() {
+  const command = await import("../web/src/components/ui/command.tsx");
+
+  return spyOn(command, "CommandDialog");
+}
+
+test("a refetch that removes, replaces or repairs the relink target closes the picker for good", async () => {
+  using dialog = await pickerDialog();
+  dialog.mockImplementation(dragHost.InlineDialog);
+  const original = { ...empty, kept: [replaced] };
+  await using view = await editor(original, true);
+
+  for (const next of [
+    kept,
+    { ...empty, kept: [clip(video.id, "other")] },
+    { ...original, revisions: { ...empty.revisions, kept: "changed" } },
+    { ...empty, kept: [gone] },
+    empty,
+    { ...empty, keptError: "Unreadable" },
+  ]) {
+    await view.click(`Relink: ${replaced.title}`);
+    expect(view.options()).toEqual([video.id, extra.id]);
     await view.refresh(next);
     await view.refresh(original);
     expect(view.options()).toEqual([]);
@@ -322,25 +336,16 @@ test("a refetch that removes the relink target closes the picker for good", asyn
 });
 
 test("adding the fifth video excludes the owner and kept videos and returns focus to chat", async () => {
-  const command = await import("../web/src/components/ui/command.tsx");
-  using dialog = spyOn(command, "CommandDialog");
-  dialog.mockImplementation(InlineDialog);
-
-  const entries = [
-    entry,
-    ...["one", "two", "three"].map((id) => ({ ...entry, pointer: { ...pointer, item: { id } } })),
-  ];
-
+  using dialog = await pickerDialog();
+  dialog.mockImplementation(dragHost.InlineDialog);
+  const entries = [entry, ...full.slice(0, 3)];
   await using view = await editor({ ...empty, kept: entries });
-  await view.show();
   await view.click(en.pointers.choose);
   expect(view.options()).toEqual([extra.id]);
   await view.host.search(extra.id);
 
-  const added = {
-    ...entry,
-    pointer: { ...pointer, item: { id: extra.id, created: extra.created } },
-  };
+  const item = { id: extra.id, created: extra.created };
+  const added = { ...entry, pointer: { ...pointer, item } };
 
   view.reply({ ...empty, kept: [...entries, added] });
   await view.host.key("Enter", 13);
@@ -349,12 +354,9 @@ test("adding the fifth video excludes the owner and kept videos and returns focu
 });
 
 test("relinking a missing video chooses its replacement in the workspace picker", async () => {
-  const command = await import("../web/src/components/ui/command.tsx");
-  using dialog = spyOn(command, "CommandDialog");
-  dialog.mockImplementation(InlineDialog);
-
+  using dialog = await pickerDialog();
+  dialog.mockImplementation(dragHost.InlineDialog);
   await using view = await editor({ ...empty, kept: [gone] }, true);
-  await view.show();
   expect(view.find(en.composer.sources.remove(gone.title))).not.toBeNull();
   await view.click(`Relink: ${gone.title}`);
   await view.host.search(video.id);
@@ -368,8 +370,7 @@ test("relinking a missing video chooses its replacement in the workspace picker"
 });
 
 test("Details restores list focus after the dialog closes without its original Relink button", async () => {
-  const command = await import("../web/src/components/ui/command.tsx");
-  using dialog = spyOn(command, "CommandDialog");
+  using dialog = await pickerDialog();
   let finishClose = noop;
   dialog.mockImplementation(({ open, children, onOpenChangeComplete }) => {
     if (!open) finishClose = () => onOpenChangeComplete?.(false);
@@ -377,7 +378,6 @@ test("Details restores list focus after the dialog closes without its original R
     return createElement("div", null, open && children);
   });
   await using view = await editor({ ...empty, kept: [gone] }, true);
-  await view.show();
   await view.click(`Relink: ${gone.title}`);
   await view.host.search(video.id);
   view.reply(kept);
@@ -390,24 +390,31 @@ test("Details restores list focus after the dialog closes without its original R
 
 test("an unreadable reference list can be reset from Details", async () => {
   await using view = await editor({ ...empty, keptError: "Invalid list" }, true);
-  await view.show();
   view.reply(empty);
   await view.click("Recreate");
   expect(view.network.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ reset: true, ifMatch }));
   expect(view.find("Recreate")).toBeNull();
 });
 
-test("pinning a draft video moves it to the kept row only after a successful write", async () => {
-  await using view = await editor(empty);
-  view.session.set("pointers", [{ token: "draft", pointer }]);
-  await view.show();
-  view.network.mockRejectedValueOnce(new Error("Busy"));
+test("pinning preserves a draft when a different incarnation is already kept", async () => {
+  const draft = clip("café", "new").pointer;
+  await using view = await editor(empty, false, [draft]);
+  const previous = { ...empty, kept: [clip("café".normalize("NFD"), "old")] };
+  view.stale(previous);
+  view.reply(previous);
+  await view.click(`${en.kept.pin}: café`);
+  expect(view.session.get("pointers")).toMatchObject([{ pointer: draft }]);
+  expect(view.network).toHaveBeenCalledTimes(1);
+});
+
+test("pinning retries an unrelated kept change and moves the draft only on success", async () => {
+  await using view = await editor(empty, false, [pointer]);
+  view.stale({ ...empty, kept: [gone] });
+  view.reply({ ...kept, kept: [gone, entry] });
   await view.click(`${en.kept.pin}: ${video.title}`);
-  expect(toast.getHistory().at(-1)).toMatchObject({ type: "error", title: "Busy" });
-  expect(view.session.get("pointers")).toHaveLength(1);
-  view.reply(kept);
-  await view.click(`${en.kept.pin}: ${video.title}`);
-  expect(view.network.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({ add: pointer, ifMatch }));
+  expect(view.network.mock.calls[1]?.[1]?.body).toBe(
+    JSON.stringify({ add: pointer, ifMatch: { ...ifMatch, kept: "new" } }),
+  );
   expect(view.session.get("pointers")).toEqual([]);
   expect(view.find(remove)).not.toBeNull();
 });
@@ -419,12 +426,7 @@ test("only whole-video drafts on an existing video can be pinned", async () => {
     [empty, [pointer, part], 1],
     [episode(sceneId(empty.id, "abcd1234", 1)), [pointer], 0],
   ] as const) {
-    await using view = await editor(item);
-    view.session.set(
-      "pointers",
-      attached.map((value, index) => ({ pointer: value, token: `${index}` })),
-    );
-    await view.show();
+    await using view = await editor(item, false, attached);
     expect(view.host.querySelectorAll(`[title="${en.kept.pin}"]`)).toHaveLength(count);
     expect(view.find(en.attachments.detach(video.title))).not.toBeNull();
   }
@@ -436,21 +438,16 @@ test("the New video screen offers detach but not pin", async () => {
   using agents = spyOn(hooks, "useAgentStatuses");
   agents.mockReturnValue([]);
   using live = spyOn(hooks, "useLive");
-  live.mockReturnValue({
-    state: LiveState.Loading(),
-    data: undefined,
-    reload: noop,
-    setData: noop,
-  });
+  const state = LiveState.Loading();
+  live.mockReturnValue({ state, data: undefined, reload: noop, setData: noop });
   const ideas = await import("../web/src/components/first-ideas.tsx");
   using chips = spyOn(ideas, "FirstIdeaChips");
   chips.mockImplementation(() => createElement("div"));
   await using board = await mount();
   holdDraft({ pointers: [pointer] });
   await board.show(createElement(NewVideo, { defaultAgent: "queue" }));
-  expect(
-    board.host.querySelector(`[aria-label="${en.attachments.detach(video.id)}"]`),
-  ).not.toBeNull();
+  const detach = en.attachments.detach(video.id);
+  expect(board.host.querySelector(`[aria-label="${detach}"]`)).not.toBeNull();
   expect(board.host.querySelector(`[title="${en.kept.pin}"]`)).toBeNull();
 });
 

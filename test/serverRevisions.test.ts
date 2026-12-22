@@ -47,6 +47,30 @@ it.live("a stale details change answers 409 with the part that changed and its r
   }),
 );
 
+it.live("a stale kept change returns 409 and can be retried with the current revision", () =>
+  Effect.gen(function* () {
+    const server = yield* boardServer();
+    const item = yield* createItem({ title: "Harbor" });
+    const source = yield* createItem({ title: "Source" });
+
+    const add = (kept: string) =>
+      server.sendJson("POST", `/api/item/kept?id=${item.id}`, {
+        add: { kind: "item", item: { id: source.id } },
+        ifMatch: { owner: item.doc.created ?? "", kept },
+      });
+
+    const response = yield* add("outdated");
+    expect(response.status).toBe(409);
+    const { stale } = yield* decodedOf(Stale, response);
+    expect(stale).toEqual({ part: "kept", current: "none" });
+    const saved = yield* add(stale.current);
+    expect(saved.status).toBe(200);
+    expect(
+      (yield* decodedOf(Schema.Struct({ revisions: Revisions }), saved)).revisions.kept,
+    ).not.toBe(stale.current);
+  }),
+);
+
 it.live("an item's revisions are the tokens of the files it was read from", () =>
   Effect.gen(function* () {
     const ws = yield* Workspace;
