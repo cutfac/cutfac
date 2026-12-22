@@ -4,6 +4,7 @@ import { createElement, Fragment } from "react";
 
 import type { BoxAsk } from "../web/src/components/editor/box-prompt.tsx";
 import { en } from "../web/src/i18n/en.tsx";
+import { testApiUrl } from "./boardApiLocation.ts";
 import { itemWith } from "./boardRequests.ts";
 import { renderEnglish } from "./renderEnglish.ts";
 
@@ -14,7 +15,7 @@ async function loadPrompt() {
   const location = Object.getOwnPropertyDescriptor(globalThis, "location");
 
   try {
-    Object.assign(globalThis, { window: new EventTarget(), location: new URL("http://localhost") });
+    Object.assign(globalThis, { window: new EventTarget(), location: testApiUrl() });
 
     return await import("../web/src/components/editor/box-prompt.tsx");
   } finally {

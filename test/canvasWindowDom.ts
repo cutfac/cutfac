@@ -5,6 +5,7 @@ import { act, createElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import type { ItemDetail } from "../web/src/api.ts";
+import { TEST_API_SEARCH } from "./boardApiLocation.ts";
 
 const HTML = "http://www.w3.org/1999/xhtml";
 
@@ -286,7 +287,7 @@ export const stored = new Map<string, string>();
 const fakes = {
   window: main,
   document: main.document,
-  location: { search: "?api=http://cutfac.test" },
+  location: { search: TEST_API_SEARCH },
   localStorage: {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => stored.set(key, value),
@@ -306,15 +307,16 @@ const fakes = {
   IS_REACT_ACT_ENVIRONMENT: true,
 };
 
-const saved = Object.keys(fakes).map(
-  (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
-);
-
-const languages = Object.getOwnPropertyDescriptor(navigator, "languages");
-
 /** Puts the fake window in place for the calling test file, and takes it away after. */
 export function installFakeWindow() {
+  let saved: ReadonlyArray<readonly [string, PropertyDescriptor | undefined]> = [];
+  let languages: PropertyDescriptor | undefined;
+
   beforeAll(() => {
+    saved = Object.keys(fakes).map(
+      (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+    );
+    languages = Object.getOwnPropertyDescriptor(navigator, "languages");
     Object.assign(globalThis, fakes);
     Object.defineProperty(navigator, "languages", { value: ["en"], configurable: true });
   });
@@ -354,6 +356,12 @@ export async function board(item: ItemDetail) {
     session,
     render: (node: ReactNode) =>
       act(() => root.render(createElement(EditorContext, { value: session }, node))),
-    unmount: () => act(() => root.unmount()),
+    unmount: async () => {
+      try {
+        await act(() => root.unmount());
+      } finally {
+        host.remove();
+      }
+    },
   };
 }

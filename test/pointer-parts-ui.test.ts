@@ -15,13 +15,15 @@ import {
   type PointerDraft,
 } from "../web/src/lib/pointer-draft.ts";
 import { readPointerDrag, writePointerDrag } from "../web/src/lib/pointer-drag.ts";
+import { testApiUrl } from "./boardApiLocation.ts";
 import { renderEnglish } from "./renderEnglish.ts";
 
 async function loadChips() {
-  const { window, location } = globalThis;
+  const window = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
 
   try {
-    Object.assign(globalThis, { window: new EventTarget(), location: new URL("http://localhost") });
+    Object.assign(globalThis, { window: new EventTarget(), location: testApiUrl() });
 
     return {
       chips: await import("../web/src/components/editor/pointer-chips.tsx"),
@@ -29,7 +31,11 @@ async function loadChips() {
       hooks: await import("../web/src/hooks.ts"),
     };
   } finally {
-    Object.assign(globalThis, { window, location });
+    if (window) Object.defineProperty(globalThis, "window", window);
+    else Reflect.deleteProperty(globalThis, "window");
+
+    if (location) Object.defineProperty(globalThis, "location", location);
+    else Reflect.deleteProperty(globalThis, "location");
   }
 }
 

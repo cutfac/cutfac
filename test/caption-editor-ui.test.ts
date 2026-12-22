@@ -6,6 +6,7 @@ import { addCaption } from "../web/src/lib/caption-edit.ts";
 import type { LiveFilm } from "../web/src/lib/composition-preview.ts";
 import { EditorContext } from "../web/src/lib/editor-context.ts";
 import * as editor from "../web/src/lib/editor-session.ts";
+import { testApiUrl } from "./boardApiLocation.ts";
 import { renderEnglish } from "./renderEnglish.ts";
 
 const noop = () => {};
@@ -28,11 +29,14 @@ const base: LiveFilm = {
 };
 
 test("history keeps the caption draft visible but locked until preview ends", async () => {
-  const { location } = globalThis;
-  Object.assign(globalThis, { location: { search: "" } });
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.assign(globalThis, { location: testApiUrl() });
 
   const { CompositionBar } = await import("../web/src/components/editor/composition.tsx").finally(
-    () => Object.assign(globalThis, { location }),
+    () => {
+      if (location) Object.defineProperty(globalThis, "location", location);
+      else Reflect.deleteProperty(globalThis, "location");
+    },
   );
 
   const { useClipEditing } = await import("../web/src/components/editor/use-clip-editing.ts");

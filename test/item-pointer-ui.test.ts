@@ -7,14 +7,16 @@ import type { Delivery, ItemPointer, ItemSummary } from "../web/src/api.ts";
 import type { RequestActions } from "../web/src/components/editor/request-actions.ts";
 import { en } from "../web/src/i18n/en.tsx";
 import { LiveState } from "../web/src/lib/live.ts";
+import { testApiUrl } from "./boardApiLocation.ts";
 import { itemWith, request } from "./boardRequests.ts";
 import { renderEnglish } from "./renderEnglish.ts";
 
 async function loadChat() {
-  const { window, location } = globalThis;
+  const window = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
 
   try {
-    Object.assign(globalThis, { window: new EventTarget(), location: new URL("http://localhost") });
+    Object.assign(globalThis, { window: new EventTarget(), location: testApiUrl() });
 
     return {
       composer: await import("../web/src/components/editor/composer-box.tsx"),
@@ -25,7 +27,11 @@ async function loadChat() {
       i18n: await import("../web/src/i18n/index.ts"),
     };
   } finally {
-    Object.assign(globalThis, { window, location });
+    if (window) Object.defineProperty(globalThis, "window", window);
+    else Reflect.deleteProperty(globalThis, "window");
+
+    if (location) Object.defineProperty(globalThis, "location", location);
+    else Reflect.deleteProperty(globalThis, "location");
   }
 }
 
@@ -37,7 +43,11 @@ const noop = () => {};
 
 test("native dragover allows a video only on a pointer target and leaves file drags alone", async () => {
   const { trackPointerDrag } = await import("../web/src/lib/drop-guard.ts");
-  const { document, window, Element } = globalThis;
+
+  const saved = ["document", "window", "Element"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+  );
+
   const page = new EventTarget();
   const view = new EventTarget();
   const hover: (string | null)[] = [];
@@ -92,7 +102,11 @@ test("native dragover allows a video only on a pointer target and leaves file dr
     expect([afterFieldBlur, afterLostDrag, hover.at(-1)]).toEqual(["composer", null, null]);
   } finally {
     stop();
-    Object.assign(globalThis, { document, window, Element });
+
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
   }
 });
 

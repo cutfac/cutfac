@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 
 import type { ItemSummary } from "../web/src/api.ts";
 import { LiveState } from "../web/src/lib/live.ts";
+import { testApiUrl } from "./boardApiLocation.ts";
 import "./renderEnglish.ts";
 
 const item: ItemSummary = {
@@ -51,17 +52,20 @@ class Host {
   setPointerCapture() {}
 }
 
-const { window, document: previous, location } = globalThis;
-
 const startDrag = mock((_path: string) => {});
 
 let original: typeof import("../web/src/desktop.ts");
 
+let saved: ReadonlyArray<readonly [string, PropertyDescriptor | undefined]> = [];
+
 beforeAll(async () => {
+  saved = ["window", "document", "location", "IS_REACT_ACT_ENVIRONMENT"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+  );
   Object.assign(globalThis, {
     IS_REACT_ACT_ENVIRONMENT: true,
     window: Object.assign(new EventTarget(), { HTMLIFrameElement: EventTarget }),
-    location: new URL("http://localhost/"),
+    location: testApiUrl(),
   });
   original = { ...(await import("../web/src/desktop.ts")) };
   await import("../web/src/views/Thumbnail.tsx");
@@ -73,8 +77,11 @@ beforeAll(async () => {
 
 afterAll(() => {
   mock.module("../web/src/desktop.ts", () => original);
-  Object.assign(globalThis, { window, document: previous, location });
-  Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+
+  for (const [key, descriptor] of saved) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 async function mount(initialOption: boolean) {
