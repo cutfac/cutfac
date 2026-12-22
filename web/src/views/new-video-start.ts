@@ -80,13 +80,13 @@ export interface FirstVideo {
 
 /**
  * Make the video, put in what was held, send the first request, and open it in place of this page.
- * Once the video is made it opens whatever fails after, with the request ready to send again.
+ * If the video is deleted or replaced before it opens, the draft stays here.
  */
-export async function startVideo(video: FirstVideo) {
+export async function startVideo(video: FirstVideo): Promise<boolean> {
   const unpin = pinFrames(video.pointers);
 
   try {
-    await makeVideo(video);
+    return await makeVideo(video);
   } finally {
     unpin();
   }
@@ -102,7 +102,7 @@ async function makeVideo({
   footage,
   uploads,
   pointers,
-}: FirstVideo) {
+}: FirstVideo): Promise<boolean> {
   const made = await api.createItem({ title: Option.getOrElse(title, () => fallback) });
   const count = planning ? 1 : versions;
 
@@ -111,19 +111,36 @@ async function makeVideo({
 
   let attachments: readonly string[] = [];
   let attempt: FirstDraft["attempt"];
+  const store = itemStore(made.id);
+  store.seed(made);
+  const ticket = store.ticket();
+
+  function handOff() {
+    handFirstDraft(made.id, {
+      message,
+      agent,
+      settings,
+      versions: count,
+      attachments,
+      pointers,
+      creative: stage,
+      attempt,
+    });
+    store.expire();
+  }
 
   try {
-    itemStore(made.id).seed(made);
+    let item = made;
 
-    const item =
-      footage === undefined
-        ? made
-        : await writeItem(made.id, {
-            owns: ["files"],
-            send: () => api.uploadMedia(made.id, footage),
-          });
+    if (footage !== undefined) {
+      const uploaded = await writeItem(made.id, {
+        owns: ["files"],
+        send: () => api.uploadMedia(made.id, footage),
+      });
 
-    if (!item) return;
+      if (!uploaded) return false;
+      item = uploaded;
+    }
 
     if (uploads.length > 0) {
       const saved = await writeItem(item.id, {
@@ -132,7 +149,8 @@ async function makeVideo({
         accept: (answer) => answer.item,
       });
 
-      if (!saved) return;
+      if (!saved) return false;
+      item = saved.item;
       attachments = saved.added;
     }
 
@@ -153,20 +171,20 @@ async function makeVideo({
     };
 
     attempt = requestAttempt(item.id, input);
-    await postRequest(item, input, attempt);
+    const receipt = await postRequest(item, input, attempt);
+
+    if (!receipt) {
+      if (!store.current(ticket)) return false;
+      handOff();
+    }
   } catch (cause) {
     sendFailed(cause);
-    handFirstDraft(made.id, {
-      message,
-      agent,
-      settings,
-      versions: count,
-      attachments,
-      pointers,
-      creative: stage,
-      attempt,
-    });
+
+    if (!store.current(ticket)) return false;
+    handOff();
   }
 
   location.replace(href("item", made.id));
+
+  return true;
 }

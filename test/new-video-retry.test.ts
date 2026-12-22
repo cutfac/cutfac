@@ -5,7 +5,6 @@ import { act, createElement, createRef, useLayoutEffect, type ComponentProps } f
 
 import { FeedbackInput } from "../src/core/schema.ts";
 import type { AgentStatus, EditReceipt, Feedback, ItemDetail } from "../web/src/api.ts";
-import { en } from "../web/src/i18n/en.tsx";
 import { EditorContext } from "../web/src/lib/editor-context.ts";
 import { EditorSession, useEditorSession } from "../web/src/lib/editor-session.ts";
 import { clearHandedPointers } from "../web/src/lib/pointer-handoff.ts";
@@ -15,7 +14,7 @@ import {
   api,
   applyPointerRequestEnv,
   Composer,
-  i18n,
+  hashChange,
   made,
   NewVideo,
   noop,
@@ -30,6 +29,10 @@ import {
 } from "./pointerRequestSupport.ts";
 
 const { useModelPicks } = await import("../web/src/hooks.ts");
+
+const { StaleRevisionError } = await import("../web/src/api/client.ts");
+
+const { itemStore } = await import("../web/src/lib/item-store.ts");
 
 const { useAttachments } = await import("../web/src/components/editor/attachments.tsx");
 
@@ -57,10 +60,9 @@ const statuses: AgentStatus[] = [
   },
 ];
 
-function EditorChat({
-  item,
-  ...refs
-}: Pick<ComponentProps<typeof Composer>, "item" | "inputRef" | "reuse">) {
+type Chat = Pick<ComponentProps<typeof Composer>, "item" | "inputRef" | "reuse">;
+
+function EditorChat({ item, ...refs }: Chat) {
   const session = useEditorSession();
   useLayoutEffect(() => session.rememberItem(item), [session, item]);
   const { chosen, picks, pick } = useModelPicks(statuses, "/work", item.id);
@@ -86,32 +88,40 @@ function EditorChat({
 }
 
 function editor(item: ItemDetail, session = new EditorSession()) {
-  return createElement(
-    EditorContext,
-    { value: session },
-    createElement(EditorChat, {
-      item,
-      inputRef: createRef<HTMLTextAreaElement>(),
-      reuse: createRef<(body: string) => void>(),
-    }),
-  );
+  itemStore(item.id).seed(item);
+  const chat: Chat = { item, inputRef: createRef(), reuse: createRef() };
+
+  return createElement(EditorContext, { value: session }, createElement(EditorChat, chat));
 }
 
-async function submit(page: Awaited<ReturnType<typeof show>>) {
+type Page = Awaited<ReturnType<typeof show>>;
+
+async function submit(page: Page) {
   await act(() => page.box().onSend("steer"));
   await settle();
 }
 
-async function openEditor(page: Awaited<ReturnType<typeof show>>, item: ItemDetail) {
-  await submit(page);
+async function loadEditor(item: ItemDetail) {
   expect(opened).toEqual([`#/item/${item.id}`]);
-  await page.update(editor(item));
+  const store = itemStore(item.id);
+  using get = spyOn(api, "item");
+  get.mockResolvedValue(item);
+  const loading = store.refresh();
+  expect(store.data).toBeUndefined();
+  await loading;
+
+  return editor(store.snapshot([]).item);
 }
 
 const settings = { model: "gpt-5", effort: "high" };
 
+const newPage = () => show(createElement(NewVideo, { defaultAgent: "claude" }));
+
+function draft({ body, agent, picks, versions, pointerInput }: ReturnType<Page["box"]>) {
+  return [body, agent, picks[agent], versions, pointerInput?.pointers];
+}
+
 test("a failed first send retries from chat with its original key and files; editing it starts a new request", async () => {
-  using words = spyOn(i18n, "useMessages");
   const body = "Make two cuts with this pacing";
   const path = "references/notes-2.txt";
   const reference = { path, name: "notes-2.txt", size: 4, mtime: 1, dir: false };
@@ -120,12 +130,11 @@ test("a failed first send retries from chat with its original key and files; edi
   using upload = spyOn(api, "uploadReferences").mockResolvedValue({ item, added: [path] });
 
   using post = spyOn(api, "requestEdit")
-    .mockRejectedValueOnce(new Error("Lost response"))
+    .mockRejectedValueOnce(new Error("Offline"))
     .mockRejectedValueOnce(new Error("Offline"))
     .mockResolvedValue({ ...receipt, item });
 
-  words.mockReturnValue(en);
-  await using page = await show(createElement(NewVideo, { defaultAgent: "claude" }));
+  await using page = await newPage();
   await act(() => {
     page.box().onBody(body);
     page.box().onPick("codex", settings);
@@ -133,78 +142,65 @@ test("a failed first send retries from chat with its original key and files; edi
     page.box().onFiles([{ file: new File(["note"], "notes.txt"), path: "notes.txt" }]);
     page.box().pointerInput?.onAdd(recap);
   });
-  await openEditor(page, item);
-  const box = page.box();
-  expect([
-    box.body,
-    box.agent,
-    box.picks[box.agent],
-    box.versions,
-    box.pointerInput?.pointers,
-  ]).toEqual([body, "codex", settings, 2, [recap]]);
-  await act(() => box.onSend("steer"));
-  await settle();
+  await submit(page);
+  await page.update(await loadEditor(item));
+  expect(draft(page.box())).toEqual([body, "codex", settings, 2, [recap]]);
+  await submit(page);
   const [first, retry] = post.mock.calls.map(([, input]) => input);
   expect(first?.requestKey).toBeString();
-  expect(retry?.requestKey).toBe(first?.requestKey);
   expect(retry?.attachments).toEqual([path]);
   expect(retry).toEqual(first);
 
   const edited = "Keep only the opening";
   await act(() => page.box().onBody(edited));
-  await act(() => page.box().onSend("steer"));
-  await settle();
+  await submit(page);
   const changed = post.mock.calls[2]?.[1];
-  expect(changed).toMatchObject({
-    body: edited,
-    attachments: [path],
-    requestKey: expect.any(String),
-  });
+  expect(changed).toMatchObject({ body: edited, attachments: [path] });
+  expect(changed?.requestKey).toBeString();
   expect(changed?.requestKey).not.toBe(first?.requestKey);
   expect([create.mock.calls.length, upload.mock.calls.length, page.box().body]).toEqual([1, 1, ""]);
 });
 
-test("sending the restored ideas request unchanged keeps its stage and first key", async () => {
-  using words = spyOn(i18n, "useMessages");
+test("remounting chat keeps the restored ideas stage, model, effort and first key", async () => {
   using create = spyOn(api, "createItem");
-  const body = "Suggest video ideas about glassblowing";
-
-  using post = spyOn(api, "requestEdit")
-    .mockRejectedValueOnce(new Error("Offline"))
-    .mockResolvedValue({ ...receipt, item: made });
-
-  words.mockReturnValue(en);
   create.mockResolvedValue(made);
-  await using page = await show(createElement(NewVideo, { defaultAgent: "claude" }));
+  const body = "Suggest video ideas about glassblowing";
+  const pick = { model: "sonnet", effort: "high" };
+
+  using post = failFirstPost();
+  await using page = await newPage();
   await act(() => {
-    page.box().onPick("claude", {});
+    page.box().onPick("claude", pick);
     page.box().onBody(body);
   });
-  await openEditor(page, made);
+  await submit(page);
+  const view = await loadEditor(made);
+  await page.update(view);
+  await page.update(null);
+  await page.update(view);
   expect(page.box().body).toBe(body);
   await submit(page);
   const [first, retry] = post.mock.calls.map(([, input]) => input);
-  expect(first?.creative?.kind).toBe("ideas");
-  expect(retry?.requestKey).toBe(first?.requestKey);
+  expect(first).toMatchObject({ ...pick, body, creative: { kind: "ideas" } });
+  expect(first?.requestKey).toBeString();
   expect(retry).toEqual(first);
 });
 
 test("a failed footage upload opens the made video with the draft even without pointer chips", async () => {
-  using words = spyOn(i18n, "useMessages");
   using create = spyOn(api, "createItem");
+  create.mockResolvedValue(made);
   using upload = spyOn(api, "uploadMedia").mockRejectedValue(new Error("Offline"));
   using post = spyOn(api, "requestEdit").mockResolvedValue({ ...receipt, item: made });
   const body = "Trim the opening";
   const file = new File(["frames"], "clip.mp4", { type: "video/mp4" });
-  words.mockReturnValue(en);
-  create.mockResolvedValue(made);
-  await using page = await show(createElement(NewVideo, { defaultAgent: "claude" }));
+  await using page = await newPage();
   await page.drop([{ file, path: file.name }]);
   await act(() => {
     page.box().onBody(body);
     page.box().onPick("codex", settings);
   });
-  await openEditor(page, made);
+  await submit(page);
+  await page.update(await loadEditor(made));
   expect(upload).toHaveBeenCalledTimes(1);
   expect(post).not.toHaveBeenCalled();
   const box = page.box();
@@ -222,7 +218,8 @@ const withNotes = { ...made, references: [reference] };
 async function startIdeas(changes: Partial<FirstVideo> = {}) {
   using create = spyOn(api, "createItem");
   create.mockResolvedValue(made);
-  await startVideo({
+
+  return await startVideo({
     plan: { message: idea, creative: { kind: "ideas" }, planning: true },
     title: Option.some("Tide"),
     fallback: "Untitled",
@@ -322,19 +319,23 @@ test.each(["at handoff", "after a workspace reload"])(
   },
 );
 
-test("remounting the composer keeps the restored model, effort and key on an unchanged retry", async () => {
-  using post = failFirstPost();
-  const pick = { model: "sonnet", effort: "high" };
-  await startIdeas({ agent: "claude", settings: pick });
-  const view = editor(made);
-  await using page = await show(view);
-  await page.update(null);
-  await page.update(view);
-  await submit(page);
-  const [first, retry] = post.mock.calls.map(([, input]) => input);
-  expect(first?.requestKey).toBeString();
-  expect(retry).toMatchObject({ ...pick, body: idea, requestKey: first?.requestKey });
-});
+test.each(["throws", "returns"])(
+  "expired replacement gets no draft if POST %s",
+  async (outcome) => {
+    using post = spyOn(api, "requestEdit");
+    post.mockImplementation(async () => {
+      const store = itemStore(made.id);
+      store.seed({ ...made, doc: { ...made.doc, created: "replacement" } });
+      store.expire();
+
+      if (outcome === "throws") throw new TypeError("Lost response");
+
+      return { ...receipt, item: made };
+    });
+    const result = await startIdeas({ pointers: [recap] });
+    expect([result, opened, clearHandedPointers()]).toEqual([false, [], []]);
+  },
+);
 
 test("a planning retry with uploaded footage still omits media and reuses the first key", async () => {
   const footage = new File(["frames"], "clip.mp4", { type: "video/mp4" });
@@ -353,14 +354,51 @@ test("a planning retry with uploaded footage still omits media and reuses the fi
   expect(retry).toMatchObject({ creative: { kind: "ideas" }, requestKey: first?.requestKey });
 });
 
-test("a lost response leaves chat empty when the item already records the first request key", async () => {
-  using post = spyOn(api, "requestEdit").mockRejectedValue(new Error("Lost response"));
+const saved = { item: withNotes, added: [reference.path] };
 
-  using upload = spyOn(api, "uploadReferences").mockResolvedValue({
-    item: withNotes,
-    added: [reference.path],
+test("a first planning conflict retries with the uploaded reference", async () => {
+  const item = { ...withNotes, revisions: { ...made.revisions, planning: "fresh" } };
+  using upload = spyOn(api, "uploadReferences");
+  using get = spyOn(api, "item");
+  upload.mockResolvedValue(saved);
+  get.mockResolvedValue(item);
+
+  using post = spyOn(api, "requestEdit")
+    .mockRejectedValueOnce(
+      new StaleRevisionError({ part: "planning", current: "fresh", message: "stale" }),
+    )
+    .mockResolvedValue({ ...receipt, item });
+
+  await startIdeas({ uploads: [notes] });
+  expect(post.mock.calls[1]?.[1]).toMatchObject({
+    attachments: saved.added,
+    ifMatch: { planning: "fresh" },
+  });
+});
+
+test("a replaced upload leaves the same New video draft ready to send", async () => {
+  using upload = spyOn(api, "uploadReferences").mockImplementation(async () => {
+    itemStore(made.id).seed({ ...made, doc: { ...made.doc, created: "replacement" } });
+
+    return saved;
   });
 
+  const openedVideo = await startIdeas({ uploads: [notes] });
+  using create = spyOn(api, "createItem");
+  create.mockResolvedValue(made);
+  await using page = await newPage();
+  await page.drop([notes]);
+  await act(() => page.box().onBody(idea));
+  await submit(page);
+  await hashChange();
+  expect(upload).toHaveBeenCalledTimes(2);
+  expect([openedVideo, opened]).toEqual([false, []]);
+  expect(page.box()).toMatchObject({ body: idea, sending: false, ready: true });
+});
+
+test("a lost response leaves chat empty when the item already records the first request key", async () => {
+  using post = spyOn(api, "requestEdit").mockRejectedValue(new TypeError("Lost response"));
+  using upload = spyOn(api, "uploadReferences").mockResolvedValue(saved);
   await startIdeas({
     plan: { message: "Two cuts", creative: undefined, planning: false },
     versions: 2,
@@ -371,25 +409,14 @@ test("a lost response leaves chat empty when the item already records the first 
   expect(requestKey).toBeString();
   expect(upload).toHaveBeenCalledTimes(1);
 
-  const entry: Feedback = {
-    id: "seen",
-    at: "1",
-    author: "user",
-    status: "open",
-    body: "Two cuts",
-    requestKey,
-  };
-
-  await using page = await show(editor({ ...withNotes, doc: { ...made.doc, feedback: [entry] } }));
+  const seen: Feedback = { id: "seen", at: "1", author: "user", status: "open", body: "Two cuts" };
+  const entry = { ...seen, requestKey };
+  const item = { ...withNotes, doc: { ...made.doc, feedback: [entry] } };
+  await using page = await show(await loadEditor(item));
   const box = page.box();
-  expect([
-    box.body,
-    box.agent,
-    box.picks.codex,
-    box.versions,
-    box.chips === null,
-    box.pointerInput?.pointers,
-  ]).toEqual(["", "claude", { model: "gpt-5", effort: "medium" }, 1, true, []]);
+  expect(box).toMatchObject({ body: "", agent: "claude", versions: 1, chips: null });
+  expect(box.picks.codex).toEqual({ model: "gpt-5", effort: "medium" });
+  expect(box.pointerInput?.pointers).toEqual([]);
 });
 
 test("empty first settings override loaded defaults only for the retry and leave preferences intact", async () => {
@@ -414,10 +441,8 @@ test("empty first settings override loaded defaults only for the retry and leave
     await using page = await show(editor(made));
     expect(post).toHaveBeenCalledTimes(1);
     expect([page.box().agent, page.box().picks.codex]).toEqual(["codex", {}]);
-    expect([stored.get("cutfac.model.codex"), stored.get("cutfac.effort.codex")]).toEqual([
-      "gpt-custom",
-      "low",
-    ]);
+    expect(stored.get("cutfac.model.codex")).toBe("gpt-custom");
+    expect(stored.get("cutfac.effort.codex")).toBe("low");
     await submit(page);
     expect(post.mock.calls[1]?.[1]).toEqual(post.mock.calls[0]?.[1]);
     expect(page.box().picks.codex).toEqual({ model: "gpt-custom", effort: "low" });
@@ -430,10 +455,7 @@ test("empty first settings override loaded defaults only for the retry and leave
 test("a handoff to a typed draft adds only pointers, not the first request's references or settings", async () => {
   const pending = Promise.withResolvers<EditReceipt>();
 
-  using upload = spyOn(api, "uploadReferences").mockResolvedValue({
-    item: withNotes,
-    added: [reference.path],
-  });
+  using upload = spyOn(api, "uploadReferences").mockResolvedValue(saved);
 
   using post = spyOn(api, "requestEdit").mockImplementation(() => pending.promise);
   const sending = startIdeas({ pointers: [recap], uploads: [notes] });
@@ -452,17 +474,13 @@ test("a handoff to a typed draft adds only pointers, not the first request's ref
     await sending;
   });
   const box = page.box();
-  expect([
-    box.body,
-    box.agent,
-    box.picks[box.agent],
-    box.versions,
-    box.pointerInput?.pointers,
-  ]).toEqual(["My new draft", "claude", own, 3, [recap]]);
+  expect(draft(box)).toEqual(["My new draft", "claude", own, 3, [recap]]);
   expect(box.chips === null).toBe(true);
 });
 
 test("a prompt copy error after acceptance does not retain the accepted request key", async () => {
+  itemStore(made.id).seed(made);
+
   using post = spyOn(api, "requestEdit")
     .mockResolvedValueOnce({ ...receipt, sent: "queue" })
     .mockResolvedValue(receipt);

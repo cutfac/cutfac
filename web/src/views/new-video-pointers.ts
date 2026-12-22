@@ -38,19 +38,24 @@ export function useNewVideoPointers() {
       },
       remove: (key: string) =>
         keep(latest.current.filter((pointer) => pointerKey(pointer) !== key)),
-      /** Send the first request with what is attached; it is the draft's again only if no video was made. */
-      async sendPointers(start: (taken: ReadonlyArray<ItemPointer>) => Promise<void>) {
+      async sendPointers(
+        start: (taken: ReadonlyArray<ItemPointer>) => Promise<boolean | void>,
+      ): Promise<boolean> {
         owner.current = "request";
 
         try {
-          await start(latest.current);
+          const opened = await start(latest.current);
+
+          if (opened === false) return false;
           owner.current = "video";
-        } catch (cause) {
-          owner.current = "draft";
 
-          if (!mounted.current) releaseParts(latest.current);
+          return true;
+        } finally {
+          if (owner.current === "request") {
+            owner.current = "draft";
 
-          throw cause;
+            if (!mounted.current) releaseParts(latest.current);
+          }
         }
       },
     };

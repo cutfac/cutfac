@@ -193,7 +193,7 @@ function NewVideoDraft({
       if (Option.isSome(feedback)) {
         if (await sendSlashFeedback(feedback.value, agent)) setBody("");
       } else {
-        await sendPointers((taken) =>
+        const opened = await sendPointers((taken) =>
           startVideo({
             plan: plan.value,
             title: picked?.prompt === text ? Option.some(picked.title) : draftTitle(text),
@@ -208,9 +208,11 @@ function NewVideoDraft({
         );
 
         // The video opens in place of this page, which takes nothing more until it goes.
-        onMade();
+        if (opened) {
+          onMade();
 
-        return;
+          return;
+        }
       }
     } catch (cause) {
       sendFailed(cause);
