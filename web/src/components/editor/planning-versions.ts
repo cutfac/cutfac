@@ -5,7 +5,8 @@ import { itemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { changePlanning, planningBook } from "../../lib/planning-lane.ts";
 import type { CreativePage } from "./creative-page.ts";
-import { navigation, stillAt } from "./pick-identity.ts";
+import { landResult } from "./open-editor.ts";
+import { versionPick } from "./pick-identity.ts";
 
 interface VersionWriter {
   readonly flush: () => Promise<void>;
@@ -28,16 +29,26 @@ export function planningVersions({
   readonly writer: VersionWriter;
 }) {
   function show(version: PlanVersion) {
-    session.set("storyPick", { id: version.feedbackId, index: version.index, version: version.id });
+    session.set("storyPick", versionPick(version));
   }
 
   async function select(kind: VersionAction, target = page.key) {
     if (!page.version || session.get("sending")) return;
-    const asked = navigation(session);
+
+    if (kind === "select") session.navigation.pick();
+    const { unchanged } = session.navigation.capture();
     const store = itemStore(item.id, item);
     const ticket = store.ticket();
     const started = writer.generation();
     session.set("sending", true);
+
+    const follow = (version: PlanVersion) => {
+      const pick = versionPick(version);
+
+      return landResult(item, () =>
+        unchanged() ? { needs: pick, go: () => session.follow(pick) } : undefined,
+      );
+    };
 
     try {
       if (kind === "fork") {
@@ -60,7 +71,7 @@ export function planningVersions({
         if (!copy) return;
         writer.clear(started);
 
-        if (stillAt(session, asked)) show(copy.versions.at(-1)!);
+        await follow(copy.versions.at(-1)!);
 
         return;
       }
@@ -87,10 +98,9 @@ export function planningVersions({
       if (!latest) return;
       writer.clear(started);
 
-      if (!stillAt(session, asked)) return;
       const next = latest.versions.find((v) => v.id === latest.current);
 
-      if (next && kind !== "discard") show(next);
+      if (next && kind !== "discard") await follow(next);
     } catch (error) {
       sendFailed(error);
     } finally {

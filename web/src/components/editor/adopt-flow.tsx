@@ -81,7 +81,7 @@ export function AdoptDialogHost() {
   const minutes = Option.getOrUndefined(adoptEstimate(item.doc.feedback));
 
   async function apply() {
-    if (applying || loading || selected.length === 0) return;
+    if (planning.applyDisabled || applying || loading || selected.length === 0) return;
 
     if (current === undefined || !samePlan(plan, current)) {
       closeAdopt(item.id);
@@ -117,6 +117,7 @@ export function AdoptDialogHost() {
       loading={loading}
       minutes={minutes}
       applying={applying}
+      disabled={planning.applyDisabled}
       onToggle={toggle}
       onApply={() => void apply()}
       onClose={() => closeAdopt(item.id)}

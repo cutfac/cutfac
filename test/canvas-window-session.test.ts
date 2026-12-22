@@ -16,6 +16,7 @@ import {
   sending,
   settle,
   version,
+  type Receipt,
 } from "./canvasWindowPlanning.ts";
 
 installFakeWindow();
@@ -65,6 +66,37 @@ const renamed: ItemDetail = {
 };
 
 const newer = { doc: { title: "Renamed" }, planning: { revision: 2 } };
+
+test("a skipped revision receipt waits for a read that actually contains its page, even in the same editor", async () => {
+  const { session, latest, popup, serve, read, hold, unmount } = await editors(item);
+  await act(() => latest().detach.open());
+  const sent = await requests(session, { isDetached: latest().detach.isDetached });
+  const reply = Promise.withResolvers<Receipt>();
+  sent.post.mockReturnValueOnce(reply.promise);
+  let done: Promise<boolean>;
+
+  try {
+    await act(async () => {
+      done = sent.revise("Warmer", { selected: [1] });
+    });
+    const receipt = receiptFor(sent.post, "revision");
+    serve(renamed);
+    await act(() => latest().reload());
+    read.mockResolvedValueOnce(renamed);
+    const release = hold();
+    await act(async () => reply.resolve(receipt));
+    const before = { picked: session.get("storyPick")?.id, closed: popup().closed };
+    serve({ ...renamed, doc: { ...renamed.doc, feedback: receipt.item.doc.feedback } });
+    await release();
+    await act(() => done);
+    expect(before).toEqual({ picked: "plan", closed: false });
+    expect(latest().canvasPage?.feedback.id).toBe("revision");
+    expect(popup().closed).toBe(false);
+  } finally {
+    sent.post.mockRestore();
+    await unmount();
+  }
+});
 
 test("a canvas request answered after a tab switch and a newer refresh shows the item the workspace has", async () => {
   const { session, open, away, latest, popup, serve, unmount } = await editors(item);
@@ -137,15 +169,13 @@ async function filmRowEditors() {
   const { useDeriveFilmRow } = await import("../web/src/components/editor/film-row-button.tsx");
   const rows: Array<ReturnType<typeof useDeriveFilmRow>> = [];
 
-  function Row({ shown, setData }: { shown: ItemDetail; setData: (item: ItemDetail) => void }) {
-    rows.push(useDeriveFilmRow(shown, { live, setItem: setData }));
+  function Row({ shown }: { shown: ItemDetail }) {
+    rows.push(useDeriveFilmRow(shown, { live }));
 
     return null;
   }
 
-  const opened = await editors(replanned, (shown, setData) =>
-    createElement(Row, { shown, setData }),
-  );
+  const opened = await editors(replanned, (shown) => createElement(Row, { shown }));
 
   return { ...opened, canvas: opened.latest, latest: () => rows.at(-1)! };
 }
@@ -171,24 +201,120 @@ test("New row answered after a tab switch shows its row in the canvas window ope
   }
 });
 
+const withAlt = itemWith([page.feedback], book("v1", [version("v1"), version("alt", "v1")]));
+
+const alt = { id: "plan", index: 0, version: "alt" };
+
+test("an editor request accepted on another tab preserves a page picked after sending", async () => {
+  const { session, latest, open, away, unmount } = await editors(withAlt);
+
+  try {
+    await act(() => session.set("storyPick", null));
+    const sent = latest().editorRequest();
+    await act(() => session.set("storyPick", alt));
+    await away();
+    await act(() => sent("plan"));
+    await open("again");
+    expect(latest().mainPage?.key).toBe("alt");
+  } finally {
+    await unmount();
+  }
+});
+
+test("an editor request cannot erase an explicit page when leaving its tab closes the popup", async () => {
+  const { session, latest, open, away, unmount } = await editors(withAlt);
+
+  try {
+    await act(() => session.set("storyPick", alt));
+    await act(() => latest().detach.open());
+    const sent = latest().editorRequest();
+    await away();
+    await sent("plan");
+    await open("again");
+    expect(latest().mainPage?.key).toBe("alt");
+  } finally {
+    await unmount();
+  }
+});
+
+test("a planning page missing during a refresh is not a send from the video", async () => {
+  const { session, latest, hold, unmount } = await editors(withAlt);
+
+  try {
+    await act(() => session.set("storyPick", alt));
+    const release = hold();
+    await act(async () => {
+      void latest().reload();
+      await latest().setData(itemWith([]));
+    });
+    expect(latest().mainPage).toBeUndefined();
+    const sent = latest().editorRequest();
+    await release();
+    await act(() => sent("plan"));
+    expect(latest().mainPage?.key).toBe("alt");
+  } finally {
+    await unmount();
+  }
+});
+
 test("an answer sent from a planning version keeps it when taken while the editor opened since still loads", async () => {
-  const withAlt = itemWith([page.feedback], book("v1", [version("v1"), version("alt", "v1")]));
   const { session, latest, open, away, hold, unmount } = await editors(withAlt);
-  const alt = { id: "plan", index: 0, version: "alt" };
 
   try {
     await act(() => session.set("storyPick", alt));
     expect(latest().mainPage?.key).toBe("alt");
-    const sent = latest().onSent;
+    const sent = latest().editorRequest();
     await away();
     session.clearView();
     const loaded = hold();
     await open("again");
     expect(latest().shown).toBeUndefined();
-    await act(() => sent());
+    await act(() => sent("plan"));
     await loaded();
     expect(session.get("storyPick")).toBe(alt);
     expect(latest().mainPage?.key).toBe("alt");
+  } finally {
+    await unmount();
+  }
+});
+
+test("an unchanged video selection follows an inactive tab's result only once its invalidated item reloads", async () => {
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
+  const { session, latest, open, away, hold, serve, unmount } = await editors(item);
+  const story = { ...request, id: "story", body: "/storyboard" };
+
+  try {
+    await act(() => session.set("storyPick", null));
+    const sent = latest().editorRequest();
+    await away();
+    session.clearView();
+    itemStore(item.id).expire();
+    const release = hold();
+    const landing = sent("story");
+    const before = session.get("storyPick");
+    serve(itemWith([page.feedback, story], page.book));
+    await release();
+    await landing;
+    await open("again");
+    expect(before).toBeNull();
+    expect(latest().mainPage?.feedback.id).toBe("story");
+  } finally {
+    await unmount();
+  }
+});
+
+test("a failed refresh never switches away from the video to an unconfirmed storyboard", async () => {
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
+  const { session, latest, away, read, unmount } = await editors(item);
+
+  try {
+    await act(() => session.set("storyPick", null));
+    const sent = latest().editorRequest();
+    await away();
+    itemStore(item.id).expire();
+    read.mockRejectedValueOnce(new Error("Offline"));
+    await sent("story");
+    expect(session.get("storyPick")).toBeNull();
   } finally {
     await unmount();
   }
@@ -201,10 +327,10 @@ test("a storyboard request sent from the video opens its result on return when t
   try {
     await act(() => session.set("storyPick", null));
     expect(latest().mainPage).toBeUndefined();
-    const sent = latest().onSent;
+    const sent = latest().editorRequest();
     await away();
-    await act(() => sent());
     serve(itemWith([page.feedback, story], page.book));
+    await act(() => sent("story"));
     await open("again");
     expect(session.get("storyPick")).toBeUndefined();
     expect(latest().mainPage?.feedback.id).toBe("story");
@@ -212,7 +338,7 @@ test("a storyboard request sent from the video opens its result on return when t
     await act(() => latest().detach.open());
     const pin = session.get("storyPick");
     expect(pin).toMatchObject({ id: "story", pinned: true });
-    await act(() => latest().onSent());
+    await act(() => latest().editorRequest()("story"));
     expect(session.get("storyPick")).toBe(pin);
   } finally {
     await unmount();

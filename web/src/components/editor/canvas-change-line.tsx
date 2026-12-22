@@ -10,14 +10,7 @@ import { sendFailed } from "../../lib/notify.ts";
 import { undoAgentCanvas } from "./canvas-ops.ts";
 
 /** What the agent changed on the canvas for this request, with a one-step undo. */
-export function CanvasChangeLine({
-  item,
-  feedback,
-}: {
-  item: ItemDetail;
-  feedback: Feedback;
-  onItem?: (item: ItemDetail) => void;
-}) {
+export function CanvasChangeLine({ item, feedback }: { item: ItemDetail; feedback: Feedback }) {
   const t = useMessages().canvasChange;
   const [undoing, setUndoing] = useState(false);
   const record = item.planning?.canvasChanges?.findLast((entry) => entry.feedback === feedback.id);

@@ -115,8 +115,7 @@ export interface ComposerProps {
   onClearTarget: () => void;
   onStop: () => void;
   onReveal?: () => void;
-  /** A request went out, so whatever the panel shows, the chat with its run should show. */
-  onSent?: () => void;
+  editorRequest?: () => (feedbackId: string) => Promise<void>;
 }
 
 /**
@@ -146,7 +145,7 @@ export function Composer({
   onClearTarget,
   onStop,
   onReveal,
-  onSent,
+  editorRequest,
 }: ComposerProps) {
   const [draft, setBody] = useMessageDraft(reuse, inputRef);
   const controller = usePlanning();
@@ -317,6 +316,8 @@ export function Composer({
       return;
     }
 
+    const land = editorRequest?.();
+    const accepted = (_item: ItemDetail, id: string) => land?.(id);
     setSending(true);
 
     try {
@@ -338,8 +339,8 @@ export function Composer({
 
       // An answer goes to the question; the videos attached wait for the next request.
       const sentTo = answering
-        ? await sendRequest(item, request([]), undefined, onRun, prepare)
-        : await sendWithDraftPointers(session, item, request, undefined, onRun, prepare);
+        ? await sendRequest(item, request([]), accepted, onRun, prepare)
+        : await sendWithDraftPointers(session, item, request, accepted, onRun, prepare);
 
       if (sentTo === "kept") return;
 
@@ -349,7 +350,7 @@ export function Composer({
 
       if (!shots) setBody((current) => (current === body ? "" : current));
       setPicked(undefined);
-      onSent?.();
+      session.set("tab", "chat");
 
       if (sentTo === "item") {
         // Versions cost a run each, so the next request is a single edit unless asked again.

@@ -172,7 +172,6 @@ async function requests(session: EditorSession, shots = plan.shots) {
 
   const { planningRequests } = await import("../web/src/components/editor/planning-request.ts");
   const { api } = await import("../web/src/api.ts");
-  const post = spyOn(api, "requestEdit");
 
   const { revise } = planningRequests({
     page: { ...page, plan: { ...plan, shots } },
@@ -188,10 +187,12 @@ async function requests(session: EditorSession, shots = plan.shots) {
     onRun: session.setRun,
   });
 
-  return { post, revise };
+  return { post: spyOn(api, "requestEdit"), revise };
 }
 
-const receipt = { item, sent: "claude", feedbackId: "new", warnings: [] } as const;
+const updated = { ...item, doc: { ...item.doc, feedback: [{ ...page.feedback, id: "new" }] } };
+
+const receipt = { item: updated, sent: "claude", feedbackId: "new", warnings: [] } as const;
 
 test("a failed send keeps the draft; acceptance replacing the page clears only the sent prompt", async () => {
   const board = await openBoard();

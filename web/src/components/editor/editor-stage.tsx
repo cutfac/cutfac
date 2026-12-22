@@ -61,7 +61,6 @@ interface EditorStageProps {
   point: (change: (current: Target) => Target) => void;
   clear: () => void;
   retarget: (next: Target) => void;
-  setItem: (item: ItemDetail) => void;
   setMediaName: (name: string) => void;
   reload: () => void;
   editing: boolean;
@@ -100,7 +99,6 @@ export function EditorStage({
   point,
   clear,
   retarget,
-  setItem,
   setMediaName,
   reload,
   editing,
@@ -283,7 +281,6 @@ export function EditorStage({
                 player={player}
                 target={target}
                 retarget={retarget}
-                setItem={setItem}
                 editing={editing}
                 merging={merging}
                 previewing={preview !== undefined}

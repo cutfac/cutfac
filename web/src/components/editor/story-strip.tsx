@@ -56,7 +56,6 @@ interface StoryStripProps {
   target: Target;
   retarget: (next: Target) => void;
   onCompare: (cut: CompareCut) => void;
-  setItem: (item: ItemDetail) => void;
   editing: boolean;
   merging: boolean;
   previewing: boolean;
@@ -70,7 +69,6 @@ export function StoryStrip({
   target,
   retarget,
   onCompare,
-  setItem,
   editing,
   merging,
   previewing,
@@ -95,7 +93,6 @@ export function StoryStrip({
       editing={editing}
       merging={merging}
       previewing={previewing}
-      setItem={setItem}
       film={film}
       production={found.feedback.id}
       plan={found.plan}
@@ -132,7 +129,6 @@ function StoryStripView({
   editing,
   merging,
   previewing,
-  setItem,
   film,
   production,
   plan,
@@ -147,7 +143,6 @@ function StoryStripView({
   editing: boolean;
   merging: boolean;
   previewing: boolean;
-  setItem: (item: ItemDetail) => void;
   film: Composition;
   production: string;
   plan: Concept;
@@ -331,7 +326,6 @@ function StoryStripView({
             editing={editing}
             merging={merging}
             previewing={previewing}
-            setItem={setItem}
             size="xs"
             variant="ghost"
           />

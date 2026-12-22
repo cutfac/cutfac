@@ -56,7 +56,7 @@ import { NO_TARGET, withRange } from "../lib/target.ts";
 export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceInfo }) {
   const session = useEditorSession();
 
-  const { state: load, data: item, legacyAccept, reload, dirty } = useItemStore(id, session);
+  const { state: load, data: item, reload, dirty } = useItemStore(id, session);
 
   const restoring = useSyncExternalStore(session.subscribe, session.waiting);
   const { player } = session;
@@ -96,11 +96,10 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
 
   const editing = captionEditing || clips.pending;
 
-  const { canvasPage, mainPage, detach, child } = useItemCanvas(
+  const { canvasPage, mainPage, detach, child, editorRequest } = useItemCanvas(
     item,
     run,
     { editing, history: versionView.open, preview: !!preview, merging },
-    reload,
     dirty,
   );
 
@@ -290,7 +289,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 ? {
                     page: canvasPage,
                     item,
-                    onItem: legacyAccept,
                     onRun: session.setRun,
                     agent,
                     settings: picks[agent],
@@ -329,7 +327,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                 point={point}
                 clear={clear}
                 retarget={retarget}
-                setItem={legacyAccept}
                 setMediaName={setMediaName}
                 reload={reload}
                 editing={editing}
@@ -391,7 +388,6 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                             picks={picks}
                             onAgent={(runner) => pickModel(runner, picks[runner])}
                             inputRef={inputRef}
-                            onItem={legacyAccept}
                             filmRevision={live?.revision}
                             onRun={session.setRun}
                             film={film}
@@ -440,11 +436,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                     files={chatFiles}
                     onRun={session.setRun}
                     onClearTarget={clearSubmitted}
-                    onSent={() => {
-                      setTab("chat");
-
-                      if (!mainPage && !detach.isDetached()) session.set("storyPick", undefined);
-                    }}
+                    editorRequest={editorRequest}
                   />
                 </div>
                 {versionView.open ? (

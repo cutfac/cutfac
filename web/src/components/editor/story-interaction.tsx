@@ -168,7 +168,16 @@ export function StoryProvider({ children }: { children: ReactNode }) {
     else dispatch({ type: "select", items: remaining, ...(text && { text }) });
   }, [canvas.items, items, selection, text, dispatch]);
 
-  return <StoryInteraction value={{ state, dispatch }}>{children}</StoryInteraction>;
+  const interact = useCallback<StorySend>(
+    (event) => {
+      if (event.type === "select" && event.target && !event.target.figures)
+        session.navigation.pick();
+      dispatch(event);
+    },
+    [dispatch, session],
+  );
+
+  return <StoryInteraction value={{ state, dispatch: interact }}>{children}</StoryInteraction>;
 }
 
 export function useStoryInteraction() {

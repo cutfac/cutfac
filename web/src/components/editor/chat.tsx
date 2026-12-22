@@ -37,6 +37,7 @@ import { approvalsApi } from "../../approvalsApi.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { copyPrompt } from "../../lib/clipboard.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
+import { filmStore } from "../../lib/film-store.ts";
 import { ifMatchOf, writeItem } from "../../lib/item-store.ts";
 import type { ModelPicks } from "../../lib/models.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -70,7 +71,6 @@ interface ChatProps {
   picks: ModelPicks;
   reuse: ComposerProps["reuse"];
   inputRef: RefObject<HTMLTextAreaElement | null>;
-  onItem: (item: ItemDetail) => void;
   onRun: OnRun;
   /** Show where a past request pointed: its media, its moment, its outline. */
   onShow: (feedback: FollowUp) => void;
@@ -95,7 +95,6 @@ export function Chat({
   picks,
   inputRef,
   reuse,
-  onItem,
   onRun,
   onShow,
   onRetarget,
@@ -178,7 +177,6 @@ export function Chat({
 
   const actions: RequestActions = {
     film,
-    onItem,
     show: onShow,
     reuse,
     point,
@@ -282,7 +280,9 @@ export function Chat({
             }),
         })
           .then((next) => {
-            if (next) onApplied(feedback);
+            if (!next) return;
+            filmStore(item.id).reload();
+            onApplied(feedback);
           })
           .catch(sendFailed),
       ),

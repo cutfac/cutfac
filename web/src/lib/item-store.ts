@@ -243,19 +243,6 @@ export class ItemStore {
       "planning",
     ]);
   }
-
-  legacyAccept = (detail: ItemDetail, ticket = this.ticket()) => {
-    if (
-      detail.id !== this.id ||
-      !this.current(ticket) ||
-      !this.data ||
-      detail.doc.created !== this.data.doc.created ||
-      detail.planning === this.data.planning
-    )
-      return;
-
-    if (!this.#apply(ticket, detail, ["planning"])) this.reload();
-  };
 }
 
 const stores = new Map<string, ItemStore>();
@@ -292,7 +279,7 @@ export function useItemStore(id: string, session: EditorSession) {
     return store.subscribe(mirror);
   }, [store, session]);
 
-  return { ...snapshot, reload: store.reload, legacyAccept: store.legacyAccept };
+  return { ...snapshot, reload: store.reload };
 }
 
 export type StalePolicy = (

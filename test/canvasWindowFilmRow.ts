@@ -51,7 +51,7 @@ const book = (...versions: PlanVersion[]): Planning => ({
   drafts: [],
 });
 
-const video = episode("video");
+const video = episode("film-row-video");
 
 export const item: ItemDetail = {
   ...video,
@@ -92,7 +92,7 @@ export async function filmRow(detach: CanvasDetach) {
   const seen: Array<ReturnType<typeof useDeriveFilmRow>> = [];
 
   function Probe() {
-    seen.push(useDeriveFilmRow(item, { live, setItem: noop }));
+    seen.push(useDeriveFilmRow(item, { live }));
 
     return null;
   }
@@ -141,6 +141,7 @@ export async function heldFilmRow<O extends FilmRowOpened>(
   open: (reveal: () => void) => Promise<O>,
 ) {
   const { forgetFocusedRow } = await import("../web/src/components/editor/story-viewport.ts");
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
   forgetFocusedRow(item.id);
   let reveals = 0;
   let saved = Promise.withResolvers<Response>();
@@ -162,7 +163,10 @@ export async function heldFilmRow<O extends FilmRowOpened>(
     const { row } = decodeRow(post?.[1]?.body);
 
     const planning: Planning = {
-      ...book(version("v1", "plan"), version("film", "made")),
+      ...book(
+        ...itemStore(item.id).data!.planning!.versions.filter((v) => v.id !== "film"),
+        version("film", "made"),
+      ),
       canvas: { items: [{ ...row, kind: "row", version: "film" }] },
     };
 

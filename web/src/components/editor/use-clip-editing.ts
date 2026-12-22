@@ -22,11 +22,12 @@ import {
   type PrepareFootage,
 } from "../../lib/clip-edit.ts";
 import type { LiveFilm } from "../../lib/composition-preview.ts";
-import { type EditorSession, useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import { StaleWrite } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { cancelCause, markCause } from "../../lib/paint-timing.ts";
 import { NO_TARGET, projectTarget, type Target } from "../../lib/target.ts";
+import { clipLock } from "./video-lock.ts";
 
 export type ClipEditing = ReturnType<typeof useClipEditing>;
 
@@ -34,37 +35,6 @@ export interface LayerPick {
   sceneId: string;
   layerId: string;
   revision: string;
-}
-
-class ClipLock {
-  readonly #listeners = new Set<() => void>();
-  #held = false;
-
-  pending = () => this.#held;
-
-  subscribe = (listener: () => void) => {
-    this.#listeners.add(listener);
-
-    return () => this.#listeners.delete(listener);
-  };
-
-  set(held: boolean) {
-    this.#held = held;
-
-    for (const listener of this.#listeners) listener();
-  }
-}
-
-const locks = new WeakMap<EditorSession, ClipLock>();
-
-function lockFor(session: EditorSession) {
-  const existing = locks.get(session);
-
-  if (existing) return existing;
-  const lock = new ClipLock();
-  locks.set(session, lock);
-
-  return lock;
 }
 
 export function useClipEditing(
@@ -77,7 +47,7 @@ export function useClipEditing(
   const { render: t } = useMessages();
   const session = useEditorSession();
   const { player } = session;
-  const lock = lockFor(session);
+  const lock = clipLock(session);
   const pending = useSyncExternalStore(lock.subscribe, lock.pending, lock.pending);
 
   const [preview, setPreview] = useState<{

@@ -114,7 +114,6 @@ async function strip() {
           target = next;
         },
         onCompare: noop,
-        setItem: noop,
         editing: false,
         merging: false,
         previewing: false,

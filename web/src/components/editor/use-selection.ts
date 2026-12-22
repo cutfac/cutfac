@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import type { Composition } from "../../../../src/core/composition.ts";
 import type { Feedback, FollowUp, Media } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { useSessionField } from "../../lib/editor-session.ts";
+import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import type { Player } from "../../lib/player.ts";
 import { anchorOf, NO_TARGET, targetOf, withoutRegion, type Target } from "../../lib/target.ts";
 
@@ -22,7 +22,7 @@ export function useSelection(
   const [loop, setLoop] = useSessionField("loop");
 
   const [, setMediaName] = useSessionField("media");
-  const [, setStoryPick] = useSessionField("storyPick");
+  const session = useEditorSession();
   useEffect(() => {
     const { start, end } = target;
 
@@ -42,7 +42,7 @@ export function useSelection(
    * docked canvas closes for it; one in its own window stays beside the editor.
    */
   function goTo(name: string | undefined, at: number | undefined) {
-    if (!isDetached()) setStoryPick(null);
+    if (!isDetached()) session.follow(null);
     const next = files.find((entry) => entry.name === name);
     const switching = next !== undefined && next.name !== media?.name;
 
@@ -55,6 +55,7 @@ export function useSelection(
   }
 
   function retarget(next: Target, name?: string) {
+    session.navigation.pick();
     goTo(name, anchorOf(next));
     point(() => next);
   }
@@ -69,6 +70,7 @@ export function useSelection(
       return;
     }
 
+    session.navigation.pick();
     goTo(feedback.media, anchorOf(shown));
     setGhost(feedback);
   }

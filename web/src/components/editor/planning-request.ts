@@ -26,15 +26,8 @@ import {
 } from "../../lib/storyboard.ts";
 import { filterCanvasIds, rowPlan, type Payload } from "./canvas-data.ts";
 import type { BoardPage, CreativePage } from "./creative-page.ts";
-import { editorOn, landResult } from "./open-editor.ts";
-import {
-  navigation,
-  pageSelection,
-  pinned,
-  stillAt,
-  versionPick,
-  type Navigation,
-} from "./pick-identity.ts";
+import { landResult } from "./open-editor.ts";
+import { checkpointed, pageSelection, pinned, versionPick } from "./pick-identity.ts";
 import { selectionChanged } from "./planning-selection.ts";
 import { sendRequest } from "./request-send.ts";
 
@@ -59,20 +52,10 @@ export interface SubmitOptions {
   /** Runs before the draft is saved; false stops the request and keeps the draft. */
   readonly before?: () => Promise<boolean | void>;
   readonly selection?: StorySelection;
-  /** Where the user was when they asked, if getting the request ready took a while before this. */
-  readonly asked?: Navigation | undefined;
+  readonly mayOpenRow?: (() => boolean) | undefined;
+  readonly canSend?: () => boolean;
   /** The videos attached when the request was asked for, rather than when it goes out. */
   readonly pointers?: PointerDraft | undefined;
-}
-
-/** The version a production checkpointed from the submitted draft, which its row now shows. */
-function checkpointed(next: ItemDetail, id: string, submitted: string | undefined) {
-  const base = next.doc.feedback.find((entry) => entry.id === id)?.creative?.base;
-
-  if (submitted === undefined || base === undefined || base === submitted) return undefined;
-  const version = next.planning?.versions.find((entry) => entry.id === base);
-
-  return version?.parent === submitted ? version : undefined;
 }
 
 type SelectionPayload =
@@ -211,7 +194,7 @@ export function planningRequests({
     if (disabled || session.get("sending")) return false;
     const ticket = store.ticket();
     const { before, selection, pointers: snapshot } = options;
-    const asked = options.asked ?? navigation(session);
+    const { unchanged } = session.navigation.capture();
     const key = selection && selectionDraftKey(selection.target, selection.items);
     const draft = key && session.get("storyPromptDrafts").get(page.key)?.get(key);
     const owner = { id: item.id, created: item.doc.created };
@@ -227,7 +210,6 @@ export function planningRequests({
         });
 
       const back = pageSelection(page);
-      const begun = editorOn(session);
 
       session.set("sending", true);
       const started = startPlanningSend();
@@ -298,8 +280,9 @@ export function planningRequests({
           ...(pointers.length > 0 && { pointers }),
         },
         (next, id) => {
+          const accepted = next.doc.feedback.find((entry) => entry.id === id);
           feedbackId = id;
-          requestKey = next.doc.feedback.find((entry) => entry.id === id)?.requestKey;
+          requestKey = accepted?.requestKey;
 
           session.acceptPrompt(page.key, key, draft?.trim() === body ? draft : undefined, {
             ...owner,
@@ -307,27 +290,24 @@ export function planningRequests({
             pointerTokens: pointerTokens(taken),
           });
 
-          landResult(
-            session,
-            begun,
-            () => {},
-            () => {
-              if (!stillAt(session, asked)) return undefined;
-              const pick = resultPick(next, id);
+          if (!accepted) return;
 
-              return {
-                needs: pick ?? undefined,
-                go: () => {
-                  if (!stillAt(session, asked)) return;
+          return landResult(item, () => {
+            if (!unchanged() || options.mayOpenRow?.() === false) return;
+            const pick = resultPick(next, id);
 
-                  if (pick !== undefined) session.set("storyPick", pick);
-                  session.set("tab", "chat");
-                },
-              };
-            },
-          );
+            return {
+              needs: pick ?? { id },
+              go: () => {
+                if (pick !== undefined) session.follow(pick);
+                session.set("tab", "chat");
+              },
+            };
+          });
         },
         onRun,
+        undefined,
+        options.canSend,
       );
 
       if (sent === "item")

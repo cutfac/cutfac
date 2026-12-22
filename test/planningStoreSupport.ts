@@ -6,7 +6,7 @@ import type { Planning } from "../src/core/planning.ts";
 import type { ItemDetail } from "../web/src/api.ts";
 import { board } from "./canvasWindowDom.ts";
 import { planningCanvas } from "./canvasWindowEditor.ts";
-import { item, live, noop } from "./canvasWindowFilmRow.ts";
+import { item, live } from "./canvasWindowFilmRow.ts";
 import { settle } from "./canvasWindowPlanning.ts";
 
 export async function planningEditor(id: string, initialBook: Planning, film = false) {
@@ -34,7 +34,7 @@ export async function planningEditor(id: string, initialBook: Planning, film = f
       ? createElement(
           Fragment,
           null,
-          createElement(Canvas, { shown: data, setData: noop }),
+          createElement(Canvas, { shown: data }),
           film && createElement(Row, { shown: data }),
         )
       : null;

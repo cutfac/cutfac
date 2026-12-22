@@ -52,7 +52,6 @@ test("with the canvas in its own window, the main window shows the editor beside
       canvas: page && {
         page,
         item,
-        onItem: () => {},
         onRun: session.setRun,
         agent: "claude",
         settings: {},
@@ -102,7 +101,7 @@ test("the canvas window outlives editor locks and reopens where it was; only the
   stored.set("cutfac.canvasWindow", "not bounds");
 
   function Probe({ editing }: { editing: boolean }) {
-    seen.push(useItemCanvas(item, useEditorSession().getRun(), { ...clear, editing }, () => {}));
+    seen.push(useItemCanvas(item, useEditorSession().getRun(), { ...clear, editing }));
 
     return null;
   }

@@ -21,17 +21,17 @@ function pageOn(book: Planning): BoardPage {
   return { ...page, book, saved, plan };
 }
 
-/** The planning canvas on the item's planning book, showing its results through `setData`. */
+/** The planning canvas on the item's planning book. */
 export async function planningCanvas() {
   const { usePlanningController } =
     await import("../web/src/components/editor/planning-controller.tsx");
 
   const seen: Array<ReturnType<typeof usePlanningController>> = [];
 
-  function Canvas({ shown, setData }: { shown: ItemDetail; setData: SetItem }) {
+  function Canvas({ shown }: { shown: ItemDetail }) {
     const planning = shown.planning ?? page.book;
     const shownPage = useMemo(() => pageOn(planning), [planning]);
-    const props = { item: shown, onItem: setData, onRun: noop, agent: "claude" as const };
+    const props = { item: shown, onRun: noop, agent: "claude" as const };
 
     seen.push(usePlanningController({ ...props, page: shownPage, settings: {}, busy: false }));
 
@@ -54,9 +54,7 @@ export async function savedCanvas(shown: ItemDetail, answer: Planning) {
 
   const { Canvas, canvas } = await planningCanvas();
 
-  const opened = await editors(shown, (item, setData) =>
-    createElement(Canvas, { shown: item, setData }),
-  );
+  const opened = await editors(shown, (item) => createElement(Canvas, { shown: item }));
 
   return {
     ...opened,
@@ -141,7 +139,7 @@ export async function videoBesideCanvasWindow(shown: ItemDetail, saved: Planning
       Fragment,
       null,
       createElement(VideoHistory, { item, setData }),
-      createElement(Canvas, { shown: item, setData }),
+      createElement(Canvas, { shown: item }),
     ),
   );
 

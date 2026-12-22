@@ -5,6 +5,7 @@ import type { LiveComposition } from "../../../src/core/composition.ts";
 import type { ItemDetail } from "../api.ts";
 import { captionTarget, retimeCaption, type CaptionEdit } from "./caption-edit.ts";
 import { type SessionFields, initialFields } from "./editor-fields.ts";
+import { EditorNavigation } from "./editor-navigation.ts";
 import { EditorPreviews } from "./editor-previews.ts";
 import {
   limitPromptDrafts,
@@ -37,6 +38,7 @@ type RestoredDraft = Pick<FirstDraft, "message" | "creative"> & {
 };
 
 export class EditorSession {
+  readonly navigation = new EditorNavigation();
   readonly player = new Player();
   item: ItemDetail | undefined;
   composition: LiveComposition | null | undefined;
@@ -422,6 +424,16 @@ export class EditorSession {
   }
 
   set<K extends keyof SessionFields>(key: K, change: SetStateAction<SessionFields[K]>) {
+    if (key === "storyPick") this.navigation.pick();
+    this.#update(key, change);
+  }
+
+  /** Show a page on behalf of an edit, pin or result, not a user pick. */
+  follow(pick: SessionFields["storyPick"]) {
+    this.#update("storyPick", pick);
+  }
+
+  #update<K extends keyof SessionFields>(key: K, change: SetStateAction<SessionFields[K]>) {
     const old = this.#fields[key];
     const value = Predicate.isFunction(change) ? change(old) : change;
 

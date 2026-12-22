@@ -150,7 +150,7 @@ export function Request({
                 onReply={asks ? (body) => actions.reply(feedback, body) : undefined}
               />
               {feedback.canvas === undefined ? null : (
-                <CanvasChangeLine item={item} feedback={feedback} onItem={actions.onItem} />
+                <CanvasChangeLine item={item} feedback={feedback} />
               )}
               <RequestOffer
                 feedback={feedback}

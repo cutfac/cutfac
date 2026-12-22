@@ -39,6 +39,7 @@ export interface AdoptDialogBodyProps {
   readonly loading: boolean;
   readonly minutes?: number | undefined;
   readonly applying: boolean;
+  readonly disabled?: boolean;
   readonly onToggle: (shot: string, checked: boolean) => void;
   readonly onApply: () => void;
   readonly onClose: () => void;
@@ -51,6 +52,7 @@ export function AdoptDialogBody({
   loading,
   minutes,
   applying,
+  disabled,
   onToggle,
   onApply,
   onClose,
@@ -105,7 +107,7 @@ export function AdoptDialogBody({
         <Button variant="outline" disabled={applying} onClick={onClose}>
           {t.cancel}
         </Button>
-        <Button disabled={blocked || loading || applying} onClick={onApply}>
+        <Button disabled={disabled || blocked || loading || applying} onClick={onApply}>
           {applying && <Spinner data-icon="inline-start" />}
           {t.apply}
         </Button>
@@ -121,6 +123,7 @@ export function AdoptDialog({
   loading,
   minutes,
   applying,
+  disabled = false,
   onToggle,
   onApply,
   onClose,
@@ -148,6 +151,7 @@ export function AdoptDialog({
           loading={loading}
           minutes={minutes}
           applying={applying}
+          disabled={disabled}
           onToggle={onToggle}
           onApply={onApply}
           onClose={onClose}

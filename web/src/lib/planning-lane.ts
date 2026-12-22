@@ -44,6 +44,7 @@ export function planningBook(item: ItemDetail) {
 
 interface WriteOptions {
   readonly signal?: AbortSignal;
+  readonly canSend?: () => boolean;
   readonly matches?: (answer: Planning, current: Planning) => boolean;
 }
 
@@ -62,7 +63,7 @@ function untilAbort(request: Promise<PlanningResult>, signal?: AbortSignal) {
 export function writePlanning(
   item: ItemDetail,
   send: (book: Planning, ifMatch: IfMatch) => Promise<PlanningResult>,
-  { signal, matches }: WriteOptions = {},
+  { signal, matches, canSend }: WriteOptions = {},
 ) {
   const store = itemStore(item.id, item);
   const owner = store.ticket();
@@ -76,6 +77,8 @@ export function writePlanning(
       if (!store.data) await store.refresh();
 
       if (!store.current(owner) || store.data?.doc.created !== item.doc.created) return;
+
+      if (canSend && !canSend()) return;
       signal?.throwIfAborted();
 
       const { item: current, ticket, ifMatch } = store.snapshot(["planning"]);

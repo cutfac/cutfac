@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo } from "react";
 
 import type { ItemDetail } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -11,7 +11,7 @@ import {
   type CreativePage,
   type StoryPageLocks,
 } from "./creative-page.ts";
-import { openEditor, openOn, showing, type OpenEditor } from "./open-editor.ts";
+import { landResult, openOn, showWindow } from "./open-editor.ts";
 import { pinPage } from "./pick-identity.ts";
 
 export interface ItemCanvas {
@@ -21,13 +21,13 @@ export interface ItemCanvas {
   readonly mainPage: CreativePage | undefined;
   readonly detach: CanvasDetach;
   readonly child: Window | undefined;
+  readonly editorRequest: () => (feedbackId: string) => Promise<void>;
 }
 
 export function useItemCanvas(
   item: ItemDetail | undefined,
   run: LiveRun,
   locks: StoryPageLocks,
-  reload: () => void,
   dirty = false,
 ): ItemCanvas {
   const session = useEditorSession();
@@ -36,13 +36,15 @@ export function useItemCanvas(
   const [pick] = useSessionField("storyPick");
   const title = page?.creative.plan?.title ?? page?.creative.outline?.title ?? t.ideas;
 
-  const { child, open, dock } = useDetachedCanvas(title, () => session.set("storyPick", null));
+  const { child, open, dock } = useDetachedCanvas(title, () => {
+    session.navigation.closeWindow();
+    session.follow(null);
+  });
 
   const detached = child !== undefined;
   const blocked = storyPageBlocked(locks);
   const canvasPage = detached || !blocked ? page : undefined;
   const gone = detached && !dirty && page === undefined;
-  const live = useRef<OpenEditor>({ item, window: undefined, reload });
 
   // The latest request leads an implicit pick, so the editor's next one would take the canvas away.
   const implicit = detached && pick === undefined && page !== undefined;
@@ -51,15 +53,7 @@ export function useItemCanvas(
     if (page !== undefined) pinPage(session, page);
   });
 
-  useLayoutEffect(() => {
-    live.current = { item, window: child, reload };
-  });
-
-  useLayoutEffect(() => openEditor(session, live), [session]);
-
-  useLayoutEffect(() => {
-    if (item !== undefined) showing(session, item);
-  }, [session, item]);
+  useLayoutEffect(() => child && showWindow(session, child), [session, child]);
 
   useLayoutEffect(() => {
     if (implicit) pin();
@@ -71,13 +65,31 @@ export function useItemCanvas(
 
   const current = useMemo(
     () => ({
-      isDetached: () => openOn(session)?.window !== undefined,
-      reveal: () => openOn(session)?.window?.focus(),
+      isDetached: () => openOn(session) !== undefined,
+      reveal: () => openOn(session)?.focus(),
     }),
     [session],
   );
 
+  function editorRequest() {
+    const { unchanged } = session.navigation.capture();
+    const fromVideo = pick === null || (!pick && !page && !dirty) || (detached && pick?.pinned);
+
+    return async (feedbackId: string) => {
+      if (!item || !fromVideo) return;
+      await landResult(item, () =>
+        unchanged() && !current.isDetached()
+          ? {
+              needs: { id: feedbackId },
+              go: () => session.follow(undefined),
+            }
+          : undefined,
+      );
+    };
+  }
+
   return {
+    editorRequest,
     canvasPage,
     mainPage: detached ? undefined : canvasPage,
     detach: { detached, isDetached: current.isDetached, open, dock, reveal: current.reveal },

@@ -9,6 +9,7 @@ import { en } from "../web/src/i18n/en.tsx";
 import { EditorContext } from "../web/src/lib/editor-context.ts";
 import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { request } from "./boardRequests.ts";
+import { live } from "./canvasWindowFilmRow.ts";
 import { restoreEditorDragHost, setupEditorDragHost } from "./editorDragSupport.ts";
 import { episode } from "./editorTabsSupport.ts";
 import { Host, mount, noop, pointer } from "./itemPointerDragSupport.ts";
@@ -106,6 +107,8 @@ async function editor(id: string, queue: string[] = []) {
   const answer = Promise.withResolvers<Response>();
 
   const fetchItem = async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/api/item/composition?")) return Response.json(live);
+
     if (!init?.method) return Response.json(String(input).includes("/api/item?") ? server : []);
     writes.push(init);
 
@@ -120,7 +123,7 @@ async function editor(id: string, queue: string[] = []) {
   const { host } = board;
 
   function Editor() {
-    const { data: item, legacyAccept } = useItemStore(id, session);
+    const { data: item } = useItemStore(id, session);
     const files = useAttachments(id);
     useLayoutEffect(() => {
       shown = item;
@@ -158,7 +161,6 @@ async function editor(id: string, queue: string[] = []) {
         inputRef: { current: null },
         onAgent: noop,
         onRun: noop,
-        onItem: legacyAccept,
         onShow: noop,
         onRetarget: noop,
         onCompare: noop,
@@ -268,6 +270,28 @@ async function editor(id: string, queue: string[] = []) {
     },
   };
 }
+
+test("Back to in chat refreshes the editor's live video without waiting for a workspace event", async () => {
+  const { filmStore } = await import("../web/src/lib/film-store.ts");
+  const cards = await import("../web/src/components/editor/request.tsx");
+  using card = spyOn(cards, "Request").mockImplementation(() => createElement(Fragment));
+  await using view = await editor("chat-back-to", ["past"]);
+  const store = filmStore(view.initial.id, { ...live, revision: "later" });
+  const { actions, feedback } = card.mock.calls.at(-1)![0];
+  await act(async () => {
+    const done = actions.backTo(feedback, {
+      id: "before",
+      media: live.film.output,
+      file: "edits/before.mp4",
+      at: feedback.at,
+      size: 1,
+    });
+
+    await view.answer(Response.json(view.initial));
+    await done;
+  });
+  expect(store.data?.revision).toBe(live.revision);
+});
 
 test("reword keeps the body seen at edit start and the draft when that waiting request changes", async () => {
   await using view = await editor("reword", ["a"]);

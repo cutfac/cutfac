@@ -47,7 +47,6 @@ async function editor(item?: ItemDetail) {
       data: item,
       state: LiveState.Failed({ error, last: Option.fromUndefinedOr(item) }),
       reload: noop,
-      legacyAccept: noop,
       dirty: false,
     });
 

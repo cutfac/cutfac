@@ -19,7 +19,7 @@ import { FilmRowConflict, deriveFilmRow } from "../../api/film-row.ts";
 import { getStyleCheck } from "../../api/styleCheck.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { productionFor, type Production } from "../../lib/cut-lineage.ts";
-import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import { useEditorSession } from "../../lib/editor-session.ts";
 import { filmRowShots } from "../../lib/film-row.ts";
 import { itemStore } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -37,17 +37,16 @@ import { rowNodeId } from "./canvas-nodes.ts";
 import { useCanvasDetach } from "./canvas-window.tsx";
 import { useComposition } from "./composition.tsx";
 import { filmRowButtonView } from "./film-row-block.ts";
-import { editorOn, landResult } from "./open-editor.ts";
-import { navigation, stillAt } from "./pick-identity.ts";
+import { landResult } from "./open-editor.ts";
 import { usePlanning } from "./planning-context.ts";
 import { focusRowOnOpen } from "./story-viewport.ts";
+import { useVideoLock, videoLock } from "./video-lock.ts";
 
 interface FilmRowOptions {
   readonly live?: LiveComposition | undefined;
   readonly editing?: boolean | undefined;
   readonly merging?: boolean | undefined;
   readonly previewing?: boolean | undefined;
-  readonly setItem?: ((item: ItemDetail) => void) | undefined;
 }
 
 function sizedItems(book: Planning, canvas: PlanningCanvas): SizedItem[] {
@@ -86,7 +85,7 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
   const planning = usePlanning();
   const composition = useComposition(item.id);
   const session = useEditorSession();
-  const [, pick] = useSessionField("storyPick");
+  const lock = useVideoLock();
   const [working, setWorking] = useState(false);
   const [conflict, setConflict] = useState<string | undefined>(undefined);
   const running = useRef(false);
@@ -112,9 +111,9 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
   const view = filmRowButtonView(
     {
       working,
-      editing: editing === true,
+      editing: editing === true || lock === "busy",
       merging: merging === true,
-      previewing: previewing === true,
+      previewing: previewing === true || lock === "previewing",
       film: film !== undefined,
       production: production !== undefined,
     },
@@ -134,6 +133,7 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
     if (
       running.current ||
       view.disabled ||
+      videoLock(session) ||
       film === undefined ||
       revision === undefined ||
       production === undefined
@@ -143,9 +143,7 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
     const content = production;
     const key = `${content.feedback.id}\u0000${revision}`;
     const rowId = retryRows.current.get(key) ?? crypto.randomUUID();
-    const asked = navigation(session);
-    const begun = editorOn(session);
-    const begunApart = detach?.isDetached() === true;
+    const { mayOpenRow } = session.navigation.capture(detach?.isDetached);
 
     retryRows.current.set(key, rowId);
     running.current = true;
@@ -160,20 +158,24 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
       if (planning) await planning.settledBook();
       else await store.settled();
 
-      const saved = await writePlanning(item, (book, ifMatch) => {
-        const { place, moves } = placeRow(book, canvasOf(book), content);
+      const saved = await writePlanning(
+        item,
+        (book, ifMatch) => {
+          const { place, moves } = placeRow(book, canvasOf(book), content);
 
-        return deriveFilmRow(item.id, {
-          production: content.feedback.id,
-          revision,
-          ifMatch,
-          row: { id: rowId, x: place.x, y: place.y },
-          ...(moves.length > 0 && { moves: moves.map(({ id, x, y }) => ({ id, x, y })) }),
-          title: labels.filmRowName,
-          why: labels.filmRowWhyText,
-          shots,
-        });
-      });
+          return deriveFilmRow(item.id, {
+            production: content.feedback.id,
+            revision,
+            ifMatch,
+            row: { id: rowId, x: place.x, y: place.y },
+            ...(moves.length > 0 && { moves: moves.map(({ id, x, y }) => ({ id, x, y })) }),
+            title: labels.filmRowName,
+            why: labels.filmRowWhyText,
+            shots,
+          });
+        },
+        { canSend: () => !videoLock(session) },
+      );
 
       if (!saved) return;
 
@@ -181,31 +183,21 @@ export function useDeriveFilmRow(item: ItemDetail, options: FilmRowOptions = {})
 
       const version = rowsOf(canvasOf(saved)).find((row) => row.id === rowId)?.version;
 
-      const row =
-        version === undefined ? undefined : { id: content.feedback.id, index: 0, version };
+      if (version === undefined) return;
+      const row = { id: content.feedback.id, index: 0, version };
+      await landResult(item, () => {
+        if (!mayOpenRow()) return;
 
-      // With a canvas window, closing it or picking another page meanwhile keeps what the user
-      // chose. A docked canvas always opens the new row.
-      const kept = () => (begunApart || detach?.isDetached() === true) && !stillAt(session, asked);
+        return {
+          needs: row,
+          go: () => {
+            focusRowOnOpen(item.id, rowNodeId(rowId));
+            session.follow(row);
 
-      landResult(
-        session,
-        begun,
-        () => {},
-        () =>
-          row === undefined || kept()
-            ? undefined
-            : {
-                needs: row,
-                go: () => {
-                  if (kept()) return;
-                  focusRowOnOpen(item.id, rowNodeId(rowId));
-                  pick(row);
-
-                  if (planning === undefined) detach?.reveal();
-                },
-              },
-      );
+            if (planning === undefined) detach?.reveal();
+          },
+        };
+      });
     } catch (error) {
       if (error instanceof FilmRowConflict) {
         retryRows.current.delete(key);
@@ -232,7 +224,6 @@ export function FilmRowButton({
   editing,
   merging,
   previewing,
-  setItem,
   size = "sm",
   variant = "outline",
   className,
@@ -242,7 +233,6 @@ export function FilmRowButton({
   editing?: boolean | undefined;
   merging?: boolean | undefined;
   previewing?: boolean | undefined;
-  setItem?: ((item: ItemDetail) => void) | undefined;
   size?: "xs" | "sm";
   variant?: "ghost" | "outline";
   className?: string;
@@ -254,7 +244,6 @@ export function FilmRowButton({
     editing,
     merging,
     previewing,
-    setItem,
   });
 
   const button = (

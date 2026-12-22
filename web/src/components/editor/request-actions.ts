@@ -2,14 +2,7 @@ import type { ReuseMessage } from "@/components/sent-message";
 
 import type { Composition } from "../../../../src/core/composition.ts";
 import type { PartPreview } from "../../../../src/core/variantMergeSchema.ts";
-import type {
-  AgentName,
-  Feedback,
-  FollowUp,
-  ItemDetail,
-  MediaVersion,
-  Variant,
-} from "../../api.ts";
+import type { AgentName, Feedback, FollowUp, MediaVersion, Variant } from "../../api.ts";
 import type { Target } from "../../lib/target.ts";
 import type { OnAnswer } from "./approval-card.tsx";
 
@@ -52,6 +45,4 @@ export interface RequestActions {
   /** Change a waiting request; resolves once the change is saved. */
   reword: (feedback: Feedback, body: string) => Promise<void>;
   cancel: (feedback: Feedback) => void;
-  /** Replace the item the chat is showing, merging a newer planning book. */
-  onItem: (item: ItemDetail) => void;
 }

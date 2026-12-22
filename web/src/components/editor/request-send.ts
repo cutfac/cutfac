@@ -30,6 +30,7 @@ import { requestNumber } from "../../lib/requests.ts";
 import { sendingRun, sentRun, settledRun, type OnRun } from "../../lib/run.ts";
 import { cutRef, type Target } from "../../lib/target.ts";
 import { releaseRequestKey, requestFingerprint, requestKeyFor } from "./canvas-data.ts";
+import { checkpointed } from "./pick-identity.ts";
 import { planningSelection, selectionChanged } from "./planning-selection.ts";
 
 /**
@@ -85,6 +86,8 @@ export function editInput(
  */
 export type SentTo = "item" | "team" | "kept";
 
+type Accepted = (item: ItemDetail, feedbackId: string) => void | Promise<void>;
+
 export function requestAttempt(itemId: string, input: EditInput) {
   const fingerprint = requestFingerprint(itemId, input);
   const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
@@ -100,9 +103,10 @@ export function requestAttempt(itemId: string, input: EditInput) {
 export async function sendRequest(
   item: ItemDetail,
   input: EditInput,
-  onAccepted: ((item: ItemDetail, feedbackId: string) => void) | undefined,
+  onAccepted: Accepted | undefined,
   onRun: OnRun,
   prepare?: PrepareFootage,
+  canSend?: () => boolean,
 ): Promise<SentTo> {
   const feedback = feedbackCommand(input.body);
 
@@ -125,7 +129,7 @@ export async function sendRequest(
     const ready: EditInput = prepared ? { ...input, ...prepared } : input;
 
     if (!store.current(ticket)) return "kept";
-    const receipt = await postRequest(item, ready);
+    const receipt = await postRequest(item, ready, undefined, canSend);
 
     if (!store.current(ticket)) return "kept";
 
@@ -135,8 +139,9 @@ export async function sendRequest(
       return "kept";
     }
 
-    onAccepted?.(receipt.item, receipt.feedbackId);
+    const landing = onAccepted?.(receipt.item, receipt.feedbackId);
     onRun((run) => sentRun(run, receipt, ready));
+    await landing;
 
     return "item";
   } catch (cause) {
@@ -175,7 +180,7 @@ export async function sendWithDraftPointers(
   session: EditorSession,
   item: ItemDetail,
   request: (pointers: ReadonlyArray<ItemPointer>) => EditInput,
-  onAccepted: ((item: ItemDetail, feedbackId: string) => void) | undefined,
+  onAccepted: Accepted | undefined,
   onRun: OnRun,
   prepare?: PrepareFootage,
 ): Promise<SentTo> {
@@ -217,6 +222,7 @@ export async function postRequest(
   item: ItemDetail,
   input: EditInput,
   { fingerprint, requestKey } = requestAttempt(item.id, input),
+  canSend?: () => boolean,
 ): Promise<EditReceipt | undefined> {
   const { pointers } = input;
   const store = itemStore(item.id, item);
@@ -263,15 +269,22 @@ export async function postRequest(
 
     return writeItem(item.id, {
       owns,
-      send: (match) =>
-        api.requestEdit(item.id, {
+      send: async (match) => {
+        if (canSend && !canSend()) return;
+
+        return api.requestEdit(item.id, {
           ...ready,
           ifMatch: {
             owner: item.doc.created ?? "",
             ...(planned && { planning: match.planning }),
           },
-        }),
-      accept: (result) => result.item,
+        });
+      },
+      accept: (result) => {
+        if (result && checkpointed(result.item, result.feedbackId, base)) owns[2] = "planning";
+
+        return result?.item;
+      },
       onStale: (fresh, error) => {
         if (error.part === "film") return "notify";
 

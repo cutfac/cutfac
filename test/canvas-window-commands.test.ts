@@ -22,7 +22,7 @@ import {
   noop,
   replanned,
 } from "./canvasWindowFilmRow.ts";
-import { itemWith, page, savedAt, settle } from "./canvasWindowPlanning.ts";
+import { editors, itemWith, page, savedAt, settle } from "./canvasWindowPlanning.ts";
 
 installFakeWindow();
 
@@ -34,46 +34,31 @@ type Planner = ReturnType<typeof usePlanningController>;
  */
 async function canvasFilmRow(planners?: Planner[]) {
   const { useDeriveFilmRow } = await import("../web/src/components/editor/film-row-button.tsx");
-  const { useItemCanvas } = await import("../web/src/components/editor/item-canvas.ts");
-  const { CanvasDetachContext } = await import("../web/src/components/editor/canvas-window.tsx");
+  const { useStoryPage } = await import("../web/src/components/editor/creative-page.ts");
   const { useEditorSession } = await import("../web/src/lib/editor-session.ts");
 
   const { usePlanningController: planning } =
     await import("../web/src/components/editor/planning-controller.tsx");
 
-  const opened = await board(replanned);
   const rows: Array<ReturnType<typeof useDeriveFilmRow>> = [];
-  const canvases: Array<ReturnType<typeof useItemCanvas>> = [];
 
-  function Probe() {
-    rows.push(useDeriveFilmRow(replanned, { live, setItem: noop }));
+  function Probe({ data }: { data: ItemDetail }) {
+    const shown = useStoryPage(data, useEditorSession().getRun());
+    rows.push(useDeriveFilmRow(data, { live }));
+
+    return planners && shown ? createElement(Planning, { shown, data }) : null;
+  }
+
+  function Planning({ shown, data }: { shown: CreativePage; data: ItemDetail }) {
+    const options = { onRun: noop, agent: "claude" as const, settings: {} };
+    planners?.push(planning({ ...options, page: shown, item: data, busy: false }));
 
     return null;
   }
 
-  function Planning({ shown }: { shown: CreativePage }) {
-    const options = { onItem: noop, onRun: noop, agent: "claude" as const, settings: {} };
-    planners?.push(planning({ ...options, page: shown, item: replanned, busy: false }));
+  const opened = await editors(replanned, (data) => createElement(Probe, { data }));
 
-    return null;
-  }
-
-  function Editor() {
-    const canvas = useItemCanvas(replanned, useEditorSession().getRun(), noLocks, noop);
-    const shown = planners && canvas.canvasPage;
-    canvases.push(canvas);
-
-    return createElement(
-      CanvasDetachContext,
-      { value: canvas.detach },
-      createElement(Probe),
-      shown && createElement(Planning, { shown }),
-    );
-  }
-
-  await opened.render(createElement(Editor));
-
-  return { ...opened, latest: () => rows.at(-1)!, canvas: () => canvases.at(-1)! };
+  return { ...opened, latest: () => rows.at(-1)!, canvas: opened.latest };
 }
 
 /** New row from the video in the editor beside the canvas window. */
@@ -136,6 +121,59 @@ function renameRow(planners: readonly Planner[]) {
 }
 
 type Meanwhile = (session: EditorSession, planners: readonly Planner[]) => void;
+
+test("New row still frames its row whether the rename happens before or after detaching", async () => {
+  const { api } = await import("../web/src/api.ts");
+  const { focusedRow } = await import("../web/src/components/editor/story-viewport.ts");
+  const { itemStore } = await import("../web/src/lib/item-store.ts");
+
+  const drafts = spyOn(api, "changePlanning").mockImplementation(async () => ({
+    planning: itemStore(item.id).data!.planning!,
+    revision: "renamed",
+  }));
+
+  try {
+    for (const detachFirst of [false, true]) {
+      const planners: Planner[] = [];
+      const { session, canvas, derive, close } = await heldFilmRow(() => canvasFilmRow(planners));
+
+      try {
+        await derive(async () => {
+          if (detachFirst) await act(() => canvas().detach.open());
+          await act(() => renameRow(planners));
+          expect(session.get("storyPick")?.version).toBe("v2");
+
+          if (!detachFirst) await act(() => canvas().detach.open());
+        });
+        expect(main.popups.at(-1)?.closed).toBe(false);
+        expect(session.get("storyPick")?.version).toBe("film");
+        expect(canvas().canvasPage?.key).toBe("film");
+        expect(focusedRow(item.id)).toBeDefined();
+      } finally {
+        await close();
+      }
+    }
+  } finally {
+    drafts.mockRestore();
+  }
+});
+
+test("New row started docked does not reopen a canvas detached and closed during the save", async () => {
+  const { focusedRow } = await import("../web/src/components/editor/story-viewport.ts");
+  const { session, canvas, derive, close } = await heldFilmRow(() => canvasFilmRow());
+
+  try {
+    await derive(async () => {
+      await act(() => canvas().detach.open());
+      await act(() => main.popups.at(-1)!.close());
+      expect(canvas().canvasPage).toBeUndefined();
+    });
+    expect(session.get("storyPick")).toBeNull();
+    expect(focusedRow(item.id)).toBeUndefined();
+  } finally {
+    await close();
+  }
+});
 
 test("New row on a docked canvas opens its row even after the page changed while it saved, as renaming the active row does", async () => {
   const { api } = await import("../web/src/api.ts");
@@ -209,7 +247,7 @@ test("Undo from the desktop menu undoes typing in the canvas window, and never t
   const stop = onEditCommand((command) => videoUndo.push(command));
 
   function Probe() {
-    seen.push(useItemCanvas(item, useEditorSession().getRun(), noLocks, noop));
+    seen.push(useItemCanvas(item, useEditorSession().getRun(), noLocks));
 
     return null;
   }

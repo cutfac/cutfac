@@ -180,22 +180,24 @@ alternatives, and a row's videos stay attached to it.
   the window itself keeps the editor, and 기획 캔버스 reopens the canvas there. The window opens
   where it was last closed. It keeps the page it showed while the editor sends requests and while
   a video is made from it; a video made from unsaved edits follows the version those edits were
-  saved as. Moving the canvas into its own window or back while a request, a save or a 새 줄 is on
-  its way doesn't count as moving away: what it brings still opens, and a video made from it still
-  goes back to the editor once the canvas is docked. Picking a page meanwhile, even the same one,
-  keeps that page. Work that finishes after an editor tab switch goes by the video's editor as it
-  is when it finishes. The editor open by then reads the video again from the workspace rather
-  than taking the older copy the work came back with, and opens the result, also in a canvas
-  window opened since, once what it read has it. A request from the editor's composer
-  goes by where it was sent from, even if it is taken while another tab is open: sent from a
-  planning page, it leaves that page; sent from the video, it lets the latest planning result
-  lead, unless a canvas window is open by then. A page the canvas
+  saved as. Moving the canvas into its own window or back, or renaming a row, doesn't cancel a
+  jump to a result. If the canvas was in its own window when you started or when the result
+  arrives, picking a page, version or cut in the meantime keeps your choice, even if you picked
+  the same version again. Closing the window yourself keeps it closed. A result opens only once
+  the video has loaded with that result in it. Switching tabs doesn't change where a request
+  came from: answering from a planning page keeps that page, even during a reload. Sending
+  `/storyboard` from the video opens the new storyboard on return unless you picked another
+  page or the canvas has its own window. A page the canvas
   window held on its own, rather than one the user picked, stays that way after the app restarts and
   still follows one request about notes after another. While it is open, the editor hides 기획 캔버스 and
   the 기획 기록 menu's 편집기 item. In the canvas window, Undo and Redo act on typing in text
   fields or on canvas changes such as drawing a figure. They never touch the video. The figure
   tools and their keys work as on the docked canvas.
-  Both windows edit the same video and share the same chat. The editor's
+  Both windows edit the same video and share the same chat. You can edit a note in one window
+  while you split a clip in the other. If someone else or the agent changed the same part, the
+  board shows the latest version and asks you to check it before trying again. If even one of
+  the cuts or notes in a request disappears, the board keeps the prompt and asks you to select
+  again rather than sending only part of the request. The editor's
   Undo and Redo (by button, key, menu or palette) still act on the video. What agents make still
   shows in both windows. Version history, a preview or a merge in the editor leaves the canvas
   window as it is; a docked canvas closes for those as before.
@@ -309,10 +311,12 @@ alternatives, and a row's videos stay attached to it.
   below the production's row, opens as the active row and the canvas frames it; from the editor
   with the canvas in its own window, that window comes forward. With that window, if it was
   closed or moved to another page meanwhile, the row is made but the canvas stays where it is.
-  A docked canvas opens the new row even then. The video doesn't
+  If the canvas stays docked, it opens the new row even after another pick. The video doesn't
   change until cuts are applied. Without a saved video or a production behind it, while a video
   edit is still being saved, or while previewing an older version from history, the button is
-  disabled and its title says why. If the video changed in the meantime it says "영상이 바뀌었어요.
+  disabled in both windows and its title says why. Opening history without choosing an older
+  version is fine. Starting a preview or clip edit while the row is being prepared stops it
+  before it saves. If the video changed in the meantime it says "영상이 바뀌었어요.
   줄을 다시 만들어 주세요." and the next click uses the new video.
 - Asking for several options for selected cuts ("두 가지 안") gives one version per option, each on
   its own row stacked directly below the source row, headed by the agent's short title for the
@@ -324,8 +328,10 @@ alternatives, and a row's videos stay attached to it.
   stills, shows 바뀐 컷 N개 영상에 적용 (Apply N changed cut(s) to video) in its header, and so does the
   temporary row for a version not yet on the canvas; the production's own base row and rows made
   from the video don't, and the button is disabled while a production starts, the canvas is busy or
-  locked, or a comparison is open. While an apply request for the row's version is queued or
-  running, the header shows a spinner badge naming its cuts ("2, 6번 컷 적용 중" / "Applying cuts
+  locked, or a comparison is open. Even if the dialog is already open, you can't confirm Apply
+  while a clip edit is saving or you're previewing an older video or a merge. If either starts
+  while Apply prepares the row, it won't submit the request. While an apply request for the row's
+  version is queued or running, the header shows a spinner badge naming its cuts ("2, 6번 컷 적용 중" / "Applying cuts
   2, 6") in place of the apply button. Applying from a row views that row first, then checks the
   changed
   cuts with that row's plan, and confirming applies that row's plan. Both open the same dialog. It

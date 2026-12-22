@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 
-import { act } from "react";
+import { act, createElement } from "react";
 
 import type { StoryPick } from "../web/src/lib/storyboard.ts";
 import { board, installFakeWindow } from "./canvasWindowDom.ts";
@@ -12,6 +12,7 @@ import {
   controller,
   itemWith,
   page,
+  receiptFor,
   requests,
   sending,
   version,
@@ -182,6 +183,52 @@ test("a page picked while a version saves stays, even the same version or its cu
     expect(session.get("storyPick")).toBe(picked);
   } finally {
     change.mockRestore();
+    await unmount();
+  }
+});
+
+test("returning to the original page during a detached request is still a choice", async () => {
+  const { session, latest, unmount } = await canvasWindow(item);
+  const sent = await requests(session, { isDetached: latest().detach.isDetached });
+
+  try {
+    await act(() => session.set("storyPick", shown));
+    const answer = await sending(sent.post, () => chat(sent));
+    await act(() => session.set("storyPick", { ...shown, selected: [0] }));
+    await act(() => session.set("storyPick", shown));
+    await answer(acceptedAsk("chat", "Warmer"));
+    expect(session.get("storyPick")).toBe(shown);
+  } finally {
+    sent.post.mockRestore();
+    await unmount();
+  }
+});
+
+test("selecting a cut in the detached canvas keeps that page when a request lands", async () => {
+  const { api } = await import("../web/src/api.ts");
+
+  const { StoryProvider, useStoryInteraction } =
+    await import("../web/src/components/editor/story-interaction.tsx");
+
+  const interactions: Array<ReturnType<typeof useStoryInteraction>> = [];
+
+  function Probe() {
+    interactions.push(useStoryInteraction());
+
+    return null;
+  }
+
+  const story = createElement(StoryProvider, null, createElement(Probe));
+  const { session, latest, unmount } = await controller(page, item, false, true, story);
+  using post = spyOn(api, "requestEdit");
+
+  try {
+    await act(() => session.set("storyPick", shown));
+    const answer = await sending(post, () => latest().chat("Warmer"));
+    await act(() => interactions.at(-1)!.dispatch({ type: "select", target: { selected: [1] } }));
+    await answer(receiptFor(post, "chat"));
+    expect(session.get("storyPick")).toBe(shown);
+  } finally {
     await unmount();
   }
 });

@@ -24,24 +24,24 @@ import { temporaryRowPlace, type RowPlace } from "./canvas-board.ts";
 import { rowPlaceIn, rowPlan } from "./canvas-data.ts";
 import { useCanvasDetach } from "./canvas-window.tsx";
 import type { CreativePage } from "./creative-page.ts";
-import { navigation, type Navigation } from "./pick-identity.ts";
+import { versionPick } from "./pick-identity.ts";
 import { planningRequests } from "./planning-request.ts";
 import { planningVersions } from "./planning-versions.ts";
 import { useRecentRow } from "./recent-row.ts";
 import { usePlanningCanvas } from "./use-planning-canvas.ts";
+import { useVideoLock, videoLock } from "./video-lock.ts";
 
 /** A production's row and cuts, and the videos attached and the place the user asked from. */
 interface Making {
   readonly row?: string | undefined;
   readonly adoption?: Adoption;
   readonly pointers?: PointerDraft;
-  readonly asked?: Navigation | undefined;
+  readonly mayOpenRow?: () => boolean;
 }
 
 export interface PlanningProps {
   page: CreativePage;
   item: ItemDetail;
-  onItem?: (item: ItemDetail) => void;
   onRun: OnRun;
   agent: AgentChoice;
   settings: ModelSettings;
@@ -51,7 +51,6 @@ export interface PlanningProps {
 export function usePlanningController({ page, item, onRun, agent, settings, busy }: PlanningProps) {
   const { creative: c, story, adopt: adoptText } = useMessages();
   const session = useEditorSession();
-  const [, pick] = useSessionField("storyPick");
   const [sending] = useSessionField("sending");
   const [paths] = useSessionField("attachments");
   const [uploading] = useSessionField("uploading");
@@ -62,8 +61,19 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
   const save = useSyncExternalStore(writer.subscribe, writer.read);
   const { show, select } = planningVersions({ page, item, session, writer });
   const disabled = busy || sending || page.pending || uploading > 0;
-
+  const lock = useVideoLock();
+  const busyRef = useRef(busy || page.pending);
   const pageRef = useRef(page);
+
+  function canSubmitApply() {
+    if (session.get("uploading") > 0 || videoLock(session)) return false;
+
+    // A docked request can queue behind an agent that started during the save.
+    return (
+      !detach?.isDetached() ||
+      (!busyRef.current && !store.data?.running && session.getRun().status !== "running")
+    );
+  }
 
   function latestPlan(): Option.Option<Concept> {
     const current = pageRef.current;
@@ -209,7 +219,8 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
 
   useLayoutEffect(() => {
     pageRef.current = page;
-  }, [page]);
+    busyRef.current = busy || page.pending;
+  }, [page, busy]);
 
   useEffect(() => {
     writer.resume(session);
@@ -232,12 +243,18 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     writer.queue(value, page.saved?.token ?? null);
 
     if (value.kind === "ideas")
-      pick({ id: page.feedback.id, index: 0, version: page.key, selected: value.selected });
-    else if (page.version && !session.get("storyPick")?.version) show(page.version);
+      session.follow({
+        id: page.feedback.id,
+        index: 0,
+        version: page.key,
+        selected: value.selected,
+      });
+    else if (page.version && !session.get("storyPick")?.version)
+      session.follow(versionPick(page.version));
   }
 
   function act(kind: CreativeRequest["kind"], body: string, made: Making = {}) {
-    const { row, adoption, pointers, asked } = made;
+    const { row, adoption, pointers, mayOpenRow } = made;
     const current = pageRef.current;
 
     const avoid =
@@ -257,7 +274,11 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     const creative =
       kind === "produce" && adoption !== undefined ? { ...withRow, adopt: adoption } : withRow;
 
-    return submit(body, { creative }, { asked, pointers });
+    return submit(
+      body,
+      { creative },
+      { mayOpenRow, pointers, ...(adoption && { canSend: canSubmitApply }) },
+    );
   }
 
   const retry = () => submit(page.feedback.body, { creative: page.creative });
@@ -287,17 +308,11 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     return row === undefined ? {} : { row };
   }
 
-  /**
-   * With a canvas window, where the user was before the row is placed, so a page picked meanwhile
-   * stays. Docked, the request goes by the pick it leaves from.
-   */
-  const askedFrom = () => (detach?.isDetached() ? navigation(session) : undefined);
-
   const make = async (instruction?: string) => {
     if (makingRef.current || session.get("sending")) return false;
     const pointers = session.get("pointers");
     const unpin = pinFrames(requestPointers(pointers));
-    const asked = askedFrom();
+    const { mayOpenRow } = session.navigation.capture(detach?.isDetached);
     makingRef.current = true;
     setMaking(true);
 
@@ -309,7 +324,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
       return await act(
         "produce",
         instruction?.trim() ? c.makeBody + "\n" + instruction.trim() : c.makeBody,
-        { ...placed, pointers, asked },
+        { ...placed, pointers, mayOpenRow },
       );
     } finally {
       unpin();
@@ -319,10 +334,11 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
   };
 
   const adopt = async (shots: readonly string[], revision: string) => {
-    if (makingRef.current || session.get("sending")) return false;
+    if (makingRef.current || session.get("sending") || busyRef.current || !canSubmitApply())
+      return false;
     const pointers = session.get("pointers");
     const unpin = pinFrames(requestPointers(pointers));
-    const asked = askedFrom();
+    const { mayOpenRow } = session.navigation.capture(detach?.isDetached);
     makingRef.current = true;
     setMaking(true);
 
@@ -333,7 +349,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
       if (first === undefined) return false;
       const placed = await placeActiveRow();
 
-      if (placed === false) return false;
+      if (placed === false || !canSubmitApply()) return false;
       const current = pageRef.current;
       const planShots = current.kind === "board" ? current.plan.shots : [];
       const adoption: Adoption = { shots: [first, ...rest], revision };
@@ -342,7 +358,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
         ...placed,
         adoption,
         pointers,
-        asked,
+        mayOpenRow,
       });
     } finally {
       unpin();
@@ -351,7 +367,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     }
   };
 
-  const close = () => pick(null);
+  const close = () => session.set("storyPick", null);
 
   return {
     rowChanges: noRowChanges,
@@ -359,6 +375,7 @@ export function usePlanningController({ page, item, onRun, agent, settings, busy
     page,
     agent,
     disabled,
+    applyDisabled: disabled || making || lock !== undefined,
     change,
     revise,
     ask,

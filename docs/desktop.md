@@ -234,15 +234,23 @@ port. After each step, check what is on screen and in `items/<id>/planning.json`
    press ⌘K there: one palette opens in the detached window, none in the main window. The main
    window shows the video editor; play the video while the canvas window stays open. Edit a cut
    in the canvas window and check the editor's storyboard strip after it saves. Both windows
-   share the same video and chat. In the editor, split a clip and press ⌘Z to undo the split.
+   share the same video and chat. Edit a note while splitting a clip in the editor, then press
+   ⌘Z in the editor. The split goes away and the saved note stays in both windows.
    In the canvas window, draw a figure and press ⌘Z: the figure disappears and the video stays
-   as it is. Open version history in the editor: the canvas window stays open.
+   as it is. Open Apply on a changed row and preview an older video in the editor's history.
+   The canvas window stays open, but Apply confirmation is disabled. Cancel the dialog and
+   check that 새 줄 is disabled too. Return to the current video and both actions work again.
    Choose 다시 붙이기, detach again, move the window and close it itself: the editor stays.
    Reopen the canvas with 기획 캔버스; 새 창에서 열기 opens the window where it was. Choose
    다시 붙이기. H pans, V selects and holding Space while dragging pans until release.
    Double-click a card for 크게 보기, close it and press Enter on the focused card for 직접 편집.
    Finish editing the cut, double-click the viewed row's title and rename it. In the bottom pill,
    메모 focuses a new note, 자료 lets you place a reference and 새 줄 adds a row from the video.
+   On a slow save, rename the row and detach: the window frames the new row. Repeat but close
+   the window before the save finishes: it stays closed and the editor stays on the video.
+   Select a note and a cut together and type a request. Have an agent remove the note while
+   the board is saving. Sending the original selection should leave the prompt intact, show
+   a notice and send nothing about the cut alone.
 
 ### Playback under load
 

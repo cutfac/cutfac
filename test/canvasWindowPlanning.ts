@@ -90,7 +90,7 @@ export async function canvasWindow(item: ItemDetail, docked = false) {
   const seen: Array<ReturnType<typeof useItemCanvas>> = [];
 
   function Probe({ shown }: { shown: ItemDetail }) {
-    seen.push(useItemCanvas(shown, useEditorSession().getRun(), noLocks, noop));
+    seen.push(useItemCanvas(shown, useEditorSession().getRun(), noLocks));
 
     return null;
   }
@@ -270,7 +270,6 @@ export async function editors(
     readonly shown: ItemDetail | undefined;
     readonly setData: (item: ItemDetail) => Promise<ItemDetail | undefined>;
     readonly reload: () => Promise<void>;
-    readonly onSent: () => void;
   };
 
   const server: FakeServer = { item, held: undefined };
@@ -291,14 +290,9 @@ export async function editors(
 
     const setData = (next: ItemDetail) => store.accept(ticket, next, ["item", "history", "files"]);
 
-    const canvas = useItemCanvas(shown, session.getRun(), noLocks, live.reload);
+    const canvas = useItemCanvas(shown, session.getRun(), noLocks, live.dirty);
 
-    // The chat composer's `onSent` in ItemView, as this render hands it out.
-    const onSent = () => {
-      if (!canvas.mainPage && !canvas.detach.isDetached()) session.set("storyPick", undefined);
-    };
-
-    seen.push({ ...canvas, shown, setData, reload: store.refresh, onSent });
+    seen.push({ ...canvas, shown, setData, reload: store.refresh });
 
     const content = shown === undefined ? null : inside?.(shown, setData);
 
@@ -318,6 +312,7 @@ export async function editors(
   return {
     ...opened,
     open,
+    read,
     away: () => opened.render(null),
     latest: () => seen.at(-1)!,
     popup: () => main.popups.at(-1)!,
@@ -353,10 +348,12 @@ export async function controller(
   item: ItemDetail,
   busy: boolean,
   beside = false,
+  children?: ReactNode,
 ) {
   const { usePlanningController } =
     await import("../web/src/components/editor/planning-controller.tsx");
 
+  const { PlanningContext } = await import("../web/src/components/editor/planning-context.ts");
   const { CanvasDetachContext } = await import("../web/src/components/editor/canvas-window.tsx");
   const { itemStore } = await import("../web/src/lib/item-store.ts");
   const store = itemStore(item.id, item);
@@ -380,7 +377,6 @@ export async function controller(
       usePlanningController({
         page: shownPage,
         item,
-        onItem: () => {},
         onRun: () => {},
         agent: "claude",
         settings: {},
@@ -388,7 +384,7 @@ export async function controller(
       }),
     );
 
-    return null;
+    return createElement(PlanningContext, { value: seen.at(-1) }, children);
   }
 
   const show = (working: boolean) =>
