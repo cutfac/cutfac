@@ -299,12 +299,13 @@ test("a stale remove never offers undo for another writer's removal", async () =
 });
 
 test("a stale remove warns instead of deleting a replacement under a Unicode alias", async () => {
+  using error = spyOn(toast, "error");
   await using view = await editor({ ...empty, kept: [clip("café", "old")] }, true);
   view.stale({ ...empty, kept: [clip("café".normalize("NFD"), "new")] });
   view.reply(empty);
   await view.click(en.composer.sources.remove(replaced.title));
   expect(view.network).toHaveBeenCalledTimes(1);
-  expect(toast.getHistory().at(-1)).toMatchObject({ title: en.item.staleWrite });
+  expect(error.mock.calls.at(-1)?.[0]).toBe(en.item.staleWrite);
 });
 
 async function pickerDialog() {

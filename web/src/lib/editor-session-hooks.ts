@@ -21,7 +21,8 @@ export function useEditorSession() {
 export function useSessionField<K extends keyof SessionFields>(key: K) {
   const session = useContext(EditorContext);
   const [local] = useState(() => session ?? new EditorSession());
-  const value = useSyncExternalStore(local.subscribe, () => local.get(key));
+  const read = () => local.get(key);
+  const value = useSyncExternalStore(local.subscribe, read, read);
 
   const update = useCallback(
     (change: SetStateAction<SessionFields[K]>) => local.set(key, change),
