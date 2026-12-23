@@ -114,6 +114,7 @@ export function canvasFigureToGeom(item: CanvasFigure): FigureGeom {
     bend: item.bend ?? 0,
     style: styleOf(item),
     ...(item.kind === "arrow" && item.text !== undefined && { text: item.text }),
+    ...(item.kind === "arrow" && item.motion !== undefined && { motion: item.motion }),
   };
 }
 
@@ -148,6 +149,7 @@ export function geomToCanvasFigure(geom: FigureGeom, rev?: number): CanvasFigure
     end: relative(origin, geom.end, arrow),
     ...(geom.bend !== 0 && { bend: geom.bend }),
     ...(arrow && geom.text !== undefined && { text: geom.text }),
+    ...(arrow && geom.motion !== undefined && { motion: geom.motion }),
   };
 }
 
@@ -169,6 +171,7 @@ export function cutFigureToGeom(item: CutFigure, frame: FrameSpace): FigureGeom 
     bend: (item.bend ?? 0) * frame.width,
     style: styleOf(item),
     ...(item.kind === "arrow" && item.text !== undefined && { text: item.text }),
+    ...(item.kind === "arrow" && item.motion !== undefined && { motion: item.motion }),
   };
 }
 
@@ -193,6 +196,7 @@ export function geomToCutFigure(geom: FigureGeom, frame: FrameSpace): CutFigure 
     end: fractions(geom.end, frame, arrow),
     ...(geom.bend !== 0 && { bend: geom.bend / frame.width }),
     ...(arrow && geom.text !== undefined && { text: geom.text }),
+    ...(arrow && geom.motion !== undefined && { motion: geom.motion }),
   };
 }
 

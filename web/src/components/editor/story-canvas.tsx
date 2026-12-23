@@ -25,6 +25,7 @@ import { timeline, validPlan, type Concept } from "../../lib/storyboard.ts";
 import { CanvasBar } from "./canvas-bar.tsx";
 import { canvasBounds, canvasMoves, occupiedBoxes } from "./canvas-board.ts";
 import { CanvasFlow, useCanvasDrag } from "./canvas-flow.tsx";
+import { CanvasHintOverlay } from "./canvas-hint-overlay.tsx";
 import { buildCanvasNodes, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { CanvasPalette } from "./canvas-palette.tsx";
 import { CanvasTools } from "./canvas-tools.tsx";
@@ -34,8 +35,10 @@ import type { FigureGestureContext } from "./figures/figure-contract.ts";
 import { selectionTarget } from "./figures/figure-targets.ts";
 import { figureTools } from "./figures/figure-tools.ts";
 import { useFigureGestures } from "./figures/use-figure-gestures.ts";
+import { crossRowBounds, mixControls } from "./mix-row.ts";
 import { PendingPointers, usePendingPointerDrop } from "./pending-pointers.tsx";
 import { usePlanning } from "./planning-context.ts";
+import { retryTarget } from "./planning-payload.ts";
 import { PlanningElapsed } from "./planning-progress.tsx";
 import { AreaMark } from "./stage-marks.tsx";
 import { useStoryInteraction } from "./story-interaction.tsx";
@@ -146,7 +149,6 @@ function Canvas({
   const view = useCanvasWindow();
   const openLocal = () => setPalette(true);
   useCanvasPaletteHost(view, openLocal);
-
   const { index } = state.context;
   const submitting = state.matches("submitting");
   const asking = state.matches({ ready: "asking" });
@@ -154,7 +156,8 @@ function Canvas({
   const selecting = asking || marking || submitting;
   const selection = selecting ? state.context.selection : undefined;
   const selectedItems = selecting ? state.context.items : [];
-  const selected = !!selection || selectedItems.length > 0;
+  const cuts = selecting ? state.context.cuts : [];
+  const selected = !!selection || selectedItems.length > 0 || cuts.length > 0;
   const editing = state.matches({ ready: "editing" });
   const previewing = state.context.ends.length > 0;
   const pan = state.matches({ ready: "panning" }) || (spacePan && !previewing);
@@ -174,7 +177,6 @@ function Canvas({
   useEffect(() => {
     if (leaveCompare) dispatch({ type: "cancel" });
   }, [leaveCompare, dispatch]);
-
   const shown = shownPlan(page, rawComparing);
   const beats = shown ? timeline(shown.shots) : [];
   const total = beats.at(-1)?.end ?? 0;
@@ -185,17 +187,13 @@ function Canvas({
   const cutLocked = locked || !cutEditing;
   const moves = canvasMoves({ pan, comparing, editing, previewing, planLocked: locked });
   const cancel = () => dispatch({ type: "cancel" });
-
   useLayoutEffect(() => {
     figureTools.reset();
 
     return figureTools.reset;
   }, []);
-
   const lockCuts = useEffectEvent(setCutLock);
-
   useLayoutEffect(() => lockCuts(locked), [locked]);
-
   useLayoutEffect(() => () => lockCuts(false), []);
 
   const refresh = () => {
@@ -211,7 +209,11 @@ function Canvas({
     dispatch,
   );
 
+  const mix = blocked || previewing ? undefined : mixControls(page, canvas, state, dispatch);
+
   const board = buildCanvasNodes({
+    cuts,
+    ...(mix && { toggleCut: mix.toggle }),
     playingCutId,
     canvas,
     book: page.book,
@@ -249,7 +251,7 @@ function Canvas({
     () => dispatch({ type: "mark" }),
     marking,
     false,
-    { boxes, active: activeBox, selected: selectedItems, choose: choosePick },
+    { boxes, active: activeBox, selected: selectedItems, choose: choosePick, mix },
   );
 
   const revision = page.book.revision;
@@ -283,7 +285,7 @@ function Canvas({
     if (!plan) return;
     const next = plan.shots.findIndex((s) => !s.frame);
 
-    const target = selection?.figures
+    const { variants: _, ...target } = selection?.figures
       ? { selected: selection.selected }
       : (selection ?? { selected: [Math.max(0, next) + 1] as const });
 
@@ -296,7 +298,7 @@ function Canvas({
     });
   }
 
-  const bounds = useStoryViewport(
+  const viewportBounds = useStoryViewport(
     shots,
     nodes.map((node) => node.id),
     boxes,
@@ -305,6 +307,8 @@ function Canvas({
     height,
     attachments.length > 0 || pointers.length > 0,
   );
+
+  const bounds = cuts.length ? crossRowBounds(cuts, canvas, page.book, page) : viewportBounds;
 
   const prompt = (asking || submitting) && selected && (
     <StoryPrompt
@@ -430,14 +434,8 @@ function Canvas({
                   onClick={() =>
                     (jumpSelect ?? dispatch)({
                       type: "select",
-                      target: {
-                        selected: edit.selected,
-                        ...(edit.shotIds && { shotIds: edit.shotIds }),
-                        ...(edit.figures && { figures: edit.figures }),
-                        ...(edit.styleFrames && !edit.figures && { styleFrames: true }),
-                        ...(edit.region && { region: edit.region }),
-                        ...(edit.subjects && { subjects: edit.subjects }),
-                      },
+                      target: retryTarget(edit),
+                      items: [],
                       text: page.feedback.body,
                     })
                   }
@@ -448,19 +446,17 @@ function Canvas({
             </div>
           )}
         </div>
-        {Option.isSome(hint) && (
-          <p
-            className={cn(
-              "absolute z-10 text-center text-xs break-keep",
-              previewing
-                ? "right-64 bottom-5 left-4 @max-2xl/stage:right-4 @max-2xl/stage:bottom-14"
-                : "inset-x-3 bottom-16 mx-auto w-fit max-w-full rounded-2xl bg-popover/90 px-3 py-1.5",
-              valid ? "pointer-events-none text-muted-foreground" : "text-destructive select-text",
-            )}
-          >
-            {t[hint.value]}
-          </p>
-        )}
+        <CanvasHintOverlay
+          hint={hint}
+          previewing={previewing}
+          blank={page.kind === "blank"}
+          items={canvas.items}
+          shotCount={beats.length}
+          pan={pan}
+          marking={marking}
+          dropping={stage.drag !== undefined}
+          comparing={comparing}
+        />
         <CanvasTools
           add={add}
           bounds={bounds}

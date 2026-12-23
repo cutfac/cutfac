@@ -157,6 +157,10 @@ export class FakeElement extends FakeNode {
     return [];
   }
 
+  getContext() {
+    return null;
+  }
+
   closest(selector: string) {
     return selector.split(",").some((part) => part.trim() === this.localName) ? this : null;
   }

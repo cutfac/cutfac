@@ -232,15 +232,20 @@ export function selectionTarget(
   canvas: PlanningCanvas,
 ): StoryTarget | undefined {
   if (!target) return undefined;
-  const { styleFrames: _, ...plain } = target;
+  const { variants, ...single } = target;
+  const { styleFrames, ...plain } = single;
 
   if (target.figures) return plain;
 
   if (items.length) {
     const selected = new Set(items);
 
-    return canvas.items.some((item) => selected.has(item.id) && isFigure(item)) ? plain : target;
+    return canvas.items.some((item) => selected.has(item.id) && isFigure(item)) ? plain : single;
   }
+
+  if (styleFrames) return single;
+
+  if (variants !== undefined) return target;
 
   return target.selected.every((number) => plan.shots[number - 1]?.frame)
     ? { ...target, styleFrames: true as const }

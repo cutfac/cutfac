@@ -7,6 +7,7 @@ import { CutFigures } from "./cutFigure.ts";
 import { canvasFigureToGeom, storedFigureBounds } from "./figureAdapt.ts";
 import { boxBindBox, figureBounds, resolveConnector } from "./figureGeometry.ts";
 import {
+  ArrowMotion,
   DEFAULT_FIGURE_STYLE,
   FigureColor,
   FigureFill,
@@ -105,6 +106,7 @@ export const LayoutItem = Schema.Union([
   Schema.Struct({
     id: Schema.String,
     kind: FigureKind,
+    motion: Schema.optionalKey(ArrowMotion),
     ...box,
     color: Schema.optionalKey(FigureColor),
     size: Schema.optionalKey(FigureSize),
@@ -239,6 +241,7 @@ function figureLayout(geom: FigureGeom, lookup: BindLookup): LayoutItem {
   return {
     ...base,
     ...visible.bounds,
+    ...(geom.kind === "arrow" && geom.motion !== undefined && { motion: geom.motion }),
     start: visibleEnd(geom.start, visible.start, lookup),
     end: visibleEnd(geom.end, visible.end, lookup),
     ...(geom.bend !== 0 && { bend: geom.bend }),

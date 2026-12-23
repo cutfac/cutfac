@@ -5,6 +5,10 @@ export const composerEn = {
     color: "Style frames",
     expand: (n: number) => "Inspect shot " + n,
     colorAsk: "Describe the palette or texture, or leave blank to use the plan.",
+    variantsAsk: (count: number) =>
+      `Optional direction for ${count} variations (or send right away)`,
+    variantsSend: (count: number) => `Try ${count} variations`,
+    variantsBody: (count: number) => `Create ${count} distinct variations for the selected shots.`,
     colorBody:
       "Create production-ready color style frames for the selected shots. Separate the background and moving subjects. Match the palette and texture across shots.",
     colorSend: "Create artwork",

@@ -1,5 +1,9 @@
 import { Schema } from "effect";
 
+export const ArrowMotion = Schema.Literals(["camera", "subject", "entrance"]);
+
+export type ArrowMotion = typeof ArrowMotion.Type;
+
 export const FigureColor = Schema.Literals([
   "ink",
   "grey",
@@ -88,6 +92,7 @@ export type FigureGeom =
       readonly bend: number;
       readonly style: FigureStyle;
       readonly text?: string;
+      readonly motion?: ArrowMotion;
     }
   | {
       readonly id: string;

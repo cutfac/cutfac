@@ -83,6 +83,8 @@ export function matchesFigure(existing: CanvasFigure, added: CanvasFigure) {
 
   if (a.kind !== "arrow" || b.kind !== "arrow") return same(geomToCanvasFigure(a), added);
 
+  if (a.motion !== b.motion) return false;
+
   const aligned = { ...a, start: compareEnd(a.start, b.start), end: compareEnd(a.end, b.end) };
 
   return same(geomToCanvasFigure(aligned), geomToCanvasFigure(b));
@@ -120,6 +122,7 @@ export function addFigure(
         end: end.success,
         bend: input.bend ?? 0,
         ...(input.kind === "arrow" && input.text !== undefined && { text: input.text }),
+        ...(input.kind === "arrow" && input.motion !== undefined && { motion: input.motion }),
       },
       lookup,
     ),
@@ -169,11 +172,22 @@ export function editFigure(
 
       return save({ ...geom, text: op.text });
     case "style": {
+      const { op: _, id: __, motion, ...patch } = op;
+      const style = { ...geom.style, ...patch };
+
+      if (motion !== undefined && geom.kind !== "arrow")
+        return refuse("Only arrows support a motion tag.");
+
       if (op.fill !== undefined && geom.kind !== "rect" && geom.kind !== "ellipse")
         return refuse("Only a rect or ellipse can have a fill.");
-      const { op: _, id: __, ...style } = op;
 
-      return save({ ...geom, style: { ...geom.style, ...style } });
+      if (geom.kind === "arrow" && motion !== undefined) {
+        const { motion: _previous, ...arrow } = geom;
+
+        return save({ ...arrow, style, ...(motion !== null && { motion }) });
+      }
+
+      return save({ ...geom, style });
     }
 
     case "connect": {

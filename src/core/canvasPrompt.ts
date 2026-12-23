@@ -1,5 +1,5 @@
 import type { CanvasSelectionView } from "./canvasLayout.ts";
-import { figureStyles } from "./storyboard.ts";
+import { arrowMotionInstruction, figureStyles } from "./storyboard.ts";
 
 const selectionWarnings = (selection: CanvasSelectionView) => [
   ...(selection.changedSinceRequest.length === 0
@@ -52,11 +52,12 @@ const opsLines = [
   "Coordinates are canvas units: x goes right, y goes down, and x/y are the visible box's top-left corner; sizes are w/h. Keep items at least 24 units apart and inside sensible bounds near the selection.",
   'In canvas: {ops: [...]}: {op:"add", note:{x, y, text, w?, h?}} adds a note; {op:"move", id, x, y}; {op:"resize", id, w, h} resizes a note, rect or ellipse (w only for text); {op:"write", id, text} replaces a note\'s text (at most 4000 characters) or figure text or label (at most 2000). Keep the user\'s language and meaning when tidying text.',
   '{op:"cut", id, visual?, line?, purpose?, seconds?} changes a loose cut; {op:"remove", id} removes a note, reference, loose cut or figure, never a row.',
-  '{op:"add", figure:{id?, kind, ...}} draws a rect/ellipse with x,y,w,h; text with x,y,text,w?; arrow/line with absolute start,end and optional bend. Give figures ids to reference them later in these ops.',
+  '{op:"add", figure:{id?, kind, ...}} draws a rect/ellipse with x,y,w,h; text with x,y,text,w?; arrow/line with absolute start,end and optional bend; arrows take an optional motion camera|subject|entrance. Give figures ids to reference them later in these ops.',
   "Bend is the sideways offset at the midpoint in canvas units; positive bends left from start to end.",
   figureStyles,
+  arrowMotionInstruction,
   "To point at something, bind an arrow: each end is {x,y} or {to:itemId} or {to:{row:rowId,cut:shotId}}. Targets may be unselected notes, references, loose cuts, row cuts, rects, ellipses or text. Lines never bind.",
-  '{op:"style", id, color?, size?, fill?} changes a figure (fill only on rect/ellipse); {op:"connect", id, start?, end?, bend?} edits an arrow or line. Move figures when arranging; bound arrows follow their targets, so don\'t move them separately.',
+  '{op:"style", id, color?, size?, fill?, motion?} changes a figure (fill only on rect/ellipse; motion only on arrow, null clears it); {op:"connect", id, start?, end?, bend?} edits an arrow or line. Move figures when arranging; bound arrows follow their targets, so don\'t move them separately.',
 ];
 
 const reportLine =

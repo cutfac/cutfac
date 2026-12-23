@@ -9,16 +9,11 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import { Option } from "effect";
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "@/lib/utils";
 
-import {
-  rowsOf,
-  type CanvasOp,
-  type CanvasRow,
-  type PlanningCanvas,
-} from "../../../../src/core/planningCanvas.ts";
+import { rowsOf, type CanvasOp, type CanvasRow } from "../../../../src/core/planningCanvas.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { READABLE_ZOOM } from "../../lib/canvas-viewport.ts";
 import { PLAYING_CUT_LOW_ZOOM } from "../../lib/playing-cut.ts";
@@ -28,7 +23,6 @@ import {
   DUPLICATE_GAP,
   duplicateFrame,
   duplicatePlace,
-  itemSize,
   readableFontSize,
   ROW_TITLE_FONT,
   ROW_TITLE_MIN_SCREEN_FONT,
@@ -36,14 +30,13 @@ import {
   temporaryRowPlace,
   visibleRect,
   type MovedFrameItem,
-  type SizedItem,
 } from "./canvas-board.ts";
 import { ReadOnlyCut as Cut } from "./canvas-cut.tsx";
-import { roomMoves, rowPlan } from "./canvas-data.ts";
+import { roomMoves } from "./canvas-data.ts";
 import { CanvasRowControls } from "./canvas-row-controls.tsx";
 import { CanvasRowExtras } from "./canvas-row-extras.tsx";
 import { CanvasRowHeader, RowPrimary } from "./canvas-row-header.tsx";
-import type { CreativePage } from "./creative-page.ts";
+import { sizedCanvasItems } from "./mix-row.ts";
 import { usePlanning } from "./planning-context.ts";
 import { useRowHeaderLayout } from "./use-row-header-layout.ts";
 
@@ -56,26 +49,13 @@ export type RowData = {
   readonly canDrag: boolean;
   readonly rowActions: boolean;
   readonly selected: boolean;
+  readonly selectedCuts?: ReadonlySet<number>;
+  readonly toggleCut?: (number: number) => void;
   readonly playingCutId?: string | undefined;
   readonly removeOps: (() => CanvasOp[]) | undefined;
 };
 
 export type RowFlowNode = Node<RowData, "row">;
-
-function sizedCanvasItems(canvas: PlanningCanvas, page: CreativePage): SizedItem[] {
-  return canvas.items.map((item) => {
-    if (item.kind !== "row") return { id: item.id, x: item.x, y: item.y, ...itemSize(item) };
-
-    const plan =
-      item.version === page.key && page.kind === "board"
-        ? page.plan
-        : rowPlan(page.book, item.version);
-
-    const size = rowSize(plan?.shots.length ?? 0);
-
-    return { id: item.id, x: item.x, y: item.y, ...size };
-  });
-}
 
 function RowNode({ id, data }: NodeProps<RowFlowNode>) {
   const messages = useMessages();
@@ -387,24 +367,12 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
         onFocus={focusIn}
         onBlur={focusOut}
       >
+        {/* Clicking the row is a pointer convenience; keyboard users use the open button below. */}
+        {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-noninteractive-element-interactions */}
         <article
           data-free
           aria-label={kind === "inactive" ? `${c.openRow}: ${title}` : c.row}
-          {...(kind === "inactive"
-            ? {
-                role: "button",
-                tabIndex: 0,
-                onClick: open,
-                onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
-                  if (event.target !== event.currentTarget) return;
-
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    open?.();
-                  }
-                },
-              }
-            : {})}
+          onClick={kind === "inactive" ? open : undefined}
           className={cn(
             "relative flex size-full flex-col overflow-hidden rounded-3xl border bg-muted/40 transition-colors outline-none",
             kind === "inactive" &&
@@ -416,6 +384,19 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
             recent && !selected && "border-foreground/50 ring-2 ring-foreground/30",
           )}
         >
+          {kind === "inactive" && open !== undefined && (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                open();
+              }}
+              aria-label={`${c.openRow}: ${title}`}
+              className="sr-only focus-visible:not-sr-only focus-visible:m-1 focus-visible:self-start focus-visible:rounded-lg focus-visible:bg-popover focus-visible:px-2 focus-visible:py-1 focus-visible:text-xs focus-visible:shadow-md focus-visible:ring-2 focus-visible:ring-selection focus-visible:outline-none"
+            >
+              {c.openRow}
+            </button>
+          )}
           <CanvasRowHeader
             key={versionId}
             kind={kind}
@@ -454,6 +435,9 @@ function RowNode({ id, data }: NodeProps<RowFlowNode>) {
                   <Cut
                     shot={shot}
                     number={n}
+                    selected={data.selectedCuts?.has(n)}
+                    toggleCut={data.toggleCut}
+                    openRow={open}
                     start={s}
                     end={e}
                     plan={plan}

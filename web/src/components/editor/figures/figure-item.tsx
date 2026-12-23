@@ -3,6 +3,7 @@ import { memo, type ReactNode } from "react";
 import type {
   FigureGeom,
   FigureSize,
+  FrameSpace,
   ResolvedConnector,
 } from "../../../../../src/core/figureModel.ts";
 import { hasLabel, labelLayout } from "./figure-label.ts";
@@ -16,6 +17,9 @@ export interface FigureItemProps {
   readonly selected: boolean;
   readonly interactive: boolean;
   readonly editing: boolean;
+  readonly frame?: FrameSpace | undefined;
+  /** Screen pixels per space unit, so low zoom keeps arrow badges clear of handles. */
+  readonly scale?: number;
 }
 
 /** Hit strokes read their width from `--figure-hit-<size>`, set per zoom on the layer. */
@@ -103,7 +107,7 @@ function HitArea({
 }
 
 export const FigureItem = memo(function FigureItem(props: FigureItemProps) {
-  const { geom, resolved, halo, selected, interactive, editing } = props;
+  const { geom, resolved, halo, selected, interactive, editing, frame, scale = 1 } = props;
 
   return (
     <g
@@ -111,7 +115,14 @@ export const FigureItem = memo(function FigureItem(props: FigureItemProps) {
       {...(interactive && { "data-figure-ui": "" })}
       className="group/figure"
     >
-      <FigureGraphic geom={geom} resolved={resolved} halo={halo} hideText={editing} />
+      <FigureGraphic
+        geom={geom}
+        resolved={resolved}
+        halo={halo}
+        hideText={editing}
+        frame={frame}
+        scale={scale}
+      />
       {interactive && <HitArea geom={geom} resolved={resolved} selected={selected} />}
       {interactive && !selected && (
         <g

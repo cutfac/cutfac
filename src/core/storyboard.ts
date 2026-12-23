@@ -56,6 +56,7 @@ export const Concept = Schema.Struct({
 export type Concept = typeof Concept.Type;
 
 const selection = Schema.Struct({
+  variants: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: 4 }))),
   styleFrames: Schema.optionalKey(Schema.Literal(true)),
   shotIds: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
   selected: Schema.NonEmptyArray(Schema.Int.check(Schema.isGreaterThan(0))),
@@ -69,7 +70,14 @@ const oneCutForFigures = Schema.makeFilter(
     figures === undefined || selected.length === 1 || "Select figures in exactly one cut",
 );
 
-export const StorySelection = selection.check(oneCutForFigures);
+const separateVariants = Schema.makeFilter(
+  ({ variants, styleFrames, figures }: typeof selection.Type) =>
+    variants === undefined ||
+    (styleFrames === undefined && figures === undefined) ||
+    "Request alternatives separately from style frames or figure edits",
+);
+
+export const StorySelection = selection.check(oneCutForFigures, separateVariants);
 
 export const StoryboardEdit = Schema.Struct({
   ...StorySelection.fields,
@@ -78,6 +86,7 @@ export const StoryboardEdit = Schema.Struct({
   plan: Concept,
 }).check(
   oneCutForFigures,
+  separateVariants,
   Schema.makeFilter(
     ({ plan, selected, region, subjects, shotIds }) =>
       (selected.every(
@@ -100,12 +109,16 @@ const initial = [
 ];
 
 export const figureStyles =
-  "Optional color ink|grey|red|orange|yellow|green|blue|violet, size s|m|l|xl, rect/ellipse fill none|semi|solid.";
+  "Optional color ink|grey|red|orange|yellow|green|blue|violet, size s|m|l|xl, rect/ellipse fill none|semi|solid, arrow motion camera|subject|entrance.";
+
+export const arrowMotionInstruction =
+  "Arrow motion tags define movement intent: camera = camera movement (pan/tilt/push/pull), subject = subject movement along the path, entrance = direction a subject enters the frame.";
 
 export const figureInstructions = [
   'For framing, composition or blocking ("구도 잡아 줘"), sketch over the shot in figures. Use rect/ellipse for subjects and framing, arrows for action or camera movement, and short labels in the user’s language.',
   "Each figure needs a unique id and kind. Use 0–1 frame fractions, x right, y down; rect/ellipse/text x,y = top-left corner. Use rect/ellipse {x,y,w,h}, text {x,y,text}, arrow/line {start:{x,y},end:{x,y}}. Arrow ends can bind with {x,y,to:figureId} to a rect, ellipse or text in this shot.",
   "Optional bend is the sideways offset at the midpoint as a fraction of frame width; positive bends left from start to end.",
+  arrowMotionInstruction,
   figureStyles,
 ];
 
@@ -130,8 +143,10 @@ const revise = (edit: StoryboardEdit) => [
   "When a shot has a drawing, return the revised simple 240 by 128 SVG path d string in drawing. Preserve the drawing for text-only edits and figure edits.",
   ...figureInstructions,
   "In changes or alternatives, send the complete figures list for a cut you compose. Omit figures to keep them for text edits; [] clears them. Changing figures alone keeps the color frame.",
-  "Return a changes array with exactly one complete shot per selected number, using number for the original shot number. Preserve shot IDs. Keep fields the user did not ask to change. Do not include other shots or propose new concepts.",
-  'When the user asks for several options or alternatives (such as "두 가지 안" or "options"), return {"alternatives":[{"title":"…","changes":[...]},{"title":"…","changes":[...]}]} instead of changes: 2 to 4 entries, each with a short title naming the take in the user\'s language, its own sketch, drawing or figures, and its own complete changes array for the same selected numbers (use 2 when the count is unclear). Each entry is one distinct take on the selected shots and preserves their shot IDs. Return either changes or alternatives, not both.',
+  "Each changes array must contain exactly one complete shot per selected number, using number for the original shot number. Preserve shot IDs. Keep fields the user did not ask to change. Do not include other shots or propose new concepts.",
+  edit.variants !== undefined
+    ? `The user explicitly requested ${edit.variants} distinct alternatives. You MUST return {"alternatives":[...]} with exactly ${edit.variants} entries, not a single changes array. Give each a short title in the user's language and complete changes for every selected shot, preserving shot IDs.`
+    : 'When the user asks for several options or alternatives (such as "두 가지 안" or "options"), return {"alternatives":[{"title":"…","changes":[...]},{"title":"…","changes":[...]}]} instead of changes: 2 to 4 entries, each with a short title naming the take in the user\'s language, its own sketch, drawing or figures, and its own complete changes array for the same selected numbers (use 2 when the count is unclear). Each entry is one distinct take on the selected shots and preserves their shot IDs. Return either changes or alternatives, not both.',
 ];
 
 export const planningInstructions = (language: string, edit?: StoryboardEdit, single = false) => [
@@ -141,8 +156,23 @@ export const planningInstructions = (language: string, edit?: StoryboardEdit, si
   "For each new shot use a short purpose naming the beat and a compact visual describing the visible action, framing and sound. Start with the most important change. Preserve continuity and account for the planned duration. Put only words that should be heard or seen in line. Keep the final reply to a useful sentence without restating the storyboard.",
   `Call resolve_feedback with the result object in planning and a short resolution in ${language}, without a suggestion. If the tool is unavailable, return ONLY a fenced storyboard block containing that JSON. Write values in ${language}. Each sketch is 1–3 emoji representing subjects from left to right, for preview only. Seconds are positive durations, not timestamps. Use an empty line string for silence. Include sound cues in visual.`,
   "```storyboard",
-  edit !== undefined
-    ? `{"changes":[{"number":${edit.selected[0]},"seconds":1.5,"sketch":"🌱","visual":"Framing, action and sound","line":"Dialogue or caption","purpose":"What this beat reveals"}]}`
-    : '{"concepts":[{"title":"Title","why":"Reason","shots":[{"seconds":1.5,"sketch":"🌱","visual":"Framing, action and sound","line":"Dialogue or caption","purpose":"What this beat reveals"}]}]}',
+  edit?.variants !== undefined
+    ? JSON.stringify({
+        alternatives: Array.from({ length: edit.variants }, (_, i) => ({
+          title: `Take ${i + 1}`,
+          changes: edit.selected.map((number) => ({
+            number,
+            id: edit.plan.shots[number - 1]?.id,
+            seconds: 1.5,
+            sketch: "🌱",
+            visual: "Framing, action and sound",
+            line: "Dialogue or caption",
+            purpose: "What this beat reveals",
+          })),
+        })),
+      })
+    : edit !== undefined
+      ? `{"changes":[{"number":${edit.selected[0]},"seconds":1.5,"sketch":"🌱","visual":"Framing, action and sound","line":"Dialogue or caption","purpose":"What this beat reveals"}]}`
+      : '{"concepts":[{"title":"Title","why":"Reason","shots":[{"seconds":1.5,"sketch":"🌱","visual":"Framing, action and sound","line":"Dialogue or caption","purpose":"What this beat reveals"}]}]}',
   "```",
 ];

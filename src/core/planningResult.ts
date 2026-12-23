@@ -128,6 +128,12 @@ export function plansFrom(entry: PlanningRequest, result: PlanningResult): reado
 
     if (edit.styleFrames === true) return [];
 
+    if (
+      edit.variants !== undefined &&
+      (!("alternatives" in result) || result.alternatives.length !== edit.variants)
+    )
+      return [];
+
     const alternative = "alternatives" in result;
 
     const revisions = alternative

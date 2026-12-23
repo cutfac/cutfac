@@ -8,6 +8,9 @@ export const composerKo: ComposerMessages = {
     color: "컬러 시안",
     expand: (n) => n + "번 컷 크게 보기",
     colorAsk: "원하는 색감과 질감을 적어 주세요. 비우면 기획에 맞춰 그려요.",
+    variantsAsk: (count: number) => `${count}가지 안의 방향을 적어 주세요 (비워도 바로 요청)`,
+    variantsSend: (count: number) => `${count}가지 안 요청`,
+    variantsBody: (count: number) => `고른 컷으로 서로 다른 ${count}가지 안을 만들어 주세요.`,
     colorBody:
       "선택한 컷을 실제 영상에 쓸 수 있도록 컬러 시안으로 그려 줘. 배경과 움직일 소재를 분리하고 다른 컷과 색감, 질감이 이어지게 해 줘.",
     colorSend: "시안 만들기",

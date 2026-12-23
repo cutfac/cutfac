@@ -13,6 +13,8 @@ const tools = {
 
 export const canvasFiguresKo: typeof canvasFiguresEn = {
   tools,
+  motion: "움직임",
+  motions: { camera: "카메라", subject: "피사체", entrance: "등장" },
   lock: "같은 도구로 계속 그리기",
   unlock: "그린 뒤 선택 도구로 돌아가기",
   snappingOn: "자동 맞춤 켜기",

@@ -1,6 +1,7 @@
 import { Option, Schema } from "effect";
 import { assign, assertEvent, fromPromise, setup, type SnapshotFrom } from "xstate";
 
+import type { CrossRowCut } from "../components/editor/mix-row.ts";
 import type { StoryTarget } from "./storyboard.ts";
 
 export type SubmitStory = (
@@ -10,11 +11,13 @@ export type SubmitStory = (
 ) => Promise<boolean>;
 
 export interface StorySelection {
+  readonly cuts?: readonly CrossRowCut[];
   readonly target: StoryTarget | undefined;
   readonly items: readonly string[];
 }
 
 interface Context {
+  cuts: readonly CrossRowCut[];
   selection: StoryTarget | undefined;
   items: readonly string[];
   text: string;
@@ -35,6 +38,7 @@ type StoryEvent =
   | { type: "syncDrafts"; drafts: Context["drafts"] }
   | {
       type: "select";
+      cuts?: readonly CrossRowCut[];
       target?: StoryTarget | undefined;
       items?: readonly string[];
       text?: string;
@@ -106,7 +110,8 @@ export function selectionDraftKey(target: StoryTarget | undefined, items: readon
     target.styleFrames,
   ];
 
-  const key = JSON.stringify(target.figures ? [...fields, target.figures.toSorted()] : fields);
+  const extra = target.figures?.toSorted() ?? target.variants;
+  const key = JSON.stringify(extra === undefined ? fields : [...fields, extra]);
 
   return items.length === 0 ? key : JSON.stringify([key, items.toSorted()]);
 }
@@ -121,6 +126,7 @@ const shotFields = [
 const shotKey = Schema.Union([
   Schema.Tuple(shotFields),
   Schema.Tuple([...shotFields, Schema.Array(Schema.String)]),
+  Schema.Tuple([...shotFields, Schema.Int]),
 ]);
 
 const decodeKey = Schema.decodeUnknownOption(
@@ -188,6 +194,7 @@ export const storyMachine = setup({
       ),
     })),
     release: assign({
+      cuts: [],
       selection: undefined,
       items: [],
       draftKey: undefined,
@@ -197,7 +204,7 @@ export const storyMachine = setup({
     select: assign(({ event, context }) => {
       assertEvent(event, "select");
 
-      const items = event.items ?? context.items;
+      const items = event.items ?? (event.cuts ? [] : context.items);
       const key = selectionDraftKey(event.target, items);
       const stored = context.drafts.get(key);
       const from = event.fromKey ?? (event.target && context.waitingKey) ?? context.draftKey;
@@ -224,6 +231,7 @@ export const storyMachine = setup({
 
       return {
         selection: event.target,
+        cuts: event.cuts ?? [],
         items,
         draftKey: key,
         waitingKey,
@@ -252,6 +260,7 @@ export const storyMachine = setup({
   id: "story",
   initial: "ready",
   context: ({ input }) => ({
+    cuts: [],
     selection: undefined,
     items: [],
     draftKey: undefined,
@@ -331,6 +340,7 @@ export const storyMachine = setup({
 
             return {
               selection: undefined,
+              cuts: [],
               items: [],
               draftKey,
               waitingKey: draftKey,
@@ -391,7 +401,9 @@ export const storyMachine = setup({
             submit: {
               target: "#story.submitting",
               guard: ({ context }) =>
-                context.selection?.styleFrames === true || !!context.text.trim(),
+                context.selection?.styleFrames === true ||
+                context.selection?.variants !== undefined ||
+                !!context.text.trim(),
             },
           },
         },

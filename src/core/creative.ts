@@ -1,7 +1,12 @@
 import { Schema } from "effect";
 
 import { Adoption } from "./adoptionSchema.ts";
-import { Concept, figureInstructions, planningInstructions } from "./storyboard.ts";
+import {
+  arrowMotionInstruction,
+  Concept,
+  figureInstructions,
+  planningInstructions,
+} from "./storyboard.ts";
 
 const filled = Schema.String.check(Schema.isPattern(/\S/));
 
@@ -119,6 +124,7 @@ export function creativeInstructions(request: CreativeRequest, language: string)
       request.plan?.shots.some((shot) => (shot.figures?.length ?? 0) > 0) === true
         ? [
             "Use shot.figures as composition and movement guidance only. Never render the sketches, arrows or labels as film layers.",
+            arrowMotionInstruction,
           ]
         : [];
 

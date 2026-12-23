@@ -28,6 +28,7 @@ import {
   type SubmitStory,
 } from "../../lib/story-machine.ts";
 import { shotNumbers } from "../../lib/storyboard.ts";
+import { canTryAlternativeRow } from "./alternative-row.ts";
 import { ROW_HEADER, type CanvasBox } from "./canvas-board.ts";
 import { figureSelection } from "./canvas-data.ts";
 import type { CanvasFlowNode } from "./canvas-nodes.ts";
@@ -47,6 +48,7 @@ const GAP = 8;
 
 function FloatingPrompt({
   bounds,
+  wide,
   selectionKey,
   panKey,
   still,
@@ -57,6 +59,7 @@ function FloatingPrompt({
   children,
 }: {
   bounds: Rect;
+  wide: boolean;
   selectionKey: string | undefined;
   panKey?: number | undefined;
   still: boolean;
@@ -99,7 +102,7 @@ function FloatingPrompt({
     return () => observer.disconnect();
   }, []);
 
-  const promptWidth = Math.max(0, Math.min(416, width - GAP * 2));
+  const promptWidth = Math.max(0, Math.min(wide ? 552 : 416, width - GAP * 2));
   const left = Math.max(GAP, Math.min(x + bounds.x * zoom, width - promptWidth - GAP));
   const selectedIds = new Set(items);
   const occluders: PromptRect[] = [];
@@ -303,7 +306,7 @@ export function StoryPrompt({
   const interaction = useStoryInteraction();
   const navigation = interaction?.navigation;
   const consumeNavigation = interaction?.consumeNavigation;
-  const { selection, items, text, error, ends, draftKey } = state.context;
+  const { selection, items, text, error, ends, draftKey, cuts } = state.context;
   const sending = state.matches("submitting");
   const target = usePendingPointerDrop(item.id, !blocked && !sending);
   const figures = figureSelection(canvas, selection, items);
@@ -339,22 +342,30 @@ export function StoryPrompt({
     return () => view.cancelAnimationFrame(frame);
   }, [selection, items, sending, figures, view]);
 
-  if (!selection && !items.length) return null;
+  if (!selection && !items.length && !cuts.length) return null;
 
   const color = selection?.styleFrames === true;
+  const variations = selection?.variants;
+  const labeled = (color || variations !== undefined) && agent !== "queue";
 
   const ready =
-    !blocked && !sending && (color || !!text.trim()) && Option.isNone(feedbackCommand(text));
+    !blocked &&
+    !sending &&
+    (color || variations !== undefined || !!text.trim()) &&
+    Option.isNone(feedbackCommand(text));
 
   function send() {
     if (ready) dispatch({ type: "submit", send: submit });
   }
 
-  const placeholder = color
-    ? t.story.colorAsk
-    : selection && !items.length
-      ? t.canvasSelect.ask(shotNumbers(selection.selected), selection.selected.length > 1)
-      : t.story.ask;
+  const placeholder =
+    variations !== undefined
+      ? t.story.variantsAsk(variations)
+      : color
+        ? t.story.colorAsk
+        : selection && !items.length
+          ? t.canvasSelect.ask(shotNumbers(selection.selected), selection.selected.length > 1)
+          : t.story.ask;
 
   const colorLabel =
     text.trim() &&
@@ -363,10 +374,18 @@ export function StoryPrompt({
       ? t.story.colorRevise
       : t.story.colorSend;
 
-  const sendLabel = agent === "queue" ? t.composer.queue : color ? colorLabel : t.story.send;
+  const sendLabel =
+    agent === "queue"
+      ? t.composer.queue
+      : variations !== undefined
+        ? t.story.variantsSend(variations)
+        : color
+          ? colorLabel
+          : t.story.send;
+
   const bar = <SelectionBar state={state} dispatch={dispatch} blocked={blocked} />;
 
-  const form = (
+  const form = (selection || items.length > 0) && (
     <div
       {...target.props}
       data-drag={target.drag}
@@ -416,13 +435,13 @@ export function StoryPrompt({
         </span>
         <InputGroupButton
           variant="default"
-          size={color && agent !== "queue" ? "sm" : "icon-sm"}
+          size={labeled ? "sm" : "icon-sm"}
           aria-label={sendLabel}
           title={sendLabel}
           disabled={!ready}
           onClick={send}
         >
-          {color && agent !== "queue" && colorLabel}
+          {labeled && sendLabel}
           {sending ? <Spinner /> : <ArrowUpIcon />}
         </InputGroupButton>
       </div>
@@ -449,6 +468,7 @@ export function StoryPrompt({
 
   return (
     <FloatingPrompt
+      wide={canTryAlternativeRow({ page, selection, items, ends })}
       bounds={bounds}
       selectionKey={draftKey}
       panKey={panNav?.id}

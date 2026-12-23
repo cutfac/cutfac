@@ -1,4 +1,5 @@
 import { useNodeId } from "@xyflow/react";
+import type { KeyboardEvent, MouseEvent } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -24,6 +25,9 @@ export function ReadOnlyCut({
   className,
   playing = false,
   lowZoom = false,
+  selected = false,
+  toggleCut,
+  openRow,
 }: {
   shot: Shot;
   number?: number;
@@ -33,6 +37,9 @@ export function ReadOnlyCut({
   className?: string;
   playing?: boolean;
   lowZoom?: boolean;
+  selected?: boolean | undefined;
+  toggleCut?: ((number: number) => void) | undefined;
+  openRow?: (() => void) | undefined;
 }) {
   const s = useMessages().story;
   const planning = usePlanning();
@@ -59,10 +66,32 @@ export function ReadOnlyCut({
 
   return (
     <article
+      data-cross-selected={selected || undefined}
+      {...(toggleCut &&
+        number !== undefined && {
+          role: "button",
+          tabIndex: 0,
+          "aria-pressed": selected,
+          onClick: (event: MouseEvent) => {
+            if (!event.shiftKey) return;
+            event.stopPropagation();
+            toggleCut(number);
+          },
+          onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+            if (event.repeat || (event.key !== "Enter" && event.key !== " ")) return;
+            event.preventDefault();
+            event.stopPropagation();
+
+            if (event.shiftKey) toggleCut(number);
+            else openRow?.();
+          },
+        })}
       data-playing-cut={playing ? "" : undefined}
       className={cn(
         "flex size-full min-h-0 flex-col overflow-hidden rounded-3xl border bg-card p-3 text-card-foreground shadow-sm transition-colors",
         playing && playingCutRing(lowZoom),
+        toggleCut && "focus-visible:ring-2 focus-visible:ring-selection",
+        selected && "border-brand ring-2 ring-brand/40",
         className,
       )}
     >

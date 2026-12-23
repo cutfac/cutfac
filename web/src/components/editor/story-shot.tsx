@@ -54,6 +54,7 @@ export type ShotNode = Node<
     editing: boolean;
     locked: boolean;
     canDrag: boolean;
+    toggleCut?: (() => void) | undefined;
     only: boolean;
     playing?: boolean;
     region: Box | undefined;
@@ -328,13 +329,26 @@ function ShotCard({ data }: NodeProps<ShotNode>) {
                   if (!locked) data.inspect();
                 }}
                 onKeyDown={(event) => {
-                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                  if (event.repeat || event.nativeEvent.isComposing) return;
+
+                  if (event.key !== "Enter" && event.key !== " ") return;
+
+                  if (event.shiftKey) {
+                    if (data.toggleCut === undefined) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    data.toggleCut();
+
+                    return;
+                  }
+
+                  if (event.key !== "Enter") return;
                   event.preventDefault();
 
-                  if (!locked && !event.repeat) data.edit();
+                  if (!locked) data.edit();
                 }}
                 onClick={(event) => {
-                  if (event.detail === 0) data.choose();
+                  if (event.detail === 0 && !event.shiftKey) data.choose();
                 }}
                 title={small ? [shot.line, shot.visual].filter(Boolean).join("\n") : shot.purpose}
                 className={cn(

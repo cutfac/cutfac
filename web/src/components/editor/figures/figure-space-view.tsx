@@ -7,15 +7,17 @@ import {
   type FigureSize,
   type FrameSpace,
 } from "../../../../../src/core/figureModel.ts";
+import { useMessages } from "../../../i18n/index.ts";
 import type { FigureSpaceKey } from "./figure-contract.ts";
 import { sameSpace, useSpaceView } from "./figure-engine.ts";
 import { HIT_MARGIN, OUTLINE_WIDTH } from "./figure-input.ts";
-import { FigureItem } from "./figure-item.tsx";
+import { FigureItem, type FigureItemProps } from "./figure-item.tsx";
 import { figureBoxes, layered, lookupOf, resolvedConnector } from "./figure-resolve.ts";
 import { FigureSelection } from "./figure-selection.tsx";
 import type { TextTarget } from "./figure-text-commit.ts";
 import { figureMeasure } from "./figure-text.ts";
 import { figureTools, useFigureTools } from "./figure-tools.ts";
+import { FigureMotionLabels } from "./figure-view.tsx";
 
 /** The board's stage color: the muted tint over the page background. */
 const CANVAS_HALO = "color-mix(in oklab, var(--muted) 20%, var(--background))";
@@ -30,6 +32,14 @@ export interface SpaceInput {
   /** Screen pixels per space unit. */
   readonly scale: number;
   readonly frame: FrameSpace | undefined;
+}
+
+function LocalizedItem(props: FigureItemProps) {
+  return (
+    <FigureMotionLabels value={useMessages().canvasFigures.motions}>
+      <FigureItem {...props} />
+    </FigureMotionLabels>
+  );
 }
 
 /** What one space shows right now: stored figures with writes in flight and the live gesture. */
@@ -88,17 +98,23 @@ export function useSpaceFigures(input: SpaceInput) {
     cursor: tools.tool === undefined ? "default" : "crosshair",
   };
 
-  const items = figures.map((geom) => (
-    <FigureItem
-      key={geom.id}
-      geom={geom}
-      resolved={resolve(geom)}
-      halo={space.kind === "canvas" ? CANVAS_HALO : "var(--muted)"}
-      selected={chosen.has(geom.id)}
-      interactive={interactive}
-      editing={geom.id === editingId}
-    />
-  ));
+  const items = figures.map((geom) => {
+    const Item = geom.kind === "arrow" && geom.motion !== undefined ? LocalizedItem : FigureItem;
+
+    return (
+      <Item
+        key={geom.id}
+        geom={geom}
+        resolved={resolve(geom)}
+        halo={space.kind === "canvas" ? CANVAS_HALO : "var(--muted)"}
+        selected={chosen.has(geom.id)}
+        interactive={interactive}
+        editing={geom.id === editingId}
+        frame={frame}
+        scale={scale}
+      />
+    );
+  });
 
   const picked = figures.filter((geom) => chosen.has(geom.id));
   const onlyFigures = picked.length === chosen.size;

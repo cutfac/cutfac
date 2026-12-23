@@ -12,6 +12,7 @@ import { freezeBindings } from "../../../../../src/core/figureGeometry.ts";
 import {
   DEFAULT_FIGURE_STYLE,
   targetKey,
+  type ArrowMotion,
   type BindLookup,
   type FigureStyle,
   type FrameSpace,
@@ -335,6 +336,40 @@ export function figureCommands({
     }
   }
 
+  function motion(value: ArrowMotion | undefined) {
+    if (disabled || !figures.length || !figures.every((item) => item.kind === "arrow")) return;
+
+    if (inCut) {
+      if (!selected.some((item) => item.kind === "arrow" && item.motion !== value)) return;
+
+      changeCut((current) =>
+        current.map((item) => {
+          if (!ids.has(item.id) || item.kind !== "arrow" || item.motion === value) return item;
+          const { motion: _, ...arrow } = item;
+
+          return value === undefined ? arrow : { ...arrow, motion: value };
+        }),
+      );
+
+      return;
+    }
+
+    const ops: CanvasOp[] = [];
+
+    for (const item of free) {
+      if (item.kind !== "arrow" || item.motion === value) continue;
+      const { motion: _, ...arrow } = item;
+
+      ops.push({
+        op: "put",
+        item: value === undefined ? arrow : { ...arrow, motion: value },
+        expected: { rev: item.rev ?? 0 },
+      });
+    }
+
+    if (ops.length) void commitCanvas(ops);
+  }
+
   function order(direction: Order) {
     if (disabled || !figures.length) return;
 
@@ -414,6 +449,7 @@ export function figureCommands({
     nudge,
     order,
     style,
+    motion,
     copy,
     paste,
     duplicate,

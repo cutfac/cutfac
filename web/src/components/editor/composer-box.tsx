@@ -69,6 +69,7 @@ export interface ComposerBoxProps {
   pointerInput?: PointerInput | undefined;
   onFiles: (files: ReadonlyArray<DroppedFile>) => void;
   ready: boolean;
+  readOnly?: boolean;
   sending: boolean;
   followUp?: Delivery | undefined;
   onSend: (delivery: Delivery) => void;
@@ -105,6 +106,7 @@ export function ComposerBox({
   pointerInput,
   onFiles,
   ready,
+  readOnly = false,
   sending,
   followUp,
   onSend,
@@ -126,11 +128,16 @@ export function ComposerBox({
   const shownIdeas = ideas ? t.composer.ideas[scope] : [];
   const status = statusOf(statuses, agent);
   const stop = body.trim() === "" ? onStop : Option.none();
-  const voice = useDictation({ body, onBody, agent, inputRef, enabled: !sending });
+  const voice = useDictation({ body, onBody, agent, inputRef, enabled: !sending && !readOnly });
   const [dismissed, setDismissed] = useState<string>();
 
   const shown =
-    !attached && body === "" && !voice.locked && !sending && suggestion?.id !== dismissed
+    !readOnly &&
+    !attached &&
+    body === "" &&
+    !voice.locked &&
+    !sending &&
+    suggestion?.id !== dismissed
       ? suggestion
       : undefined;
 
@@ -157,7 +164,7 @@ export function ComposerBox({
   function accept() {
     const input = inputRef.current;
 
-    if (!shown || !input || input.value !== "") return;
+    if (readOnly || !shown || !input || input.value !== "") return;
 
     setDismissed(shown.id);
     input.focus();
@@ -168,6 +175,7 @@ export function ComposerBox({
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (
+      readOnly ||
       !shown ||
       composing(event) ||
       event.shiftKey ||
@@ -204,7 +212,7 @@ export function ComposerBox({
         />
       )}
       <div className="flex flex-col gap-2 p-3">
-        {shownIdeas.length === 0 ? null : (
+        {readOnly || shownIdeas.length === 0 ? null : (
           <div className="flex flex-col gap-1.5">
             <p className="px-1 text-xs font-medium text-muted-foreground">
               {t.composer.ideasHeading}
@@ -213,6 +221,7 @@ export function ComposerBox({
               <FirstIdeaChips
                 fallback={shownIdeas}
                 onPick={(idea) => {
+                  if (readOnly) return;
                   onIdea(idea);
                   inputRef.current?.focus();
                 }}
@@ -225,7 +234,9 @@ export function ComposerBox({
                     variant="soft"
                     pill
                     size="xs"
+                    disabled={readOnly}
                     onClick={() => {
+                      if (readOnly) return;
                       onBody(idea);
                       inputRef.current?.focus();
                     }}
@@ -268,8 +279,9 @@ export function ComposerBox({
                   ? `${shown.text} · ${t.composer.acceptSuggestion} (Tab) · ${t.composer.dismissSuggestion} (Esc)`
                   : undefined
               }
-              readOnly={voice.locked}
+              readOnly={voice.locked || readOnly}
               onChange={(event) => {
+                if (readOnly) return;
                 voice.cancel();
                 onBody(event.target.value);
               }}
@@ -308,7 +320,7 @@ export function ComposerBox({
               </InputGroupButton>
             ) : null}
             <SendTarget statuses={statuses} agent={agent} picks={picks} />
-            {voice.controls}
+            {readOnly ? null : voice.controls}
             {voice.locked ? null : Option.isSome(stop) ? (
               <InputGroupButton
                 variant="secondary"

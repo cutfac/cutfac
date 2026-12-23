@@ -1,7 +1,7 @@
 import { Schema } from "effect";
 
 import { Binding, FigureLabel, figureStyleFields, StandaloneText } from "./canvasFigure.ts";
-import { FigureFill } from "./figureModel.ts";
+import { ArrowMotion, FigureFill } from "./figureModel.ts";
 
 export const Frac = Schema.Finite.check(Schema.isBetween({ minimum: -0.5, maximum: 1.5 }));
 
@@ -55,6 +55,7 @@ const bend = Schema.optionalKey(Schema.Finite.check(Schema.isBetween({ minimum: 
 export const CutArrow = Schema.Struct({
   ...base,
   kind: Schema.Literal("arrow"),
+  motion: Schema.optionalKey(ArrowMotion),
   start: CutTerminal,
   end: CutTerminal,
   bend,

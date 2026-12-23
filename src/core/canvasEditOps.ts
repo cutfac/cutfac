@@ -11,7 +11,7 @@ import {
   Point,
   StandaloneText,
 } from "./canvasFigure.ts";
-import { FigureFill } from "./figureModel.ts";
+import { ArrowMotion, FigureFill } from "./figureModel.ts";
 import { MAX_CANVAS_ITEMS, NoteHeight, NoteText, NoteWidth } from "./planningCanvas.ts";
 import { describe } from "./schemaFields.ts";
 import { SketchShot } from "./storyboard.ts";
@@ -62,6 +62,7 @@ export const FigureInput = Schema.Union([
   Schema.Struct({
     ...figure,
     kind: Schema.Literal("arrow"),
+    motion: Schema.optionalKey(ArrowMotion),
     start: TerminalInput,
     end: TerminalInput,
     bend,
@@ -101,8 +102,14 @@ export const CanvasEditOp = Schema.Union([
       "replace a note's text or a figure's text or label (up to 2000 characters on figures)",
     ),
   ),
-  Schema.Struct({ op: Schema.Literal("style"), id: CanvasId, ...figureStyleFields, fill }).annotate(
-    describe("restyle a figure; fill is for rect and ellipse only"),
+  Schema.Struct({
+    op: Schema.Literal("style"),
+    id: CanvasId,
+    ...figureStyleFields,
+    fill,
+    motion: Schema.optionalKey(Schema.NullOr(ArrowMotion)),
+  }).annotate(
+    describe("restyle a figure; fill only on rect/ellipse, motion only on arrows (null clears it)"),
   ),
   Schema.Struct({
     op: Schema.Literal("connect"),

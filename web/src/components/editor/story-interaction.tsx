@@ -23,6 +23,7 @@ import {
 import type { StoryTarget } from "../../lib/storyboard.ts";
 import { filterCanvasIds } from "./canvas-data.ts";
 import { followSelection } from "./figures/figure-targets.ts";
+import { crossRowSelection } from "./mix-row.ts";
 import { usePlanning } from "./planning-context.ts";
 
 export interface SelectionNavigation {
@@ -60,7 +61,7 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   const [jump, setJump] = useSessionField("storyJump");
   const [navigation, setNavigation] = useState<SelectionNavigation | undefined>(undefined);
   const navId = useRef(0);
-  const { selection, items, text } = state.context;
+  const { selection, items, text, cuts } = state.context;
   const plan = page.kind === "board" ? page.plan : undefined;
   const asking = state.matches({ ready: "asking" });
 
@@ -208,6 +209,26 @@ export function StoryProvider({ children }: { children: ReactNode }) {
       send({ type: "select", target: adjusted.value, ...(text && { text }) });
     }
   }, [asking, resolve, selection, text, send]);
+
+  useLayoutEffect(() => {
+    if (!asking || !cuts.length) return;
+    const next = crossRowSelection(cuts, canvas, page);
+
+    if (Option.isNone(next)) return send({ type: "cancel" });
+    const pick = next.value;
+
+    if (
+      !pick.cuts ||
+      pick.cuts.length !== cuts.length ||
+      pick.cuts.some(
+        (cut, i) =>
+          cut.rowId !== cuts[i]?.rowId ||
+          cut.number !== cuts[i]?.number ||
+          cut.shotId !== cuts[i]?.shotId,
+      )
+    )
+      send({ type: "select", ...pick });
+  }, [asking, cuts, canvas, page, send]);
 
   useLayoutEffect(() => {
     if (items.length === 0) return;

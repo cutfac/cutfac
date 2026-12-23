@@ -29,6 +29,7 @@ import {
   selectionTarget,
 } from "./figures/figure-targets.ts";
 import { figureTools } from "./figures/figure-tools.ts";
+import type { mixControls } from "./mix-row.ts";
 import { useStoryInteraction } from "./story-interaction.tsx";
 
 export function useStoryControls(fit?: { padding: number; maxZoom: number }) {
@@ -242,6 +243,7 @@ function marked(frame: HTMLElement, from: Point, to: Point) {
 }
 
 export interface CanvasSelectionOptions {
+  readonly mix?: ReturnType<typeof mixControls> | undefined;
   readonly boxes: readonly CanvasBox[];
   readonly active: ActiveRowSelection | undefined;
   readonly selected: readonly string[];
@@ -253,12 +255,12 @@ export function useSelectedCanvas() {
 
   if (!interaction) return undefined;
   const { state, dispatch } = interaction;
-  const { selection, items, text } = state.context;
+  const { selection, items, cuts, text } = state.context;
   const active = state.matches({ ready: "asking" }) || state.matches("submitting");
 
-  if (!active || (!selection && items.length === 0)) return undefined;
+  if (!active || (!selection && items.length === 0 && cuts.length === 0)) return undefined;
 
-  return { selection, items, text, dispatch, pending: state.matches("submitting") };
+  return { selection, items, cuts, text, dispatch, pending: state.matches("submitting") };
 }
 
 export function useStorySelection(
@@ -377,6 +379,16 @@ export function useStorySelection(
     const result = click ? undefined : marqueeSelection(area, canvas.boxes, canvas.active);
     const cuts = result?.fullRow ? [] : numbers;
     const nextItems = result?.items ?? [];
+
+    if (click && event.shiftKey && drag.number && canvas.mix?.toggleActive(drag.number)) return;
+
+    if (
+      !click &&
+      !result?.fullRow &&
+      !nextItems.length &&
+      canvas.mix?.marquee(area, event.shiftKey)
+    )
+      return;
 
     if (cuts.length === 0 && nextItems.length === 0) {
       if (!event.shiftKey || (selection === undefined && canvas.selected.length === 0))

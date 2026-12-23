@@ -161,6 +161,8 @@ export function Composer({
   const shots =
     activeSelection && cutTarget ? { ...activeSelection, selection: cutTarget } : undefined;
 
+  const crossRow = (activeSelection?.cuts.length ?? 0) > 0;
+
   const body = activeSelection?.text ?? draft;
   const [picked, setPicked] = useState<PickedIdea>();
   const session = useEditorSession();
@@ -181,6 +183,8 @@ export function Composer({
     scope === "whole" && item.sequence !== undefined && item.id !== item.sequence.parent;
 
   function creativeHint(request: CreativeRequest) {
+    if (crossRow) return t.canvasSelect.crossRowComposerHint;
+
     if (shots) return shots.selection.styleFrames ? t.story.colorAsk : t.story.ask;
 
     if (controller?.page.kind === "blank") return t.creative.auto;
@@ -220,6 +224,7 @@ export function Composer({
     !blocked &&
     text !== "" &&
     !sending &&
+    !crossRow &&
     files.uploading === 0 &&
     (!planning || !controller?.disabled) &&
     (!activeSelection ||
@@ -457,6 +462,7 @@ export function Composer({
       pointerInput={answering ? undefined : pointerInput}
       onFiles={files.add}
       ready={ready}
+      readOnly={crossRow}
       sending={sending}
       followUp={steering && !planning ? mode : undefined}
       onSend={(delivery) => void send(delivery)}

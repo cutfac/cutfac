@@ -83,7 +83,7 @@ const ResolveFeedback = tool("resolve_feedback", {
     canvas: Schema.optional(
       CanvasEdit.annotate(
         describe(
-          "For a canvas request, send ops in one step before planning. Change only selected items or earlier additions; add notes or figures when requested. Bind arrows by id (including unselected targets and earlier additions) or {row, cut: shot id}. Arrow/line bend is the sideways offset at the midpoint in canvas units; positive bends left from start to end. Repeating the same ops is safe; duplicate note text or an identical figure with the same id is skipped.",
+          "For a canvas request, send ops in one step before planning. Change only selected items or earlier additions; add notes or figures when requested. Bind arrows by id (including unselected targets and earlier additions) or {row, cut: shot id}. Set arrow motion (camera|subject|entrance) on add or style; style with motion:null to clear. Arrow/line bend is the sideways offset at the midpoint in canvas units; positive bends left from start to end. Repeating the same ops is safe; duplicate note text or an identical figure with the same id is skipped.",
         ),
       ),
     ),

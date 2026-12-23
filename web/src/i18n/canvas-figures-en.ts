@@ -13,6 +13,8 @@ const tools = {
 
 export const canvasFiguresEn = {
   tools,
+  motion: "Motion",
+  motions: { camera: "Camera", subject: "Subject", entrance: "Entrance" },
   lock: "Keep drawing with this tool",
   unlock: "Switch to Select after drawing",
   snappingOn: "Turn snapping on",

@@ -58,6 +58,7 @@ const prepareResolution = Effect.fnUntraced(function* (
 
   const canvasOnly =
     entry.canvas !== undefined &&
+    entry.storyboard?.variants === undefined &&
     (entry.storyboard !== undefined ||
       (!planningRequest(entry.body) &&
         (entry.creative === undefined || entry.creative.conversation === true)));

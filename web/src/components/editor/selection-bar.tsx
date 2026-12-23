@@ -21,6 +21,7 @@ import { shotNumbers, timeline, type StoryTarget } from "../../lib/storyboard.ts
 import { requestAdopt, trimPromptAdopt, useAdoptFlow, useBoardFilm } from "./adopt-flow.tsx";
 import { canTryAlternativeRow, createAlternativeRowFromCuts } from "./alternative-row.ts";
 import { cutFiguresChip, selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
+import { canCombineCrossRowCuts, createMixedRowFromCuts, distinctRowCount } from "./mix-row.ts";
 import { usePlanning } from "./planning-context.ts";
 import { CanvasMenuContent } from "./planning-version-menu.tsx";
 
@@ -35,8 +36,8 @@ export function SelectionBar({
 }) {
   const t = useMessages();
   const session = useEditorSession();
-  const { page, canvas, item, disabled, forkRow, forking, sendOps } = usePlanning()!;
-  const { selection, items, text, ends } = state.context;
+  const { page, canvas, item, disabled, forkRow, forkPrepared, forking, sendOps } = usePlanning()!;
+  const { selection, items, text, ends, cuts } = state.context;
   const sending = state.matches("submitting");
   const film = useBoardFilm();
   const flow = useAdoptFlow(item.id);
@@ -93,18 +94,23 @@ export function SelectionBar({
   const inCut = cutFiguresChip(selection, items, t.canvasFigures.cutFigures);
 
   const chip =
-    items.length > 0
+    cuts.length > 0
       ? selectionChip(
-          selectionCounts(
-            selectionItems(canvas, page.book, page.key, shots.length),
-            items,
-            selection?.selected.length ?? 0,
-          ),
+          { notes: 0, references: 0, cuts: cuts.length, rows: distinctRowCount(cuts), figures: 0 },
           t.canvas.selection,
         )
-      : selection
-        ? t.story.selection(shotNumbers(selection.selected))
-        : "";
+      : items.length > 0
+        ? selectionChip(
+            selectionCounts(
+              selectionItems(canvas, page.book, page.key, shots.length),
+              items,
+              selection?.selected.length ?? 0,
+            ),
+            t.canvas.selection,
+          )
+        : selection
+          ? t.story.selection(shotNumbers(selection.selected))
+          : "";
 
   const number = selection?.selected[0];
 
@@ -123,6 +129,23 @@ export function SelectionBar({
   const cut = number !== undefined && !ends.length;
   const locked = sending || disabled || !page.version || page.queued;
   const canAlternative = canTryAlternativeRow({ page, selection, items, ends });
+  const variations = selection?.variants === 3;
+  const canCombine = canCombineCrossRowCuts({ page, cuts, items, ends });
+  const mixLocked = locked || blocked || forking;
+
+  function combine() {
+    if (mixLocked || !canCombine || page.kind !== "board") return;
+    void createMixedRowFromCuts({
+      page,
+      canvas,
+      item,
+      cuts,
+      forkPrepared,
+      sendOps,
+      session,
+      titleSuffix: t.canvasSelect.mixSuffix,
+    }).catch(sendFailed);
+  }
 
   function tryAnother() {
     if (locked || forking || !canAlternative || page.kind !== "board" || !selection) return;
@@ -156,15 +179,21 @@ export function SelectionBar({
 
   function toggleColor() {
     if (!selection) return;
-    const { styleFrames, ...target } = selection;
+    const { styleFrames, variants: _, ...target } = selection;
     switchTarget(styleFrames ? target : { ...target, styleFrames: true });
   }
 
+  function toggleVariations() {
+    if (!selection || !canAlternative) return;
+    const { styleFrames: _, variants, ...target } = selection;
+    switchTarget(variants === 3 ? target : { ...target, variants: 3 });
+  }
+
   return (
-    <div className="flex h-8 w-fit max-w-full items-center gap-0.5 rounded-3xl bg-popover p-1 text-xs whitespace-nowrap text-muted-foreground shadow-md ring-1 ring-foreground/10">
+    <div className="flex min-h-8 w-fit max-w-full flex-wrap items-center gap-0.5 rounded-3xl bg-popover p-1 text-xs whitespace-nowrap text-muted-foreground shadow-md ring-1 ring-foreground/10">
       <span
         title={selection?.subjects ?? label}
-        className="truncate px-2 font-medium text-foreground tabular-nums"
+        className="max-w-36 truncate px-2 font-medium text-foreground tabular-nums"
       >
         {label}
       </span>
@@ -200,6 +229,22 @@ export function SelectionBar({
       {canAlternative && (
         <Button
           size="xs"
+          variant={variations ? "secondary" : "ghost"}
+          aria-pressed={variations}
+          disabled={locked || forking}
+          onClick={toggleVariations}
+        >
+          {t.canvasSelect.tryThree}
+        </Button>
+      )}
+      {canCombine && (
+        <Button size="xs" disabled={mixLocked} onClick={combine}>
+          {t.canvasSelect.combineCuts}
+        </Button>
+      )}
+      {canAlternative && (
+        <Button
+          size="xs"
           variant="ghost"
           disabled={locked || forking}
           onClick={() => void tryAnother()}
@@ -223,6 +268,16 @@ export function SelectionBar({
           <EllipsisIcon className="size-4" />
         </DropdownMenuTrigger>
         <CanvasMenuContent align="end">
+          {canCombine && (
+            <DropdownMenuItem disabled={mixLocked} onClick={combine}>
+              {t.canvasSelect.combineCuts}
+            </DropdownMenuItem>
+          )}
+          {canAlternative && (
+            <DropdownMenuItem disabled={locked || forking} onClick={toggleVariations}>
+              {t.canvasSelect.tryThree}
+            </DropdownMenuItem>
+          )}
           {canAlternative && (
             <DropdownMenuItem disabled={locked || forking} onClick={() => void tryAnother()}>
               {t.canvasSelect.tryAnother}
@@ -248,7 +303,7 @@ export function SelectionBar({
               {t.story.edit}
             </DropdownMenuItem>
           )}
-          {(canAdopt || cut) && <DropdownMenuSeparator />}
+          {(canAdopt || cut || canCombine) && <DropdownMenuSeparator />}
           <DropdownMenuItem onClick={() => dispatch({ type: "cancel" })}>
             {t.composer.clear}
             <DropdownMenuShortcut>Esc</DropdownMenuShortcut>

@@ -36,6 +36,7 @@ import {
   gripFigures,
 } from "./figures/figure-targets.ts";
 import type { FigureToolsState } from "./figures/figure-tools.ts";
+import type { CrossRowCut } from "./mix-row.ts";
 import type { ShotNode } from "./story-shot.tsx";
 
 export type CanvasFlowNode = ShotNode | RowFlowNode | FreeFlowNode;
@@ -190,6 +191,8 @@ export interface CanvasNodesInput {
   index: number;
   selection: StoryTarget | undefined;
   selectedItems: readonly string[];
+  cuts?: readonly CrossRowCut[];
+  toggleCut?: (row: CanvasRow, number: number) => void;
   selectItem: (id: string, shift: boolean) => void;
   edit: StoryboardEdit | undefined;
   choose: (target: StoryTarget | undefined) => void;
@@ -219,6 +222,8 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
     index,
     selection,
     selectedItems,
+    cuts = [],
+    toggleCut,
     selectItem,
     edit,
     choose,
@@ -236,6 +241,13 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
   const disabled = locked || comparing;
   const tempPlace = shown && activeRow === undefined ? temporaryRowPlace(canvas.items) : undefined;
   const boxes: CanvasBox[] = [];
+  const selectedCuts = new Map<string, Set<number>>();
+
+  for (const cut of cuts) {
+    const numbers = selectedCuts.get(cut.rowId) ?? new Set<number>();
+    numbers.add(cut.number);
+    selectedCuts.set(cut.rowId, numbers);
+  }
 
   function removeItem(item: CanvasRow | CanvasFreeItem): CanvasOp[] {
     const detached = freezeTargets(figures, targets, (target) =>
@@ -272,6 +284,13 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
         canDrag: moves.row,
         rowActions: moves.rowActions,
         selected: selectedItems.includes(row.id),
+        selectedCuts: selectedCuts.get(row.id) ?? new Set<number>(),
+        ...(!blocked &&
+          !pan &&
+          !previewing &&
+          toggleCut && {
+            toggleCut: (number: number) => toggleCut(row, number),
+          }),
         removeOps: () => removeItem(row),
       },
     };
@@ -329,9 +348,11 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
 
           const active = previewing
             ? index === i
-            : selection
-              ? selection.selected.includes(number)
-              : changed && (compare === undefined || comparing);
+            : cuts.length
+              ? !!activeRow && selectedCuts.get(activeRow.id)?.has(number) === true
+              : selection
+                ? selection.selected.includes(number)
+                : changed && (compare === undefined || comparing);
 
           return {
             id: shotNodeId(shot.id, number),
@@ -355,11 +376,23 @@ export function buildCanvasNodes(input: CanvasNodesInput) {
               editing: editing && index === i,
               locked,
               canDrag: moves.cut,
+              toggleCut:
+                activeRow !== undefined &&
+                toggleCut !== undefined &&
+                !blocked &&
+                !pan &&
+                !previewing
+                  ? () => toggleCut(activeRow, number)
+                  : undefined,
               only: beats.length === 1,
               next: number < beats.length,
               selectedFigures: active && !previewing ? selection?.figures : undefined,
               region:
-                active && !previewing ? (selection ? selection.region : edit?.region) : undefined,
+                active && !previewing && !cuts.length
+                  ? selection
+                    ? selection.region
+                    : edit?.region
+                  : undefined,
               choose: () => {
                 if (!blocked) choose({ selected: [number] });
               },

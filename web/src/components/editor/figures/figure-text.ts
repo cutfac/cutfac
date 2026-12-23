@@ -50,7 +50,10 @@ function measurer(): CanvasRenderingContext2D | null {
     return context;
   }
 
-  context = document.createElement("canvas").getContext("2d");
+  const canvas = document.createElement("canvas");
+  context = canvas.getContext("2d");
+
+  if (context === null) return null;
   family = document.defaultView?.getComputedStyle(document.body).fontFamily ?? "";
 
   return context;

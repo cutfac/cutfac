@@ -18,14 +18,8 @@ import { pointerTokens, requestPointers, type PointerDraft } from "../../lib/poi
 import { pinFrames } from "../../lib/pointer-frames.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { selectionDraftKey, type StorySelection } from "../../lib/story-machine.ts";
-import {
-  followShots,
-  type Concept,
-  type StoryPick,
-  type StoryTarget,
-  type StoryboardEdit,
-} from "../../lib/storyboard.ts";
-import { filterCanvasIds, rowPlan, type Payload } from "./canvas-data.ts";
+import { type Concept, type StoryPick, type StoryTarget } from "../../lib/storyboard.ts";
+import { rowPlan, type Payload } from "./canvas-data.ts";
 import {
   BLANK_CANVAS_PICK,
   sameBlankSelection,
@@ -34,6 +28,7 @@ import {
 } from "./creative-page.ts";
 import { landResult } from "./open-editor.ts";
 import { checkpointed, pageSelection, pinned, versionPick } from "./pick-identity.ts";
+import { selectionPayload } from "./planning-payload.ts";
 import {
   sameSelectedShots,
   sameShownBoard,
@@ -76,60 +71,6 @@ const sameIdea = Schema.toEquivalence(Pitch);
 const sameOutline = Schema.toEquivalence(Outline);
 
 type Flushed = string | null | undefined;
-
-type SelectionPayload =
-  | { readonly kind: "empty" }
-  | { readonly kind: "lost" }
-  | { readonly kind: "ready"; readonly payload: Payload };
-
-function storyboardFor(
-  board: BoardPage,
-  plan: Concept,
-  target: StoryTarget,
-): StoryboardEdit | undefined {
-  const seen = target.shotIds ? Option.some(target) : followShots(board.plan.shots, target);
-  const matched = Option.flatMap(seen, (selection) => followShots(plan.shots, selection));
-
-  if (Option.isNone(matched) || matched.value.figures?.length !== target.figures?.length)
-    return undefined;
-
-  const { selected, shotIds, styleFrames, figures, region, subjects } = matched.value;
-
-  return {
-    parent: board.creative.parent ?? board.feedback.id,
-    ...(board.creative.base && { base: board.creative.base }),
-    plan,
-    selected,
-    ...(shotIds !== undefined && { shotIds }),
-    ...(styleFrames !== undefined && { styleFrames }),
-    ...(figures !== undefined && { figures }),
-    ...(region !== undefined && { region }),
-    ...(subjects !== undefined && { subjects }),
-  };
-}
-
-function selectionPayload(
-  board: BoardPage,
-  plan: Concept,
-  canvas: PlanningCanvas,
-  { target, items }: StorySelection,
-): SelectionPayload {
-  const ids = filterCanvasIds(canvas.items, items);
-  const storyboard = target === undefined ? undefined : storyboardFor(board, plan, target);
-
-  if (ids.length !== items.length || (target !== undefined && storyboard === undefined))
-    return { kind: "lost" };
-
-  if (ids.length === 0)
-    return storyboard === undefined
-      ? { kind: "empty" }
-      : { kind: "ready", payload: { storyboard } };
-
-  return {
-    kind: "ready",
-    payload: { canvas: { selected: ids }, ...(storyboard !== undefined && { storyboard }) },
-  };
-}
 
 function currentPlan(board: BoardPage, book: Planning) {
   return rowPlan(book, board.key) ?? (board.version === undefined ? board.plan : undefined);
@@ -444,9 +385,14 @@ export function planningRequests({
       return Option.some(built.payload);
     };
 
-    return send(target !== undefined ? body.trim() || story.colorBody : body.trim(), request, {
-      selection,
-    });
+    const fallback =
+      target?.variants !== undefined
+        ? story.variantsBody(target.variants)
+        : target
+          ? story.colorBody
+          : "";
+
+    return send(body.trim() || fallback, request, { selection });
   }
 
   function revise(body: string, target: StoryTarget | undefined, items: readonly string[] = []) {

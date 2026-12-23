@@ -7,8 +7,10 @@ import {
   type FigureColor,
   type FigureGeom,
   type FigureSize,
+  type FrameSpace,
   type ResolvedConnector,
 } from "../../../../../src/core/figureModel.ts";
+import { ArrowMotionBadge, FigureMotionLabels } from "./arrow-motion-badge.tsx";
 import { hasLabel, labelLayout } from "./figure-label.ts";
 import {
   figureFill,
@@ -18,6 +20,8 @@ import {
   type InkSpace,
 } from "./figure-palette.ts";
 import { LINE_HEIGHT, layoutText } from "./figure-text.ts";
+
+export { FigureMotionLabels };
 
 type BoxGeom = Extract<FigureGeom, { kind: "rect" | "ellipse" }>;
 
@@ -46,10 +50,17 @@ export interface FigurePaint<G extends FigureGeom = FigureGeom> {
   /** Leaves the text out while the inline editor shows it. */
   readonly hideText: boolean;
   readonly space: InkSpace;
+  /** Cut frame the badge must stay inside; undefined on the open canvas. */
+  readonly frame: FrameSpace | undefined;
+  /** Screen pixels per space unit, so a badge scales its handle clearance with zoom. */
+  readonly scale?: number;
 }
 
 /** The space the figures below draw in; a cut draws its ink for the picture under it. */
 export const FigureInkSpace = createContext<InkSpace>("canvas");
+
+/** The frame a cut draws inside, so a badge can stay within it; undefined on the open canvas. */
+export const FigureFrameBounds = createContext<FrameSpace | undefined>(undefined);
 
 /** Width of an arrow label's backing, per unit of font size. */
 const LABEL_BACKING = 0.4;
@@ -256,6 +267,17 @@ function paintConnector(paint: FigurePaint<ConnectorGeom>): ReactNode {
       <path d={resolved.path} {...stroke} />
       {head !== undefined && <path d={head} {...stroke} />}
       {label(paint, paint.halo)}
+      {geom.kind === "arrow" && geom.motion !== undefined && (
+        <ArrowMotionBadge
+          geom={geom}
+          resolved={resolved}
+          hideText={paint.hideText}
+          backing={paint.halo}
+          space={space}
+          frame={paint.frame}
+          {...(paint.scale !== undefined && { scale: paint.scale })}
+        />
+      )}
     </>
   );
 }
@@ -297,8 +319,14 @@ function paintFigure(paint: FigurePaint): ReactNode {
   }
 }
 
-export const FigureGraphic = memo(function FigureGraphic(paint: Omit<FigurePaint, "space">) {
-  const space = use(FigureInkSpace);
+type FigureGraphicProps = Omit<FigurePaint, "space" | "frame"> & {
+  readonly frame?: FrameSpace | undefined;
+};
 
-  return <g pointerEvents="none">{paintFigure({ ...paint, space })}</g>;
+export const FigureGraphic = memo(function FigureGraphic(paint: FigureGraphicProps) {
+  const space = use(FigureInkSpace);
+  const bounds = use(FigureFrameBounds);
+  const frame = paint.frame ?? bounds;
+
+  return <g pointerEvents="none">{paintFigure({ ...paint, space, frame })}</g>;
 });

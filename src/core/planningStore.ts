@@ -82,10 +82,21 @@ const recordPlanning = (save: boolean) =>
       const works: readonly PlanValue[] =
         board === undefined ? plansFrom(entry, result) : [{ kind: "board", plan: board.plan }];
 
-      if (works.length === 0)
+      if (works.length === 0) {
+        const variants = entry.storyboard?.variants;
+
+        if (
+          variants !== undefined &&
+          (!("alternatives" in result) || result.alternatives.length !== variants)
+        )
+          return yield* invalid(
+            `Return alternatives with exactly ${variants} distinct takes matching the selected shots.`,
+          );
+
         return yield* invalid(
           "The result does not match this planning request. Only change the requested shots.",
         );
+      }
 
       const saved = yield* readPlanning(item);
 

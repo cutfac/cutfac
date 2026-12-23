@@ -7,6 +7,7 @@ export const canvasKo: typeof canvasEn = {
   row: "스토리보드 줄",
   note: "메모",
   noteHint: "메모를 적어 두세요…",
+  blankHint: "N으로 메모 · R로 도형 · 아래에서 참고 자료 추가",
   reference: "자료",
   references: "자료",
   cut: "컷",

@@ -5,6 +5,7 @@ export const canvasEn = {
   row: "Storyboard row",
   note: "Note",
   noteHint: "Write a note…",
+  blankHint: "N for note · R for shape · Add references below",
   reference: "Reference",
   references: "References",
   cut: "Cut",

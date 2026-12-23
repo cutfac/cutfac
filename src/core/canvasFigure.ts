@@ -1,6 +1,6 @@
 import { Option, Schema, SchemaGetter } from "effect";
 
-import { FigureColor, FigureFill, FigureSize } from "./figureModel.ts";
+import { ArrowMotion, FigureColor, FigureFill, FigureSize } from "./figureModel.ts";
 import type { CanvasItem } from "./planningCanvas.ts";
 
 export const CanvasId = Schema.NonEmptyString.check(Schema.isMaxLength(96)).annotate({
@@ -99,6 +99,7 @@ export type CanvasText = typeof CanvasText.Type;
 export const CanvasArrow = Schema.Struct({
   ...base,
   kind: Schema.Literal("arrow"),
+  motion: Schema.optionalKey(ArrowMotion),
   start: Terminal,
   end: Terminal,
   bend: Schema.optionalKey(Bend),

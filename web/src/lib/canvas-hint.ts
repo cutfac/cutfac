@@ -1,5 +1,6 @@
 import { Option } from "effect";
 
+import type { CanvasItem } from "../../../src/core/planningCanvas.ts";
 import { readStored, writeStored } from "./storage.ts";
 
 const KEY = "cutfac.canvasSelected";
@@ -16,7 +17,43 @@ interface CanvasHintInput {
   selectedBefore: boolean;
 }
 
-type Hint = "invalid" | "markHere" | "panHint" | "instructions";
+export type CanvasHintKind = "invalid" | "markHere" | "panHint" | "instructions";
+
+export interface BlankCanvasHintInput {
+  readonly blank: boolean;
+  readonly items: readonly Pick<CanvasItem, "kind">[];
+  readonly shotCount: number;
+  readonly pan: boolean;
+  readonly drawing: boolean;
+  readonly marking: boolean;
+  readonly dropping: boolean;
+  readonly previewing: boolean;
+  readonly comparing: boolean;
+}
+
+export function showBlankCanvasHint({
+  blank,
+  items,
+  shotCount,
+  pan,
+  drawing,
+  marking,
+  dropping,
+  previewing,
+  comparing,
+}: BlankCanvasHintInput): boolean {
+  return (
+    blank &&
+    items.length === 0 &&
+    shotCount === 0 &&
+    !pan &&
+    !drawing &&
+    !marking &&
+    !dropping &&
+    !previewing &&
+    !comparing
+  );
+}
 
 export function canvasHint({
   valid,
@@ -24,7 +61,7 @@ export function canvasHint({
   pan,
   hasRows,
   selectedBefore,
-}: CanvasHintInput): Option.Option<Hint> {
+}: CanvasHintInput): Option.Option<CanvasHintKind> {
   if (!valid) return Option.some("invalid");
 
   if (previewing) return Option.some("markHere");
