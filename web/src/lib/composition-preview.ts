@@ -9,6 +9,11 @@ import {
 } from "../../../src/core/composition.ts";
 import { playbackUrl } from "../api/client.ts";
 import { Clip, sourceUrl, type LiveFilm } from "./composition-clip.ts";
+import {
+  CompositionGpuSurface,
+  drawCompositionPoster,
+  type CompositionPaintInput,
+} from "./composition-gpu.ts";
 import { CompositionImages, loadBitmap, PREVIEW_BYTES } from "./composition-images.ts";
 import { drawLayer, plan, type PreparedShot } from "./composition-paint.ts";
 import { posterKey } from "./composition-poster.ts";
@@ -27,6 +32,8 @@ import { ScrubFrames, drawScrubFrame } from "./scrub-preview.ts";
 
 export type { LiveFilm } from "./composition-clip.ts";
 
+type PaintDraft = { -readonly [K in keyof CompositionPaintInput]: CompositionPaintInput[K] };
+
 export class CompositionPreview {
   #doc: LiveFilm | undefined;
   #shots: PreparedShot[] = [];
@@ -36,6 +43,7 @@ export class CompositionPreview {
   #width = 1;
   #rasterScale = 1;
   #still: PreviewFrames;
+  #gpu: CompositionGpuSurface;
   #window: PaintWindow | undefined;
   #lastIndex = 0;
   #direction = 1;
@@ -43,7 +51,6 @@ export class CompositionPreview {
   #observer: ResizeObserver;
   #detach: () => void;
   #unsubscribe: () => void;
-
   #invalidate = () => {
     if (!this.#doc || this.#scheduled) return;
     this.#scheduled = requestAnimationFrame(() => {
@@ -53,13 +60,11 @@ export class CompositionPreview {
       this.#paint();
     });
   };
-
   #bitmapReady = () => {
     if (!this.player.getState().paused) return this.#invalidate();
     this.#frame = -1;
     this.#paint();
   };
-
   #images: CompositionImages<ImageBitmap>;
   #scrub: ScrubFrames | undefined;
   #seeker: FrameSeeker | undefined;
@@ -72,6 +77,7 @@ export class CompositionPreview {
   #audio = new Clip(this.#invalidate);
   #sound = new Clip(this.#invalidate);
   #music = new Clip(this.#invalidate);
+  #clips = [this.#video, this.#audio, this.#sound, this.#music];
   #prepared: Shot | undefined;
   #standbyVideo = new Clip(this.#bitmapReady);
   #standbyAudio = new Clip(this.#invalidate);
@@ -98,6 +104,7 @@ export class CompositionPreview {
       this.#bitmapReady,
       previews?.layers ?? Math.ceil(budget * 0.75),
     );
+    this.#gpu = new CompositionGpuSurface(canvas, this.#invalidate, Math.ceil(budget * 0.75));
     this.#width = canvas.clientWidth;
     this.#detach = player.attachComposition(
       () => (this.#doc ? this.#music.clock(this.#doc) : undefined),
@@ -115,28 +122,21 @@ export class CompositionPreview {
   }
 
   #resize(doc: LiveFilm, force = false) {
-    const scale = Math.min(
-      1,
-      Math.max(0.25, Math.ceil(((this.#width * devicePixelRatio) / doc.film.width) * 4) / 4),
-    );
+    const ratio = (this.#width * devicePixelRatio) / doc.film.width;
+    const scale = Math.min(1, Math.max(0.25, Math.ceil(ratio * 4) / 4));
 
     if (!force && scale === this.#rasterScale) return;
-
     const same = scale === this.#rasterScale && this.#doc?.film.width === doc.film.width;
-
     const previous = same ? this.#shots : undefined;
-    const previousLayers = previous ? new Set(previous.map((shot) => shot.layers)) : undefined;
+    const prior = previous ? new Set(previous.map((shot) => shot.layers)) : undefined;
     const start = timingEnabled ? performance.now() : 0;
-
     this.#rasterScale = scale;
     this.#shots = plan(doc, scale, Math.ceil(this.budget * 0.75), previous);
 
-    if (timingEnabled && this.budget === PREVIEW_BYTES && !this.onPoster)
-      notePlan(
-        start,
-        previousLayers ? this.#shots.filter((shot) => previousLayers.has(shot.layers)).length : 0,
-        this.#shots.length,
-      );
+    if (timingEnabled && this.budget === PREVIEW_BYTES && !this.onPoster) {
+      const kept = prior ? this.#shots.filter((s) => prior.has(s.layers)).length : 0;
+      notePlan(start, kept, this.#shots.length);
+    }
 
     this.#window = undefined;
   }
@@ -162,10 +162,7 @@ export class CompositionPreview {
       const frame = Math.min(frameAt(fps, this.player.getState().time), totalFrames(doc.film) - 1);
       const still = this.previews.posters.get(posterKey(doc, this.#shots, frame));
 
-      if (still) {
-        this.canvas.width = still.width;
-        this.canvas.height = still.height;
-        this.canvas.getContext("2d", { alpha: false })?.drawImage(still, 0, 0);
+      if (still && drawCompositionPoster(this.#gpu, this.canvas, still)) {
         noteFramePainted(this.player, this.canvas, frame, fps);
 
         if (this.budget === PREVIEW_BYTES && !this.onPoster) notePainted("poster");
@@ -213,7 +210,6 @@ export class CompositionPreview {
     }
 
     const index = Math.min(frameAt(fps, time), (this.#shots.at(-1)?.until ?? 1) - 1);
-
     const holding = this.#poster >= 0 && this.#poster === index && paused && !this.player.scrubbing;
 
     if (this.#poster >= 0 && !holding) {
@@ -234,6 +230,7 @@ export class CompositionPreview {
       [this.#video, this.#standbyVideo] = [this.#standbyVideo, this.#video];
       [this.#audio, this.#standbyAudio] = [this.#standbyAudio, this.#audio];
       [this.#sound, this.#standbySound] = [this.#standbySound, this.#sound];
+      this.#clips = [this.#video, this.#audio, this.#sound, this.#music];
       this.#standbySound.release();
       this.#prepared = undefined;
       this.#standbyAudio.release();
@@ -245,7 +242,6 @@ export class CompositionPreview {
     if (!dragging) this.#direction = 1;
     else if (index !== this.#lastIndex) this.#direction = Math.sign(index - this.#lastIndex);
     this.#lastIndex = index;
-
     const scale = Math.min(1, (Math.max(1, this.#width) * devicePixelRatio) / width);
     const w = Math.round(width * scale);
     const h = Math.max(1, Math.round(height * scale));
@@ -281,11 +277,8 @@ export class CompositionPreview {
         ? this.#scrub?.get(doc, scene.video.src, sourceTime, end, dragging ? this.#direction : 0)
         : undefined;
 
-    const motion = dragging ? (quick || this.#seeker?.available ? "thumbnail" : "scrub") : "track";
-
-    const mode =
-      still === "pending" ? "pending" : exact || (cached && !dragging) ? "still" : motion;
-
+    const pace = dragging ? (quick || this.#seeker?.available ? "thumbnail" : "scrub") : "track";
+    const mode = still === "pending" ? "pending" : exact || (cached && !dragging) ? "still" : pace;
     const quiet = muted || !!scene.clipAudio;
     const picture = this.#video.sync(doc, scene.video, local, paused, quiet, mode);
     const temporary = picture ? undefined : quick;
@@ -342,47 +335,37 @@ export class CompositionPreview {
     let exactResult: ExactResult | undefined;
 
     if (this.#exact && !this.onPoster && playing) {
-      const nextLocal = !ahead
-        ? 0
-        : loop && ahead.from < shot.from
+      const nextLocal =
+        ahead && loop && ahead.from < shot.from
           ? Math.max(0, frameAt(fps, loop.start) - ahead.from)
-          : this.#direction < 0
+          : ahead && this.#direction < 0
             ? ahead.scene.frames - 1
             : 0;
 
       const nextShot = ahead ? this.#exact.shot(doc, ahead, nextLocal, fps, 1) : undefined;
-
       exactResult = this.#exact.sync(exactShot, nextShot);
     }
 
     const exactFrame = exactResult?.frame;
 
     if (exactShot !== undefined && exactFrame === undefined && index === this.#pausedAt) return;
-    const window = this.#window;
+    let view = this.#window;
 
     if (
-      !window ||
-      window.shot !== shot ||
-      window.next !== next ||
-      frame < window.from ||
-      frame >= window.until
+      !view ||
+      view.shot !== shot ||
+      view.next !== next ||
+      frame < view.from ||
+      frame >= view.until
     ) {
       const planned = planPaintWindow(shot, next, frame, this.onPoster !== undefined);
-
       this.#images.plan(planned.requests, planned.visible);
       this.#window = planned.window;
+      view = planned.window;
     }
 
-    const view = this.#window;
-
-    if (!view) return;
-
     const failed =
-      this.#video.failed ||
-      this.#audio.failed ||
-      this.#sound.failed ||
-      this.#music.failed ||
-      view.keys.some((k) => this.#images.failed(k));
+      this.#clips.some((clip) => clip.failed) || view.keys.some((key) => this.#images.failed(key));
 
     if (this.#warning !== failed) {
       this.#warning = failed;
@@ -391,9 +374,6 @@ export class CompositionPreview {
 
     if (view.keys.some((key) => !this.#images.get(key))) return;
     const { canvas } = this;
-    const ctx = canvas.getContext("2d", { alpha: false });
-
-    if (!ctx) return;
 
     if (holding) {
       if (temporary || !(picture || exact || cached)) return;
@@ -402,47 +382,78 @@ export class CompositionPreview {
     }
 
     if (!picture && !exact && !cached && !quick && !exactFrame) return;
-
-    if (canvas.width !== w) canvas.width = w;
-
-    if (canvas.height !== h) canvas.height = h;
-    ctx.setTransform(w / width, 0, 0, h / height, 0, 0);
-    ctx.fillStyle = scene.background;
-    ctx.fillRect(0, 0, width, height);
-
-    if (cached) ctx.drawImage(cached, 0, 0, width, height);
-    else if (temporary) drawScrubFrame(ctx, temporary, width, height);
-    else if (scene.video) {
-      const image = exact ?? exactFrame ?? this.#native.at(sourceTime) ?? this.#video.element;
-      this.#surface.draw(ctx, image, width, height, w, h);
-
-      if (videoKey && (!dragging || exact)) this.#still.remember(videoKey, canvas);
-    }
-
-    for (const entry of view.layers) {
-      drawLayer(
-        ctx,
-        entry,
-        frame,
-        width,
-        entry.asset ? this.#images.get(entry.asset.key) : undefined,
-      );
-    }
-
+    const backend = this.#gpu.backend;
     const fade = fadeAt(scene, frame);
+    let rendered = false;
 
-    if (fade < 1) {
-      ctx.fillStyle = "#000";
-      ctx.globalAlpha = 1 - fade;
+    if (backend === "webgpu") {
+      const fallback = exact ?? exactFrame ?? this.#native.at(sourceTime) ?? this.#video.element;
+      const videoSource = !cached && !temporary && scene.video ? fallback : undefined;
+
+      const paint: PaintDraft = {
+        width,
+        height,
+        pixelWidth: w,
+        pixelHeight: h,
+        scene,
+        frame,
+        layers: view.layers,
+        getBitmap: (key) => this.#images.get(key),
+        fade,
+      };
+
+      if (cached) paint.cached = cached;
+
+      if (temporary) paint.scrub = temporary;
+
+      if (videoSource) paint.video = videoSource;
+
+      rendered = this.#gpu.render(paint);
+
+      if (rendered && videoSource !== undefined && videoKey !== undefined) {
+        const clean = view.layers.length === 0 && fade >= 1;
+
+        if (clean && (!dragging || exact !== undefined)) this.#still.remember(videoKey, canvas);
+      }
+    }
+
+    if (!rendered) {
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      if (!ctx) return;
+
+      if (canvas.width !== w) canvas.width = w;
+
+      if (canvas.height !== h) canvas.height = h;
+      ctx.setTransform(w / width, 0, 0, h / height, 0, 0);
+      ctx.fillStyle = scene.background;
       ctx.fillRect(0, 0, width, height);
-      ctx.globalAlpha = 1;
+
+      if (cached) ctx.drawImage(cached, 0, 0, width, height);
+      else if (temporary) drawScrubFrame(ctx, temporary, width, height);
+      else if (scene.video) {
+        const image = exact ?? exactFrame ?? this.#native.at(sourceTime) ?? this.#video.element;
+        this.#surface.draw(ctx, image, width, height, w, h);
+
+        if (videoKey && (!dragging || exact)) this.#still.remember(videoKey, canvas);
+      }
+
+      for (const entry of view.layers) {
+        const bitmap = entry.asset ? this.#images.get(entry.asset.key) : undefined;
+        drawLayer(ctx, entry, frame, width, bitmap);
+      }
+
+      if (fade < 1) {
+        ctx.fillStyle = "#000";
+        ctx.globalAlpha = 1 - fade;
+        ctx.fillRect(0, 0, width, height);
+        ctx.globalAlpha = 1;
+      }
     }
 
     if (this.budget === PREVIEW_BYTES && !this.onPoster)
       notePainted(cached ? "cached" : temporary || (dragging && !exact) ? "thumbnail" : "exact");
-
     const exactReady = playing && exactShot !== undefined && exactFrame !== undefined;
-
     this.#frame = temporary || (playing && exactShot !== undefined && !exactReady) ? -1 : index;
     this.#exactDrawn = exactReady ? index : -1;
     this.#pausedAt = playing || temporary ? -1 : index;
@@ -455,11 +466,9 @@ export class CompositionPreview {
 
   retry() {
     this.#images.retry();
+    this.#gpu.retry();
 
-    for (const clip of [this.#video, this.#audio, this.#sound, this.#music]) {
-      if (clip.failed) clip.release();
-    }
-
+    for (const clip of this.#clips) if (clip.failed) clip.release();
     this.#exact?.retry();
     this.#invalidate();
   }
@@ -474,22 +483,17 @@ export class CompositionPreview {
     cancelAnimationFrame(this.#scheduled);
     this.#unsubscribe();
     this.#detach();
-
     this.#images.dispose();
 
     if (!this.previews) this.#still.dispose();
 
-    this.#scrub?.dispose();
-    this.#seeker?.dispose();
-    this.#exact?.dispose();
+    for (const target of [this.#scrub, this.#seeker, this.#exact]) target?.dispose();
     this.#native.clear();
     this.#surface.dispose();
-    this.#video.release();
-    this.#audio.release();
-    this.#sound.release();
-    this.#standbySound.release();
-    this.#music.release();
-    this.#standbyVideo.release();
-    this.#standbyAudio.release();
+    this.#gpu.dispose();
+
+    for (const clip of this.#clips) clip.release();
+
+    for (const clip of [this.#standbySound, this.#standbyVideo, this.#standbyAudio]) clip.release();
   }
 }

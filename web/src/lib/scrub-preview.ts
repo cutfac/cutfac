@@ -16,7 +16,7 @@ interface SheetRequest extends PaintRequest {
   grid: Grid;
 }
 
-interface Tile {
+export interface ScrubTile {
   image: ImageBitmap | HTMLImageElement;
   cell: number;
   width: number;
@@ -160,7 +160,13 @@ export class ScrubFrames {
     if (stamp) this.#schedule(doc, src, stamp, at, end, 0);
   }
 
-  get(doc: ScrubSource, src: string, at: number, end: number, direction = 0): Tile | undefined {
+  get(
+    doc: ScrubSource,
+    src: string,
+    at: number,
+    end: number,
+    direction = 0,
+  ): ScrubTile | undefined {
     const stamp = version(doc, src);
 
     if (!stamp) return;
@@ -219,7 +225,7 @@ export class ScrubFrames {
 
 export function drawScrubFrame(
   ctx: CanvasRenderingContext2D,
-  preview: Tile,
+  preview: ScrubTile,
   width: number,
   height: number,
 ) {
