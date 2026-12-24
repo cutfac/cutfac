@@ -123,8 +123,8 @@ export const composerEn = {
     },
     promptCopied: (request: number | undefined) =>
       request === undefined
-        ? "Prompt copied. Paste it into Claude Code, Codex, or OpenCode in this workspace."
-        : `Request #${request} prompt copied. Paste it into Claude Code, Codex, or OpenCode in this workspace.`,
+        ? "Prompt copied. Paste it into Claude Code, Codex, OpenCode, or Antigravity in this workspace."
+        : `Request #${request} prompt copied. Paste it into Claude Code, Codex, OpenCode, or Antigravity in this workspace.`,
     promptReady: (request: number | undefined) =>
       request === undefined
         ? "The prompt is ready to copy"
@@ -160,6 +160,7 @@ export const composerEn = {
       effort: "Reasoning effort",
       defaultEffort: "Default",
       defaultModel: "Default model",
+      unlisted: (model: string) => `${model} (not listed)`,
       /** Efforts the agents take; one not listed shows as the agent names it. */
       efforts: {
         none: "None",

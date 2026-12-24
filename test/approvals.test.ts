@@ -316,9 +316,10 @@ describe("the board's answer", () => {
     act: (
       registry: Effect.Success<ReturnType<typeof makeRunRegistry<RunInput, never>>>,
     ) => Effect.Effect<A>,
+    runSpec = spec,
   ) =>
     Effect.gen(function* () {
-      const registry = yield* makeRunRegistry(spec);
+      const registry = yield* makeRunRegistry(runSpec);
       yield* registry.start(input);
       const subscription = yield* registry.subscribe("item");
       const seen = yield* Deferred.make<void>();
@@ -392,6 +393,32 @@ describe("the board's answer", () => {
           after: (yield* registry.pending("item")).length,
         }).toEqual({ waiting: 1, named: ["item", "item"], after: 0 });
       }),
+  );
+
+  it.effect("refuses Allow while Stop is still recording the loss of run ownership", () =>
+    Effect.gen(function* () {
+      const recording = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+
+      const result = yield* asked(
+        (registry) =>
+          Effect.gen(function* () {
+            const stop = yield* Effect.forkChild(registry.stop(input.itemId));
+            yield* Deferred.await(recording);
+            const accepted = yield* registry.answer(input.itemId, approval.id, "allow");
+            yield* Deferred.succeed(release, undefined);
+
+            return { accepted, stopped: yield* Fiber.join(stop) };
+          }),
+        {
+          ...spec,
+          stopping: () =>
+            Effect.andThen(Deferred.succeed(recording, undefined), Deferred.await(release)),
+        },
+      );
+
+      expect(result.acted).toEqual({ accepted: false, stopped: true });
+    }),
   );
 
   it.effect("is no longer waited on once the run is stopped", () =>

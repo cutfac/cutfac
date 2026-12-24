@@ -5,26 +5,23 @@ import {
   type FileSystem,
   Layer,
   Option,
-  type Path,
+  Path,
   Queue,
   Ref,
   Semaphore,
 } from "effect";
 import type { HttpClient } from "effect/http";
 import type { ChildProcessSpawner } from "effect/process";
+import { parseDocument } from "yaml";
 
 import { newUuid } from "../src/core/crypto.ts";
-import type { AgentName } from "../src/core/schema.ts";
+import { type AgentName, WorkspaceConfig } from "../src/core/schema.ts";
+import { decodeYaml, Workspace } from "../src/core/workspace.ts";
+import { CONFIG_FILE, isWorkspaceRoot } from "../src/core/workspaceRoot.ts";
 import { AppState } from "./appState.ts";
 import type { PortTaken } from "./ports.ts";
 import { loadPort, savePort, type Settings, type SettingsNotSaved } from "./settings.ts";
-import {
-  Install,
-  startSidecar,
-  type ServerEnv,
-  type Sidecar,
-  type SidecarFailed,
-} from "./sidecar.ts";
+import { Install, startSidecar, type ServerEnv, type Sidecar, SidecarFailed } from "./sidecar.ts";
 
 interface ActiveServer extends Sidecar {
   readonly playbackId: string;
@@ -38,7 +35,7 @@ interface Served {
 export class WorkspaceServer extends Context.Service<
   WorkspaceServer,
   {
-    /** Serve `workspace`, making it first with `agent` as its agent when it isn't one yet. */
+    /** An explicit setup choice can change the workspace's default. Ordinary opens omit it. */
     serve(
       workspace: string,
       agent?: AgentName,
@@ -54,6 +51,43 @@ export class WorkspaceServer extends Context.Service<
     Effect.suspend(() => make),
   );
 }
+
+const changeAgent = Effect.fn("WorkspaceServer.changeAgent")(
+  function* (root: string, agent: AgentName) {
+    if (!(yield* isWorkspaceRoot(root))) return false;
+
+    const path = yield* Path.Path;
+    const ws = Context.get(yield* Layer.build(Workspace.layer(root)), Workspace);
+
+    if (ws.root !== path.resolve(root)) {
+      return yield* new SidecarFailed({ message: `No ${CONFIG_FILE} in ${root}` });
+    }
+
+    yield* ws.regularFile(CONFIG_FILE);
+
+    if (ws.config.agent.default === agent) return false;
+
+    const text = yield* ws.readText(CONFIG_FILE);
+
+    const updated = yield* Effect.try({
+      try: () => {
+        const document = parseDocument(text);
+        document.setIn(["agent", "default"], agent);
+
+        return document.toString();
+      },
+      catch: (cause) =>
+        new SidecarFailed({ message: `Could not update ${CONFIG_FILE}: ${String(cause)}` }),
+    });
+
+    yield* decodeYaml(CONFIG_FILE, updated, WorkspaceConfig);
+    yield* ws.writeText(CONFIG_FILE, updated);
+
+    return true;
+  },
+  Effect.scoped,
+  Effect.mapError((error) => new SidecarFailed({ message: error.message })),
+);
 
 const make = Effect.gen(function* () {
   const { devPort } = yield* Install;
@@ -112,9 +146,10 @@ const make = Effect.gen(function* () {
   const serve = (workspace: string, agent?: AgentName) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
+        const changed = agent !== undefined && (yield* changeAgent(workspace, agent));
         const served = yield* Ref.get(current);
 
-        if (Option.isSome(served) && served.value.workspace === workspace) {
+        if (!changed && Option.isSome(served) && served.value.workspace === workspace) {
           return Option.some(served.value.sidecar);
         }
 

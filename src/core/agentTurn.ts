@@ -22,7 +22,7 @@ import { newUuid } from "./crypto.ts";
 import { Conflict, type CutfacError } from "./errors.ts";
 import { commandOptions, spawnFailure, STOP_GRACE, tail } from "./process.ts";
 import type { Emit, Steer } from "./runRegistry.ts";
-import type { AgentName } from "./schema.ts";
+import { type AgentName, agentBinary, isAcpAgent } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
 
 /**
@@ -129,10 +129,13 @@ const attendedInput = Effect.fnUntraced(function* (
 
   const close = Effect.andThen(Queue.end(lines), settle(false));
 
-  const end = (failed: boolean) =>
-    Effect.flatMap(Ref.get(unread), (waiting) =>
+  const end = (failed: boolean) => {
+    if (isAcpAgent(agent)) return Effect.andThen(close, FiberMap.clear(asking));
+
+    return Effect.flatMap(Ref.get(unread), (waiting) =>
       failed || HashSet.size(waiting) === 0 ? close : Effect.void,
     );
+  };
 
   yield* Effect.addFinalizer(() => close);
 
@@ -171,13 +174,21 @@ const attendedInput = Effect.fnUntraced(function* (
         return Ref.update(unread, HashSet.remove(control.id));
       case "ask": {
         const { approval, answer } = control.request;
-        const answered = Effect.flatMap(ask(approval), (a) => send(answer(a)));
+
+        const answered = Effect.flatMap(ask(approval), (a) => {
+          const line = answer(a);
+
+          return line === "" ? Effect.void : send(line);
+        });
 
         return Effect.asVoid(FiberMap.run(asking, approval.id, answered));
       }
 
       case "cancel":
-        return FiberMap.remove(asking, control.id);
+        return Effect.andThen(
+          FiberMap.remove(asking, control.id),
+          Effect.forEach(control.lines ?? [], send, { discard: true }),
+        );
       case "reply":
         return Effect.forEach(control.lines, send, { discard: true });
     }
@@ -213,6 +224,11 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
 
   const onLine = Effect.fnUntraced(function* (input: Input, line: string) {
     const parsed = invocation.parse(line, ws.root);
+    const { session } = yield* Ref.get(progress);
+
+    if (agent !== "codex" && parsed.sessionId !== undefined && parsed.sessionId !== session) {
+      yield* save(parsed.sessionId);
+    }
 
     if (
       parsed.ended !== true &&
@@ -224,11 +240,6 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
     yield* Effect.forEach(parsed.events, emit, { discard: true });
 
     if (parsed.control !== undefined) yield* input.onControl(parsed.control);
-    const { session } = yield* Ref.get(progress);
-
-    if (agent !== "codex" && parsed.sessionId !== undefined && parsed.sessionId !== session) {
-      yield* save(parsed.sessionId);
-    }
 
     yield* Ref.update(progress, (state) => ({
       reply: parsed.reply ?? state.reply,
@@ -239,7 +250,7 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
       // Claude ends a resume of a session it doesn't have by echoing that session back, unread.
       understood:
         state.understood ||
-        (agent !== "opencode" && parsed.sessionId !== undefined && parsed.ended !== true) ||
+        (!isAcpAgent(agent) && parsed.sessionId !== undefined && parsed.ended !== true) ||
         parsed.reply !== undefined,
       effortKeepsCache: parsed.effortKeepsCache ?? state.effortKeepsCache,
     }));
@@ -263,6 +274,17 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
 
       const handle = yield* spawner.spawn(command);
 
+      // The spawner closes its stdin pump before killing the process group on scope exit.
+      // Give it time to flush cancellation and EOF, even if the agent never finishes the turn.
+      const cancel = Effect.gen(function* () {
+        const lines = invocation.parse.cancel?.();
+
+        if (lines === undefined || lines.length === 0) return;
+        yield* input.onControl({ kind: "reply", lines });
+        yield* input.end(true);
+        yield* handle.exitCode.pipe(Effect.timeoutOption("500 millis"), Effect.ignore);
+      });
+
       const [, stderr, code] = yield* Effect.all(
         [
           handle.stdout.pipe(
@@ -270,15 +292,21 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
             Stream.splitLines,
             Stream.runForEach((line) => onLine(input, line)),
           ),
-          handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
+          isAcpAgent(agent)
+            ? handle.stderr.pipe(Stream.runDrain, Effect.as(""))
+            : handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
           handle.exitCode,
         ],
         { concurrency: "unbounded" },
-      );
+      ).pipe(Effect.onInterrupt(() => cancel));
 
       return { stderr, code };
     }),
-  ).pipe(Effect.catchTag("PlatformError", (error) => Effect.fail(spawnFailure(agent)(error))));
+  ).pipe(
+    Effect.catchTag("PlatformError", (error) =>
+      Effect.fail(spawnFailure(agentBinary(agent))(error)),
+    ),
+  );
 
   const read = yield* Ref.get(progress);
 
@@ -344,7 +372,8 @@ export const converse = Effect.fnUntraced(function* <R>(conversation: Conversati
   const resumed =
     stored !== undefined &&
     ((agent === "claude" && isSessionId(stored)) ||
-      (agent === "opencode" && /^ses_[a-zA-Z0-9_-]{1,128}$/.test(stored)))
+      (agent === "opencode" && /^ses_[a-zA-Z0-9_-]{1,128}$/.test(stored)) ||
+      (agent === "antigravity" && /^[a-zA-Z0-9_-]{1,128}$/.test(stored)))
       ? stored
       : undefined;
 
@@ -353,7 +382,7 @@ export const converse = Effect.fnUntraced(function* <R>(conversation: Conversati
   // A resumed session the agent no longer has fails before the agent says anything: start fresh.
   const staleSession =
     resumed !== undefined &&
-    (agent !== "opencode" || first.sessionMissing) &&
+    (!isAcpAgent(agent) || (first.sessionMissing && !first.signedOut)) &&
     !first.understood &&
     !first.unreadable &&
     failureOf(agent, first) !== undefined;

@@ -17,6 +17,7 @@ export const approvalKo: ApprovalMessages = {
   },
   network: "인터넷 접속",
   allow: "허용",
+  once: "이번만 허용",
   always: "항상 허용",
   keeps: (agent, rules, session) => {
     const who = withParticle(agent, "이/가");
@@ -35,9 +36,19 @@ export const approvalKo: ApprovalMessages = {
   },
   deny: "거부",
   question: {
+    required: "필수",
+    optional: "선택",
+    customRequired: "직접 입력 필수",
+    number: "숫자",
+    integer: "정수",
+    text: "글자 수",
+    list: "선택 개수",
+    invalid: "답을 확인해 주세요",
     other: "직접 입력하기",
     secret: "여기에 입력하세요",
     send: "보내기",
+    decline: "거절",
+    cancel: "취소",
     skip: "건너뛰기",
   },
   waiting: "답을 기다리는 중…",

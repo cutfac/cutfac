@@ -9,6 +9,7 @@ export const settingsKo: SettingsMessages = {
       claude: "Claude Code",
       codex: "Codex",
       opencode: "OpenCode",
+      antigravity: "Antigravity",
       queue: "복사해서 붙여넣기",
     },
     connectTitle: "에이전트",
@@ -21,15 +22,17 @@ export const settingsKo: SettingsMessages = {
       steer: "스티어링",
       queue: "큐",
       description: {
-        steer: (key) => `작업 중 Enter를 누르면 바로 전달하고, ${key}를 누르면 대기열에 추가해요.`,
-        queue: (key) => `작업 중 Enter를 누르면 대기열에 추가하고, ${key}를 누르면 바로 전달해요.`,
+        steer: (key) =>
+          `작업 중 Enter를 누르면 바로 전달하고, ${key}를 누르면 대기열에 추가해요. OpenCode와 Antigravity는 항상 대기열에 추가해요.`,
+        queue: (key) =>
+          `작업 중 Enter를 누르면 대기열에 추가하고, ${key}를 누르면 바로 전달해요. OpenCode와 Antigravity는 항상 대기열에 추가해요.`,
       },
     },
     dictation: {
       title: "음성 입력",
       correct: "AI로 받아쓰기 자동 교정",
       description:
-        "녹음은 이 Mac에서만 처리해요. Claude Code나 Codex를 선택하면 새로 받아쓴 문장만 보내서 다듬어요. 에이전트 사용량에 포함될 수 있어요. OpenCode에서는 자동 교정을 건너뛰어요.",
+        "녹음은 이 Mac에서만 처리해요. Claude Code나 Codex를 선택하면 새로 받아쓴 문장만 보내서 다듬어요. 에이전트 사용량에 포함될 수 있어요. OpenCode와 Antigravity에서는 자동 교정을 건너뛰어요.",
     },
     workspaceTitle: "워크스페이스",
     workspaceBody:

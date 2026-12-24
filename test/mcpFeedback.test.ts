@@ -4,10 +4,14 @@ import { Effect, Layer, Schema } from "effect";
 
 import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
-import { mcpServer, upToDateAgents } from "./mcpClient.ts";
+import { McpFailed, mcpServer, upToDateAgents } from "./mcpClient.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("mcp"), fakeAgents));
+
+const Tools = Schema.Struct({
+  tools: Schema.Array(Schema.Struct({ name: Schema.String })),
+});
 
 const Prompts = Schema.Struct({
   prompts: Schema.Array(
@@ -82,6 +86,36 @@ describe("the /feedback command", () => {
         expect(sent?.get("source")).toBe("agent");
         expect(sent?.get("agent")).toBe("test 0");
         expect(sent?.get("version")).toEndWith("-dev");
+      }),
+    20_000,
+  );
+
+  it.live(
+    "--no-feedback omits the feedback tool and prompt and refuses to send",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+
+        yield* upToDateAgents;
+        const server = yield* mcpServer(ws.root, { args: ["--no-feedback"] });
+
+        const { tools } = yield* server.request("tools/list", {}, Tools);
+        const { prompts } = yield* server.request("prompts/list", {}, Prompts);
+
+        expect(tools.map((tool) => tool.name)).not.toContain("send_feedback_to_cutfac");
+        expect(prompts.map((prompt) => prompt.name)).not.toContain("feedback");
+
+        const refused = yield* Effect.flip(
+          server.call(
+            "send_feedback_to_cutfac",
+            { message: "the trim handles are tiny" },
+            Schema.Json,
+          ),
+        );
+
+        expect(refused).toBeInstanceOf(McpFailed);
+        expect(refused.message).toMatch(/send_feedback_to_cutfac|not found|unknown/i);
+        expect(server.teamFeedback).toEqual([]);
       }),
     20_000,
   );

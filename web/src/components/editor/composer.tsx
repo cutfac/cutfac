@@ -69,11 +69,16 @@ export function preferredAgent(
   preferred: AgentChoice | undefined,
   statuses: ReadonlyArray<AgentStatus> | undefined,
 ): AgentChoice {
-  if (statuses === undefined) return preferred ?? "queue";
+  if (preferred === undefined) return "queue";
 
-  const usable = (agent: AgentChoice) => agent === "queue" || agentInstalled(statuses, agent);
+  if (statuses === undefined) return preferred;
 
-  if (preferred !== undefined && usable(preferred)) return preferred;
+  if (preferred === "antigravity")
+    return statuses.some((s) => s.agent === preferred && s.installed && !s.outdated)
+      ? preferred
+      : "queue";
+
+  if (preferred === "queue" || agentInstalled(statuses, preferred)) return preferred;
 
   return statuses.find((status) => status.installed)?.agent ?? "queue";
 }

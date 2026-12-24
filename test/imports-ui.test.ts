@@ -167,6 +167,19 @@ describe("import agent", () => {
     );
   });
 
+  test("Antigravity never delegates an import while agents load or when it is alone", () => {
+    expect(importAgent("antigravity", undefined)).toEqual(Option.none());
+    expect(importAgent("antigravity", [status("antigravity", true)])).toEqual(Option.none());
+  });
+
+  for (const agent of ["claude", "codex", "opencode"] as const) {
+    test(`importing with ${agent} alongside Antigravity requires an explicit selection`, () => {
+      const installed = [status("antigravity", true), status(agent, true)];
+      expect(importAgent(agent, installed)).toEqual(Option.some(agent));
+      expect(importAgent("antigravity", installed)).toEqual(Option.none());
+    });
+  }
+
   test("before the list loads the default stands, and copying the prompt is not an agent", () => {
     expect(importAgent("codex", undefined)).toEqual(Option.some("codex"));
     expect(importAgent("queue", undefined)).toEqual(Option.some("claude"));

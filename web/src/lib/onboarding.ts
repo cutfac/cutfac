@@ -62,7 +62,7 @@ export const workingAgent = (
 ): Option.Option<AgentName> =>
   Option.orElse(
     Option.filter(picked, (agent) => ready.includes(agent)),
-    () => Array.head(ready),
+    () => (Option.contains(picked, "antigravity") ? Option.none() : Array.head(ready)),
   );
 
 const skipKey = (root: string) => `cutfac.start.skipped.${root}`;

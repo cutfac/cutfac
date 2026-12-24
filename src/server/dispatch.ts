@@ -10,6 +10,7 @@ import { checkOwner, type IfMatch, ownerOf } from "../core/itemRevision.ts";
 import { findFeedback, getItem } from "../core/items.ts";
 import { which } from "../core/process.ts";
 import { storedRequestForKey } from "../core/requestKey.ts";
+import { agentBinary, isAcpAgent } from "../core/schema.ts";
 import type {
   AgentChoice,
   AgentName,
@@ -42,7 +43,9 @@ const RUN_TOOK_ITEM = "Another run took this item first; the request is waiting 
 
 /** Why `agent` can't start in this workspace now, if it can't. */
 const cannotStart = Effect.fnUntraced(function* (agent: AgentName) {
-  if (Option.isNone(yield* which(agent))) return Option.some(`${agent} CLI not found on PATH`);
+  const binary = agentBinary(agent);
+
+  if (Option.isNone(yield* which(binary))) return Option.some(`${binary} CLI not found on PATH`);
 
   return Option.fromUndefinedOr(yield* trustProblem(agent));
 });
@@ -153,7 +156,8 @@ export const sendEdit = Effect.fnUntraced(function* <E = never, R = never>(
     input.canvas === undefined &&
     !hasItemPointers(input) &&
     delivery === "steer" &&
-    via !== "opencode" &&
+    via !== "queue" &&
+    !isAcpAgent(via) &&
     Option.isSome(active) &&
     active.value.input.agent === via &&
     (settings.model === undefined || settings.model === active.value.input.model)

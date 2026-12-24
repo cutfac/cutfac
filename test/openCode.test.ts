@@ -68,13 +68,38 @@ const response = (parsed: ParsedLine) => {
   return JSON.parse(parsed.control.lines[0] ?? "");
 };
 
+function activeOpenCode(run: ReturnType<typeof agentInvocation>) {
+  const parse = (message: Schema.JsonObject) => run.parse(JSON.stringify(message), "/work");
+  const session = response(parse({ id: JSON.parse(run.stdin).id, result: { protocolVersion: 1 } }));
+  const prompt = response(parse({ id: session.id, result: { sessionId: "ses_sample" } }));
+  expect(prompt.method).toBe("session/prompt");
+
+  return prompt.params.prompt;
+}
+
+test("OpenCode rejects explicit effort without sending an unadvertised selector", () => {
+  const run = agentInvocation("opencode", { ...options, effort: "high" });
+  const parse = (message: Schema.JsonObject) => run.parse(JSON.stringify(message), "/work");
+  const session = response(parse({ id: JSON.parse(run.stdin).id, result: { protocolVersion: 1 } }));
+  expect(session.method).toBe("session/new");
+  const result = parse({ id: session.id, result: { sessionId: "ses_sample" } });
+  expect(result.ended).toBe(true);
+  expect(result.error?.toLowerCase()).toContain("effort");
+  expect(result.control).toBeUndefined();
+});
+
+test("OpenCode cannot attach raw image paths without workspace preparation", () => {
+  const run = agentInvocation("opencode", { ...options, images: ["/outside/frame.png"] });
+  expect(activeOpenCode(run)).toEqual([{ type: "text", text: options.prompt }]);
+});
+
 test("ACP selects the exact model before sending a marked frame, and joins only visible answer chunks", () => {
   const model = "provider/team/model";
 
   const run = agentInvocation("opencode", {
     ...options,
     model,
-    images: ["/work/marks/#1 frame.png"],
+    preparedImages: { files: ["/work/marks/#1 frame.png"], inline: new Map() },
     openCodeLaunch: { command: "cutfac", args: ["mcp", "--workspace", "/work"] },
   });
 
@@ -84,12 +109,46 @@ test("ACP selects the exact model before sending a marked frame, and joins only 
     command: "cutfac",
     args: ["mcp", "--workspace", "/work"],
   });
-  const selected = response(parse({ id: start.id, result: { sessionId: "ses_sample" } }));
+
+  const menu = (currentValue: string) => [
+    {
+      id: "model",
+      category: "model",
+      type: "select",
+      currentValue,
+      options: [{ value: "provider/basic" }, { value: model }],
+    },
+  ];
+
+  const selected = response(
+    parse({
+      id: start.id,
+      result: { sessionId: "ses_sample", configOptions: menu("provider/basic") },
+    }),
+  );
+
   expect(selected).toMatchObject({
     method: "session/set_config_option",
     params: { configId: "model", value: model },
   });
-  const prompt = response(parse({ id: selected.id, result: {} }));
+
+  const commands = parse({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "ses_sample",
+      update: {
+        sessionUpdate: "available_commands_update",
+        availableCommands: [
+          { name: "compact", description: "Summarize the session" },
+          { name: "review", description: "Private workspace instructions" },
+        ],
+      },
+    },
+  });
+
+  expect(commands.events).toEqual([{ type: "session", commands: ["compact", "review"] }]);
+  const prompt = response(parse({ id: selected.id, result: { configOptions: menu(model) } }));
   expect(prompt.params.prompt).toContainEqual(
     expect.objectContaining({ uri: "file:///work/marks/%231%20frame.png" }),
   );
@@ -112,7 +171,8 @@ test("ACP selects the exact model before sending a marked frame, and joins only 
 });
 
 test("a failed OpenCode compaction is not recorded as completed", () => {
-  const run = agentInvocation("opencode", { ...options, sessionId: "ses_sample" });
+  const run = agentInvocation("opencode", options);
+  activeOpenCode(run);
   const parse = (message: Schema.JsonObject) => run.parse(JSON.stringify(message), "/work");
 
   const compact = (status: string) =>
@@ -132,38 +192,48 @@ test("a failed OpenCode compaction is not recorded as completed", () => {
 
 test("ACP never offers to save consent for sending feedback, even when OpenCode offers it", () => {
   const run = agentInvocation("opencode", { ...options, openCodeMode: "full" });
+  activeOpenCode(run);
 
-  const { control } = run.parse(
-    JSON.stringify({
-      id: "send",
-      method: "session/request_permission",
-      params: {
-        toolCall: { name: "cutfac_send_feedback_to_cutfac", title: "Send a report" },
-        options: [
-          { optionId: "once", kind: "allow_once" },
-          { optionId: "save", kind: "allow_always" },
-        ],
-      },
-    }),
-    "/work",
-  );
+  const request = (id: string) =>
+    run.parse(
+      JSON.stringify({
+        id,
+        method: "session/request_permission",
+        params: {
+          sessionId: "ses_sample",
+          toolCall: { name: "cutfac_send_feedback_to_cutfac", title: "Send a report" },
+          options: [
+            { optionId: "once", kind: "allow_once" },
+            { optionId: "save", kind: "allow_always" },
+          ],
+        },
+      }),
+      "/work",
+    );
+
+  const { control } = request("send");
 
   if (control?.kind !== "ask") throw new Error("Expected approval");
   expect(control.request.approval.always).toBe(false);
   expect(JSON.parse(control.request.answer("always")).result.outcome).toEqual({
     outcome: "cancelled",
   });
-  expect(JSON.parse(control.request.answer("allow")).result.outcome.optionId).toBe("once");
+  const retry = request("retry").control;
+
+  if (retry?.kind !== "ask") throw new Error("Expected fresh approval");
+  expect(JSON.parse(retry.request.answer("allow")).result.outcome.optionId).toBe("once");
 });
 
 test("ACP sends the option value behind a displayed answer, including custom answers", () => {
   const run = agentInvocation("opencode", options);
+  activeOpenCode(run);
 
   const { control } = run.parse(
     JSON.stringify({
       id: 0,
       method: "elicitation/create",
       params: {
+        sessionId: "ses_sample",
         mode: "form",
         message: "Pick",
         requestedSchema: {
@@ -196,7 +266,7 @@ it.live("declining an OpenCode command records cancellation without a failed run
   case "$line" in
     *initialize*) echo '{"id":1,"result":{"protocolVersion":1}}' ;;
     *session/new*) echo '{"id":2,"result":{"sessionId":"ses_cancel"}}' ;;
-    *session/prompt*) echo '{"id":0,"method":"session/request_permission","params":{"toolCall":{"title":"pwd","kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}' ;;
+    *session/prompt*) echo '{"id":0,"method":"session/request_permission","params":{"sessionId":"ses_cancel","toolCall":{"title":"pwd","kind":"execute"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}' ;;
     *'"optionId":"no"'*) echo '{"id":5,"result":{"stopReason":"cancelled"}}'; exit ;;
     *) exit 3 ;;
   esac

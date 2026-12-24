@@ -3,6 +3,15 @@ import { Array, Option, Predicate, Schema } from "effect";
 import { type Answer, Approval } from "./approval.ts";
 import { AgentName, ModelSettings } from "./schema.ts";
 
+const RunSession = Schema.Struct({
+  plan: Schema.optional(Schema.Struct({ completed: Schema.Finite, total: Schema.Finite })),
+  usage: Schema.optional(Schema.Struct({ used: Schema.Finite, size: Schema.Finite })),
+  mode: Schema.optional(Schema.String),
+  commands: Schema.optional(Schema.Array(Schema.String)),
+});
+
+export type RunSession = typeof RunSession.Type;
+
 /**
  * What the board shows while an agent works. `subject` is what the run is about: the request on an
  * item, or the turn of an import.
@@ -15,6 +24,7 @@ export const RunEvent = Schema.Union([
     ...ModelSettings.fields,
   }),
   Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
+  Schema.Struct({ type: Schema.Literal("session"), ...RunSession.fields }),
   Schema.Struct({ type: Schema.Literal("follow-up"), id: Schema.String }),
   Schema.Struct({
     type: Schema.Literal("tool"),
@@ -58,7 +68,11 @@ export interface AgentRequest {
  */
 export type AgentControl =
   | { readonly kind: "ask"; readonly request: AgentRequest }
-  | { readonly kind: "cancel"; readonly id: string }
+  | {
+      readonly kind: "cancel";
+      readonly id: string;
+      readonly lines?: ReadonlyArray<string> | undefined;
+    }
   | { readonly kind: "turn"; readonly threadId: string; readonly turnId: string }
   | { readonly kind: "steered"; readonly id: string; readonly accepted: boolean }
   | { readonly kind: "replay"; readonly id: string }

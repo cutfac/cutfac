@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { composing } from "@/lib/utils";
 
+import { validSelection } from "../../../../src/core/approval.ts";
 import type { Answer, Approval, Question } from "../../approvalsApi.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { sendFailed } from "../../lib/notify.ts";
@@ -19,6 +20,29 @@ interface Draft {
 }
 
 const EMPTY: Draft = { picked: [], text: "" };
+
+function hint(q: Question, labels: ReturnType<typeof useMessages>["approval"]["question"]) {
+  const parts = [q.required === false ? labels.optional : labels.required];
+
+  if (q.customRequired) parts.push(labels.customRequired);
+
+  const range = (name: string, min?: number, max?: number) => {
+    if (min !== undefined && max !== undefined) parts.push(`${name}: ${min}–${max}`);
+    else if (min !== undefined) parts.push(`${name} ≥ ${min}`);
+    else if (max !== undefined) parts.push(`${name} ≤ ${max}`);
+    else parts.push(name);
+  };
+
+  if (q.numeric) range(labels[q.numeric], q.minimum, q.maximum);
+
+  if (q.minLength !== undefined || q.maxLength !== undefined)
+    range(labels.text, q.minLength, q.maxLength);
+
+  if (q.minItems !== undefined || q.maxItems !== undefined)
+    range(labels.list, q.minItems, q.maxItems);
+
+  return parts.join(" · ");
+}
 
 /** A question's answers: what was written stands alone unless several may be picked. */
 const valuesOf = (question: Question, { picked, text }: Draft) => {
@@ -61,13 +85,15 @@ export function QuestionCard({
     });
   };
 
-  const answersOf = (next: Record<string, Draft>) =>
-    Object.fromEntries(
-      questions.map((question) => [question.id, valuesOf(question, next[question.id] ?? EMPTY)]),
-    );
+  const given = Object.fromEntries(
+    questions.map((question) => [question.id, valuesOf(question, draftOf(question))]),
+  );
 
-  const ready = questions.every((question) => valuesOf(question, draftOf(question)).length > 0);
-  const quick = questions.length === 1 && questions[0]?.multiple === false;
+  const valid = (q: Question) =>
+    approval.review ? validSelection(q, given[q.id] ?? []) : (given[q.id]?.length ?? 0) > 0;
+
+  const ready = questions.every(valid);
+  const quick = !approval.review && questions.length === 1 && questions[0]?.multiple === false;
 
   const change = (question: Question, draft: Draft) =>
     setDrafts((current) => ({ ...current, [question.id]: draft }));
@@ -92,7 +118,7 @@ export function QuestionCard({
     change(question, { picked: question.multiple ? draftOf(question).picked : [], text });
 
   const submit = () => {
-    if (ready && !busy) send({ answers: answersOf(drafts) });
+    if (ready && !busy) send({ answers: given });
   };
 
   return (
@@ -101,6 +127,7 @@ export function QuestionCard({
       <AlertTitle>{t.approval.asks(agent, "question", approval.tool)}</AlertTitle>
       <AlertDescription className="mt-1">
         <div className="flex flex-col gap-4">
+          {approval.review && approval.title ? <div>{approval.title}</div> : null}
           {questions.map((question) => {
             const { picked, text } = draftOf(question);
 
@@ -110,6 +137,14 @@ export function QuestionCard({
                   <Badge variant="secondary">{question.header}</Badge>
                 )}
                 <p className="font-medium text-pretty text-foreground">{question.question}</p>
+                {approval.review ? (
+                  <div className="text-xs">
+                    {hint(question, t.approval.question)}
+                    {(picked.length > 0 || text !== "") && !valid(question) ? (
+                      <span className="text-destructive"> · {t.approval.question.invalid}</span>
+                    ) : null}
+                  </div>
+                ) : null}
                 {question.options.length === 0 ? null : (
                   <div className="flex flex-col gap-1.5">
                     {question.options.map((option) => {
@@ -152,7 +187,7 @@ export function QuestionCard({
                     }
                     onChange={(event) => write(question, event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" && !composing(event)) submit();
+                      if (!approval.review && event.key === "Enter" && !composing(event)) submit();
                     }}
                   />
                 ) : null}
@@ -167,8 +202,13 @@ export function QuestionCard({
               </Button>
             )}
             <Button variant="ghost" size="sm" disabled={busy} onClick={() => send("deny")}>
-              {t.approval.question.skip}
+              {approval.review ? t.approval.question.decline : t.approval.question.skip}
             </Button>
+            {approval.review ? (
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => send("cancel")}>
+                {t.approval.question.cancel}
+              </Button>
+            ) : null}
           </div>
         </div>
       </AlertDescription>

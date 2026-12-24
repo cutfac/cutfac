@@ -119,7 +119,7 @@ export async function composerNode(
     hasContent: true,
     statuses: undefined,
     agent: "queue",
-    picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
+    picks: { claude: {}, codex: {}, opencode: {}, antigravity: {}, queue: {} },
     onPick: noop,
     running: false,
     steering: false,

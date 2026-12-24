@@ -13,6 +13,7 @@ const SAME_EVERYWHERE = new Set([
   "setup.agents.claude",
   "setup.agents.codex",
   "setup.agents.opencode",
+  "setup.agents.antigravity",
   "start.whatToMake.material.placeholder",
 ]);
 

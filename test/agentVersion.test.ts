@@ -54,6 +54,7 @@ const NATIVE: Readonly<Record<AgentName, string>> = {
   claude: "/Users/ada/.local/share/claude/versions/2.1.1",
   opencode: "/Users/ada/.opencode/bin/opencode",
   codex: "/Users/ada/.codex/packages/standalone/releases/0.125.0-aarch64-apple-darwin/bin/codex",
+  antigravity: "/Users/ada/.local/bin/agy",
 };
 
 const release = (agent: AgentName, version: string): AgentRelease => ({

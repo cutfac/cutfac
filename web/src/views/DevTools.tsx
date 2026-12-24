@@ -28,6 +28,7 @@ const AGENTS: Options<AgentName> = [
   ["claude", "Claude Code"],
   ["codex", "Codex"],
   ["opencode", "OpenCode"],
+  ["antigravity", "Antigravity"],
 ];
 
 const AGENT_FAKES: Options<AgentFake> = [

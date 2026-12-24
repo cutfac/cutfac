@@ -26,7 +26,7 @@ import { useFirstReading } from "./first-ideas.tsx";
  */
 export function EmptyBoard() {
   const t = useMessages();
-  const { titles, reading } = useFirstReading();
+  const { titles, reading, unread } = useFirstReading();
 
   return (
     <Empty>
@@ -51,7 +51,9 @@ export function EmptyBoard() {
           <PlusIcon data-icon="inline-start" />
           {t.newItem.open}
         </Button>
-        {!reading && titles.length > 0 ? <KnownLink label={t.board.known(titles)} /> : null}
+        {!reading && titles.length > 0 ? (
+          <KnownLink label={unread ? t.board.unread : t.board.known(titles)} />
+        ) : null}
         <div className="mt-2 flex flex-wrap justify-center gap-1">
           <AccessLink />
           <NotifyLink />

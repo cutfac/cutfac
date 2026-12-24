@@ -8,7 +8,7 @@ import {
   ModelSettings,
 } from "../../../src/core/schema.ts";
 import type { AgentStatus } from "../api.ts";
-import { modelPicks, type PickModel } from "./models.ts";
+import { modelPicks, type ModelPicks, type PickModel } from "./models.ts";
 import { readStored, removeStored, writeStored } from "./storage.ts";
 
 const pickKey = (agent: AgentName, part: keyof ModelSettings) => `cutfac.${part}.${agent}`;
@@ -46,6 +46,7 @@ export function modelPreferences(root?: string, id?: string) {
     claude: readPick("claude"),
     codex: readPick("codex"),
     opencode: readPick("opencode"),
+    antigravity: readPick("antigravity"),
   };
 
   const save: PickModel = (agent, settings) => {
@@ -61,13 +62,14 @@ export function modelPreferences(root?: string, id?: string) {
     }
   };
 
-  const picks = (statuses: ReadonlyArray<AgentStatus> | undefined) => {
-    const defaults = modelPicks(statuses, saved);
-
-    if (choice?.settings !== undefined) defaults[choice.agent] = choice.settings;
-
-    return defaults;
-  };
+  const picks = (
+    statuses: ReadonlyArray<AgentStatus> | undefined,
+    current: Partial<ModelPicks> = {},
+  ) =>
+    modelPicks(statuses, saved, {
+      ...(choice?.settings !== undefined && { [choice.agent]: choice.settings }),
+      ...current,
+    });
 
   return { chosen: choice?.agent, picks, save };
 }

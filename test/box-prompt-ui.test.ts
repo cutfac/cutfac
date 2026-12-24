@@ -58,7 +58,7 @@ function render(agent: "codex" | "queue") {
         efforts: [],
       },
     ],
-    picks: { codex: { model: "picked" }, claude: {}, opencode: {}, queue: {} },
+    picks: { codex: { model: "picked" }, claude: {}, opencode: {}, antigravity: {}, queue: {} },
     steering: false,
     files: { paths: [], uploading: 0, add: noop, attach: noop, detach: noop, clear: noop },
     onSend: async () => "item",

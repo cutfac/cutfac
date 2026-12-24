@@ -22,6 +22,7 @@ import { InputGroupButton } from "@/components/ui/input-group";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
+import { isAcpAgent } from "../../../../src/core/schema.ts";
 import { api, type AgentChoice, type AgentName, type AgentStatus } from "../../api.ts";
 import { agentInstalled, publishAgentStatuses } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
@@ -82,9 +83,11 @@ export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps
 
   function choose(runner: AgentName, model?: string) {
     const known = statusOf(statuses, runner);
-    const next = model === undefined ? {} : { ...picks[runner], model };
+    const previous = picks[runner];
 
-    onPick(runner, Option.isSome(known) ? usableSettings(known, next) : undefined);
+    if (model === undefined) onPick(runner, {});
+    else if (runner === "opencode" && previous.model === model) onPick(runner, previous);
+    else onPick(runner, usableSettings(known, { ...previous, model }));
     setOpen(false);
   }
 
@@ -133,12 +136,16 @@ export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps
               {agent === "queue" ? <CheckIcon /> : null}
             </Button>
             <Tabs key={initial} defaultValue={initial} className="min-h-0">
-              <TabsList aria-label={t.composer.agent} className="w-full shrink-0">
+              <TabsList
+                aria-label={t.composer.agent}
+                className="grid w-full shrink-0 grid-cols-2 group-data-horizontal/tabs:h-auto"
+              >
                 {AGENTS.map(({ agent: runner, label }) => (
                   <TabsTrigger
                     key={runner}
                     value={runner}
                     disabled={!agentInstalled(statuses, runner)}
+                    className="h-8"
                   >
                     <AgentLogo agent={runner} className="size-3.5" />
                     {label}
@@ -150,9 +157,30 @@ export function ModelPicker({ statuses, agent, picks, onPick }: ModelPickerProps
 
                 const known = statuses?.find((entry) => entry.agent === runner);
                 const selected = agent === runner ? settings.model : undefined;
+                const saved = picks[runner].model;
+
+                const unlisted =
+                  isAcpAgent(runner) &&
+                  saved !== undefined &&
+                  !known?.models.some(({ id }) => id === saved);
 
                 return (
                   <TabsContent key={runner} value={runner} className="min-h-0">
+                    {unlisted ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="w-full justify-start"
+                        title={m.unlisted(saved)}
+                        onClick={() => {
+                          onPick(runner, picks[runner]);
+                          setOpen(false);
+                        }}
+                      >
+                        <span className="truncate">{m.unlisted(saved)}</span>
+                        {selected === saved ? <CheckIcon className="ml-auto" /> : null}
+                      </Button>
+                    ) : null}
                     {known === undefined || known.models.length === 0 ? (
                       <div className="flex items-center gap-1">
                         <Button

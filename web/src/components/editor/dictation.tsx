@@ -163,7 +163,14 @@ export function useDictation({ inputRef, agent, body, onBody, enabled }: VoiceIn
       const original = atCursor(result.text);
       insert(original);
 
-      if (agent === "queue" || !(await voice.autoCorrect()) || signal.aborted) return;
+      if (
+        agent === "queue" ||
+        agent === "opencode" ||
+        agent === "antigravity" ||
+        !(await voice.autoCorrect()) ||
+        signal.aborted
+      )
+        return;
 
       setPhase({ name: "correcting" });
       const corrected = await voice.correct(result.text, agent);

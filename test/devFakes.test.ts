@@ -20,7 +20,14 @@ describe("withFakes", () => {
   });
 
   test("swaps in each faked agent, in the usual order", () => {
-    expect(withFakes(REAL, { claude: "signedOut", codex: "real", opencode: "real" })).toEqual([
+    expect(
+      withFakes(REAL, {
+        claude: "signedOut",
+        codex: "real",
+        opencode: "real",
+        antigravity: "real",
+      }),
+    ).toEqual([
       {
         agent: "claude",
         state: "signedOut",
@@ -34,7 +41,7 @@ describe("withFakes", () => {
   test("needs no real check when every agent is faked", () => {
     const fakes = {
       ...NO_FAKES,
-      agents: { claude: "ready", codex: "outdated", opencode: "ready" },
+      agents: { claude: "ready", codex: "outdated", opencode: "ready", antigravity: "ready" },
     } as const;
 
     expect(checksAgents(fakes)).toBe(false);
@@ -42,6 +49,7 @@ describe("withFakes", () => {
       { agent: "claude", state: "ready", version: "9.9.9" },
       { agent: "codex", state: "outdated", version: "0.0.1", fix: fakeFix("codex", "outdated") },
       { agent: "opencode", state: "ready", version: "9.9.9" },
+      { agent: "antigravity", state: "ready", version: "9.9.9" },
     ]);
   });
 

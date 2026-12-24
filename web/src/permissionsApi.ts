@@ -11,7 +11,15 @@ export type PermissionMode = typeof PermissionMode.Type;
  * What a run may do in the end: ask the board before it acts, edit in the workspace, more as a
  * reviewer agrees, anything, or less.
  */
-export const Access = Schema.Literals(["asks", "edit", "auto", "full", "unasked", "limited"]);
+export const Access = Schema.Literals([
+  "asks",
+  "edit",
+  "auto",
+  "full",
+  "unasked",
+  "limited",
+  "settings",
+]);
 
 export type Access = typeof Access.Type;
 

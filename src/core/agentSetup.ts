@@ -9,17 +9,19 @@ import {
   outdatedAgent,
   versionOf,
 } from "./agentVersion.ts";
+import { antigravitySignInWorks, antigravitySupportsStatus } from "./antigravity.ts";
 import { parseClaudeLine } from "./claudeStream.ts";
 import { ACCOUNT, CODEX_INITIALIZE, line as codexLine } from "./codexProtocol.ts";
 import { openCodeModels } from "./openCode.ts";
 import { commandOptions, run, which } from "./process.ts";
-import { AGENTS, type AgentName } from "./schema.ts";
+import { AGENTS, type AgentName, agentBinary } from "./schema.ts";
 
 /** Each agent's official installer. */
 export const INSTALL_COMMAND: Readonly<Record<AgentName, string>> = {
   claude: "curl -fsSL https://claude.ai/install.sh | bash",
   codex: CODEX_INSTALLER,
   opencode: "curl -fsSL https://opencode.ai/v2/install | bash",
+  antigravity: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
 };
 
 /** Checking the sign-in reads local credentials and calls no model; one that hangs is skipped. */
@@ -137,8 +139,12 @@ const signedInLocally = (agent: AgentName, bin: string) =>
  * `codex login status` by its exit code. Undefined when it can't tell, which doesn't hold the user
  * up: a run that needs the sign-in says so itself.
  */
-const checkSignIn = Effect.fnUntraced(function* (agent: AgentName, bin: string) {
+const checkSignIn = Effect.fnUntraced(function* (
+  agent: Exclude<AgentName, "antigravity">,
+  bin: string,
+) {
   if (agent === "opencode") return (yield* openCodeModels(bin)).models.length > 0;
+
   const signedIn = yield* signedInLocally(agent, bin);
 
   if (signedIn !== true) return signedIn;
@@ -163,10 +169,21 @@ export function readiness(
 }
 
 const setupOf = Effect.fn("agentSetup.setupOf")(function* (agent: AgentName) {
-  const bin = yield* which(agent);
+  const bin = yield* which(agentBinary(agent));
 
   if (Option.isNone(bin)) {
     return { agent, state: "missing", fix: INSTALL_COMMAND[agent] } satisfies AgentSetup;
+  }
+
+  if (agent === "antigravity") {
+    const release = yield* detectAgentRelease(bin.value);
+
+    // Don't invoke login unless this release supports the passive --status flag.
+    const signed = antigravitySupportsStatus(release)
+      ? yield* antigravitySignInWorks(bin.value)
+      : undefined;
+
+    return { agent, ...readiness(agent, release, signed) } satisfies AgentSetup;
   }
 
   const [release, signed] = yield* Effect.all(

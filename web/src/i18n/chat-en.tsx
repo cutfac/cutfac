@@ -20,6 +20,12 @@ export const chatEn = {
     changedRanges: "Changed",
     newMedia: "New media",
     working: "Working on it…",
+    planProgress: (completed: number, total: number) => `Plan: ${completed}/${total} complete`,
+    contextUsed: (percent: number) => `Context: ${percent}% used`,
+    sessionMode: (mode: string) => `Mode: ${mode}`,
+    sessionCommands: (names: string) => `Commands: ${names}`,
+    sessionCommandsCount: (count: number, capped: boolean) =>
+      capped ? `Commands: ${count}+` : `Commands: ${count}`,
     compacting: "Compacting the conversation…",
     compacted: "Conversation compacted",
     compactedHint:
@@ -32,7 +38,7 @@ export const chatEn = {
     materialWarning: (warning: string) => `Some reference files could not be made: ${warning}`,
     sentDuringRun: "Sent while the agent was working",
     notSent:
-      "Not sent to an agent yet. Run it here, or copy the prompt into Claude Code, Codex, or OpenCode.",
+      "Not sent to an agent yet. Run it here, or copy the prompt into Claude Code, Codex, OpenCode, or Antigravity.",
     showSteps: "Show all steps",
     /** Sums up a stretch of work: "3 steps", or "Working · 3 steps" while it is still going. */
     stepSummary: (count: number, active: boolean) =>

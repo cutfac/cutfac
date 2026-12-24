@@ -1,5 +1,6 @@
 import { Option } from "effect";
 
+import type { RunSession } from "../../../src/core/agentParse.ts";
 import type {
   AgentName,
   AgentRun,
@@ -31,6 +32,7 @@ export interface LiveRun {
   readonly model?: string | undefined;
   readonly effort?: string | undefined;
   readonly status: AgentRun["status"];
+  readonly session?: RunSession;
   readonly steps: ReadonlyArray<RunStep>;
   readonly followUpAt?: ReadonlyMap<string, number>;
   /** What the agent asks before using a tool and waits on the user's answer to, oldest first. */
@@ -82,6 +84,12 @@ export function reduceRun(run: LiveRun, message: RunMessage): LiveRun {
 
     case "start":
       return startedRun(message.subject, message.agent, message);
+
+    case "session": {
+      const { type: _, ...delta } = message;
+
+      return { ...run, session: { ...run.session, ...delta } };
+    }
 
     case "text":
       return append(run, { kind: "text", text: message.text });
@@ -324,6 +332,7 @@ export interface RunView {
   readonly settings: NamedSettings;
   readonly status: Option.Option<AgentRun["status"]>;
   readonly running: boolean;
+  readonly session?: RunSession | undefined;
   /** The agent is compacting the conversation right now. */
   readonly compacting: boolean;
   readonly steps: ReadonlyArray<RunStep>;
@@ -363,6 +372,7 @@ export function runView(
     settings: { model: named?.model, effort: named?.effort },
     status: Option.fromUndefinedOr(cutOff ? "stopped" : status),
     running,
+    session: streamed?.session,
     compacting: running && streamed?.compacting === true,
     steps: streamed?.steps ?? (saved?.compacted === true ? [COMPACTION] : []),
     approvals: running ? (streamed?.approvals ?? []) : [],

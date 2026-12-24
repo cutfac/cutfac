@@ -9,15 +9,19 @@
    on, and the agent asks the user only for decisions and consent.
 2. **Local first.** The workspace is a folder on the user's machine and the files are the source of
    truth. Agents edit the same files directly; the server indexes on demand (no database).
-3. **Bring your own agent.** Claude Code, Codex and OpenCode connect through the stdio MCP server and the
-   bundled `cutfac` skill. Cutfac does deterministic work (probe, cuts, frames,
-   checks). Agents do interpretation and production.
+3. **Bring your own agent.** Claude Code, Codex, OpenCode and Google Antigravity connect through the
+   stdio MCP server and the bundled `cutfac` skill. Cutfac does deterministic work (probe, cuts,
+   frames, checks). Agents do interpretation and production.
 4. **Pull-based feedback.** Comments left on the board are stored in `item.yaml`. The agent reads
    them with `list_open_feedback`, or the user pastes the board's "copy agent prompt".
 5. **Domain-agnostic core.** What was learned, formats, and renderers are workspace data; a niche or product
    belongs to a workspace, never to the core.
 
 **Connecting agents.** Claude Code and OpenCode use the workspace's `.mcp.json` and `opencode.json`.
+New standalone Antigravity connections go in the workspace's `.agents/mcp_config.json`, not global
+config. Board runs inject Cutfac's server into Antigravity's ACP session with `--run` ownership
+and `--no-feedback`, refusing unsafe Cutfac registrations; `agy` also loads its own servers,
+plugins, skills, hooks and permission rules, so Cutfac doesn't isolate it or promise a sandbox.
 Codex keeps MCP servers in one config, in `CODEX_HOME` or `~/.codex`, which Cutfac changes only with
 `codex mcp add` and `remove`. An entry is Cutfac's when it is named `cutfac-` or `content-factory-`
 plus a suffix and starts `mcp --workspace <absolute root>`. Each workspace gets one, `cutfac-<slug>`
@@ -341,12 +345,21 @@ with ffmpeg and the skill.
    and lists the item's `sources`: folders, files, and http(s) links the user wants read, stored
    relative when inside the workspace and absolute outside it (`src/core/sources.ts`). Nothing is
    read when they are saved; the agent says when one is gone.
-3. **Run.** `src/core/agentRun.ts` runs `claude -p`, `codex app-server` or `opencode acp` in the
-   workspace and streams steps over the editor's SSE connection. Claude and OpenCode resume the item's session.
-   OpenCode uses ACP over stdio (`openCodeAcp.ts`). A new or resumed session receives only Cutfac's
-   MCP server and selects the exact provider/model ID before the prompt. The board uses a dedicated
-   config directory and disables project configuration. It answers ACP permissions and questions in
-   `openCodeRequests.ts`. Subsequent edits wait in the item's queue.
+3. **Run.** `src/core/agentRun.ts` runs `claude -p`, `codex app-server`, `opencode acp` or
+   `agy acp` in the workspace and streams steps over the editor's SSE connection. Claude Code,
+   OpenCode and Antigravity resume the item's session. A lost OpenCode or Antigravity session
+   starts fresh with bounded history from that agent only. OpenCode and Antigravity share ACP v1
+   over stdio (`acp.ts`, `acpRequests.ts`): a stored session resumes or loads as advertised,
+   load replay is suppressed, and only Cutfac's MCP server is passed in ACP. ACP requests may
+   choose advertised model, effort and mode; an unavailable choice fails. Permission requests
+   and form questions go to the board; credential fields cancel their form, and always-allow is
+   never offered for unnamed tools or feedback. Stop sends `session/cancel` and cancels pending
+   requests; no ACP terminal or filesystem RPC is granted. Images are the marked frame and user
+   attachments inside the workspace, dropped if missing or outside, inline within the 10 MiB
+   per-file and 30 MiB per-prompt budget when advertised, else resource links. Follow-ups to a
+   running ACP agent queue for the next turn; OpenCode and Antigravity don't steer or correct
+   dictation. OpenCode uses a dedicated config directory and disables project configuration.
+   Subsequent edits wait in the item's queue.
    Codex uses the user's usual settings and memories. Each run starts an ephemeral thread so it
    stays out of the Codex sidebar. The prompt carries recent Codex requests, follow-ups and
    replies from the item's feedback. Older Codex thread IDs are ignored. The command
@@ -426,8 +439,11 @@ the user's consent; the core never downloads or installs anything. Edit requests
 the template's README, skills and the files of the item's chosen inputs.
 
 The board can run that agent for the user (`src/core/imports.ts`, `src/core/importRun.ts`). An
-import is a conversation stored in `.cutfac/imports/<id>.yaml`. Claude and OpenCode resume a
-session when available. Fresh sessions and Codex replay the conversation. Consent is enforced by what the CLI
+import is a conversation stored in `.cutfac/imports/<id>.yaml`. Antigravity can't run template or
+onboarding learn imports. Claude Code, Codex or OpenCode can be selected automatically for
+imports; only when Antigravity is the default does the user pick a supported provider explicitly,
+with onboarding sources unread until then. Claude and OpenCode resume a session when
+available. Fresh sessions and Codex replay the conversation. Consent is enforced by what the CLI
 may run, not by asking the agent. Until the user presses Allow, Claude Code gets read tools only and
 Codex its read-only sandbox, and the workspace's MCP write tools are off. After Allow, Claude Code
 may also edit the workspace and run commands that fetch and move files, inside its sandbox and

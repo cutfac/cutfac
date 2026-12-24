@@ -1,8 +1,9 @@
-import { Match, Option } from "effect";
+import { Option } from "effect";
 import { CopyIcon, LinkIcon, PaperclipIcon, PlusIcon } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 
 import { HeldChips, useHeldFiles } from "@/components/editor/held-files";
+import { ImportAgentField, useImportAgent } from "@/components/import-agent";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,28 +18,13 @@ import {
 import { Dropzone } from "@/components/ui/dropzone";
 import { Field, FieldDescription, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { TrustNote } from "@/components/workspace-trust";
 
-import {
-  api,
-  type AgentName,
-  type AgentStatus,
-  type ImportDetail,
-  type WorkspaceInfo,
-} from "../api.ts";
-import { agentInstalled, href, useAgentStatuses } from "../hooks.ts";
+import { api, type ImportDetail, type WorkspaceInfo } from "../api.ts";
+import { href } from "../hooks.ts";
 import { useLocale, useMessages } from "../i18n/index.ts";
 import { copyText } from "../lib/clipboard.ts";
-import { importAgent, importRouteId } from "../lib/imports.ts";
-import { AGENTS } from "../lib/models.ts";
+import { importRouteId } from "../lib/imports.ts";
 import { sendFailed } from "../lib/notify.ts";
 import { importPrompt } from "../lib/templates.ts";
 
@@ -74,6 +60,7 @@ export function AddTemplate({ ws, onStarted, size = "default" }: AddTemplateProp
           <DialogDescription>{t.templates.addBody}</DialogDescription>
         </DialogHeader>
         <AddTemplateForm
+          key={ws.root}
           ws={ws}
           onStarted={(detail) => {
             setOpen(false);
@@ -98,18 +85,15 @@ function AddTemplateForm({
   ws: WorkspaceInfo;
   onStarted: (detail: ImportDetail) => void;
 }) {
-  const statuses = useAgentStatuses();
   const [link, setLink] = useState("");
-  const [chosen, setChosen] = useState<AgentName | undefined>(undefined);
   const [sending, setSending] = useState(false);
   const files = useHeldFiles();
   const openFiles = useRef<() => void>(null);
   const locale = useLocale();
   const t = useMessages();
 
-  const agent = Option.orElse(Option.fromUndefinedOr(chosen), () =>
-    importAgent(ws.config.agent.default, statuses),
-  );
+  const choice = useImportAgent(ws.config.agent.default);
+  const { agent } = choice;
 
   const trimmed = link.trim();
 
@@ -172,22 +156,7 @@ function AddTemplateForm({
             </Button>
             <FieldDescription>{t.templates.filesHint}</FieldDescription>
           </Field>
-          {Match.value(agent).pipe(
-            Match.tag("Some", ({ value }) => (
-              <>
-                <AgentSelect agent={value} statuses={statuses} onChange={setChosen} />
-                <TrustNote agent={value} className="text-sm text-muted-foreground" />
-              </>
-            )),
-            Match.tag("None", () => (
-              <FieldDescription>
-                {t.imports.noAgent((text) => (
-                  <a href={href("setup")}>{text}</a>
-                ))}
-              </FieldDescription>
-            )),
-            Match.exhaustive,
-          )}
+          <ImportAgentField choice={choice} disabled={sending} />
         </FieldGroup>
         <DialogFooter>
           <DialogClose render={<Button variant="outline" />}>{t.common.close}</DialogClose>
@@ -207,47 +176,5 @@ function AddTemplateForm({
         </DialogFooter>
       </form>
     </Dropzone>
-  );
-}
-
-function AgentSelect({
-  agent,
-  statuses,
-  onChange,
-}: {
-  agent: AgentName;
-  statuses: ReadonlyArray<AgentStatus> | undefined;
-  onChange: (agent: AgentName) => void;
-}) {
-  const t = useMessages();
-
-  const items = AGENTS.map(({ agent: value, label }) => ({
-    value,
-    label,
-    disabled: !agentInstalled(statuses, value),
-  }));
-
-  return (
-    <Field orientation="horizontal">
-      <FieldLabel htmlFor="template-agent">{t.imports.agent}</FieldLabel>
-      <Select
-        items={items}
-        value={agent}
-        onValueChange={(value) => {
-          if (value !== null) onChange(value);
-        }}
-      >
-        <SelectTrigger id="template-agent" className="ml-auto">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent alignItemWithTrigger={false}>
-          {items.map((option) => (
-            <SelectItem key={option.value} value={option.value} disabled={option.disabled}>
-              {option.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-    </Field>
   );
 }

@@ -31,7 +31,7 @@ type FixRun = { status: "running"; line?: string } | { status: "failed"; command
 
 type Runs = Partial<Record<AgentName, FixRun>>;
 
-const ORDER: ReadonlyArray<AgentName> = ["claude", "codex", "opencode"];
+const ORDER: ReadonlyArray<AgentName> = ["claude", "codex", "opencode", "antigravity"];
 
 /** How close each state is to ready, so the main button goes to the shortest way there. */
 const DISTANCE: Record<AgentSetup["state"], number> = {
@@ -54,10 +54,12 @@ const nearest = (setups: ReadonlyArray<AgentSetup>) =>
  */
 export function AgentStep({
   onboarding,
+  restoreDraft = false,
   onDone,
   onBack,
 }: {
   onboarding: CutfacOnboarding;
+  restoreDraft?: boolean;
   onDone: (agent: AgentName | undefined) => void;
   /** Back to the step before, when there is one. */
   onBack?: (() => void) | undefined;
@@ -68,14 +70,19 @@ export function AgentStep({
   const [error, setError] = useState<string>();
   const [runs, setRuns] = useState<Runs>({});
   const [picked, setPicked] = useState(pickedAgent);
-  const ready = setups?.some((setup) => setup.state === "ready") ?? false;
 
   const readyAgents = (setups ?? []).flatMap((setup) =>
     setup.state === "ready" ? [setup.agent] : [],
   );
 
   const working = workingAgent(readyAgents, picked);
-  const choosing = readyAgents.length > 1;
+  const unavailable = Option.contains(picked, "antigravity") && Option.isNone(working);
+  const choosing = readyAgents.length > 1 || unavailable;
+
+  function proceed() {
+    if (Option.contains(working, "antigravity")) pickAgent("antigravity");
+    onDone(Option.getOrUndefined(working));
+  }
 
   const pick = (agent: AgentName) => {
     pickAgent(agent);
@@ -88,9 +95,13 @@ export function AgentStep({
   const check = () => {
     const seq = ++checks.current;
 
-    return onboarding.agents().then(
-      (found) => {
+    const initial = restoreDraft && setups === undefined ? onboarding.draft() : undefined;
+
+    return Promise.all([onboarding.agents(), initial]).then(
+      ([found, draft]) => {
         if (seq !== checks.current) return;
+
+        if (draft?.agent !== undefined) setPicked(Option.some(draft.agent));
 
         setSetups(found.toSorted(byOrder));
         setError(undefined);
@@ -208,19 +219,28 @@ export function AgentStep({
           ))}
         </ItemGroup>
       )}
-      {setups === undefined ? null : choosing ? (
+      {setups === undefined ? null : unavailable ? (
+        <p className="text-xs/relaxed text-muted-foreground">{t.unavailable}</p>
+      ) : choosing ? (
         <p className="text-xs/relaxed text-muted-foreground">{t.pick}</p>
-      ) : ready ? null : (
+      ) : Option.isSome(working) ? null : (
         <p className="text-xs/relaxed text-muted-foreground">{t.subscription}</p>
       )}
+      {Option.contains(working, "antigravity") ? (
+        <p className="text-xs/relaxed text-muted-foreground">{t.antigravity}</p>
+      ) : null}
       <StepActions onBack={onBack}>
-        {ready ? (
-          <Button size="lg" onClick={() => onDone(Option.getOrUndefined(working))}>
+        {Option.isSome(working) ? (
+          <Button size="lg" onClick={proceed}>
             {t.next}
             <ArrowRightIcon data-icon="inline-end" />
           </Button>
         ) : (
-          <Button size="lg" variant="ghost" onClick={() => onDone(undefined)}>
+          <Button
+            size="lg"
+            variant="ghost"
+            onClick={() => onDone(restoreDraft && unavailable ? "antigravity" : undefined)}
+          >
             {t.later}
             <ArrowRightIcon data-icon="inline-end" />
           </Button>
@@ -237,13 +257,19 @@ interface Choice {
 }
 
 /** The agents the step looks for, in the order it shows them. */
-const CHECKED = ["claude", "codex", "opencode"] as const satisfies ReadonlyArray<AgentName>;
+const CHECKED = [
+  "claude",
+  "codex",
+  "opencode",
+  "antigravity",
+] as const satisfies ReadonlyArray<AgentName>;
 
 /** The glow behind each agent's mark, in its own colors. */
 const GLOW = {
   opencode: "bg-foreground",
   claude: "bg-claude",
   codex: "bg-linear-to-br from-codex-from via-codex-via to-codex-to",
+  antigravity: "bg-linear-to-br from-antigravity-from via-antigravity-via to-antigravity-to",
 } satisfies Record<AgentName, string>;
 
 /** A faint wash of the same color across the whole row, fading out only at its far end. */
@@ -251,6 +277,7 @@ const WASH = {
   opencode: "from-foreground/15 via-foreground/5",
   claude: "from-claude/22 via-claude/10",
   codex: "from-codex-via/22 via-codex-via/10",
+  antigravity: "from-antigravity-from/14 via-antigravity-via/10 to-antigravity-to/12",
 } satisfies Record<AgentName, string>;
 
 /**

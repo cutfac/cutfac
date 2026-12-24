@@ -4,6 +4,9 @@ import { Option } from "effect";
 
 import type { AgentStatus } from "../web/src/api.ts";
 import { agentsToConnect, asWebsite, needsStart, workingAgent } from "../web/src/lib/onboarding.ts";
+import { installFakeWindow } from "./canvasWindowDom.ts";
+
+installFakeWindow();
 
 const status = (agent: AgentStatus["agent"], rest: Partial<AgentStatus>): AgentStatus => ({
   agent,
@@ -42,4 +45,19 @@ test("the agent picked makes the videos while it is ready, else the first ready 
   expect(workingAgent(["claude", "codex"], Option.some("codex"))).toEqual(Option.some("codex"));
   expect(workingAgent(["claude"], Option.some("codex"))).toEqual(Option.some("claude"));
   expect(workingAgent([], Option.none())).toEqual(Option.none());
+});
+
+test("onboarding does not replace unavailable Antigravity with ready Claude", () => {
+  expect(workingAgent(["claude"], Option.some("antigravity"))).toEqual(Option.none());
+});
+
+test("the composer queues work when the workspace default Antigravity is unavailable", async () => {
+  const { preferredAgent } = await import("../web/src/components/editor/composer.tsx");
+
+  const statuses = [
+    status("claude", { connected: true }),
+    status("antigravity", { installed: false }),
+  ];
+
+  expect(preferredAgent("antigravity", statuses)).toBe("queue");
 });

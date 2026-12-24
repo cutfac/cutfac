@@ -21,6 +21,7 @@ export function useFirstReading() {
   const learned = useLive("learned", api.learned);
   const imports = useLive("imports", api.imports);
   const titles = learned.data?.learned.map((one) => one.doc.title) ?? [];
+  const unread = learned.data?.learned.some((one) => one.unread) ?? false;
 
   const reading =
     imports.data?.some(({ doc, running }) => doc.kind === "learn" && !doc.closed && running) ??
@@ -50,7 +51,7 @@ export function useFirstReading() {
     wasReading.current = reading;
   }, [reading]);
 
-  return { titles, reading, ideas: ideasIn(imports.data), reload: reloadBoth };
+  return { titles, reading, unread, ideas: ideasIn(imports.data), reload: reloadBoth };
 }
 
 /** A first video picked from the suggestions: the request to write in, and the title it gives. */

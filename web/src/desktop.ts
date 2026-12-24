@@ -62,6 +62,7 @@ export type Permission = "screen" | "accessibility";
  * workspace is made, so it lasts through the relaunch screen recording asks for.
  */
 export interface OnboardingDraft {
+  agent?: AgentName;
   brief: BriefDraft;
   sources: string[];
   briefSkipped?: boolean;

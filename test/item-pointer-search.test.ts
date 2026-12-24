@@ -51,7 +51,7 @@ test("instead of dragging, search done and archived namesakes and pick by keyboa
       onVersions: noop,
       statuses: undefined,
       agent: "queue",
-      picks: { codex: {}, claude: {}, opencode: {}, queue: {} },
+      picks: { codex: {}, claude: {}, opencode: {}, antigravity: {}, queue: {} },
       onPick: noop,
       inputRef: createRef<HTMLTextAreaElement>(),
     }),

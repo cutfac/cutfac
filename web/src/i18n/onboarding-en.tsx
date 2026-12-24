@@ -26,7 +26,7 @@ export const onboardingEn = {
     setup: "Set up an agent",
     later: "Set up later",
     title: "Get your agent ready",
-    body: "Cutfac makes videos through Claude Code, Codex, or OpenCode on this Mac. One is enough.",
+    body: "Cutfac makes videos through Claude Code, Codex, OpenCode, or Antigravity on this Mac. One is enough.",
     checking: "Looking for agents on this Mac…",
     checkingOne: "Checking…",
     checkFailed: "Could not look for agents",
@@ -53,6 +53,9 @@ export const onboardingEn = {
     checkAgain: "Check again",
     subscription: "OpenCode also offers free models. Available models depend on your account.",
     pick: "Choose which agent to use for your videos.",
+    unavailable: "Antigravity isn’t ready. Set it up now or later, or choose another ready agent.",
+    antigravity:
+      "Cutfac saves your sources without sending them to another agent. To read them now or import templates, choose a different agent for that task.",
     picked: "Using this one",
     next: "Next",
   },

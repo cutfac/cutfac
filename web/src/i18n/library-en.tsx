@@ -43,6 +43,7 @@ export const libraryEn = {
     showLess: "Show less",
     nothingKept: "Your agent kept nothing from this.",
     readNow: "Read now",
+    readWith: (agent: string) => `Read now with ${agent}`,
     readNowHint: (count: number) =>
       count === 1
         ? "Your agent reads the new source now."
@@ -126,9 +127,19 @@ export const libraryEn = {
   imports: {
     listTitle: "Importing",
     agent: "Agent",
+    checking: "Checking available agents…",
+    checkFailed: "Couldn’t check available agents.",
+    choose: "Choose an agent",
+    otherAgent: "Antigravity can’t do this task. Choose another agent just for this request.",
     start: "Bring it in",
     noAgent: (link: Link) => (
       <>No agent is installed. {link("Connect one")}, or copy the prompt into your own agent.</>
+    ),
+    noImportAgent: (link: Link) => (
+      <>
+        Antigravity can’t import templates or read sources on demand.{" "}
+        {link("Set up Claude Code, Codex or OpenCode")} to continue.
+      </>
     ),
     state: {
       reading: "Reading the link…",

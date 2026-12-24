@@ -56,12 +56,14 @@ export const which = (name: string) =>
       Option.getOrElse(yield* envVar("PATH"), () => ""),
     );
 
-    if (name !== "opencode" || Option.isSome(found)) return found;
+    if ((name !== "opencode" && name !== "agy") || Option.isSome(found)) return found;
     const home = yield* envVar("HOME");
 
     if (Option.isNone(home)) return Option.none<string>();
 
-    return yield* whichIn(name, (yield* Path.Path).join(home.value, ".opencode", "bin"));
+    const dir = name === "agy" ? ".local" : ".opencode";
+
+    return yield* whichIn(name, (yield* Path.Path).join(home.value, dir, "bin"));
   });
 
 /** Where the program at `bin` really lives, past the links that put it on PATH; `bin` if unreadable. */

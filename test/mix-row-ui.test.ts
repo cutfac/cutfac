@@ -212,7 +212,7 @@ test("the cross-row composer is read-only, refusing submit, dictation and sugges
     hasContent: true,
     target: NO_TARGET,
     agent: "queue",
-    picks: {},
+    picks: { claude: {}, codex: {}, opencode: {}, antigravity: {}, queue: {} },
     prompt,
     files,
     inputRef: createRef<HTMLTextAreaElement>(),

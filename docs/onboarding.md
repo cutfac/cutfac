@@ -12,9 +12,9 @@ unfinished answers and sharing choices behind, skips the sample offer and leaves
 connections alone. It creates no video until the first request.
 
 You can add footage, write a request and copy the prompt right away. To generate a video inside
-Cutfac you need Claude Code, Codex or OpenCode ready to run. When none is installed, **Set up an
-agent** in the chat opens the same setup controls without losing the draft. The brief and the
-template are optional.
+Cutfac you need Claude Code, Codex, OpenCode or Antigravity ready to run. When none is installed,
+**Set up an agent** in the chat opens the same setup controls without losing the draft. The brief
+and the template are optional.
 
 ## What it replaced
 
@@ -30,13 +30,13 @@ template are optional.
 The guided path saves the current step and answers across launches. Welcome has a language picker
 under the two ways to start. The following steps keep the language menu in the top-right corner.
 
-| Step            | Shows                                                       | Continue with                 |
-| --------------- | ----------------------------------------------------------- | ----------------------------- |
-| 1. Welcome      | A short introduction to Cutfac                              | Get started                   |
-| 2. Agent        | Claude Code, Codex and OpenCode with setup actions           | Next or Set up later          |
-| 3. What to make | Purpose, website, folder, platforms and additional details   | Next or Skip on each question |
-| 4. Permissions  | Screen Recording and Accessibility, with Turn on for each    | Next or Skip for now          |
-| 5. Ready        | The workspace location and separate optional sharing choices | Start making                  |
+| Step            | Shows                                                           | Continue with                 |
+| --------------- | --------------------------------------------------------------- | ----------------------------- |
+| 1. Welcome      | A short introduction to Cutfac                                  | Get started                   |
+| 2. Agent        | Claude Code, Codex, OpenCode and Antigravity with setup actions | Next or Set up later          |
+| 3. What to make | Purpose, website, folder, platforms and additional details      | Next or Skip on each question |
+| 4. Permissions  | Screen Recording and Accessibility, with Turn on for each       | Next or Skip for now          |
+| 5. Ready        | The workspace location and separate optional sharing choices    | Start making                  |
 
 ### Before the workspace
 
@@ -48,6 +48,8 @@ The app keeps the answers in its settings, where they last through the relaunch 
 asks for. When step 3 ends, the app makes the workspace and starts its server in the background,
 without showing it: it saves the brief, learns each website and folder into `about.md`, and starts
 a learn run, in which the agent reads what `about.md` lists and writes it in, and nothing else.
+If Antigravity is the selected agent, sources are still learned into `about.md` but stay unread;
+Cutfac doesn't switch to another provider for the reading.
 Answering again, or reopening the app, adds only what is new: a source learned already isn't
 learned again, and a reading under way isn't started twice. Step 5 waits for that, making the
 workspace then if the app reopened since, and opens the board on the same server; the board saves
@@ -76,29 +78,40 @@ workspace will share.
 The guided path checks for an agent before creating a workspace. If the check fails, the user can
 retry it or continue and set up an agent in the editor.
 
-- Installation and version come from the CLI on `PATH`. Cutfac also checks `~/.opencode/bin`.
-- signed in: `claude auth status --json` (`loggedIn`) and `codex login status`, neither of which
-  calls a model. For OpenCode, `opencode models --standalone` must list a model. Free models can
-  work without a provider login.
+- Installation and version come from the CLI on `PATH`. Cutfac also checks `~/.opencode/bin` for
+  OpenCode and `~/.local/bin` for Antigravity.
+- signed in: `claude auth status --json` (`loggedIn`), `codex login status` and
+  `agy login --status`, none of which calls a model or starts a sign-in; a non-empty
+  `GEMINI_API_KEY` in the environment counts as Antigravity signed in. For OpenCode,
+  `opencode models --standalone` must list a model. Free models can work without a provider
+  login.
 
 Fixing is a button, not a command to copy, since the people Cutfac is for find a terminal
 uncomfortable:
 
 - Install runs the agent's official installer and shows its progress.
-- Sign in runs `claude auth login` or `codex login`, which opens the browser. The step checks again
-  on its own and turns ready when the sign-in lands.
+- Sign in runs `claude auth login` or `codex login`, which opens the browser, or `agy login`;
+  Antigravity's status check runs passively and never starts OAuth on its own. The step checks
+  again on its own and turns ready when the sign-in lands.
 - Update runs the agent's own update command.
 - When one of them fails, the step shows the command to run in a terminal, with Copy and Check
   again.
 
 When no agent is installed, Claude Code appears first. With several agents ready, the user
 chooses one. OpenCode can offer free models. Use `opencode auth login` in a terminal to
-select a provider and add credentials.
+select a provider and add credentials. Antigravity can edit videos from the board, but Cutfac
+doesn't use it for template imports or the onboarding reading. When Antigravity is selected,
+Cutfac doesn't silently switch providers: onboarding sources stay unread, and template imports
+or reading need a supported provider the user picks explicitly.
 
 Connecting needs the workspace: Claude Code reads the workspace's `.mcp.json`, and Codex gets a
 server entry per workspace. OpenCode uses `opencode mcp add` in the workspace for terminal
-sessions. Step 2 only checks, and step 5 connects every agent that is ready,
-as the Connect button does today.
+sessions. New standalone Antigravity connections go in the workspace's `.agents/mcp_config.json`,
+not global config. Board runs pass Cutfac's server to Antigravity directly per run with
+`--no-feedback` and run ownership, and check for unsafe Cutfac registrations; Antigravity also
+loads its own servers, plugins, skills, hooks and permission rules, so Cutfac doesn't isolate it
+or promise a sandbox. Step 2 only checks, and step 5 connects every agent that is ready, as the
+Connect button does today.
 
 ### Permissions
 

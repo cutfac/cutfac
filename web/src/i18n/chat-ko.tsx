@@ -18,6 +18,12 @@ export const chatKo: ChatMessages = {
     changedRanges: "바뀐 곳",
     newMedia: "새 미디어",
     working: "작업하는 중…",
+    planProgress: (completed, total) => `계획: ${total}개 중 ${completed}개 완료`,
+    contextUsed: (percent) => `컨텍스트: ${percent}% 사용`,
+    sessionMode: (mode) => `모드: ${mode}`,
+    sessionCommands: (names) => `명령어: ${names}`,
+    sessionCommandsCount: (count, capped) =>
+      capped ? `명령어: ${count}개+` : `명령어: ${count}개`,
     compacting: "대화를 압축하는 중…",
     compacted: "대화를 압축했어요",
     compactedHint: "대화가 길어져서 에이전트가 앞부분을 요약하고 이어서 작업해요.",
@@ -29,7 +35,7 @@ export const chatKo: ChatMessages = {
     materialWarning: (warning) => `참고 자료 일부를 만들지 못했어요: ${warning}`,
     sentDuringRun: "작업 중에 보낸 메시지",
     notSent:
-      "아직 에이전트에게 보내지 않았어요. 여기서 실행하거나 프롬프트를 복사해서 Claude Code, Codex, OpenCode 중 하나에 붙여넣으세요.",
+      "아직 에이전트에게 보내지 않았어요. 여기서 실행하거나 프롬프트를 복사해서 Claude Code, Codex, OpenCode, Antigravity 중 하나에 붙여넣으세요.",
     showSteps: "과정 모두 보기",
     stepSummary: (count, active) => (active ? `작업 중 · ${count}단계` : `작업 과정 ${count}단계`),
     runWith: (agent) => `${agent}로 실행`,

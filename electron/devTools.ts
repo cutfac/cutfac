@@ -69,6 +69,7 @@ const FAKES = {
       claude: Fake,
       codex: Fake,
       opencode: Fake.pipe(Schema.withDecodingDefaultKey(Effect.succeed("real" as const))),
+      antigravity: Fake.pipe(Schema.withDecodingDefaultKey(Effect.succeed("real" as const))),
     }),
     fixesFail: Schema.Boolean,
     access: Schema.Literals(["real", "granted", "denied"]),

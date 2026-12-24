@@ -10,6 +10,7 @@ import {
   codexAccess,
   codexPermissions,
   codexPermissionSettings,
+  runPermissions,
   setAgentPermissions,
 } from "../src/core/agentPermissions.ts";
 import { runEdit } from "../src/core/agentRun.ts";
@@ -168,6 +169,7 @@ describe("the user's choice", () => {
         { agent: "claude", mode: "follow", follows: "auto", setting: "auto" },
         { agent: "codex", mode: "follow", follows: "full", setting: "danger-full-access" },
         { agent: "opencode", mode: "edit", follows: "edit" },
+        { agent: "antigravity", mode: "follow", follows: "settings" },
       ]);
     }),
   );
@@ -204,7 +206,24 @@ describe("the user's choice", () => {
 
       const views = yield* inApp(agentPermissions());
 
-      expect(views.map((view) => view.mode)).toEqual(["follow", "full", "edit"]);
+      expect(views.map((view) => view.mode)).toEqual(["follow", "full", "edit", "follow"]);
+    }),
+  );
+
+  it.live("clamps Antigravity to auto when full was stored for it", () =>
+    Effect.gen(function* () {
+      const { fs, appDir, inApp } = yield* permissionsSetup;
+
+      yield* fs.writeFileString(
+        join(appDir, "agents.json"),
+        JSON.stringify({ antigravity: { permissions: "full" } }),
+      );
+
+      const views = yield* inApp(agentPermissions());
+      const antigravity = views.find((view) => view.agent === "antigravity");
+
+      expect(antigravity).toEqual({ agent: "antigravity", mode: "auto", follows: "settings" });
+      expect(yield* inApp(runPermissions("antigravity"))).toEqual({ antigravityMode: "auto" });
     }),
   );
 

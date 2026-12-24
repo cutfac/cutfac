@@ -17,6 +17,7 @@ const NATIVE: Readonly<Record<AgentName, string>> = {
   claude: "/Users/ada/.local/share/claude/versions/2.1.1",
   opencode: "/Users/ada/.opencode/bin/opencode",
   codex: "/Users/ada/.codex/packages/standalone/releases/0.125.0-aarch64-apple-darwin/bin/codex",
+  antigravity: "/Users/ada/.local/bin/agy",
 };
 
 const installed = (agent: AgentName, version: string): Option.Option<AgentRelease> =>
@@ -76,7 +77,9 @@ describe("availableAgentUpdate", () => {
   });
 });
 
-const RELEASE_URL: Readonly<Record<AgentName, string>> = {
+type RegistryAgent = Exclude<AgentName, "antigravity">;
+
+const RELEASE_URL: Readonly<Record<RegistryAgent, string>> = {
   claude: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest",
   codex: "https://registry.npmjs.org/@openai/codex/latest",
   opencode: "https://registry.npmjs.org/@opencode/cli/latest",
@@ -94,7 +97,7 @@ const OPENCODE_V2_PATH = "/opt/homebrew/Cellar/opencode-v2/2.5.0/bin/opencode";
 
 const OPENCODE_V2_URL = "https://opencode.ai/update/api/latest/cli/homebrew";
 
-const agentNames: ReadonlyArray<AgentName> = ["claude", "codex", "opencode"];
+const agentNames: ReadonlyArray<RegistryAgent> = ["claude", "codex", "opencode"];
 
 type Reply = Response | "network" | "hang";
 
@@ -139,7 +142,7 @@ const latestOf = (agent: AgentName, installedAt?: string) =>
     return yield* latest.latest(agent, installedAt);
   });
 
-const answersFor = (versions: Readonly<Record<AgentName, string>>) => (url: string) => {
+const answersFor = (versions: Readonly<Record<RegistryAgent, string>>) => (url: string) => {
   const agent = agentNames.find((name) => RELEASE_URL[name] === url);
 
   return Response.json({ version: agent === undefined ? "" : versions[agent] });
@@ -148,7 +151,7 @@ const answersFor = (versions: Readonly<Record<AgentName, string>>) => (url: stri
 describe("AgentLatest", () => {
   latestIt.effect("asks each agent's npm registry endpoint and reads its latest version", () =>
     Effect.gen(function* () {
-      const versions: Readonly<Record<AgentName, string>> = {
+      const versions: Readonly<Record<RegistryAgent, string>> = {
         claude: "2.1.400",
         codex: "0.180.0",
         opencode: "2.5.0",
@@ -163,6 +166,19 @@ describe("AgentLatest", () => {
 
       expect(values).toEqual(agentNames.map((agent) => Option.some(versions[agent])));
       expect(asked.toSorted()).toEqual(agentNames.map((agent) => RELEASE_URL[agent]).toSorted());
+    }),
+  );
+
+  latestIt.effect("reads the CLI release rather than the IDE from Antigravity's feed", () =>
+    Effect.gen(function* () {
+      const { client, asked } = fakeHttp(() =>
+        Response.json({ latest: { ide: { version: "2.0.0" }, cli: { version: "1.5.30" } } }),
+      );
+
+      const value = yield* withLatest(client, latestOf("antigravity", NATIVE.antigravity));
+
+      expect(asked).toEqual(["https://antigravity.google/api/releases.json"]);
+      expect(value).toEqual(Option.some("1.5.30"));
     }),
   );
 
@@ -270,7 +286,7 @@ describe("AgentLatest", () => {
 
   latestIt.effect("caches each agent's latest version for six hours", () =>
     Effect.gen(function* () {
-      const versions: Readonly<Record<AgentName, string>> = {
+      const versions: Readonly<Record<RegistryAgent, string>> = {
         claude: "2.1.400",
         codex: "0.180.0",
         opencode: "2.5.0",

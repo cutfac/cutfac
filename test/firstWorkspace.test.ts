@@ -11,7 +11,9 @@ import {
   firstWorkspacePlan,
   type FirstWorkspaceInput,
 } from "../electron/firstWorkspace.ts";
+import { loadDraft, OnboardingDraft, saveDraft, Settings } from "../electron/settings.ts";
 import { WorkspaceServer } from "../electron/workspaceServer.ts";
+import type { AgentName } from "../src/core/schema.ts";
 import { testEffect } from "./effect.ts";
 
 const it = testEffect(BunServices.layer);
@@ -73,30 +75,40 @@ const fakeApi = (api: Ref.Ref<Api>) =>
     }),
   );
 
-const alwaysServing = Effect.gen(function* () {
-  const crashes = yield* Queue.unbounded<string>();
+interface ServeCall {
+  readonly workspace: string;
+  readonly agent: AgentName | undefined;
+}
 
-  const sidecar = {
-    playbackId: "first",
-    url: URL_BASE,
-    port: 4317,
-    stop: Effect.void,
-    kill: Effect.void,
-  };
+const alwaysServing = (served?: Ref.Ref<ReadonlyArray<ServeCall>>) =>
+  Effect.gen(function* () {
+    const crashes = yield* Queue.unbounded<string>();
 
-  return WorkspaceServer.of({
-    serve: () => Effect.succeedSome(sidecar),
-    active: Effect.succeedSome(sidecar),
-    stop: Effect.void,
-    kill: Effect.void,
-    crashes,
+    const sidecar = {
+      playbackId: "first",
+      url: URL_BASE,
+      port: 4317,
+      stop: Effect.void,
+      kill: Effect.void,
+    };
+
+    return WorkspaceServer.of({
+      serve: (workspace, agent) =>
+        (served === undefined
+          ? Effect.void
+          : Ref.update(served, (calls) => [...calls, { workspace, agent }])
+        ).pipe(Effect.as(Option.some(sidecar))),
+      active: Effect.succeedSome(sidecar),
+      stop: Effect.void,
+      kill: Effect.void,
+      crashes,
+    });
   });
-});
 
-const firstWorkspaceWith = (api: Ref.Ref<Api>) =>
+const firstWorkspaceWith = (api: Ref.Ref<Api>, served?: Ref.Ref<ReadonlyArray<ServeCall>>) =>
   FirstWorkspace.layer.pipe(
     Layer.provide([
-      Layer.effect(WorkspaceServer, alwaysServing),
+      Layer.effect(WorkspaceServer, alwaysServing(served)),
       Layer.succeed(HttpClient.HttpClient, fakeApi(api)),
     ]),
   );
@@ -228,6 +240,80 @@ describe("the first workspace", () => {
       ]);
     }),
   );
+
+  it.live("serves Antigravity alone, learns its sources and skips the reading it cannot do", () =>
+    Effect.gen(function* () {
+      const { library, api } = yield* setup;
+      const served = yield* Ref.make<ReadonlyArray<ServeCall>>([]);
+
+      const made = yield* Effect.flatMap(FirstWorkspace, (first) =>
+        first.start({
+          ...answers(library, ["https://example.com/a"]),
+          agents: Effect.succeed([{ agent: "antigravity", state: "ready" }]),
+          picked: Option.some("antigravity"),
+        }),
+      ).pipe(Effect.provide(firstWorkspaceWith(api, served)));
+
+      expect(made).toBe(path.join(library, "workspaces", "Recipes"));
+      expect(yield* Ref.get(served)).toEqual([
+        { workspace: path.join(library, "workspaces", "Recipes"), agent: "antigravity" },
+      ]);
+      expect((yield* Ref.get(api)).calls).toEqual([
+        'PATCH /api/brief {"platforms":["shorts"],"body":"Quick dinners"}',
+        "GET /api/learned",
+        'POST /api/learn {"source":"https://example.com/a"}',
+      ]);
+    }),
+  );
+
+  for (const { label, picked, reload } of [
+    { label: "the browser pick alone", picked: Option.some("antigravity"), reload: false },
+    { label: "a reloaded draft without a browser pick", picked: Option.none(), reload: true },
+    { label: "a reloaded draft over stale Claude", picked: Option.some("claude"), reload: true },
+  ] satisfies { label: string; picked: Option.Option<AgentName>; reload: boolean }[]) {
+    it.live(`keeps Antigravity from ${label} without sending sources to ready Claude`, () =>
+      Effect.gen(function* () {
+        const { library, api } = yield* setup;
+        const served = yield* Ref.make<ReadonlyArray<ServeCall>>([]);
+        const input = answers(library, ["https://example.com/a"]);
+        const settings = Settings.layer({ dir: library, defaultLibrary: library });
+
+        const draft = reload
+          ? yield* Schema.decodeEffect(OnboardingDraft)({
+              ...input.draft,
+              agent: "antigravity",
+            }).pipe(
+              Effect.flatMap(saveDraft),
+              Effect.andThen(loadDraft),
+              Effect.map(Option.getOrThrow),
+              Effect.provide(settings),
+            )
+          : input.draft;
+
+        const made = yield* Effect.flatMap(FirstWorkspace, (first) =>
+          first.start({
+            ...input,
+            draft,
+            agents: Effect.succeed([
+              { agent: "antigravity", state: "ready" },
+              { agent: "claude", state: "ready" },
+            ]),
+            picked,
+          }),
+        ).pipe(Effect.provide(firstWorkspaceWith(api, served)));
+
+        expect(made).toBe(path.join(library, "workspaces", "Recipes"));
+        expect(yield* Ref.get(served)).toEqual([
+          { workspace: path.join(library, "workspaces", "Recipes"), agent: "antigravity" },
+        ]);
+        expect((yield* Ref.get(api)).calls).toEqual([
+          'PATCH /api/brief {"platforms":["shorts"],"body":"Quick dinners"}',
+          "GET /api/learned",
+          'POST /api/learn {"source":"https://example.com/a"}',
+        ]);
+      }),
+    );
+  }
 
   it.live("adds only what is new when answered again, and starts no second reading", () =>
     Effect.gen(function* () {

@@ -26,6 +26,8 @@ export { slugify } from "./fileName.ts";
 
 export const ANY_CHANGE = "";
 
+type Outcome<A> = Effect.Effect<A, WorkspaceError>;
+
 export interface FileStat {
   readonly size: number;
   /** Milliseconds since the epoch. */
@@ -42,10 +44,7 @@ export type Peek =
   | { readonly dir: true; readonly names: ReadonlyArray<string> }
   | { readonly dir: false };
 
-/**
- * Every filesystem read and write for a workspace goes through this service, so callers only
- * ever see workspace-relative paths and nothing can leave the root.
- */
+/** All workspace reads and writes go through here, with relative paths confined to the root. */
 export class Workspace extends Context.Service<
   Workspace,
   {
@@ -58,23 +57,19 @@ export class Workspace extends Context.Service<
     readonly exists: (rel: string) => Effect.Effect<boolean, WorkspaceError>;
     readonly readText: (rel: string) => Effect.Effect<string, WorkspaceError>;
     readonly writeText: (rel: string, text: string) => Effect.Effect<void, WorkspaceError>;
+    /** Replace existing file privately; fails without owner rw. Use claimFile for new files. */
+    readonly replacePrivateText: (rel: string, text: string) => Outcome<void>;
     readonly writeBytes: (rel: string, bytes: Uint8Array) => Effect.Effect<void, WorkspaceError>;
-    readonly readYaml: <A, I>(
-      rel: string,
-      schema: Schema.Codec<A, I>,
-    ) => Effect.Effect<A, WorkspaceError>;
+    readonly readYaml: <A, I>(rel: string, schema: Schema.Codec<A, I>) => Outcome<A>;
     readonly writeYaml: <A, I>(
       rel: string,
       schema: Schema.Codec<A, I>,
       value: A,
     ) => Effect.Effect<void, WorkspaceError>;
     readonly mkdir: (rel: string) => Effect.Effect<void, WorkspaceError>;
-    /**
-     * Take `rel` for a new folder or file in one step if nothing has the name
-     * yet; false when something does. Two callers, even in two processes, can't both take it.
-     */
+    /** Take a new file or folder name once; false if taken, even across processes. */
     readonly claimFolder: (rel: string) => Effect.Effect<boolean, WorkspaceError>;
-    readonly claimFile: (rel: string, contents?: string) => Effect.Effect<boolean, WorkspaceError>;
+    readonly claimFile: (rel: string, contents?: string, access?: "private") => Outcome<boolean>;
     readonly copy: (fromRel: string, toRel: string) => Effect.Effect<void, WorkspaceError>;
     /** Copy a folder and everything in it, keeping files already at the destination. */
     readonly copyTree: (fromRel: string, toRel: string) => Effect.Effect<void, WorkspaceError>;
@@ -85,10 +80,7 @@ export class Workspace extends Context.Service<
     /** Direct children, without dotfiles, sorted by name. Empty when the folder is missing. */
     readonly list: (rel: string) => Effect.Effect<ReadonlyArray<Entry>, WorkspaceError>;
     readonly remove: (rel: string) => Effect.Effect<void, WorkspaceError>;
-    /**
-     * Look at an absolute path the user named, inside the workspace or not, without changing it.
-     * Folder names come without dotfiles, sorted.
-     */
+    /** Inspect any absolute path without changing it; sorted visible folder names, or a file. */
     readonly peek: (full: string) => Effect.Effect<Peek, WorkspaceError>;
     /** Up to `maxBytes` from the start of a file the user named, inside the workspace or not. */
     readonly peekText: (full: string, maxBytes: number) => Effect.Effect<string, WorkspaceError>;
@@ -97,20 +89,12 @@ export class Workspace extends Context.Service<
       full: string,
       maxBytes: number,
     ) => Effect.Effect<Uint8Array, WorkspaceError>;
-    /**
-     * Run `effect` while no other effect holding `key` runs, such as two read-modify-writes of one
-     * file. Not reentrant: `effect` must not take the same key.
-     */
+    /** Serialize effects sharing a key, such as one file's read-modify-write; not reentrant. */
     readonly exclusive: <A, E, R>(
       key: string,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
-    /**
-     * Workspace-relative paths that changed on disk, without dot folders, `dist`, or
-     * `node_modules`. A subscriber that falls too far behind gets `ANY_CHANGE` once instead of
-     * the paths it missed, and should re-read everything. The stream ends if the platform cannot
-     * watch the folder.
-     */
+    /** Changed paths (no dot dirs, dist, node_modules); lag sends ANY_CHANGE; ends if unwatchable. */
     readonly changes: Stream.Stream<string>;
     readonly fileChanges: (file: string) => Stream.Stream<void>;
     readonly safeDirectory: (dir: string) => Effect.Effect<void, WorkspaceError>;
@@ -130,6 +114,8 @@ export class Workspace extends Context.Service<
 export type WorkspaceService = Workspace["Service"];
 
 const IGNORED_SEGMENTS = new Set(["node_modules", "dist"]);
+
+const PRIVATE_FILE = { flag: "wx", mode: 0o600 } as const;
 
 const ignoredChange = (rel: string) =>
   rel.split("/").some((segment) => segment.startsWith(".") || IGNORED_SEGMENTS.has(segment));
@@ -226,6 +212,19 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     yield* replace(relPath, full, (temp) => fs.writeFileString(temp, text));
   });
 
+  const replacePrivateText = Effect.fn("Workspace.replacePrivateText")(function* (
+    relPath: string,
+    text: string,
+  ) {
+    const full = yield* abs(relPath);
+    const info = yield* fs.stat(full).pipe(Effect.mapError(fileFailure("read", relPath)));
+
+    if ((info.mode & 0o600) !== 0o600)
+      return yield* new WorkspaceError({ message: `Refusing ${relPath}: owner rw required` });
+
+    yield* replace(relPath, full, (temp) => fs.writeFileString(temp, text, PRIVATE_FILE));
+  });
+
   const writeBytes = Effect.fn("Workspace.writeBytes")(function* (
     relPath: string,
     bytes: Uint8Array,
@@ -266,7 +265,6 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
   const claimed = (relPath: string, create: (full: string) => Effect.Effect<void, PlatformError>) =>
     Effect.gen(function* () {
       const full = yield* abs(relPath);
-
       yield* ensureParent(full, relPath);
 
       return yield* create(full).pipe(
@@ -283,8 +281,11 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     claimed(relPath, (full) => fs.makeDirectory(full)),
   );
 
-  const claimFile = Effect.fn("Workspace.claimFile")((relPath: string, contents = "") =>
-    claimed(relPath, (full) => fs.writeFileString(full, contents, { flag: "wx" })),
+  const claimFile = Effect.fn("Workspace.claimFile")(
+    (relPath: string, contents = "", access?: "private") =>
+      claimed(relPath, (full) =>
+        fs.writeFileString(full, contents, access === "private" ? PRIVATE_FILE : { flag: "wx" }),
+      ),
   );
 
   const copy = Effect.fn("Workspace.copy")(function* (fromRel: string, toRel: string) {
@@ -451,6 +452,7 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     exists,
     readText,
     writeText,
+    replacePrivateText,
     writeBytes,
     readYaml,
     writeYaml,

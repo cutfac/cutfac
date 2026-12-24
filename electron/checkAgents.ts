@@ -1,5 +1,5 @@
 /**
- * `bun run check:agents [--no-save] [claude] [codex] [opencode]` checks that the agent CLIs installed here
+ * `bun run check:agents [--no-save] [agent ...]` checks that the agent CLIs installed here
  * still speak what Cutfac expects. Each one runs headless in a throwaway workspace, built with the
  * same command lines a board run uses, and makes one call to this workspace's MCP server. The
  * output must give Cutfac's parsers a session id, a reply and a tool event, and a second turn must
@@ -20,10 +20,12 @@ import {
   runMcpConfig,
 } from "../src/core/agents.ts";
 import { detectAgentRelease, outdatedAgent, versionOf } from "../src/core/agentVersion.ts";
+import { antigravityRunAuth } from "../src/core/antigravity.ts";
+import { requireAntigravityBoard } from "../src/core/antigravityMcp.ts";
 import { codexServers } from "../src/core/mcpServers.ts";
 import { openCodeEnv } from "../src/core/openCode.ts";
 import { which } from "../src/core/process.ts";
-import { AGENTS, type AgentName } from "../src/core/schema.ts";
+import { AGENTS, type AgentName, agentBinary, isAcpAgent } from "../src/core/schema.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { TURN_TIMEOUT_SECONDS, type TurnReading, runTurn } from "./checkTurn.ts";
 import { runScript, scriptLog } from "./script.ts";
@@ -195,12 +197,27 @@ const checkWorkspace = Effect.gen(function* () {
  */
 const serverOptions = Effect.fnUntraced(
   function* (agent: AgentName, bin: string, workspace: string) {
+    // The diagnostic only reads workspace_overview. A non-live token denies writes.
+    const diagnostic = { item: "agent-check", request: "check", run: "check" };
+
     const launch = mcpLaunch(
       { command: process.execPath, args: [path.join(root, "src", "cli.ts")] },
       workspace,
+      agent === "antigravity" ? diagnostic : undefined,
+      { noFeedback: agent === "antigravity" },
     );
 
     if (agent === "opencode") return { openCodeLaunch: launch, env: yield* openCodeEnv };
+
+    if (agent === "antigravity") {
+      yield* requireAntigravityBoard();
+
+      return {
+        antigravityLaunch: launch,
+        ...(yield* antigravityRunAuth(bin)),
+        env: { CUTFAC_ACP_BOARD: "1" },
+      };
+    }
 
     if (agent === "claude") return { mcpConfig: yield* runMcpConfig(launch) };
 
@@ -243,14 +260,15 @@ const checkTurn = Effect.fnUntraced(function* (
   const startedAt = yield* Clock.currentTimeMillis;
   const output = yield* runTurn(invocation, workspace);
   const reading = output.reading;
+  const expected = { tool: name === "first", reply: name === "first" ? REPLY : REMEMBERED };
+  const problemsRead = turnProblems(output.code, reading, expected);
 
   const problems = [
     output.timedOut ? `did not finish in ${TURN_TIMEOUT_SECONDS} seconds` : undefined,
-    ...turnProblems(output.code, reading, {
-      tool: name === "first",
-      reply: name === "first" ? REPLY : REMEMBERED,
-    }),
-    ...(output.code !== 0 && output.stderr.trim() !== ""
+    ...(agent === "antigravity" && problemsRead.length > 0
+      ? ["Antigravity did not complete the expected MCP turn. Check sign-in and MCP settings."]
+      : problemsRead),
+    ...(agent !== "antigravity" && output.code !== 0 && output.stderr.trim() !== ""
       ? [`stderr: ${output.stderr.trim().split("\n").slice(-3).join(" / ")}`]
       : []),
   ].filter((problem) => problem !== undefined);
@@ -261,7 +279,9 @@ const checkTurn = Effect.fnUntraced(function* (
     const tools = reading.tools.length === 0 ? "no tool call" : `tool ${reading.tools.join(", ")}`;
 
     yield* log(
-      `  ${name} turn ok in ${seconds}s: ${tools}, reply ${JSON.stringify(reading.reply)}`,
+      agent === "antigravity"
+        ? `  ${name} turn ok in ${seconds}s`
+        : `  ${name} turn ok in ${seconds}s: ${tools}, reply ${JSON.stringify(reading.reply)}`,
     );
   } else {
     yield* log(`  ${name} turn FAILED after ${seconds}s:`);
@@ -272,7 +292,7 @@ const checkTurn = Effect.fnUntraced(function* (
     name,
     problems,
     reading,
-    lines: fixtureLines(output.lines.join("\n"), yield* places(workspace)),
+    lines: isAcpAgent(agent) ? [] : fixtureLines(output.lines.join("\n"), yield* places(workspace)),
   };
 
   return checked;
@@ -295,7 +315,7 @@ const places = Effect.fnUntraced(function* (workspace: string) {
 /** Checks `agent` and says whether it passed; with `save`, a pass also writes its fixtures. */
 const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean) {
   const fs = yield* FileSystem.FileSystem;
-  const found = yield* which(agent);
+  const found = yield* which(agentBinary(agent));
 
   if (Option.isNone(found)) {
     yield* log(`${agent}: FAILED. It is not installed or not on PATH.`);
@@ -304,20 +324,24 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
   }
 
   const bin = found.value;
-  const release = yield* detectAgentRelease(bin);
-  const outdated = outdatedAgent(agent, release);
-
-  yield* log(`${agent} ${versionOf(release) ?? "(version unknown)"}`);
-
-  if (Option.isSome(outdated)) {
-    const { minimum, update } = outdated.value;
-
-    yield* log(`  older than ${minimum}, the oldest Cutfac supports; run \`${update}\``);
-  }
 
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const workspace = yield* checkWorkspace;
+
+      if (agent === "antigravity")
+        yield* requireAntigravityBoard().pipe(Effect.provide(Workspace.layer(workspace)));
+      const release = yield* detectAgentRelease(bin);
+      const outdated = outdatedAgent(agent, release);
+
+      yield* log(`${agent} ${versionOf(release) ?? "(version unknown)"}`);
+
+      if (Option.isSome(outdated)) {
+        const { minimum, update } = outdated.value;
+
+        yield* log(`  older than ${minimum}, the oldest Cutfac supports; run \`${update}\``);
+      }
+
       const first = yield* checkTurn(agent, bin, workspace, "first");
 
       if (first.problems.length > 0) {
@@ -329,7 +353,7 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
       const second = yield* checkTurn(agent, bin, workspace, "resume", first.reading);
       const passed = second.problems.length === 0;
 
-      if (passed && save && agent !== "opencode") {
+      if (passed && save && !isAcpAgent(agent)) {
         yield* fs.makeDirectory(FIXTURES, { recursive: true });
 
         for (const turn of [first, second]) {
@@ -342,6 +366,8 @@ const checkAgent = Effect.fnUntraced(function* (agent: AgentName, save: boolean)
 
       return passed;
     }),
+  ).pipe(
+    Effect.catchTag("Conflict", (error) => Effect.as(log(`  FAILED: ${error.message}`), false)),
   );
 });
 

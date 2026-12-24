@@ -116,8 +116,8 @@ export const composerKo: ComposerMessages = {
     },
     promptCopied: (request) =>
       request === undefined
-        ? "프롬프트를 복사했어요. 이 워크스페이스의 Claude Code, Codex, OpenCode 중 하나에 붙여넣으세요."
-        : `요청 #${request} 프롬프트를 복사했어요. 이 워크스페이스의 Claude Code, Codex, OpenCode 중 하나에 붙여넣으세요.`,
+        ? "프롬프트를 복사했어요. 이 워크스페이스의 Claude Code, Codex, OpenCode, Antigravity 중 하나에 붙여넣으세요."
+        : `요청 #${request} 프롬프트를 복사했어요. 이 워크스페이스의 Claude Code, Codex, OpenCode, Antigravity 중 하나에 붙여넣으세요.`,
     promptReady: (request) =>
       request === undefined
         ? "프롬프트를 복사할 준비가 됐어요"
@@ -151,6 +151,7 @@ export const composerKo: ComposerMessages = {
       effort: "추론 강도",
       defaultEffort: "기본값",
       defaultModel: "기본 모델",
+      unlisted: (model) => `${model} (목록에 없음)`,
       efforts: {
         none: "없음",
         minimal: "최소",

@@ -31,7 +31,7 @@ const INSTRUCTIONS =
   "In the Cutfac app's free version, results carry a freeVersion note on how many videos are left. A FreeLimitReached failure is not a bug: " +
   "tell the user what its message says, and keep working on their existing items.";
 
-export const CutfacToolkit = Toolkit.merge(
+const CutfacBoardToolkit = Toolkit.merge(
   OverviewToolkit,
   LearnToolkit,
   ItemsToolkit,
@@ -39,47 +39,58 @@ export const CutfacToolkit = Toolkit.merge(
   EditsToolkit,
   FormatsToolkit,
   SkillToolkit,
-  FeedbackToolkit,
   BriefToolkit,
   RenderToolkit,
   StyleCheckToolkit,
 );
 
+export const CutfacToolkit = Toolkit.merge(CutfacBoardToolkit, FeedbackToolkit);
+
 /**
  * The workspace tools over stdio. Stdout carries the protocol, so logs go to stderr.
  * Needs the workspace, Stdio, and the platform services the core uses.
  */
-export const mcpLayer = Layer.mergeAll(McpServer.toolkit(CutfacToolkit), FeedbackPrompt).pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      overviewHandlers,
-      learnHandlers,
-      itemsHandlers,
-      reviewHandlers,
-      editsHandlers,
-      formatsHandlers,
-      skillHandlers,
-      feedbackHandlers,
-      briefHandlers,
-      renderHandlers,
-      styleCheckHandlers,
+export const makeMcpLayer = (options: { readonly feedback?: boolean } = {}) => {
+  const tools =
+    options.feedback === false
+      ? McpServer.toolkit(CutfacBoardToolkit)
+      : Layer.mergeAll(McpServer.toolkit(CutfacToolkit), FeedbackPrompt).pipe(
+          Layer.provide(feedbackHandlers),
+        );
+
+  return tools.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        overviewHandlers,
+        learnHandlers,
+        itemsHandlers,
+        reviewHandlers,
+        editsHandlers,
+        formatsHandlers,
+        skillHandlers,
+        briefHandlers,
+        renderHandlers,
+        styleCheckHandlers,
+      ),
     ),
-  ),
-  Layer.provide(ComposeMemory.layer),
-  Layer.provide(
-    McpServer.layerStdio({
-      name: SERVER_NAME,
-      version: MCP_VERSION,
-      instructions: INSTRUCTIONS,
-      protocols: [
-        McpProtocol.v2025_11_25,
-        McpProtocol.v2025_06_18,
-        McpProtocol.v2025_03_26,
-        McpProtocol.v2024_11_05,
-      ],
-    }),
-  ),
-  // Provided last so it is built first: the stdio server starts taking requests once it is built.
-  Layer.provide(SkillSync),
-  Layer.provide(Layer.succeed(Logger.LogToStderr, true)),
-);
+    Layer.provide(ComposeMemory.layer),
+    Layer.provide(
+      McpServer.layerStdio({
+        name: SERVER_NAME,
+        version: MCP_VERSION,
+        instructions: INSTRUCTIONS,
+        protocols: [
+          McpProtocol.v2025_11_25,
+          McpProtocol.v2025_06_18,
+          McpProtocol.v2025_03_26,
+          McpProtocol.v2024_11_05,
+        ],
+      }),
+    ),
+    // Provided last so it is built first: the stdio server starts taking requests once it is built.
+    Layer.provide(SkillSync),
+    Layer.provide(Layer.succeed(Logger.LogToStderr, true)),
+  );
+};
+
+export const mcpLayer = makeMcpLayer();

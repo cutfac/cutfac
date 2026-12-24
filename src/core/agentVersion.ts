@@ -3,7 +3,7 @@ import { Effect, Option, Semaphore } from "effect";
 import { AgentLatest, homebrewInstall } from "./agentLatest.ts";
 import { CommandFailed } from "./errors.ts";
 import { realProgram, run, runChecked, which } from "./process.ts";
-import { AGENTS, type AgentName } from "./schema.ts";
+import { AGENTS, type AgentName, agentBinary } from "./schema.ts";
 
 /**
  * The oldest release of each agent CLI that Cutfac's flags and output parsing are known to work
@@ -21,6 +21,7 @@ export const MIN_AGENT_VERSION: Readonly<Record<AgentName, string>> = {
   // picker reads, is older.
   codex: "0.128.0",
   opencode: "2.4.5",
+  antigravity: "1.6.0",
 };
 
 /** How each agent is named to the people reading a warning. */
@@ -28,6 +29,7 @@ export const AGENT_TITLE: Readonly<Record<AgentName, string>> = {
   claude: "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
+  antigravity: "Antigravity",
 };
 
 /** A three-part release number on its own, not a piece of an address or a longer number. */
@@ -73,6 +75,8 @@ function updateArgs(agent: AgentName, release: AgentRelease): readonly [string, 
   }
 
   if (agent === "opencode") return [agent, "upgrade"];
+
+  if (agent === "antigravity") return ["agy", "update"];
 
   if (agent === "claude" || !isOlderVersion(release.version, CODEX_UPDATES_ITSELF)) {
     return [agent, "update"];
@@ -163,7 +167,7 @@ export const detectAgentRelease = (bin: string) =>
   );
 
 export const installedRelease = (agent: AgentName) =>
-  Effect.flatMap(which(agent), (bin) =>
+  Effect.flatMap(which(agentBinary(agent)), (bin) =>
     Option.match(bin, { onNone: () => Effect.succeedNone, onSome: detectAgentRelease }),
   );
 

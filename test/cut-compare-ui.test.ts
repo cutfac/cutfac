@@ -172,7 +172,7 @@ for (const mode of ["merging", "previewing"]) {
           agent: "claude",
           statuses: undefined,
           steering: false,
-          picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
+          picks: { claude: {}, codex: {}, opencode: {}, antigravity: {}, queue: {} },
           files: { paths: [], uploading: 0, add: noop, attach: noop, detach: noop, clear: noop },
           onSend: async () => "kept" as const,
         },

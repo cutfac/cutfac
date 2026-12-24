@@ -22,6 +22,7 @@ export const approvalEn = {
   /** A badge on a request that lets the agent reach the internet. */
   network: "Internet access",
   allow: "Allow",
+  once: "Allow once",
   always: "Always allow",
   /** Under the answers: what Always allow stops the agent asking about, and for how long. */
   keeps: (agent: string, rules: ReadonlyArray<string>, session: boolean): ReactNode => {
@@ -40,11 +41,21 @@ export const approvalEn = {
   deny: "Deny",
   /** The agent's questions, asked with its own tool. */
   question: {
+    required: "Required",
+    optional: "Optional",
+    customRequired: "Written answer required",
+    number: "Number",
+    integer: "Whole number",
+    text: "Characters",
+    list: "Choices",
+    invalid: "Check your answer",
     /** In the field for an answer of the user's own. */
     other: "Or write your own",
     /** In the field for a secret the agent asks for. */
     secret: "Type it here",
     send: "Send",
+    decline: "Decline",
+    cancel: "Cancel",
     /** Goes on without answering. */
     skip: "Skip",
   },

@@ -9,6 +9,7 @@ export const settingsEn = {
       claude: "Claude Code",
       codex: "Codex",
       opencode: "OpenCode",
+      antigravity: "Antigravity",
       queue: "Copy-paste queue",
     } satisfies Record<AgentChoice, string>,
     connectTitle: "Your agents",
@@ -22,16 +23,16 @@ export const settingsEn = {
       queue: "Queue",
       description: {
         steer: (key: string) =>
-          `While the agent works, Enter sends a message right away. ${key} queues it for the next turn.`,
+          `While the agent works, Enter sends a message right away. ${key} queues it for the next turn. OpenCode and Antigravity always queue.`,
         queue: (key: string) =>
-          `While the agent works, Enter queues a message for the next turn. ${key} sends it right away.`,
+          `While the agent works, Enter queues a message for the next turn. ${key} sends it right away. OpenCode and Antigravity always queue.`,
       },
     },
     dictation: {
       title: "Dictation",
       correct: "Automatically correct dictation with AI",
       description:
-        "Audio stays on this Mac. With Claude Code or Codex selected, only the new transcript goes to that agent for correction. This may count toward your usage. OpenCode skips automatic correction.",
+        "Audio stays on this Mac. With Claude Code or Codex selected, only the new transcript goes to that agent for correction. This may count toward your usage. OpenCode and Antigravity skip automatic correction.",
     },
     workspaceTitle: "Your workspace",
     workspaceBody:

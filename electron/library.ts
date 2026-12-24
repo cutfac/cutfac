@@ -102,23 +102,34 @@ export const MakingWorkspace = Schema.Struct({
 const MAX_TRIES = 9;
 
 /** The agents in the order the first one ready runs the reading. */
-const ORDER: ReadonlyArray<AgentName> = ["claude", "codex", "opencode"];
+const ORDER: ReadonlyArray<AgentName> = ["claude", "codex", "opencode", "antigravity"];
 
 /** `name`, then `name 2`, `name 3` and on. */
 export const candidateNames = (name: string): string[] =>
   Array.from({ length: MAX_TRIES }, (_, index) => (index === 0 ? name : `${name} ${index + 1}`));
 
-/**
- * The agent the workspace works with: the one the user picked when it is ready, else Claude Code
- * when it is, else the first that is.
- */
+/** A ready agent, without delegating an explicit Antigravity choice. */
 export const readingAgent = (
   setups: ReadonlyArray<Pick<AgentSetup, "agent" | "state">>,
   picked: Option.Option<AgentName> = Option.none(),
-): AgentName | undefined =>
-  [...Option.toArray(picked), ...ORDER].find((agent) =>
+): AgentName | undefined => {
+  const candidates = Option.toArray(picked);
+
+  if (!Option.contains(picked, "antigravity")) candidates.push(...ORDER);
+
+  return candidates.find((agent) =>
     setups.some((setup) => setup.agent === agent && setup.state === "ready"),
   );
+};
+
+export const importReadingAgent = (
+  setups: ReadonlyArray<Pick<AgentSetup, "agent" | "state">>,
+  picked: Option.Option<AgentName> = Option.none(),
+): AgentName | undefined => {
+  const agent = readingAgent(setups, picked);
+
+  return agent === "antigravity" ? undefined : agent;
+};
 
 /** A source as the user typed it and as learning saved it, to tell one learned already. */
 export const sameSource = (given: string, saved: string) => {

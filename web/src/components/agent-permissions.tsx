@@ -1,3 +1,4 @@
+import { Match } from "effect";
 import { TriangleAlertIcon } from "lucide-react";
 import { useId, useState } from "react";
 
@@ -25,16 +26,24 @@ const MODES: ReadonlyArray<PermissionMode> = ["follow", "edit", "auto", "full"];
 const warns = (access: Access) => access === "full" || access === "limited";
 
 /** What `access` comes to for runs of an agent named `name`. */
-function accessText(access: Access, name: string, t: Messages) {
+function accessText(access: Access, agent: PermissionView["agent"], name: string, t: Messages) {
   switch (access) {
     case "asks":
+      return t.permissions.access.asks(name);
     case "auto":
-      return t.permissions.access[access](name);
+      return agent === "antigravity"
+        ? t.permissions.access.autoAntigravity
+        : t.permissions.access.auto(name);
     case "edit":
+      return agent === "antigravity"
+        ? t.permissions.access.editAntigravity
+        : t.permissions.access.edit;
     case "unasked":
     case "full":
     case "limited":
       return t.permissions.access[access];
+    case "settings":
+      return t.permissions.access.settings(name);
   }
 }
 
@@ -50,7 +59,13 @@ export function AgentPermissions({ view }: { view: PermissionView }) {
   const mode = busy ?? shown.mode;
   const access = mode === "follow" ? shown.follows : mode;
   const agent = t.setup.agents[view.agent];
-  const modes: ReadonlyArray<PermissionMode> = view.agent === "opencode" ? ["edit", "full"] : MODES;
+
+  const modes: ReadonlyArray<PermissionMode> = Match.value(view.agent).pipe(
+    Match.when("opencode", (): ReadonlyArray<PermissionMode> => ["edit", "full"]),
+    Match.when("antigravity", (): ReadonlyArray<PermissionMode> => ["follow", "edit", "auto"]),
+    Match.orElse((): ReadonlyArray<PermissionMode> => MODES),
+  );
+
   const items = modes.map((value) => ({ value, label: t.permissions.modes[value] }));
 
   const choose = (next: PermissionMode) => {
@@ -94,10 +109,11 @@ export function AgentPermissions({ view }: { view: PermissionView }) {
       >
         {warns(access) ? <TriangleAlertIcon className="mt-px size-3.5 shrink-0" /> : null}
         <span>
-          {mode === "follow"
+          {mode === "follow" && access !== "settings"
             ? `${t.permissions.followed(agent, shown.setting !== undefined)} `
             : null}
-          {accessText(access, agent, t)}
+          {accessText(access, view.agent, agent, t)}
+          {view.agent === "antigravity" ? ` ${t.permissions.antigravityScope}` : null}
         </span>
       </p>
       <FieldError className="select-text">{failure}</FieldError>

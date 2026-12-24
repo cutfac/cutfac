@@ -39,6 +39,7 @@ export const libraryKo: LibraryMessages = {
     showLess: "접기",
     nothingKept: "에이전트가 여기서 간추린 내용이 없어요.",
     readNow: "지금 읽기",
+    readWith: (agent) => `${agent}로 지금 읽기`,
     readNowHint: (count) =>
       count === 1
         ? "에이전트가 새 자료를 지금 읽어요."
@@ -121,11 +122,22 @@ export const libraryKo: LibraryMessages = {
   imports: {
     listTitle: "가져오는 중",
     agent: "에이전트",
+    checking: "사용할 수 있는 에이전트를 확인하는 중…",
+    checkFailed: "사용할 수 있는 에이전트를 확인하지 못했어요.",
+    choose: "에이전트 선택",
+    otherAgent:
+      "Antigravity는 이 작업을 지원하지 않아요. 이번 요청만 맡길 다른 에이전트를 골라 주세요.",
     start: "가져오기",
     noAgent: (link) => (
       <>
         설치된 에이전트가 없어요. {link("에이전트를 연결")}하거나, 프롬프트를 복사해 쓰던 에이전트에
         붙여 넣으세요.
+      </>
+    ),
+    noImportAgent: (link) => (
+      <>
+        Antigravity는 템플릿 가져오기와 자료 바로 읽기를 지원하지 않아요.{" "}
+        {link("Claude Code, Codex, OpenCode 중 하나를 설정")}해 주세요.
       </>
     ),
     state: {

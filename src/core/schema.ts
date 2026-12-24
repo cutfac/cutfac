@@ -54,11 +54,23 @@ export const Aspect = Schema.Literals(ASPECTS);
 
 export type Aspect = typeof Aspect.Type;
 
-export const AGENTS = ["claude", "codex", "opencode"] as const;
+export const AGENTS = ["claude", "codex", "opencode", "antigravity"] as const;
 
 export const AgentName = Schema.Literals(AGENTS);
 
 export type AgentName = typeof AgentName.Type;
+
+export const AGENT_BINARY: Readonly<Record<AgentName, string>> = {
+  claude: "claude",
+  codex: "codex",
+  opencode: "opencode",
+  antigravity: "agy",
+};
+
+export const agentBinary = (agent: AgentName): string => AGENT_BINARY[agent];
+
+export const isAcpAgent = (agent: AgentName): boolean =>
+  agent === "opencode" || agent === "antigravity";
 
 /** Where an edit request goes: an agent CLI, or the queue for a later copy-paste. */
 export const AgentChoice = Schema.Literals([...AGENTS, "queue"]);
@@ -425,7 +437,9 @@ export const ItemDoc = Schema.Struct({
   feedback: Schema.Array(Feedback).pipe(withDefault([])),
   sessions: Schema.Record(AgentName, Schema.optional(Schema.String))
     .annotate(
-      describe("saved CLI sessions; Claude Code and OpenCode resume their sessions on this item"),
+      describe(
+        "saved CLI sessions; Claude Code, OpenCode and Antigravity resume their sessions on this item",
+      ),
     )
     .pipe(withDefault({})),
   notes: Schema.optional(Schema.String),

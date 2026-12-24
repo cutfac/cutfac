@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 
 import { BunServices } from "@effect/platform-bun";
-import { Effect, Layer, Option } from "effect";
+import { Context, Effect, Layer, Option } from "effect";
 
 import { SIGN_IN_COMMAND } from "../src/core/agentReadiness.ts";
 import { INSTALL_COMMAND, agentSetup, readiness } from "../src/core/agentSetup.ts";
 import { MIN_AGENT_VERSION } from "../src/core/agentVersion.ts";
+import { Workspace } from "../src/core/workspace.ts";
 import { testEffect } from "./effect.ts";
-import { FakeAgentDir, fakeAgents } from "./support.ts";
+import { FakeAgentDir, fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(fakeAgents, BunServices.layer));
 
@@ -35,6 +36,13 @@ const codexAnswering = (answer: string) =>
 while read -r line; do
   case "$line" in *account/read*) echo '{"id":2,"result":${answer}}' ;; esac
 done\n`,
+  );
+
+const agyAnswering = (signedIn: boolean) =>
+  answering(
+    "agy 99.0.0",
+    `[ "$*" = "login --status" ] || exit 99
+exit ${signedIn ? 0 : 1}`,
   );
 
 describe("what an installed agent needs", () => {
@@ -88,6 +96,7 @@ describe("agents on this machine", () => {
         },
         { agent: "codex", state: "missing", fix: INSTALL_COMMAND.codex },
         { agent: "opencode", state: "missing", fix: INSTALL_COMMAND.opencode },
+        { agent: "antigravity", state: "missing", fix: INSTALL_COMMAND.antigravity },
       ]);
     }),
   );
@@ -166,10 +175,39 @@ describe("agents on this machine", () => {
         "opencode",
         answering("opencode v2.4.5", `[ "$1" = models ] && echo 'opencode/sample-free'`),
       );
+      yield* fakes.bin("agy", agyAnswering(true));
+
       const setups = yield* agentSetup();
 
-      expect(setups.map((setup) => setup.state)).toEqual(["ready", "ready", "ready"]);
+      expect(setups.map((setup) => setup.state)).toEqual(["ready", "ready", "ready", "ready"]);
       expect(setups.every((setup) => setup.fix === undefined)).toBe(true);
+      expect(setups[3]).toEqual({ agent: "antigravity", state: "ready", version: "99.0.0" });
+    }),
+  );
+
+  it.live("unsupported Antigravity releases are never asked to log in during discovery", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      const ws = Context.get(yield* Layer.build(tempWorkspace()), Workspace);
+      yield* fakes.bin("agy", answering("agy 1.5.29", `: > '${ws.root}/unexpected-probe'`));
+      const setup = (yield* agentSetup())[3];
+      expect(yield* ws.exists("unexpected-probe")).toBe(false);
+      expect(setup).toMatchObject({ agent: "antigravity", state: "outdated", fix: "agy update" });
+    }),
+  );
+
+  it.live("an Antigravity sign-in that the CLI rejects needs signing in", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+
+      yield* fakes.bin("agy", agyAnswering(false));
+
+      expect((yield* agentSetup())[3]).toEqual({
+        agent: "antigravity",
+        state: "signedOut",
+        version: "99.0.0",
+        fix: SIGN_IN_COMMAND.antigravity,
+      });
     }),
   );
 });

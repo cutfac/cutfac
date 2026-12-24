@@ -5,6 +5,7 @@ import { Effect, FileSystem, Option, Path, Schema } from "effect";
 import {
   candidateNames,
   decodeWorkspaceName,
+  importReadingAgent,
   listWorkspaces,
   prepareWorkspace,
   MakingWorkspace,
@@ -112,6 +113,15 @@ describe("the first workspace's reading", () => {
       ]),
     ).toBe("codex");
     expect(readingAgent([{ agent: "claude", state: "missing" }])).toBeUndefined();
+  });
+
+  test("a ready reader can be picked explicitly but cannot replace a picked Antigravity", () => {
+    const antigravity = { agent: "antigravity", state: "ready" } as const;
+    const codex = { agent: "codex", state: "ready" } as const;
+
+    expect(importReadingAgent([antigravity])).toBeUndefined();
+    expect(importReadingAgent([antigravity, codex], Option.some("antigravity"))).toBeUndefined();
+    expect(importReadingAgent([antigravity, codex], Option.some("codex"))).toBe("codex");
   });
 
   test("the board asks for the first workspace with or without a picked agent", () => {

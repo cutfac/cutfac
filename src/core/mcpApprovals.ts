@@ -28,7 +28,7 @@ import {
   serverFingerprint,
 } from "./mcpServers.ts";
 import { which } from "./process.ts";
-import { AgentName } from "./schema.ts";
+import { AgentName, agentBinary, isAcpAgent } from "./schema.ts";
 import { Workspace } from "./workspace.ts";
 
 /** The app's record of the MCP servers the user turned on, or kept off, for runs from the board. */
@@ -171,7 +171,10 @@ const ifInstalled = <A, E, R>(
   none: A,
   found: (bin: string) => Effect.Effect<A, E, R>,
 ) =>
-  Effect.flatMap(which(agent), Option.match({ onNone: () => Effect.succeed(none), onSome: found }));
+  Effect.flatMap(
+    which(agentBinary(agent)),
+    Option.match({ onNone: () => Effect.succeed(none), onSome: found }),
+  );
 
 /**
  * Codex's list split between the plugins whose servers are in it, which the user decides on as
@@ -206,7 +209,7 @@ const claudeOffered = Effect.map(
 
 /** Every server and plugin the user could turn on here for `agent`. */
 const offeredBy = (agent: AgentName) => {
-  if (agent === "opencode") return Effect.succeed(NONE);
+  if (isAcpAgent(agent)) return Effect.succeed(NONE);
 
   return agent === "claude"
     ? ifInstalled("claude", NONE, () => claudeOffered)
@@ -215,7 +218,7 @@ const offeredBy = (agent: AgentName) => {
 
 /** `agent`'s plugins with MCP servers, read without starting it. */
 const pluginsOf = (agent: AgentName) =>
-  agent === "opencode"
+  isAcpAgent(agent)
     ? Effect.succeed([])
     : ifInstalled(agent, [], () => (agent === "claude" ? claudePlugins() : codexPlugins()));
 

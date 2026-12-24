@@ -44,7 +44,7 @@ export function ApprovalCard({
 
   // A tool the board can't name a kind for keeps the agent's own sentence for it, when it gives one.
   const title =
-    kind === "tool" && approval.title !== undefined
+    kind === "tool" && approval.once === undefined && approval.title !== undefined
       ? approval.title
       : t.approval.asks(agent, kind, approval.tool);
 
@@ -54,6 +54,9 @@ export function ApprovalCard({
       <AlertTitle>{title}</AlertTitle>
       <AlertDescription className="mt-1">
         <div className="flex flex-col gap-2.5">
+          {approval.once !== undefined && approval.title && approval.title !== approval.detail ? (
+            <div className="break-all whitespace-pre-wrap">{approval.title}</div>
+          ) : null}
           {approval.network === true ? (
             <Badge variant="secondary">
               <GlobeIcon />
@@ -67,9 +70,11 @@ export function ApprovalCard({
           )}
           {approval.reason === undefined ? null : <div>{approval.reason}</div>}
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" disabled={busy} onClick={() => answer("allow")}>
-              {t.approval.allow}
-            </Button>
+            {approval.once === false ? null : (
+              <Button size="sm" disabled={busy} onClick={() => answer("allow")}>
+                {approval.once ? t.approval.once : t.approval.allow}
+              </Button>
+            )}
             {approval.always ? (
               <Button variant="outline" size="sm" disabled={busy} onClick={() => answer("always")}>
                 {t.approval.always}

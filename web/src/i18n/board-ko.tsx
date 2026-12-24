@@ -36,6 +36,7 @@ export const boardKo: BoardMessages = {
     emptyTitle: "첫 영상을 만들어 보세요. 에이전트가 제작해요",
     emptyBody:
       "무엇을 만들지 말해 주세요. 에이전트가 브리프를 먼저 읽고 만들고, 결과는 여기서 검토하고 수정을 요청하면 돼요.",
+    unread: "저장한 자료 · 아직 다 읽지 않았어요",
     known: (titles) =>
       titles.length === 1
         ? `에이전트가 ${titles[0]}에 대해 알고 있어요`

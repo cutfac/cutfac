@@ -13,6 +13,7 @@ const RELEASE_URL: Readonly<Record<AgentName, string>> = {
   claude: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest",
   codex: "https://registry.npmjs.org/@openai/codex/latest",
   opencode: "https://registry.npmjs.org/@opencode/cli/latest",
+  antigravity: "https://antigravity.google/api/releases.json",
 };
 
 /** Where Homebrew puts the programs of a cask or formula it installed. */
@@ -53,6 +54,12 @@ const FormulaRelease = Schema.fromJsonString(
 
 const decodeVersion = Schema.decodeUnknownOption(VersionRelease);
 
+const decodeAntigravity = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ latest: Schema.Struct({ cli: Schema.Struct({ version: Version }) }) }),
+  ),
+);
+
 const decodeCask = Schema.decodeUnknownOption(CaskRelease);
 
 const decodeFormula = Schema.decodeUnknownOption(FormulaRelease);
@@ -91,8 +98,17 @@ const lookupOf = (agent: AgentName, installedAt?: string): Lookup => {
     }
   }
 
+  const url = RELEASE_URL[agent];
+
+  if (agent === "antigravity") {
+    return {
+      url,
+      read: (text) => Option.map(decodeAntigravity(text), (release) => release.latest.cli.version),
+    };
+  }
+
   return {
-    url: RELEASE_URL[agent],
+    url,
     read: (text) => Option.map(decodeVersion(text), (release) => release.version),
   };
 };

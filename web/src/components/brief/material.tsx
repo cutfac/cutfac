@@ -16,6 +16,7 @@ import { toast } from "sonner";
 
 import { MaterialCard } from "@/components/brief/material-add";
 import { useFirstReading } from "@/components/first-ideas";
+import { ImportAgentField, useImportAgent } from "@/components/import-agent";
 import { ErrorAlert, ListSkeleton, Section } from "@/components/page";
 import { SelectionArea } from "@/components/selection-area";
 import { Button } from "@/components/ui/button";
@@ -31,11 +32,18 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { cn, safeHttpUrl } from "@/lib/utils";
 
-import { api, fileUrl, type Learned, type LearnedKind, type LearnedList } from "../../api.ts";
-import { useAgentStatuses, useLive, type Live } from "../../hooks.ts";
+import {
+  api,
+  fileUrl,
+  type AgentChoice,
+  type Learned,
+  type LearnedKind,
+  type LearnedList,
+} from "../../api.ts";
+import { useLive, type Live } from "../../hooks.ts";
 import { useLocale, useMessages } from "../../i18n/index.ts";
-import { importAgent } from "../../lib/imports.ts";
 import { LiveState } from "../../lib/live.ts";
+import { agentLabel } from "../../lib/models.ts";
 import { errorText } from "../../lib/notify.ts";
 
 const KIND_ICONS: Record<LearnedKind, LucideIcon> = {
@@ -110,11 +118,7 @@ function ReadNow({
   onStarted: () => void;
 }) {
   const t = useMessages();
-  const locale = useLocale();
-  const statuses = useAgentStatuses();
-  const { data: ws } = useLive("workspace", api.workspace);
-  const [starting, setStarting] = useState(false);
-  const agent = importAgent(ws?.config.agent.default, statuses);
+  const { data: ws, state, reload } = useLive("workspace", api.workspace);
 
   if (reading)
     return (
@@ -126,8 +130,54 @@ function ReadNow({
 
   if (unread === 0) return null;
 
+  if (LiveState.$is("Failed")(state)) return <RetryReading retry={reload} />;
+
+  if (ws === undefined) return <Spinner aria-label={t.imports.checking} />;
+
+  return (
+    <ReadAction
+      key={ws.root}
+      preferred={ws.config.agent.default}
+      unread={unread}
+      onStarted={onStarted}
+    />
+  );
+}
+
+function RetryReading({ retry }: { retry: () => void }) {
+  const t = useMessages();
+
+  return (
+    <div className="flex max-w-56 flex-col items-end gap-1 text-right">
+      <span role="alert" className="text-xs text-muted-foreground">
+        {t.imports.checkFailed}
+      </span>
+      <Button type="button" size="sm" variant="outline" onClick={retry}>
+        {t.imports.retry}
+      </Button>
+    </div>
+  );
+}
+
+function ReadAction({
+  preferred,
+  unread,
+  onStarted,
+}: {
+  preferred: AgentChoice;
+  unread: number;
+  onStarted: () => void;
+}) {
+  const t = useMessages();
+  const locale = useLocale();
+  const choice = useImportAgent(preferred);
+  const { agent, loading, available } = choice;
+  const [starting, setStarting] = useState(false);
+
+  if (choice.failed) return <RetryReading retry={choice.retry} />;
+
   function start() {
-    if (Option.isNone(agent)) return;
+    if (starting || Option.isNone(agent)) return;
     setStarting(true);
     api
       .startImport({ kind: "learn", agent: agent.value, locale })
@@ -136,16 +186,46 @@ function ReadNow({
       .finally(() => setStarting(false));
   }
 
-  return (
+  const confirm = (
     <Button
       size="sm"
       disabled={starting || Option.isNone(agent)}
-      title={Option.isNone(agent) ? t.learn.noAgent : t.learn.readNowHint(unread)}
+      title={
+        loading
+          ? t.imports.checking
+          : available.length === 0
+            ? t.learn.noAgent
+            : t.learn.readNowHint(unread)
+      }
       onClick={start}
     >
-      {starting ? <Spinner data-icon="inline-start" /> : <SparklesIcon data-icon="inline-start" />}
-      {t.learn.readNow}
+      {starting || loading ? (
+        <Spinner data-icon="inline-start" />
+      ) : (
+        <SparklesIcon data-icon="inline-start" />
+      )}
+      {Option.isSome(agent) ? t.learn.readWith(agentLabel(agent.value)) : t.learn.readNow}
     </Button>
+  );
+
+  if (loading || !choice.antigravity || (preferred !== "antigravity" && Option.isSome(agent)))
+    return confirm;
+
+  return (
+    <Popover>
+      <PopoverTrigger render={<Button size="sm" />}>
+        <SparklesIcon data-icon="inline-start" />
+        {t.learn.readNow}…
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-80">
+        <PopoverHeader>
+          <PopoverTitle>{t.learn.readNow}</PopoverTitle>
+          <PopoverDescription>{t.learn.readNowHint(unread)}</PopoverDescription>
+        </PopoverHeader>
+        <ImportAgentField choice={choice} disabled={starting} />
+        {available.length > 0 ? confirm : null}
+      </PopoverContent>
+    </Popover>
   );
 }
 

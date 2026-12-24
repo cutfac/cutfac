@@ -7,7 +7,7 @@ import { canvasInstructions, creativeCanvasParagraph } from "./canvasPrompt.ts";
 import { sourceFile } from "./compositionStore.ts";
 import { creativeInstructions, planningOnly } from "./creative.ts";
 import { type FormatNotes, formatLines, itemBriefLines } from "./editPromptBrief.ts";
-import { codexHistory } from "./editPromptHistory.ts";
+import { editHistory } from "./editPromptHistory.ts";
 import { suggestionLines } from "./editReply.ts";
 import {
   itemAbs,
@@ -304,6 +304,7 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
   item: Item,
   f: Feedback,
   agent?: AgentName,
+  sessionId?: string,
 ) {
   const ws = yield* Workspace;
 
@@ -315,7 +316,9 @@ export const buildEditPrompt = Effect.fn("edits.buildEditPrompt")(function* (
     `Request ${f.id} on content item "${item.id}" (${item.doc.title}) in the Cutfac workspace at ${ws.root}. Follow the cutfac skill.`,
     "",
     "This is a video studio request. Keep progress and questions about the creative work. Use the available workspace tools. Only ask about an optional tool or setup if the requested result actually depends on it.",
-    ...(agent === "codex" ? codexHistory(item, f) : []),
+    ...(sessionId === undefined && agent !== undefined && agent !== "claude"
+      ? editHistory(item, f, agent)
+      : []),
     `Request: ${f.body}`,
     ...Option.toArray(
       Option.map(

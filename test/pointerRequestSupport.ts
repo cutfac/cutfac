@@ -236,7 +236,7 @@ export function composerFor(session: EditorSession) {
         target: NO_TARGET,
         statuses: undefined,
         agent: "claude",
-        picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
+        picks: { claude: {}, codex: {}, opencode: {}, antigravity: {}, queue: {} },
         onPick: noop,
         running: false,
         steering: false,

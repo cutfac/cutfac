@@ -154,7 +154,7 @@ async function editor(id: string, queue: string[] = []) {
         run: session.getRun(),
         agent: "claude",
         statuses: undefined,
-        picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
+        picks: { claude: {}, codex: {}, opencode: {}, antigravity: {}, queue: {} },
         reuse: { current: null },
         inputRef: { current: null },
         onAgent: noop,

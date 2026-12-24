@@ -23,7 +23,7 @@ export const onboardingKo: OnboardingMessages = {
     setup: "에이전트 설정",
     later: "나중에 설정",
     title: "에이전트를 준비할게요",
-    body: "컷팩은 이 Mac의 Claude Code, Codex, OpenCode 중 하나로 영상을 만들어요. 하나만 있으면 돼요.",
+    body: "컷팩은 이 Mac의 Claude Code, Codex, OpenCode, Antigravity 중 하나로 영상을 만들어요. 하나만 있으면 돼요.",
     checking: "이 Mac에서 에이전트를 찾는 중…",
     checkingOne: "확인하는 중…",
     checkFailed: "에이전트를 확인하지 못했어요",
@@ -51,6 +51,10 @@ export const onboardingKo: OnboardingMessages = {
     subscription:
       "OpenCode에서는 무료 모델도 선택할 수 있어요. 제공되는 모델은 계정에 따라 달라요.",
     pick: "영상을 만들 에이전트를 골라 주세요.",
+    unavailable:
+      "Antigravity가 아직 준비되지 않았어요. 지금이나 나중에 설정하거나, 준비된 다른 에이전트를 골라 주세요.",
+    antigravity:
+      "자료는 다른 에이전트에 보내지 않고 저장해요. 자료를 바로 읽거나 템플릿을 가져올 때는 해당 작업을 맡길 다른 에이전트를 골라 주세요.",
     picked: "이걸로 쓸게요",
     next: "다음",
   },

@@ -9,6 +9,7 @@ import { MessageHeader } from "@/components/ui/message";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
+import type { RunSession } from "../../../../src/core/agentParse.ts";
 import type { AgentName, AgentStatus } from "../../api.ts";
 import { useMessages, type Messages } from "../../i18n/index.ts";
 import { answerer } from "../../lib/models.ts";
@@ -87,6 +88,7 @@ export function RunReport({
       ) : Option.isSome(reply) ? (
         <ClosingReply text={reply.value} onAnswer={onReply} />
       ) : null}
+      {run.running && run.session ? <SessionLine session={run.session} /> : null}
       {onAnswer === undefined
         ? null
         : run.approvals.map((approval) => {
@@ -134,6 +136,41 @@ export function RunReport({
       )}
     </>
   );
+}
+
+const MAX_COMMAND_NAMES = 3;
+
+const MAX_COMMAND_CHARS = 55;
+
+const ACP_COMMAND_CAP = 64;
+
+function SessionLine({ session }: { session: RunSession }) {
+  const { chat } = useMessages();
+  const { plan, usage, mode, commands } = session;
+  const parts = [];
+
+  if (plan && plan.total > 0) parts.push(chat.planProgress(plan.completed, plan.total));
+
+  if (usage && usage.size > 0)
+    parts.push(chat.contextUsed(Math.round((usage.used / usage.size) * 100)));
+
+  if (mode && !/[/\\]/.test(mode)) parts.push(chat.sessionMode(mode));
+  const names = commands?.filter((name) => name && !/[/\\]/.test(name));
+
+  if (names?.length) {
+    const joined = names.join(", ");
+    const compact = names.length <= MAX_COMMAND_NAMES && joined.length <= MAX_COMMAND_CHARS;
+
+    parts.push(
+      compact
+        ? chat.sessionCommands(joined)
+        : chat.sessionCommandsCount(names.length, names.length >= ACP_COMMAND_CAP),
+    );
+  }
+
+  return parts.length ? (
+    <p className="text-xs wrap-anywhere text-muted-foreground tabular-nums">{parts.join(" · ")}</p>
+  ) : null;
 }
 
 /**

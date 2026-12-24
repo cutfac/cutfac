@@ -33,6 +33,7 @@ export const boardEn = {
     emptyTitle: "Create your first video — the agent will make it",
     emptyBody:
       "Say what to make. Your agent reads your brief first, and you review the result here and ask for changes.",
+    unread: "Saved sources · Some unread",
     /** On the empty board: the material the agent learned, which opens the brief. */
     known: (titles: ReadonlyArray<string>) =>
       titles.length === 1

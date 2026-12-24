@@ -1,0 +1,217 @@
+import { Option, Schema } from "effect";
+
+import { APP_VERSION } from "./build.ts";
+
+export const ACP_PROTOCOL_VERSION = 1;
+
+export const ACP_MAX_INLINE_FILE_BYTES = 10 * 1024 * 1024;
+
+export const ACP_MAX_INLINE_TOTAL_BYTES = 30 * 1024 * 1024;
+
+export type AcpId = string | number;
+
+export const decodeAcpId = Schema.decodeUnknownOption(Schema.Union([Schema.String, Schema.Finite]));
+
+const nullable = <S extends Schema.Constraint>(schema: S) => Schema.optional(Schema.NullOr(schema));
+
+const optionalText = nullable(Schema.String);
+
+const capability = nullable(Schema.JsonObject);
+
+const AuthMethod = Schema.Struct({
+  id: Schema.String,
+  type: optionalText,
+  name: optionalText,
+  description: optionalText,
+});
+
+export type AcpAuthMethod = typeof AuthMethod.Type;
+
+export const decodeAuthMethod = Schema.decodeUnknownOption(AuthMethod);
+
+const PromptCapabilities = Schema.Struct({
+  image: nullable(Schema.Boolean),
+  audio: nullable(Schema.Boolean),
+  embeddedContext: nullable(Schema.Boolean),
+});
+
+export type AcpPromptCapabilities = typeof PromptCapabilities.Type;
+
+export const decodePromptCapabilities = Schema.decodeUnknownOption(PromptCapabilities);
+
+const SessionCapabilities = Schema.Struct({
+  resume: capability,
+  close: capability,
+  fork: capability,
+  list: capability,
+  additionalDirectories: capability,
+});
+
+export type AcpSessionCapabilities = typeof SessionCapabilities.Type;
+
+export const decodeSessionCapabilities = Schema.decodeUnknownOption(SessionCapabilities);
+
+const AgentCapabilities = Schema.Struct({
+  loadSession: nullable(Schema.Boolean),
+  promptCapabilities: nullable(PromptCapabilities),
+  sessionCapabilities: nullable(SessionCapabilities),
+  mcpCapabilities: capability,
+  auth: capability,
+});
+
+export type AcpAgentCapabilities = typeof AgentCapabilities.Type;
+
+export const decodeAgentCapabilities = Schema.decodeUnknownOption(AgentCapabilities);
+
+const InitializeResult = Schema.Struct({
+  protocolVersion: Schema.Finite,
+  agentCapabilities: nullable(AgentCapabilities),
+  authMethods: nullable(Schema.Array(AuthMethod)),
+  agentInfo: nullable(Schema.Struct({ name: optionalText, version: optionalText })),
+});
+
+export type AcpInitializeResult = typeof InitializeResult.Type;
+
+export const decodeInitializeResult = Schema.decodeUnknownOption(InitializeResult);
+
+const ConfigOption = Schema.Struct({
+  id: Schema.String,
+  category: optionalText,
+  name: optionalText,
+  type: nullable(Schema.Literal("select")),
+  currentValue: optionalText,
+  options: nullable(Schema.Array(Schema.Unknown)),
+});
+
+export type AcpConfigOption = typeof ConfigOption.Type;
+
+export const decodeConfigOption = Schema.decodeUnknownOption(ConfigOption);
+
+const decodeEntry = Schema.decodeUnknownOption(
+  Schema.Struct({ value: optionalText, options: nullable(Schema.Array(Schema.Unknown)) }),
+);
+
+export function configOptionValues(option: AcpConfigOption): ReadonlyArray<string> | undefined {
+  return option.options?.flatMap((entry) => {
+    const decoded = Option.getOrUndefined(decodeEntry(entry));
+
+    if (decoded?.value != null) return [decoded.value];
+
+    return (decoded?.options ?? []).flatMap(
+      (item) => Option.getOrUndefined(decodeEntry(item))?.value ?? [],
+    );
+  });
+}
+
+const configOptions = nullable(Schema.Array(Schema.JsonObject));
+
+export const decodeSetConfigOptionResult = Schema.decodeUnknownOption(
+  Schema.Struct({ configOptions }),
+);
+
+const SessionResult = Schema.Struct({
+  sessionId: optionalText,
+  configOptions,
+  modes: nullable(
+    Schema.Struct({
+      currentModeId: optionalText,
+      availableModes: nullable(
+        Schema.Array(Schema.Struct({ id: Schema.String, name: optionalText })),
+      ),
+    }),
+  ),
+  models: nullable(
+    Schema.Struct({
+      currentModelId: optionalText,
+      availableModels: nullable(
+        Schema.Array(Schema.Struct({ modelId: Schema.String, name: optionalText })),
+      ),
+    }),
+  ),
+});
+
+export type AcpSessionResult = typeof SessionResult.Type;
+
+export const decodeSessionResult = Schema.decodeUnknownOption(SessionResult);
+
+const InlineImage = Schema.Struct({
+  file: Schema.String,
+  mimeType: Schema.String,
+  data: Schema.String,
+});
+
+export type AcpInlineImage = typeof InlineImage.Type;
+
+export interface AcpPreparedImages {
+  readonly files: ReadonlyArray<string>;
+  readonly inline: ReadonlyMap<string, AcpInlineImage>;
+}
+
+export const decodeInlineImage = Schema.decodeUnknownOption(InlineImage);
+
+const pairs = Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String }));
+
+const McpServer = Schema.Union([
+  Schema.Struct({
+    name: Schema.String,
+    command: Schema.String,
+    args: Schema.Array(Schema.String),
+    env: pairs,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("http"),
+    name: Schema.String,
+    url: Schema.String,
+    headers: Schema.optional(pairs),
+  }),
+]);
+
+export type AcpMcpServer = typeof McpServer.Type;
+
+export const decodeMcpServer = Schema.decodeUnknownOption(McpServer);
+
+const Locations = Schema.Array(
+  Schema.Struct({ path: Schema.String, line: nullable(Schema.Finite) }),
+);
+
+export const decodeLocations = Schema.decodeUnknownOption(Locations);
+
+export const decodePermissionParams = Schema.decodeUnknownOption(
+  Schema.Struct({
+    toolCall: Schema.Struct({
+      toolCallId: optionalText,
+      title: optionalText,
+      name: optionalText,
+      kind: optionalText,
+      rawInput: Schema.optional(Schema.Unknown),
+      locations: nullable(Locations),
+    }),
+    options: Schema.Array(
+      Schema.Struct({ optionId: Schema.String, kind: Schema.String, name: optionalText }),
+    ),
+  }),
+);
+
+export function acpRequest(
+  id: number,
+  method: string,
+  params: Readonly<Record<string, Schema.Json | undefined>>,
+): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+}
+
+export function acpResult(id: AcpId, value: Schema.JsonObject): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, result: value }) + "\n";
+}
+
+export function acpError(id: AcpId, code: number, message: string): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n";
+}
+
+export function acpInitializeLine(id = 1): string {
+  return acpRequest(id, "initialize", {
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    clientInfo: { name: "cutfac", version: APP_VERSION },
+    clientCapabilities: { elicitation: { form: {} } },
+  });
+}

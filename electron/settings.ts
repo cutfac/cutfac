@@ -19,7 +19,7 @@ import type { Path } from "effect/Path";
 import { readAppFile, writeAppFile } from "../src/core/appData.ts";
 import { PLATFORMS, PURPOSES } from "../src/core/brief.ts";
 import { fileKey } from "../src/core/fileName.ts";
-import { Delivery } from "../src/core/schema.ts";
+import { AgentName, Delivery } from "../src/core/schema.ts";
 import { LicenseRecord, savedLicenseOf } from "../src/license.ts";
 import type { OnboardingDraft as Draft, OnboardingStep } from "../web/src/desktop.ts";
 import { LOCALES, type Locale } from "../web/src/i18n/locale.ts";
@@ -29,6 +29,7 @@ import { isSetAside, restore, setAside } from "./settingsAside.ts";
 import { decodeWindowPlace, type WindowPlace } from "./windowPlace.ts";
 
 export const OnboardingDraft = Schema.Struct({
+  agent: Schema.optionalKey(AgentName),
   brief: Schema.Struct({
     purpose: Schema.NullOr(Schema.Literals(PURPOSES)),
     platforms: Schema.Array(Schema.Literals(PLATFORMS)),
@@ -354,6 +355,8 @@ export const loadDraft = Effect.map(saved("onboardingDraft"), (value) =>
       brief: { ...draft.brief, platforms: [...draft.brief.platforms] },
       sources: [...draft.sources],
     };
+
+    if (draft.agent !== undefined) copy.agent = draft.agent;
 
     if (draft.sharing !== undefined) copy.sharing = { ...draft.sharing };
 

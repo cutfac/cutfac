@@ -1,7 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 
 import { run, whichIn } from "../src/core/process.ts";
-import { AgentName } from "../src/core/schema.ts";
+import { AgentName, agentBinary, isAcpAgent } from "../src/core/schema.ts";
 import { loadAutoCorrect } from "./settings.ts";
 import { ServerEnv } from "./sidecar.ts";
 
@@ -112,10 +112,10 @@ export function safeCorrection(original: string, output: string) {
 
 export const correctDictation = Effect.fn("dictation.correct")(
   function* ({ agent, text }: typeof Correction.Type) {
-    if (agent === "opencode" || !(yield* loadAutoCorrect)) return Option.none<string>();
+    if (isAcpAgent(agent) || !(yield* loadAutoCorrect)) return Option.none<string>();
 
     const env = yield* ServerEnv;
-    const bin = yield* whichIn(agent, env["PATH"] ?? "");
+    const bin = yield* whichIn(agentBinary(agent), env["PATH"] ?? "");
 
     if (Option.isNone(bin)) return Option.none<string>();
 
@@ -146,7 +146,10 @@ export const correctDictation = Effect.fn("dictation.correct")(
     )
       return Option.none<string>();
 
-    const result = yield* invoke(options[agent], JSON.stringify({ text }));
+    const result = yield* invoke(
+      agent === "claude" ? options.claude : options.codex,
+      JSON.stringify({ text }),
+    );
 
     return result.code === 0 ? safeCorrection(text, result.stdout) : Option.none<string>();
   },

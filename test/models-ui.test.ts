@@ -14,6 +14,7 @@ import {
   settingsLabels,
   usableSettings,
 } from "../web/src/lib/models.ts";
+import { request, saved as savedRun } from "./boardRequests.ts";
 
 const codex: AgentStatus = {
   agent: "codex",
@@ -37,6 +38,17 @@ const claude: AgentStatus = {
   installed: false,
   connected: false,
   models: [],
+  efforts: [],
+};
+
+const antigravity: AgentStatus = {
+  agent: "antigravity",
+  installed: true,
+  connected: true,
+  models: [
+    { id: "gemini-4-pro", label: "Gemini 4 Pro", efforts: ["low", "high"] },
+    { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "high"] },
+  ],
   efforts: [],
 };
 
@@ -145,15 +157,113 @@ describe("picking a model and effort", () => {
   });
 
   test("each agent sends its own pick, and a copied prompt none", () => {
-    const picks = { codex: { model: "gpt-b", effort: "medium" }, claude: { model: "opus" } };
+    const picks = {
+      codex: { model: "gpt-b", effort: "medium" },
+      claude: { model: "opus" },
+      antigravity: { model: "gemini-4-neon", effort: "low" },
+    };
 
-    expect(modelPicks([claude, codex], picks)).toEqual({
+    expect(modelPicks([claude, codex, antigravity], picks)).toEqual({
       codex: picks.codex,
       claude: {},
       opencode: {},
+      antigravity: picks.antigravity,
       queue: {},
     });
     expect(modelPicks(undefined, picks).codex).toEqual({});
+  });
+
+  for (const agent of ["antigravity", "opencode"] as const) {
+    const model = agent === "antigravity" ? "gemini-custom" : "local/custom";
+    const saved = { [agent]: { model } };
+
+    test(`${agent} keeps its saved model before the catalog loads or when it is empty`, () => {
+      expect(modelPicks(undefined, saved)[agent].model).toBe(model);
+      expect(modelPicks([{ ...antigravity, agent, models: [] }], saved)[agent].model).toBe(model);
+    });
+
+    test(`${agent} does not replace a saved model with another listed model`, () => {
+      expect(modelPicks([{ ...antigravity, agent }], saved)[agent].model).toBe(model);
+    });
+  }
+
+  test("an Antigravity model and effort persist independently of the other agents", () => {
+    withStorage(() => {
+      const saved = modelPreferences("/one", "clip");
+      saved.save("codex", { model: "gpt-b", effort: "low" });
+      saved.save("antigravity", { model: "gemini-4-neon", effort: "low" });
+
+      const reopened = modelPreferences("/one", "clip");
+      const picks = modelPreferences("/one", "another").picks([codex, claude, antigravity]);
+
+      expect(reopened.chosen).toBe("antigravity");
+      expect(picks.antigravity).toEqual({ model: "gemini-4-neon", effort: "low" });
+      expect(picks.codex).toEqual({ model: "gpt-b", effort: "low" });
+      expect(picks.claude).toEqual({});
+      expect(picks.opencode).toEqual({});
+    });
+  });
+
+  for (const id of ["clip", "another"]) {
+    test(`a retired Antigravity effort clears without changing the model in ${id === "clip" ? "the saved chat" : "a new chat"}`, () => {
+      withStorage(() => {
+        const model = "gemini-4-neon";
+        const pick = { model, effort: "high" };
+        modelPreferences("/one", "clip").save("antigravity", pick);
+        const chat = modelPreferences("/one", id);
+
+        const revised = {
+          ...antigravity,
+          models: antigravity.models.map((entry) =>
+            entry.id === model ? { ...entry, efforts: ["low"] } : entry,
+          ),
+        };
+
+        expect(chat.picks(undefined).antigravity).toEqual(pick);
+        expect(chat.picks([revised]).antigravity).toEqual({ model });
+      });
+    });
+  }
+
+  for (const source of ["last run", "queued request"]) {
+    test(`a ${source} restores its Antigravity model without reviving a retired effort`, () => {
+      const model = "gemini-4-neon";
+      const previous = { model, effort: "medium" };
+
+      const entry =
+        source === "last run"
+          ? request("first", 1, { run: { ...savedRun("done"), agent: "antigravity", ...previous } })
+          : request("next", 2, { waiting: "antigravity", ...previous });
+
+      const statuses = [antigravity];
+      const defaults = modelPicks(statuses, {});
+
+      const { agent, picks } = chatSelection(
+        undefined,
+        "claude",
+        defaults,
+        undefined,
+        [entry],
+        statuses,
+      );
+
+      expect({ agent, ...picks[agent] }).toEqual({ agent: "antigravity", model });
+    });
+  }
+
+  test("OpenCode's model list without variants does not erase a server effort", () => {
+    const pick = { model: "local/custom", effort: "high" };
+
+    const status: AgentStatus = {
+      ...antigravity,
+      agent: "opencode",
+      models: [{ id: pick.model, label: "Custom", efforts: [] }],
+    };
+
+    expect(modelPicks([status], { opencode: pick }).opencode).toEqual(pick);
+    const last = { agent: "opencode", ...pick } as const;
+    const next = chatSelection(undefined, "claude", modelPicks([status], {}), last, [], [status]);
+    expect(next.picks[next.agent]).toEqual(pick);
   });
 
   test("the send destination names the agent and model that run a request, or Copy prompt", () => {
@@ -161,6 +271,7 @@ describe("picking a model and effort", () => {
       claude: {},
       codex: { model: "gpt-a", effort: "high" },
       opencode: {},
+      antigravity: {},
       queue: {},
     };
 

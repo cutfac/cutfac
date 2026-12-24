@@ -213,13 +213,23 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
   const pins = preview === undefined ? pinsOn(item, media?.name, run, film) : [];
   const fallback = preferredAgent(workspace.config.agent.default, statuses);
   const latest = run.agent === undefined ? item.active : run;
-  const { agent, picks } = chatSelection(chosen, fallback, defaults, latest, item.doc.feedback);
+
+  const { agent, picks } = chatSelection(
+    chosen,
+    fallback,
+    defaults,
+    latest,
+    item.doc.feedback,
+    statuses,
+  );
+
   const inEditor = editing || !!mainPage;
 
   const steering =
     running &&
     agent !== "queue" &&
     agent !== "opencode" &&
+    agent !== "antigravity" &&
     (!latest || (latest.agent === agent && latest.model === picks[agent].model));
 
   const ask: BoxAsk = {

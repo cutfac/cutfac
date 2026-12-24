@@ -67,6 +67,7 @@ describe("the board's API client against the server's routes: agents, settings a
         efforts: ["low", "medium"],
       },
       { agent: "opencode", installed: false, connected: false, models: [] },
+      { agent: "antigravity", installed: false, connected: false, models: [] },
     ]);
 
     expect(await api.connectAgent("claude")).toMatchObject({ agent: "claude", ok: true });
@@ -77,6 +78,7 @@ describe("the board's API client against the server's routes: agents, settings a
       { agent: "claude", mode: "follow", follows: expect.any(String) },
       { agent: "codex", mode: "follow", setting: "workspace-write · on-request" },
       { agent: "opencode", mode: "edit", follows: "edit" },
+      { agent: "antigravity", mode: "follow", follows: "settings" },
     ]);
     expect(await permissionsApi.set({ agent: "claude", mode: "edit" })).toMatchObject({
       agent: "claude",

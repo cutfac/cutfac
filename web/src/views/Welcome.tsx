@@ -10,6 +10,7 @@ import { ReadyStep } from "@/components/onboarding/ready-step";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
+import type { AgentName } from "../api.ts";
 import type { CutfacOnboarding, OnboardingStep } from "../desktop.ts";
 import { href } from "../hooks.ts";
 import {
@@ -20,6 +21,8 @@ import {
   useLocale,
   useMessages,
 } from "../i18n/index.ts";
+import { EMPTY_BRIEF } from "../lib/brief.ts";
+import { errorText } from "../lib/notify.ts";
 
 type Step = Exclude<OnboardingStep, "welcome">;
 
@@ -46,6 +49,7 @@ export function Welcome({
   const current = STEPS.find((candidate) => candidate === step);
   const [afterMake, setAfterMake] = useState<"access" | "folder">("access");
   const [skipping, setSkipping] = useState(false);
+  const [savingAgent, setSavingAgent] = useState(false);
   const t = useMessages().onboarding;
 
   const skip: SkipSetup = {
@@ -71,10 +75,35 @@ export function Welcome({
   }, []);
 
   if (current === "agent") {
+    const proceed = (agent: AgentName | undefined) => {
+      if (savingAgent) return;
+
+      if (agent === undefined) return go("make");
+
+      setSavingAgent(true);
+      void onboarding
+        .draft()
+        .then((draft) =>
+          onboarding.saveDraft({ ...(draft ?? { brief: EMPTY_BRIEF, sources: [] }), agent }),
+        )
+        .then(
+          () => go("make"),
+          (cause) => toast.error(errorText(cause), { description: t.agent.tryAgain }),
+        )
+        .finally(() => setSavingAgent(false));
+    };
+
     return (
-      <OnboardingFrame step={1} skip={skip}>
-        <AgentStep onboarding={onboarding} onDone={() => go("make")} onBack={() => go("welcome")} />
-      </OnboardingFrame>
+      <div className="contents" inert={savingAgent}>
+        <OnboardingFrame step={1} skip={skip}>
+          <AgentStep
+            onboarding={onboarding}
+            restoreDraft
+            onDone={proceed}
+            onBack={() => go("welcome")}
+          />
+        </OnboardingFrame>
+      </div>
     );
   }
 

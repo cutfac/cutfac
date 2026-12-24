@@ -59,22 +59,21 @@ export function MakeStep({
     // What was answered on later steps, such as what to share, stays.
     onboarding
       .draft()
-      .then((kept) =>
-        onboarding.saveDraft({
+      .then(async (kept) => {
+        await onboarding.saveDraft({
           ...kept,
           brief: answers.brief,
           sources,
           briefSkipped: !briefReady(answers.brief),
-        }),
-      )
+        });
+
+        return kept?.agent ?? Option.getOrUndefined(pickedAgent());
+      })
       .then(
-        () => {
+        (agent) => {
           // The workspace is made and the agent starts reading while the user goes on.
           void onboarding
-            .startWorkspace(
-              suggestedName(sources, defaultName),
-              Option.getOrUndefined(pickedAgent()),
-            )
+            .startWorkspace(suggestedName(sources, defaultName), agent)
             .catch(() => undefined);
           onDone();
         },

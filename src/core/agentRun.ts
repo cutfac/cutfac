@@ -1,5 +1,6 @@
 import { Cause, Context, type Crypto, type Deferred, Effect, Option, Ref, identity } from "effect";
 
+import { loadAcpImages } from "./acp.ts";
 import { agentBin, agentInvocation } from "./agentCommand.ts";
 import type { RunEvent } from "./agentParse.ts";
 import { runPermissions } from "./agentPermissions.ts";
@@ -11,6 +12,7 @@ import {
   runMcpConfig,
 } from "./agents.ts";
 import { converse, noteCompaction } from "./agentTurn.ts";
+import { antigravityRunAuth, requireAntigravityBoard } from "./antigravity.ts";
 import type { Ask } from "./approval.ts";
 import { codexRunName, registeredRunServer } from "./codexRuns.ts";
 import { withFilmLockWaiting } from "./compositionEdits.ts";
@@ -40,7 +42,13 @@ import {
   firstLine,
   runsLayer,
 } from "./runRegistry.ts";
-import type { AgentName, AgentPick, AgentRun, Feedback } from "./schema.ts";
+import {
+  type AgentName,
+  type AgentPick,
+  type AgentRun,
+  type Feedback,
+  isAcpAgent,
+} from "./schema.ts";
 import { sourceHosts } from "./sources.ts";
 import { styleCheckNeeded } from "./styleCheckStore.ts";
 import { nowIso } from "./time.ts";
@@ -130,9 +138,28 @@ const runServers = Effect.fnUntraced(function* (
   token: RunToken,
 ) {
   const ws = yield* Workspace;
-  const launch = cli === undefined ? undefined : mcpLaunch(cli, ws.root, token);
+
+  const launch =
+    cli === undefined
+      ? undefined
+      : mcpLaunch(cli, ws.root, token, { noFeedback: agent === "antigravity" });
 
   if (agent === "opencode") return { openCodeLaunch: launch, env: yield* openCodeEnv };
+
+  if (agent === "antigravity") {
+    if (launch === undefined)
+      return yield* new Conflict({
+        message: "Antigravity needs the Cutfac MCP server for board edits.",
+      });
+
+    yield* requireAntigravityBoard();
+
+    return {
+      antigravityLaunch: launch,
+      ...(yield* antigravityRunAuth(bin)),
+      env: { CUTFAC_ACP_BOARD: "1" },
+    };
+  }
 
   if (agent === "codex") {
     const preferred = codexServerName(ws.config.name);
@@ -193,7 +220,6 @@ const performEdit = Effect.fnUntraced(function* (
   yield* Ref.set(phase, "editing");
   const bin = yield* agentBin(agent);
   const trust = yield* requireTrust(agent);
-  const prompt = yield* buildEditPrompt(item, f, agent);
 
   const servers = yield* runServers(cli, agent, bin, {
     item: itemId,
@@ -204,6 +230,8 @@ const performEdit = Effect.fnUntraced(function* (
   const permissions = yield* runPermissions(agent);
   const images = yield* editImages(item, f);
 
+  const preparedImages = isAcpAgent(agent) ? yield* loadAcpImages(images) : undefined;
+
   const { reply, failure, signedOut, effortKeepsCache } = yield* askingTrusted(
     trust,
     ask,
@@ -212,7 +240,7 @@ const performEdit = Effect.fnUntraced(function* (
         agent,
         stored: item.doc.sessions[agent],
         invocation: (session) =>
-          Effect.succeed(
+          Effect.map(buildEditPrompt(item, f, agent, session.sessionId), (prompt) =>
             agentInvocation(agent, {
               ...session,
               bin,
@@ -220,6 +248,7 @@ const performEdit = Effect.fnUntraced(function* (
               ...servers,
               ...permissions,
               images,
+              preparedImages,
               hosts: sourceHosts(item.doc.sources),
               model,
               effort,

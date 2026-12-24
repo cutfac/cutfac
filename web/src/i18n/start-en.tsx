@@ -106,6 +106,7 @@ export const startEn = {
     moods: { bold: "Bold", calm: "Calm", playful: "Playful" },
     /** While the agent reads the material, which the sample doesn't wait for. */
     reading: "Your agent is reading about you in the background · no need to wait",
+    unread: "Your sources are saved. Your agent hasn’t read them all yet.",
     /** Once the agent has read the material, while the user tries the sample. */
     read: "Your agent has read it all. Ideas for your first video are ready",
     adding: "Copying the sample…",

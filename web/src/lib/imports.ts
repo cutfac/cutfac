@@ -73,23 +73,23 @@ export const linkLabel = (link: string): string =>
     onSome: ({ host, pathname }) => `${host.replace(/^www\./, "")}${pathname.replace(/\/+$/, "")}`,
   });
 
-/**
- * The agent an import starts with: the workspace default when it is installed, else the first one
- * that is, or none when no agent is. Until the list loads the default stands, and the server says
- * so if it cannot start. Copying the prompt is not a choice here; the dialog offers it beside.
- */
+/** Whether an agent can run template imports under a read-only tool sandbox. */
+export const supportsImport = (agent: AgentName): boolean => agent !== "antigravity";
+
+/** A supported default, never a substitute for Antigravity. */
 export function importAgent(
   preferred: AgentChoice | undefined,
   statuses: ReadonlyArray<AgentStatus> | undefined,
 ): Option.Option<AgentName> {
-  const wanted = Option.filter(
-    Option.fromUndefinedOr(preferred),
-    (agent): agent is AgentName => agent !== "queue",
-  );
+  if (preferred === "antigravity") return Option.none();
+
+  const wanted = Option.fromUndefinedOr(preferred === "queue" ? undefined : preferred);
 
   if (statuses === undefined) return Option.orElseSome(wanted, (): AgentName => "claude");
 
-  const installed = statuses.flatMap((status) => (status.installed ? [status.agent] : []));
+  const installed = statuses.flatMap((status) =>
+    status.installed && supportsImport(status.agent) ? [status.agent] : [],
+  );
 
   return Option.filter(wanted, (agent) => installed.includes(agent)).pipe(
     Option.orElse(() => Array.head(installed)),

@@ -17,13 +17,21 @@ export const permissionsEn = {
     /** A reviewer of the agent's own answers its requests, so none come to the board. */
     auto: (agent: string) =>
       `Runs edit files in this workspace. For anything more, ${agent} reviews on its own right now, so it won't ask you here.`,
+    editAntigravity:
+      "Cutfac asks Antigravity to accept file edits without prompting. Other actions may still need your approval.",
+    autoAntigravity:
+      "Antigravity can approve actions automatically, even outside this workspace. It may still ask you to confirm some actions.",
     /** Codex set never to ask: what would need the user's OK is declined. */
     unasked:
       "Runs edit files in this workspace and use Cutfac's tools, and skip anything that would need your OK.",
     full: "Runs can do anything on this computer without asking, such as run any command or change any file.",
     limited:
       "Your settings let runs do less than edit this workspace, so they may not be able to change your videos.",
+    settings: (agent: string) =>
+      `Runs follow your ${agent} settings. Cutfac cannot read what ${agent} is set to.`,
   },
+  antigravityScope:
+    "Cutfac doesn’t sandbox Antigravity. Its own settings and permission rules still apply, and native tools, plugins, hooks and additional servers can still run.",
   /** Before what following the user's settings comes to: whether they set any. */
   followed: (agent: string, set: boolean) =>
     set ? `Following your ${agent} settings.` : `You haven't set this in ${agent}.`,

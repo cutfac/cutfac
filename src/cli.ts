@@ -15,8 +15,10 @@ import {
   mcpLaunch,
 } from "./core/agents.ts";
 import { agentSetup } from "./core/agentSetup.ts";
+import { resolveAntigravityServerName, withoutFeedback } from "./core/antigravity.ts";
 import { COMPILED } from "./core/build.ts";
 import { codexCleanup } from "./core/codexCleanup.ts";
+import { envVar } from "./core/env.ts";
 import { CommandFailed, describeError, InvalidRequest } from "./core/errors.ts";
 import { learn, learnInputOf } from "./core/learn.ts";
 import { logDir, logToFile } from "./core/logFile.ts";
@@ -28,7 +30,7 @@ import { CONFIG_FILE, initWorkspace } from "./core/workspaceRoot.ts";
 import { trustCreated } from "./core/workspaceTrust.ts";
 import { errorReports } from "./errorReports.ts";
 import { McpRun } from "./mcp/runGuard.ts";
-import { MCP_VERSION, mcpLayer } from "./mcp/server.ts";
+import * as Mcp from "./mcp/server.ts";
 import { appData } from "./plan.ts";
 import { serverLayer } from "./server/app.ts";
 
@@ -80,7 +82,17 @@ const printAgentSetup = Effect.fn("cli.printAgentSetup")(function* () {
   const launch = mcpLaunch(CLI, ws.root);
   const args = launch.args.map(tomlString).join(", ");
 
-  const shellCommand = [launch.command, ...launch.args]
+  const antigravity = yield* resolveAntigravityServerName().pipe(
+    Effect.flatMap((name) =>
+      Schema.encodeEffect(Schema.fromJsonString(Schema.JsonObject))({
+        mcpServers: { [name]: { ...withoutFeedback(launch) } },
+      }),
+    ),
+    Effect.catchTag("Conflict", (error) => Effect.succeed(error.message)),
+    Effect.orDie,
+  );
+
+  const command = [launch.command, ...launch.args]
     .map((arg) => (/^[\w./-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'"))
     .join(" ");
 
@@ -88,10 +100,13 @@ const printAgentSetup = Effect.fn("cli.printAgentSetup")(function* () {
 Connect your agent (run inside ${ws.root}):
 
   Claude Code:
-    claude mcp add --scope project ${SERVER_NAME} -- ${shellCommand}
+    claude mcp add --scope project ${SERVER_NAME} -- ${command}
 
   OpenCode (project):
-    opencode mcp add ${SERVER_NAME} -- ${shellCommand}
+    opencode mcp add ${SERVER_NAME} -- ${command}
+
+  Antigravity (merge into .agents/mcp_config.json in this workspace, not your global config):
+    ${antigravity}
 
   Codex (~/.codex/config.toml):
     [mcp_servers.${codexServerName(ws.config.name)}]
@@ -143,7 +158,7 @@ const init = Command.make(
     ),
     connect: Flag.Boolean("connect").pipe(
       Flag.withDescription(
-        "Connect Claude Code, Codex and OpenCode; --no-connect prints the setup instead",
+        "Connect Claude Code, Codex, OpenCode and Antigravity; --no-connect prints the setup instead",
       ),
       Flag.withDefault(true),
     ),
@@ -250,9 +265,7 @@ const decodeRun = (value: Option.Option<string>) =>
   Option.isNone(value)
     ? Effect.succeed(Option.none<RunToken>())
     : Schema.decodeEffect(RunTokenJson)(value.value).pipe(
-        Effect.mapError(
-          (error) => new InvalidRequest({ message: `Invalid --run token: ${error.message}` }),
-        ),
+        Effect.mapError(() => new InvalidRequest({ message: "Invalid --run token" })),
         Effect.asSome,
       );
 
@@ -264,14 +277,27 @@ const mcp = Command.make(
       Flag.withDescription("Run token from the board's agent run"),
       Flag.optional,
     ),
+    noFeedback: Flag.Boolean("no-feedback").pipe(
+      Flag.withDescription(
+        "Omit send_feedback_to_cutfac when the client cannot enforce per-call consent",
+      ),
+      Flag.withDefault(false),
+    ),
   },
-  ({ workspace, run }) =>
+  ({ workspace, run, noFeedback }) =>
     Effect.gen(function* () {
       const token = yield* decodeRun(run);
+      const board = Option.contains(yield* envVar("CUTFAC_ACP_BOARD"), "1");
+
+      if (board && Option.isNone(token)) {
+        return yield* new InvalidRequest({
+          message: "Use the MCP server supplied by the board. A board launch requires --run.",
+        });
+      }
 
       // stdout carries the protocol, so nothing here may print to it.
       return yield* Layer.launch(
-        mcpLayer.pipe(
+        Mcp.makeMcpLayer({ feedback: !board && !noFeedback }).pipe(
           Layer.provide([
             McpRun.layer(token),
             appData,
@@ -281,9 +307,7 @@ const mcp = Command.make(
         ),
       );
     }),
-).pipe(
-  Command.withDescription("Run the MCP server over stdio for Claude Code, Codex and OpenCode"),
-);
+).pipe(Command.withDescription("Run the MCP server over stdio for connected agents"));
 
 const learnCommand = Command.make(
   "learn",
@@ -317,7 +341,7 @@ const agentSetupCommand = Command.make(
     workspace: workspaceFlag,
     connect: Flag.Boolean("connect").pipe(
       Flag.withDescription(
-        "Connect Claude Code, Codex and OpenCode instead of printing the commands",
+        "Connect Claude Code, Codex, OpenCode and Antigravity instead of printing the commands",
       ),
       Flag.withDefault(false),
     ),
@@ -328,7 +352,7 @@ const agentSetupCommand = Command.make(
     ),
 ).pipe(
   Command.withDescription(
-    "Connect Claude Code, Codex and OpenCode, or print the commands to do it yourself",
+    "Connect Claude Code, Codex, OpenCode and Antigravity, or print the commands to do it yourself",
   ),
 );
 
@@ -432,7 +456,11 @@ const agents = Command.make(
       yield* Console.log(fix === undefined ? line : `${line}: ${fix}`);
     }
   }),
-).pipe(Command.withDescription("Check that Claude Code, Codex and OpenCode are ready to run"));
+).pipe(
+  Command.withDescription(
+    "Check that Claude Code, Codex, OpenCode and Antigravity are ready to run",
+  ),
+);
 
 const cutfac = Command.make("cutfac").pipe(
   Command.withDescription("Cutfac — make short-form videos with your own agent"),
@@ -463,7 +491,7 @@ const report = (cause: Cause.Cause<unknown>) => {
   return Console.error(message);
 };
 
-Command.run(cutfac, { version: MCP_VERSION }).pipe(
+Command.run(cutfac, { version: Mcp.MCP_VERSION }).pipe(
   Effect.tapCause(report),
   Effect.provide([FetchHttpClient.layer, BunServices.layer]),
   BunRuntime.runMain({ disableErrorReporting: true }),

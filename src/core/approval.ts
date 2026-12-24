@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 /**
  * What a request is for, so the board can say it plainly: running a command, reaching the
@@ -36,6 +36,15 @@ export const Question = Schema.Struct({
   other: Schema.Boolean,
   /** Whether what the user writes is a secret, so the board hides it as they type. */
   secret: Schema.optional(Schema.Boolean),
+  required: Schema.optional(Schema.Boolean),
+  customRequired: Schema.optional(Schema.Boolean),
+  numeric: Schema.optional(Schema.Literals(["integer", "number"])),
+  minimum: Schema.optional(Schema.Finite),
+  maximum: Schema.optional(Schema.Finite),
+  minLength: Schema.optional(Schema.Int),
+  maxLength: Schema.optional(Schema.Int),
+  minItems: Schema.optional(Schema.Int),
+  maxItems: Schema.optional(Schema.Int),
 });
 
 export type Question = typeof Question.Type;
@@ -61,6 +70,10 @@ export const Approval = Schema.Struct({
   reason: Schema.optional(Schema.String),
   /** Whether the agent offers to stop asking for this, so Always allow means something. */
   always: Schema.Boolean,
+  /** ACP explicitly lists the available permission choices. */
+  once: Schema.optional(Schema.Boolean),
+  /** Review form answers before submitting, with separate decline and cancel actions. */
+  review: Schema.optional(Schema.Boolean),
   /** The allow rules Always allow keeps in the agent's settings, such as `Bash(ffmpeg:*)`. */
   rules: Schema.Array(Schema.String),
   /** Whether Always allow lasts only for this conversation, rather than kept in the agent's settings. */
@@ -84,21 +97,69 @@ export const QuestionAnswers = Schema.Struct({
 export type QuestionAnswers = typeof QuestionAnswers.Type;
 
 /** The answer to any request: a choice on a tool, or answers to questions, which deny passes on. */
-export const Answer = Schema.Union([ApprovalAnswer, QuestionAnswers]);
+export const Answer = Schema.Union([ApprovalAnswer, QuestionAnswers, Schema.Literal("cancel")]);
 
 export type Answer = typeof Answer.Type;
 
 const isQuestionAnswers = Schema.is(QuestionAnswers);
 
+const decodeNumber = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Finite));
+
+const within = (value: number, min?: number, max?: number) =>
+  (min === undefined || value >= min) && (max === undefined || value <= max);
+
+export function validSelection(q: Question, selected: readonly string[]) {
+  if (selected.length === 0) return q.required === false && q.customRequired !== true;
+
+  if ((!q.multiple && selected.length > 1) || new Set(selected).size !== selected.length)
+    return false;
+
+  const written = selected.filter((label) => !q.options.some((o) => o.label === label));
+  const picked = selected.length - written.length;
+
+  if (picked > 0 && !within(picked, q.minItems, q.maxItems)) return false;
+
+  if (q.required === true && q.options.length > 0 && picked === 0) return false;
+
+  if (written.length === 0) return q.customRequired !== true;
+  const value = written[0];
+
+  if (!q.other || written.length > 1 || value === undefined || value.trim() === "") return false;
+
+  if (q.numeric === undefined) return within([...value].length, q.minLength, q.maxLength);
+  const number = decodeNumber(value);
+
+  return (
+    Option.isSome(number) &&
+    within(number.value, q.minimum, q.maximum) &&
+    (q.numeric !== "integer" || Number.isSafeInteger(number.value))
+  );
+}
+
+function validReview(approval: Approval, given: QuestionAnswers["answers"]) {
+  const questions = approval.questions ?? [];
+
+  return (
+    questions.length > 0 &&
+    Object.keys(given).every((key) => questions.some((q) => q.id === key)) &&
+    questions.every((q) => validSelection(q, given[q.id] ?? []))
+  );
+}
+
 /** Whether `answer` can answer `approval`: answers only questions, and a choice only the rest. */
 export const answers = (approval: Approval, answer: Answer) =>
   approval.kind === "question"
-    ? answer === "deny" || isQuestionAnswers(answer)
-    : !isQuestionAnswers(answer);
+    ? answer === "deny" ||
+      (approval.review === true && answer === "cancel") ||
+      (isQuestionAnswers(answer) &&
+        (approval.review !== true || validReview(approval, answer.answers)))
+    : answer === "deny" ||
+      (answer === "allow" && approval.once !== false) ||
+      (answer === "always" && (approval.once === undefined || approval.always));
 
 /** The choice `answer` makes on a tool, which answers to questions never are. */
 export const choiceOf = (answer: Answer): ApprovalAnswer =>
-  isQuestionAnswers(answer) ? "deny" : answer;
+  answer === "cancel" || isQuestionAnswers(answer) ? "deny" : answer;
 
 /** What the user picked or wrote for each question, by its id; none when they skipped them. */
 export const answersGiven = (answer: Answer) =>
@@ -108,7 +169,7 @@ export const answersGiven = (answer: Answer) =>
 export function publicReplies(approval: Approval, answer: Answer) {
   const given = answersGiven(answer);
 
-  if (approval.kind !== "question" || given === undefined) return [];
+  if (approval.kind !== "question" || approval.review === true || given === undefined) return [];
 
   const questions = approval.questions ?? [];
   const privateIds = new Set(questions.filter((question) => question.secret).map((q) => q.id));

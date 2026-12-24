@@ -20,7 +20,7 @@ export type PermissionMode = typeof PermissionMode.Type;
  * What a run may do in the end: ask the board before it acts, edit in the workspace, more as a
  * reviewer agrees, anything, edit but skip what it would have to ask about, or less.
  */
-export type Access = "asks" | "edit" | "auto" | "full" | "unasked" | "limited";
+export type Access = "asks" | "edit" | "auto" | "full" | "unasked" | "limited" | "settings";
 
 /** The user's own permission setting for Claude Code: its `permissions.defaultMode`. */
 export interface ClaudePermissionSettings {
@@ -209,6 +209,8 @@ const chosenMode = Effect.fnUntraced(function* (agent: AgentName) {
   if (agent === "opencode")
     return Option.contains(mode, "full") ? ("full" as const) : ("edit" as const);
 
+  if (agent === "antigravity" && Option.contains(mode, "full")) return "auto" as const;
+
   return Option.getOrElse(mode, (): PermissionMode => "follow");
 });
 
@@ -217,6 +219,8 @@ export const runPermissions = Effect.fn("agentPermissions.run")(function* (agent
   const mode = yield* chosenMode(agent);
 
   if (agent === "opencode") return { openCodeMode: mode };
+
+  if (agent === "antigravity") return { antigravityMode: mode };
 
   if (agent === "claude") return { permissions: claudePermissionFlags(mode) };
 
@@ -230,6 +234,8 @@ const permissionView = Effect.fnUntraced(function* (agent: AgentName) {
   const mode = yield* chosenMode(agent);
 
   if (agent === "opencode") return { agent, mode, follows: "edit" as const };
+
+  if (agent === "antigravity") return { agent, mode, follows: "settings" as const };
 
   if (agent === "claude") {
     const user = yield* claudeSettings;

@@ -6,6 +6,7 @@ import { ErrorAlert } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 
+import type { AgentName } from "../../api.ts";
 import type { CutfacOnboarding, Folder, Sharing, SharingPurpose } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { EMPTY_BRIEF } from "../../lib/brief.ts";
@@ -24,7 +25,14 @@ export function ReadyStep({
   onNeedsBrief: () => void;
 }) {
   const t = useMessages().onboarding.ready;
-  const [ready, setReady] = useState<{ folder: Folder; name: string; sharing: Sharing }>();
+
+  const [ready, setReady] = useState<{
+    folder: Folder;
+    name: string;
+    sharing: Sharing;
+    agent: AgentName | undefined;
+  }>();
+
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -52,6 +60,7 @@ export function ReadyStep({
       setReady({
         folder,
         name,
+        agent: draft?.agent ?? Option.getOrUndefined(pickedAgent()),
         sharing: {
           available: found.available,
           errorReports: draft?.sharing?.errorReports ?? found.errorReports,
@@ -89,7 +98,7 @@ export function ReadyStep({
     setBusy(true);
     setError(undefined);
     // On success the window loads the board, so only a failure comes back here.
-    onboarding.createWorkspace(ready.name, Option.getOrUndefined(pickedAgent())).then(
+    onboarding.createWorkspace(ready.name, ready.agent).then(
       (failure) => {
         if (failure === undefined) return;
 

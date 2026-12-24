@@ -167,24 +167,38 @@ export function refreshAgentStatuses() {
  * says why when one cannot start.
  */
 export function useAgentStatuses(): ReadonlyArray<AgentStatus> | undefined {
-  const [statuses, setStatuses] = useState(knownStatuses);
+  return useAgentDiscovery(false).statuses;
+}
+
+export function useAgentDiscovery(fresh: boolean) {
+  const [statuses, setStatuses] = useState(fresh ? undefined : knownStatuses);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  function retry() {
+    setFailed(false);
+    setAttempt((previous) => previous + 1);
+  }
 
   useEffect(() => {
     let current = true;
 
     const receive = (list: ReadonlyArray<AgentStatus>) => {
       current = false;
+      setFailed(false);
       setStatuses(list);
     };
 
     agentListeners.add(receive);
 
-    if (performance.now() - checkedAt > 15000)
+    if (fresh || attempt > 0 || performance.now() - checkedAt > 15000)
       checkAgents().then(
         (list) => {
           if (current) publishAgentStatuses(list);
         },
-        () => undefined,
+        () => {
+          if (current) setFailed(true);
+        },
       );
     else if (knownStatuses) receive(knownStatuses);
 
@@ -192,9 +206,9 @@ export function useAgentStatuses(): ReadonlyArray<AgentStatus> | undefined {
       current = false;
       agentListeners.delete(receive);
     };
-  }, []);
+  }, [fresh, attempt]);
 
-  return statuses;
+  return { statuses, failed, retry };
 }
 
 /** Whether the user can pick an agent: it is installed, or the list has not said otherwise. */
@@ -248,7 +262,7 @@ export function useModelPicks(
 
   return {
     chosen: chosen ?? preferences.chosen,
-    picks: { ...preferences.picks(statuses), ...picks },
+    picks: preferences.picks(statuses, picks),
     pick,
   };
 }

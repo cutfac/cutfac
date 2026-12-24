@@ -11,6 +11,8 @@ import { bindPort } from "../electron/ports.ts";
 import { loadPort, Settings } from "../electron/settings.ts";
 import { Install, ServerEnv } from "../electron/sidecar.ts";
 import { WorkspaceServer } from "../electron/workspaceServer.ts";
+import { Workspace } from "../src/core/workspace.ts";
+import { initWorkspace } from "../src/core/workspaceRoot.ts";
 import { testEffect } from "./effect.ts";
 import { answers, fakeSidecar } from "./fakeSidecar.ts";
 
@@ -61,6 +63,49 @@ describe("the workspace's server", () => {
       }).pipe(Effect.provide(serverFor(dir, fake)));
     }),
   );
+
+  for (const stopped of [false, true]) {
+    it.live(
+      stopped
+        ? "changing the setup agent after the server stopped keeps the new choice on open"
+        : "changing the setup agent refreshes the same workspace and keeps the choice on open",
+      () =>
+        Effect.gen(function* () {
+          const { dir, fake, folder } = yield* fakeSidecar;
+          const workspace = yield* folder("a");
+
+          yield* initWorkspace(workspace, {
+            name: "Recipes",
+            paths: { items: "episodes" },
+            agent: { default: "claude" },
+          });
+
+          yield* Effect.gen(function* () {
+            const server = yield* WorkspaceServer;
+            const first = Option.getOrThrow(yield* server.serve(workspace, "claude"));
+
+            if (stopped) yield* server.stop;
+
+            const changed = Option.getOrThrow(yield* server.serve(workspace, "antigravity"));
+            const reopened = yield* served(workspace);
+
+            const config = yield* Effect.map(Workspace, (ws) => ws.config).pipe(
+              Effect.provide(Workspace.layer(workspace)),
+            );
+
+            expect(config).toMatchObject({
+              name: "Recipes",
+              paths: { items: "episodes" },
+              agent: { default: "antigravity" },
+            });
+            expect(yield* stoppedIn(workspace)).toBe(true);
+            expect(changed.playbackId).not.toBe(first.playbackId);
+            expect(reopened.playbackId).toBe(changed.playbackId);
+            expect(yield* answers(reopened.url)).toBe(true);
+          }).pipe(Effect.provide(serverFor(dir, fake)));
+        }),
+    );
+  }
 
   it.live(
     "counts videos in the dev build's folder while its Dev Panel tries the free version",

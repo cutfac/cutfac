@@ -88,6 +88,7 @@ export const startKo: StartMessages = {
     body: "짧은 샘플 영상을 말로 고쳐 보세요.",
     moods: { bold: "강렬함", calm: "차분함", playful: "발랄함" },
     reading: "에이전트가 뒤에서 자료를 읽고 있어요 · 기다리지 않아도 돼요",
+    unread: "자료를 저장했어요. 에이전트가 아직 다 읽지 않았어요.",
     read: "에이전트가 다 읽었어요. 첫 영상 아이디어가 준비돼 있어요",
     adding: "샘플을 가져오는 중…",
     skip: "건너뛰고 바로 만들기",

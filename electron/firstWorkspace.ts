@@ -14,9 +14,16 @@ import {
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import type { AgentName } from "../src/core/schema.ts";
+import { isWorkspaceRoot } from "../src/core/workspaceRoot.ts";
 import type { AgentSetup, OnboardingDraft } from "../web/src/desktop.ts";
 import { type BriefPatch, briefReady, firstBriefPatch } from "../web/src/lib/brief.ts";
-import { candidateNames, prepareWorkspace, readingAgent, sameSource } from "./library.ts";
+import {
+  candidateNames,
+  importReadingAgent,
+  prepareWorkspace,
+  readingAgent,
+  sameSource,
+} from "./library.ts";
 import { WorkspaceServer } from "./workspaceServer.ts";
 
 export function firstWorkspacePlan(
@@ -171,7 +178,7 @@ export interface FirstWorkspaceInput {
     { readonly message: string }
   >;
   readonly locale: string;
-  /** The agent the user picked to work with, when they did. */
+  /** Browser fallback for drafts saved before the agent was kept with the answers. */
   readonly picked: Option.Option<AgentName>;
 }
 
@@ -203,21 +210,28 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const workspace = yield* firstWorkspaceFolder(library, name);
 
-      // The agent that reads is the one the workspace is made with, so it is ready to work.
       const found = yield* agents.pipe(
         Effect.tapError((error) => Effect.logWarning("Could not check agents", error.message)),
         Effect.orElseSucceed(() => []),
       );
 
-      const agent = readingAgent(found, picked);
+      const choice = Option.orElse(Option.fromUndefinedOr(draft.agent), () => picked);
+
+      const agent = Option.contains(choice, "antigravity")
+        ? "antigravity"
+        : readingAgent(found, choice);
+
+      const reader = importReadingAgent(found, choice);
       const server = yield* WorkspaceServer;
-      const served = yield* server.serve(workspace, agent);
+      const implicit = agent !== undefined && !Option.contains(choice, agent);
+      const selected = implicit && (yield* isWorkspaceRoot(workspace)) ? undefined : agent;
+      const served = yield* server.serve(workspace, selected);
 
       if (Option.isNone(served)) {
         return yield* new FirstWorkspaceFailed({ message: "The app is quitting" });
       }
 
-      yield* readInto(served.value.url, draft, agent, locale);
+      yield* readInto(served.value.url, draft, reader, locale);
 
       return workspace;
     }).pipe(Effect.mapError(failed), Effect.provideContext(services));

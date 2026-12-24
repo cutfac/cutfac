@@ -1,6 +1,6 @@
 import { Array, Option } from "effect";
 
-import { AGENTS as AGENT_NAMES } from "../../../src/core/schema.ts";
+import { AGENTS as AGENT_NAMES, isAcpAgent } from "../../../src/core/schema.ts";
 import type {
   AgentChoice,
   AgentName,
@@ -22,6 +22,7 @@ const LABELS: Record<AgentName, string> = {
   claude: "Claude",
   codex: "Codex",
   opencode: "OpenCode",
+  antigravity: "Antigravity",
 };
 
 export const AGENTS = AGENT_NAMES.map((agent) => ({ agent, label: LABELS[agent] }));
@@ -99,15 +100,39 @@ export function usableSettings(
   };
 }
 
+function restoredSettings(status: Option.Option<AgentStatus>, pick: ModelSettings): ModelSettings {
+  const catalog = Option.getOrUndefined(status);
+
+  // OpenCode's static catalog doesn't list the variants a server can accept.
+  if (catalog?.agent !== "antigravity" || pick.effort === undefined) return pick;
+
+  const listed = catalog.models.find(({ id }) => id === pick.model);
+
+  return listed && !listed.efforts.includes(pick.effort) ? { model: listed.id } : pick;
+}
+
 export const modelPicks = (
   statuses: ReadonlyArray<AgentStatus> | undefined,
   saved: Partial<Record<AgentName, ModelSettings>>,
-): ModelPicks => ({
-  claude: usableSettings(statusOf(statuses, "claude"), saved.claude),
-  codex: usableSettings(statusOf(statuses, "codex"), saved.codex),
-  opencode: usableSettings(statusOf(statuses, "opencode"), saved.opencode),
-  queue: {},
-});
+  overrides: Partial<ModelPicks> = {},
+): ModelPicks => {
+  const resolve = (agent: AgentName) => {
+    const status = statusOf(statuses, agent);
+    const pick = overrides[agent] ?? saved[agent];
+
+    if (isAcpAgent(agent) && pick?.model !== undefined) return restoredSettings(status, pick);
+
+    return overrides[agent] ?? usableSettings(status, pick);
+  };
+
+  return {
+    claude: resolve("claude"),
+    codex: resolve("codex"),
+    opencode: resolve("opencode"),
+    antigravity: resolve("antigravity"),
+    queue: {},
+  };
+};
 
 export function chatSelection(
   chosen: AgentChoice | undefined,
@@ -115,6 +140,7 @@ export function chatSelection(
   picks: ModelPicks,
   current: Pick<LiveRun, "agent" | "model" | "effort"> | undefined,
   feedback: ReadonlyArray<Feedback>,
+  statuses?: ReadonlyArray<AgentStatus>,
 ) {
   if (chosen !== undefined) return { agent: chosen, picks };
 
@@ -127,7 +153,9 @@ export function chatSelection(
 
   const { model, effort } = previous;
 
-  return { agent, picks: { ...picks, [agent]: { model, effort } } };
+  const restored = restoredSettings(statusOf(statuses, agent), { model, effort });
+
+  return { agent, picks: { ...picks, [agent]: restored } };
 }
 
 /** Retrying an earlier message updates it in place. */

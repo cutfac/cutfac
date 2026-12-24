@@ -2,6 +2,7 @@ import { Effect, Option, Schema } from "effect";
 
 import { claudeConfiguredModel, codexConfiguredModel } from "./agentConfig.ts";
 import { type AgentUpdate, type OutdatedAgent, probeAgentVersion } from "./agentVersion.ts";
+import { antigravityConnected, antigravityModels, connectAntigravity } from "./antigravity.ts";
 import { registerCodex, registeredName } from "./codexEntries.ts";
 import { listsRegistered } from "./codexRuns.ts";
 import { WorkspaceError } from "./errors.ts";
@@ -17,7 +18,7 @@ import {
 import { connectOpenCode, openCodeConnected, openCodeModels } from "./openCode.ts";
 import { which } from "./process.ts";
 import type { RunToken } from "./runOwnership.ts";
-import type { AgentName } from "./schema.ts";
+import { type AgentName, agentBinary } from "./schema.ts";
 import { LEGACY_SERVER_NAME, SERVER_NAME, codexServerName } from "./serverNames.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -100,7 +101,12 @@ export const MCP_USER_ONLY_TOOLS = ["send_feedback_to_cutfac"] as const satisfie
 const MCP_FILE = ".mcp.json";
 
 /** How an agent should start this workspace's MCP server. */
-export const mcpLaunch = (cli: CliEntry, root: string, run?: RunToken): McpLaunch => ({
+export const mcpLaunch = (
+  cli: CliEntry,
+  root: string,
+  run?: RunToken,
+  options?: { readonly noFeedback?: boolean },
+): McpLaunch => ({
   command: cli.command,
   args: [
     ...cli.args,
@@ -108,6 +114,7 @@ export const mcpLaunch = (cli: CliEntry, root: string, run?: RunToken): McpLaunc
     "--workspace",
     root,
     ...(run === undefined ? [] : ["--run", JSON.stringify(run)]),
+    ...(options?.noFeedback === true ? ["--no-feedback"] : []),
   ],
 });
 
@@ -355,7 +362,12 @@ const codexRegistered = (bin: string, root: string, preferred: string) =>
     ),
   );
 
-const connectors = { claude: connectClaude, codex: connectCodex, opencode: connectOpenCode };
+const connectors = {
+  claude: connectClaude,
+  codex: connectCodex,
+  opencode: connectOpenCode,
+  antigravity: (launch: McpLaunch) => connectAntigravity(launch),
+};
 
 export const connectAgent = (agent: AgentName, launch: McpLaunch) => connectors[agent](launch);
 
@@ -381,6 +393,18 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
   const claude = yield* which("claude");
   const codex = yield* which("codex");
   const openCode = yield* which("opencode");
+  const antigravity = yield* which(agentBinary("antigravity"));
+
+  const antigravityStatus = Option.match(antigravity, {
+    onNone: () => Effect.succeed([false, NO_MODELS, NOT_INSTALLED] as const),
+    onSome: (bin) =>
+      Effect.all(
+        [antigravityConnected(), antigravityModels(bin), probeAgentVersion("antigravity", bin)],
+        {
+          concurrency: "unbounded",
+        },
+      ),
+  });
 
   const openCodeStatus = Option.match(openCode, {
     onNone: () => Effect.succeed([false, NO_MODELS, NOT_INSTALLED] as const),
@@ -424,7 +448,10 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
     [claudeOffers, claudeProbe],
     [codexConnected, codexOffers, codexProbe],
     [ocConnected, ocOffers, ocProbe],
-  ] = yield* Effect.all([claudeStatus, codexStatus, openCodeStatus], { concurrency: "unbounded" });
+    [agConnected, agOffers, agProbe],
+  ] = yield* Effect.all([claudeStatus, codexStatus, openCodeStatus, antigravityStatus], {
+    concurrency: "unbounded",
+  });
 
   const status: ReadonlyArray<AgentStatus> = [
     {
@@ -447,6 +474,13 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
       connected: ocConnected,
       ...ocProbe,
       ...ocOffers,
+    },
+    {
+      agent: "antigravity",
+      installed: Option.isSome(antigravity),
+      connected: agConnected,
+      ...agProbe,
+      ...agOffers,
     },
   ];
 

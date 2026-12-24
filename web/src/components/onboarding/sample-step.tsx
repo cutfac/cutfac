@@ -28,7 +28,8 @@ const moodOf = (moods: Readonly<Record<string, string>>, sample: Sample) =>
 export function SampleStep() {
   const t = useMessages().start.sample;
   const lang = useLocale();
-  const { titles, reading } = useFirstReading();
+  const { titles, reading, unread } = useFirstReading();
+  const deferred = unread && !reading;
   const showReading = reading || titles.length > 0;
   const [samples, setSamples] = useState<ReadonlyArray<Sample>>();
   const [adding, setAdding] = useState<string>();
@@ -73,7 +74,7 @@ export function SampleStep() {
       <StepHeader
         title={
           <>
-            {showReading ? <AgentLine reading={reading} /> : null}
+            {showReading && !deferred ? <AgentLine reading={reading} /> : null}
             <span className="block">{t.title}</span>
           </>
         }
@@ -113,6 +114,8 @@ export function SampleStep() {
       <div className="flex items-center gap-4">
         {adding !== undefined ? (
           <span className="text-xs text-muted-foreground">{t.adding}</span>
+        ) : deferred ? (
+          <span className="text-xs text-muted-foreground">{t.unread}</span>
         ) : showReading ? (
           <ReadingNote reading={reading} />
         ) : null}

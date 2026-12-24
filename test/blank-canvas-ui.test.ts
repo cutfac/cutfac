@@ -154,7 +154,7 @@ function composerProps(data: ItemDetail, refs: ReturnType<typeof refsOf>) {
     target: NO_TARGET,
     statuses: undefined,
     agent: "claude" as const,
-    picks: { claude: {}, codex: {}, opencode: {}, queue: {} },
+    picks: { claude: {}, codex: {}, opencode: {}, antigravity: {}, queue: {} },
     onPick: noop,
     running: false,
     steering: false,

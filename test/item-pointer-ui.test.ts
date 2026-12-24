@@ -148,7 +148,7 @@ function renderComposer(props: Partial<ComponentProps<typeof composer.ComposerBo
       onVersions: noop,
       statuses: undefined,
       agent: "codex",
-      picks: { codex: {}, claude: {}, opencode: {}, queue: {} },
+      picks: { codex: {}, claude: {}, opencode: {}, antigravity: {}, queue: {} },
       onPick: noop,
       inputRef: createRef<HTMLTextAreaElement>(),
       ...props,

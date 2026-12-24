@@ -1,16 +1,18 @@
 import { Effect, Option } from "effect";
 
+import type { AcpPreparedImages } from "./acpSchema.ts";
 import type { ParsedLine } from "./agentParse.ts";
 import type { PermissionMode } from "./agentPermissions.ts";
 import type { McpLaunch } from "./agents.ts";
 import { MCP_READ_TOOLS, MCP_USER_ONLY_TOOLS, MCP_WRITE_TOOLS, claudeMcpTool } from "./agents.ts";
+import { antigravityInvocation } from "./antigravity.ts";
 import { claudeMessage, parseClaudeLine } from "./claudeStream.ts";
 import { codexTurn } from "./codexAppServer.ts";
 import { CODEX_INITIALIZE, type CodexPermissions } from "./codexProtocol.ts";
 import { CommandFailed } from "./errors.ts";
 import { openCodeInvocation } from "./openCodeAcp.ts";
 import { which } from "./process.ts";
-import type { AgentName } from "./schema.ts";
+import { type AgentName, agentBinary } from "./schema.ts";
 
 /** The session to resume, or the id to give a new one (Codex picks its own). */
 export interface SessionArgs {
@@ -23,6 +25,11 @@ export interface InvocationOptions extends SessionArgs {
   readonly openCodeMode?: PermissionMode;
   readonly openCodeImport?: "read" | "install";
   readonly openCodeLaunch?: McpLaunch | undefined;
+  readonly preparedImages?: AcpPreparedImages | undefined;
+  readonly antigravityMode?: PermissionMode | undefined;
+  readonly antigravityLaunch?: McpLaunch | undefined;
+  readonly antigravityHasApiKey?: boolean | undefined;
+  readonly antigravitySignedIn?: boolean | undefined;
   readonly prompt: string;
   /** Claude's permission flags for how much the run may do; Claude's own settings when left out. */
   readonly permissions?: ReadonlyArray<string> | undefined;
@@ -53,7 +60,9 @@ export interface AgentInvocation {
    */
   readonly attended?: true;
   /** Reads one line the agent writes; paths under `root` show relative to it. */
-  readonly parse: (line: string, root: string | undefined) => ParsedLine;
+  readonly parse: ((line: string, root: string | undefined) => ParsedLine) & {
+    readonly cancel?: () => readonly string[];
+  };
   /** Added to the environment the agent inherits. */
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
@@ -111,9 +120,10 @@ export function attendedClaude(
 /** Where the agent's CLI is, or a failure that says it is not installed. */
 export const agentBin = (agent: AgentName) =>
   Effect.flatMap(
-    which(agent),
+    which(agentBinary(agent)),
     Option.match({
-      onNone: () => Effect.fail(new CommandFailed({ message: `${agent} CLI not found on PATH` })),
+      onNone: () =>
+        Effect.fail(new CommandFailed({ message: `${agentBinary(agent)} CLI not found on PATH` })),
       onSome: Effect.succeed,
     }),
   );
@@ -165,6 +175,8 @@ export function codexInvocation(options: InvocationOptions): AgentInvocation {
 /** The agents ask the board what they would ask the user in a terminal. */
 export function agentInvocation(agent: AgentName, options: InvocationOptions): AgentInvocation {
   if (agent === "opencode") return openCodeInvocation(options);
+
+  if (agent === "antigravity") return antigravityInvocation(options);
   const { bin, prompt, mcpConfig, env, model, effort, permissions = [] } = options;
 
   const invocation =

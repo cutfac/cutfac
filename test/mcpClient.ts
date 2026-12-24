@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 import {
   type Cause,
@@ -91,6 +91,15 @@ export const mcpServer = Effect.fnUntraced(function* (root: string, options: Mcp
   const agents = options.agents ?? (yield* FakeAgentDir);
   const team = yield* teamSite;
   const home = yield* fs.makeTempDirectoryScoped({ prefix: "cutfac-mcp-home-" });
+  const media = join(home, "media-bin");
+  yield* fs.makeDirectory(media);
+
+  for (const name of ["ffmpeg", "ffprobe"]) {
+    const executable = Bun.which(name);
+
+    if (executable !== null) yield* fs.symlink(executable, join(media, name));
+  }
+
   const lines = yield* Queue.unbounded<Uint8Array, Cause.Done>();
   const pending = yield* Ref.make(HashMap.empty<number, Deferred.Deferred<RpcResponse>>());
   const lastId = yield* Ref.make(0);
@@ -98,17 +107,17 @@ export const mcpServer = Effect.fnUntraced(function* (root: string, options: Mcp
   const handle = yield* spawner.spawn(
     ChildProcess.make(
       process.execPath,
-      [CLI, "mcp", "--workspace", root, ...(options.args ?? [])],
+      ["--no-env-file", CLI, "mcp", "--workspace", root, ...(options.args ?? [])],
       {
+        cwd: root,
         env: {
+          CUTFAC_FEEDBACK_URL: team.url,
+          ...options.env,
           HOME: home,
           CLAUDE_CONFIG_DIR: home,
           CODEX_HOME: home,
-          CUTFAC_FEEDBACK_URL: team.url,
-          PATH: `${join(agents.dir, "bin")}:${process.env["PATH"] ?? ""}`,
-          ...options.env,
+          PATH: [join(agents.dir, "bin"), media].join(delimiter),
         },
-        extendEnv: true,
         stdin: Stream.fromQueue(lines),
       },
     ),

@@ -400,6 +400,8 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
       if (
         channel === undefined ||
         run === undefined ||
+        run.halted ||
+        run.settling ||
         pending === undefined ||
         !answers(pending.approval, choice)
       ) {

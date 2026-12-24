@@ -1,5 +1,6 @@
 import { Context, Effect, Option } from "effect";
 
+import { loadAcpImages } from "./acp.ts";
 import { type SessionArgs, agentBin, claudeCommand, codexInvocation } from "./agentCommand.ts";
 import {
   CLAUDE_MCP_TOOLS,
@@ -41,6 +42,7 @@ import { openCodeEnv } from "./openCode.ts";
 import { openCodeInvocation } from "./openCodeAcp.ts";
 import { type ReferenceUpload, addReferences } from "./references.ts";
 import { type Emit, type RunSpec, type Runner, type Runs, runsLayer } from "./runRegistry.ts";
+import type { AgentName } from "./schema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
 import { requireTrust } from "./workspaceTrust.ts";
@@ -233,12 +235,21 @@ export const codexImportPermissions = (phase: ImportPhase): CodexPermissions => 
   approvalPolicy: "never",
 });
 
+const ANTIGRAVITY_IMPORT_UNSUPPORTED =
+  "Antigravity cannot run template imports yet because it does not enforce a read-only tool sandbox.";
+
+const requireImportAgent = (agent: AgentName) =>
+  agent === "antigravity"
+    ? Effect.fail(new Conflict({ message: ANTIGRAVITY_IMPORT_UNSUPPORTED }))
+    : Effect.void;
+
 /** Start the agent on the turn and wait for its reply. */
 const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit) {
   const ws = yield* Workspace;
   const { importId, turnId, server } = input;
   const { doc } = yield* getImport(importId);
   const { agent } = doc;
+  yield* requireImportAgent(agent);
   const turn = doc.turns.find((entry) => entry.id === turnId);
 
   if (turn === undefined) {
@@ -264,6 +275,9 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
   const codexConfig = agent === "codex" ? yield* importCodexConfig(phase, server, bin) : [];
 
   const env = agent === "opencode" ? yield* openCodeEnv : IMPORT_ENV;
+  const images = pictures.map((path) => `${folder}/${path}`);
+
+  const preparedImages = agent === "opencode" ? yield* loadAcpImages(images) : undefined;
 
   // Without a session to resume, the prompt carries the conversation so far.
   const prompt = (session: SessionArgs) =>
@@ -273,7 +287,6 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
 
   const invocation = (session: SessionArgs) => {
     const message = prompt(session);
-    const images = pictures.map((path) => `${folder}/${path}`);
 
     if (agent === "opencode")
       return openCodeInvocation({
@@ -281,9 +294,9 @@ const performTurn = Effect.fnUntraced(function* (input: ImportInput, emit: Emit)
         bin,
         env,
         prompt: message,
+        preparedImages,
         openCodeLaunch: server,
         openCodeImport: phase,
-        images,
       });
 
     const command =
@@ -394,6 +407,7 @@ export const startTurn = Effect.fn("importRun.startTurn")(function* (
     importId,
     Effect.gen(function* () {
       const { doc } = yield* getImport(importId);
+      yield* requireImportAgent(doc.agent);
 
       if (yield* runs.isRunning(importId)) return yield* new Conflict({ message: BUSY });
 
@@ -452,6 +466,7 @@ export const startImport = Effect.fn("importRun.startImport")(function* (
   server: McpLaunch,
   uploads: ReadonlyArray<ReferenceUpload> = [],
 ) {
+  yield* requireImportAgent(input.agent);
   yield* agentBin(input.agent);
   yield* requireTrust(input.agent);
   const created = yield* createImport(input);
