@@ -10,6 +10,7 @@ import {
 } from "./acpToolDetail.ts";
 import { decodeList, decodeObject } from "./agentParse.ts";
 import { type ApprovalNotice } from "./approval.ts";
+import { isJsonObject } from "./json.ts";
 
 export interface McpCallInspection {
   readonly target: McpTargetResult;
@@ -47,9 +48,12 @@ const STANDARD_TOOL_CALL_KEYS = new Set([
   "content",
   "rawOutput",
   "_meta",
+  "sessionUpdate",
 ]);
 
 const HARMLESS_TOOL_CALL_STATUSES = new Set(["pending", "in_progress", "completed", "failed"]);
+
+const HARMLESS_SESSION_UPDATES = new Set(["tool_call", "tool_call_update"]);
 
 const STANDARD_PARAMS_KEYS = new Set(["sessionId", "toolCall", "options", "_meta"]);
 
@@ -92,6 +96,74 @@ const emptyInspection = (hasUnrecognized: boolean): McpCallInspection => ({
   ...createState(),
   hasUnrecognized,
 });
+
+function deepJsonEqual(a: Schema.Json | undefined, b: Schema.Json | undefined): boolean {
+  const pending: Array<readonly [Schema.Json | undefined, Schema.Json | undefined]> = [[a, b]];
+
+  while (pending.length > 0) {
+    const pair = pending.pop();
+
+    if (pair === undefined) continue;
+
+    const [left, right] = pair;
+
+    if (left === right) continue;
+
+    if (Array.isArray(left) || Array.isArray(right)) {
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length)
+        return false;
+
+      for (let index = 0; index < left.length; index += 1)
+        pending.push([left[index], right[index]]);
+
+      continue;
+    }
+
+    if (!isJsonObject(left) || !isJsonObject(right)) return false;
+
+    const keys = Object.keys(left);
+
+    if (keys.length !== Object.keys(right).length) return false;
+
+    for (const key of keys) {
+      if (!Object.hasOwn(right, key)) return false;
+
+      pending.push([left[key], right[key]]);
+    }
+  }
+
+  return true;
+}
+
+const isEmptyArgsValue = (value: Schema.Json | undefined): boolean =>
+  value === undefined || value === null || (isJsonObject(value) && Object.keys(value).length === 0);
+
+function argsField(
+  value: Schema.Json | undefined,
+  key: string,
+): { readonly present: boolean; readonly value: Schema.Json | undefined } {
+  const obj = decodeObject(value);
+
+  return Option.isSome(obj) && Object.hasOwn(obj.value, key)
+    ? { present: true, value: obj.value[key] }
+    : { present: false, value: undefined };
+}
+
+function argsFieldsDisagree(
+  rawInput: Schema.Json | undefined,
+  argsValue: Schema.Json | undefined,
+): boolean {
+  return ARGS_KEYS.some((key) => {
+    const raw = argsField(rawInput, key);
+    const args = argsField(argsValue, key);
+
+    if (raw.present && args.present) return !deepJsonEqual(raw.value, args.value);
+
+    if (!raw.present && !args.present) return false;
+
+    return !isEmptyArgsValue(raw.present ? raw.value : args.value);
+  });
+}
 
 function recordCommand(
   commandParts: ReadonlyArray<string>,
@@ -234,7 +306,7 @@ export function inspectMcpPermission(
   authoritative: boolean,
 ): McpPermissionInspection {
   const base = inspectMcpInput(rawInput);
-  const target: McpTargetResult = authoritative ? base.target : { status: "missing" };
+  let target: McpTargetResult = authoritative ? base.target : { status: "missing" };
   let args = base.args;
   const state = createState(base);
   const safePaths: string[] = [];
@@ -266,6 +338,15 @@ export function inspectMcpPermission(
     )
       state.hasUnrecognized = true;
 
+    const sessionUpdate = tc["sessionUpdate"];
+
+    if (
+      sessionUpdate !== undefined &&
+      sessionUpdate !== null &&
+      !(Predicate.isString(sessionUpdate) && HARMLESS_SESSION_UPDATES.has(sessionUpdate))
+    )
+      state.hasUnrecognized = true;
+
     if (
       isNonEmpty(tc["content"], decodeList, (list) => list.length === 0) ||
       isNonEmpty(tc["rawOutput"], decodeObject, (obj) => Object.keys(obj).length === 0)
@@ -274,6 +355,46 @@ export function inspectMcpPermission(
 
     inspectOpaqueMeta(tc["_meta"], state);
     inspectCommandAndAddressFields(tc, consumed, state);
+
+    if (Object.hasOwn(tc, "args") && (!consumed.has("args") || isJsonObject(tc["args"]))) {
+      consumed.add("args");
+      const argsValue = tc["args"];
+
+      if (
+        Object.hasOwn(tc, "command") ||
+        rawInput === undefined ||
+        rawInput === null ||
+        !deepJsonEqual(argsValue, rawInput)
+      ) {
+        state.hasUnrecognized = true;
+        const argsInspection = inspectMcpInput(argsValue);
+        const argsTarget = argsInspection.target;
+
+        state.hasCommandField = state.hasCommandField || argsInspection.hasCommandField;
+        state.hasAddressField = state.hasAddressField || argsInspection.hasAddressField;
+        state.addresses.push(...argsInspection.addresses);
+
+        if (authoritative && argsTarget.status !== "missing") {
+          const matches =
+            target.status === "valid" &&
+            argsTarget.status === "valid" &&
+            argsTarget.label === target.label;
+
+          if (!matches)
+            target = {
+              status: "conflicting",
+              keys: [...(target.status === "missing" ? [] : target.keys), ...argsTarget.keys],
+            };
+        }
+
+        if (
+          argsInspection.args === "conflicting" ||
+          argsInspection.args === "invalid" ||
+          argsFieldsDisagree(rawInput, argsValue)
+        )
+          args = "conflicting";
+      }
+    }
 
     const tcArgKeys = ARGS_KEYS.filter((key) => Object.hasOwn(tc, key));
 
@@ -287,7 +408,7 @@ export function inspectMcpPermission(
 
       const statuses = tcArgKeys.map((key) => classifyArgs(tc[key]));
 
-      if (statuses.some((item) => item !== "empty"))
+      if (args !== "conflicting" && statuses.some((item) => item !== "empty"))
         args = hasRawInputArgs || tcArgKeys.length > 1 ? "conflicting" : (statuses[0] ?? "invalid");
     }
 
