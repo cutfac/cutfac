@@ -10,11 +10,24 @@ export const ApprovalKind = Schema.Literals([
   "network",
   "edit",
   "access",
+  "mcp",
   "tool",
   "question",
 ]);
 
 export type ApprovalKind = typeof ApprovalKind.Type;
+
+export const ApprovalNotice = Schema.Literals([
+  "mcp-empty-args",
+  "mcp-supplied-args",
+  "mcp-unverified",
+  "mcp-conflicting",
+  "mcp-command",
+  "mcp-address",
+  "mcp-unrecognized",
+]);
+
+export type ApprovalNotice = typeof ApprovalNotice.Type;
 
 /** An answer the agent offers to a question, with its note on what it means. */
 export const QuestionOption = Schema.Struct({
@@ -66,6 +79,7 @@ export const Approval = Schema.Struct({
   title: Schema.optional(Schema.String),
   /** The argument that matters: the command, file, or address. */
   detail: Schema.optional(Schema.String),
+  notices: Schema.optional(Schema.Array(ApprovalNotice)),
   /** The agent's note on it: what it is for, or why it asks, when it gives one. */
   reason: Schema.optional(Schema.String),
   /** Whether the agent offers to stop asking for this, so Always allow means something. */

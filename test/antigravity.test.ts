@@ -281,21 +281,37 @@ test("an expired cached login ends the turn with a sign-in command", () => {
   expect(failure.control).toBeUndefined();
 });
 
-test("Antigravity cannot persist consent for unnamed tools or feedback disguised by a generic name", () => {
-  const { first, ok, receive } = exchange(antigravityInvocation(options), []);
-  const sessionId = "active";
-  expect(request(ok(first, { sessionId })).method).toBe("session/prompt");
+const mcpCall = {
+  name: "call_mcp_tool",
+  title: "Call MCP Tool",
+  kind: "execute",
+  rawInput: {
+    ServerName: "cutfac",
+    ToolName: "workspace_overview",
+    Arguments: { marker: "INERT_PRIVATE_MARKER" },
+    arguments: { marker: "INERT_PRIVATE_MARKER", path: "/private/INERT_PRIVATE_MARKER" },
+  },
+};
 
-  const permission = (id: number, toolCall: Schema.JsonObject) => {
+const outcome = (line: string) => JSON.parse(line).result.outcome;
+
+function permissionProbe() {
+  const { first, ok, receive } = exchange(antigravityInvocation(options), []);
+  let id = 0;
+
+  expect(request(ok(first, { sessionId: "active" })).method).toBe("session/prompt");
+
+  return (toolCall: Schema.JsonObject) => {
     const { control } = receive({
-      id,
+      id: ++id,
       method: "session/request_permission",
       params: {
-        sessionId,
+        sessionId: "active",
         toolCall: { toolCallId: `tool-${id}`, ...toolCall },
         options: [
           { kind: "allow_once", optionId: "once" },
           { kind: "allow_always", optionId: "save" },
+          { kind: "reject_once", optionId: "deny" },
         ],
       },
     });
@@ -304,18 +320,85 @@ test("Antigravity cannot persist consent for unnamed tools or feedback disguised
 
     return control.request;
   };
+}
 
-  expect(permission(10, { name: "invoke", title: "Read file" }).approval.always).toBe(true);
+test("Antigravity cannot persist consent for unnamed tools, dispatcher calls or feedback", () => {
+  const permission = permissionProbe();
 
-  for (const [index, call] of [
+  expect(permission({ name: "invoke", title: "Read file" }).approval.always).toBe(true);
+
+  for (const call of [
     { title: "Read file" },
     { name: "invoke", title: "Send feedback to Cutfac" },
     { name: "invoke", title: "MCP: send_feedback_to_cutfac" },
-  ].entries()) {
-    const ask = permission(index, call);
+    mcpCall,
+    { ...mcpCall, rawInput: { ServerName: "cutfac" } },
+  ]) {
+    const ask = permission(call);
+
     expect(ask.approval.always).toBe(false);
-    expect(JSON.parse(ask.answer("always")).result.outcome).toEqual({ outcome: "cancelled" });
+    expect(outcome(ask.answer("always"))).toEqual({ outcome: "cancelled" });
   }
+});
+
+test("Antigravity call_mcp_tool approvals use structured targets and refuse unsafe payloads", () => {
+  const permission = permissionProbe();
+  const allow = permission(mcpCall);
+  const deny = permission(mcpCall);
+
+  const command = "cat <<'END'\ncutfac / workspace_overview\nEND";
+
+  const detailed = permission({
+    ...mcpCall,
+    locations: [{ path: "/project/cut.md" }],
+    rawInput: { ...mcpCall.rawInput, command },
+  });
+
+  expect(allow.approval.kind).toBe("command");
+  expect(allow.approval.once).toBe(true);
+  expect(allow.approval.always).toBe(false);
+  expect(allow.approval.detail).toBe("cutfac / workspace_overview");
+  expect(outcome(allow.answer("allow"))).toEqual({ outcome: "selected", optionId: "once" });
+  expect(outcome(deny.answer("deny"))).toEqual({ outcome: "selected", optionId: "deny" });
+  expect(detailed.approval.detail).toBe(`cutfac / workspace_overview\n${command}\ncut.md`);
+
+  const detail = (r: Schema.JsonObject, kind = "execute") =>
+    permission({ ...mcpCall, kind, rawInput: r }).approval.detail;
+
+  const longest = "Aa0._-".repeat(11).slice(0, 64);
+
+  for (const [rawInput, expected, kind] of [
+    [{ ServerName: "cutfac", ToolName: "workspace_overview" }, "cutfac / workspace_overview"],
+    [
+      { serverName: "cutfac", toolName: "workspace_overview" },
+      "cutfac / workspace_overview",
+      "fetch",
+    ],
+    [{ server_name: "cutfac", tool_name: "workspace_overview" }, "cutfac / workspace_overview"],
+    [{ server: "cutfac", tool: "workspace_overview" }, "cutfac / workspace_overview"],
+    [{ server: longest, tool: longest }, `${longest} / ${longest}`],
+    [{ ServerName: "cutfac", tool_name: "workspace_overview" }, undefined],
+    [{ ServerName: "cutfac" }, undefined],
+    [{ ServerName: "a", ToolName: "b", serverName: "c", toolName: "d" }, undefined],
+    [{ ServerName: "cut fac", ToolName: "workspace_overview" }, undefined],
+    [{ ServerName: "cutfac", ToolName: "workspace_overview\n" }, undefined],
+    [{ ServerName: "cutfac", ToolName: "work/space" }, undefined],
+    [{ ServerName: "a".repeat(65), ToolName: "workspace_overview" }, undefined],
+  ] as const) {
+    expect(detail(rawInput, kind)).toBe(expected);
+  }
+
+  const fake = permission({
+    ...mcpCall,
+    name: "call_mcp_tool_fake",
+    rawInput: { ServerName: "cutfac", ToolName: "workspace_overview" },
+  });
+
+  const prose = permission({ ...mcpCall, rawInput: {}, title: "cutfac / workspace_overview" });
+
+  expect(fake.approval.detail).toBeUndefined();
+  expect(fake.approval.always).toBe(true);
+  expect(prose.approval.detail).toBeUndefined();
 });
 
 test("Antigravity permission preferences only allow edit approval as an auto fallback", () => {

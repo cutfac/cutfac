@@ -176,6 +176,81 @@ const Locations = Schema.Array(
 
 export const decodeLocations = Schema.decodeUnknownOption(Locations);
 
+const McpIdentifier = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_.-]{1,64}$/));
+
+const decodeMcpIdentifier = Schema.decodeUnknownOption(McpIdentifier);
+
+const MCP_TARGET_PAIRS = [
+  ["ServerName", "ToolName"],
+  ["serverName", "toolName"],
+  ["server_name", "tool_name"],
+  ["server", "tool"],
+] as const;
+
+export type McpTargetResult =
+  | {
+      readonly status: "valid";
+      readonly label: string;
+      readonly keys: readonly [string, string];
+    }
+  | { readonly status: "missing" }
+  | { readonly status: "partial" | "conflicting" | "invalid"; readonly keys: readonly string[] };
+
+export function inspectMcpTarget(raw: Schema.JsonObject): McpTargetResult {
+  const matches = MCP_TARGET_PAIRS.filter(
+    ([server, tool]) => Object.hasOwn(raw, server) || Object.hasOwn(raw, tool),
+  );
+
+  if (matches.length === 0) return { status: "missing" };
+
+  const keys = matches.flatMap(([server, tool]) => [
+    ...(Object.hasOwn(raw, server) ? [server] : []),
+    ...(Object.hasOwn(raw, tool) ? [tool] : []),
+  ]);
+
+  if (matches.length > 1) return { status: "conflicting", keys };
+  const pair = matches[0];
+
+  if (pair === undefined) return { status: "missing" };
+  const [serverKey, toolKey] = pair;
+
+  if (!Object.hasOwn(raw, serverKey) || !Object.hasOwn(raw, toolKey))
+    return { status: "partial", keys };
+
+  const server = decodeMcpIdentifier(raw[serverKey]);
+  const tool = decodeMcpIdentifier(raw[toolKey]);
+
+  if (Option.isSome(server) && Option.isSome(tool))
+    return {
+      status: "valid",
+      label: `${server.value} / ${tool.value}`,
+      keys: [serverKey, toolKey],
+    };
+
+  return { status: "invalid", keys: [serverKey, toolKey] };
+}
+
+export function hasMcpInputSignal(raw: Schema.JsonObject): boolean {
+  return (
+    inspectMcpTarget(raw).status !== "missing" ||
+    Object.hasOwn(raw, "Arguments") ||
+    Object.hasOwn(raw, "arguments")
+  );
+}
+
+export function mcpTarget(raw: Schema.JsonObject, previous?: string): Option.Option<string> {
+  const result = inspectMcpTarget(raw);
+
+  switch (result.status) {
+    case "missing":
+      return Option.fromNullishOr(previous);
+    case "valid":
+      return Option.some(result.label);
+    default:
+      return Option.none();
+  }
+}
+
 export const decodePermissionParams = Schema.decodeUnknownOption(
   Schema.Struct({
     toolCall: Schema.Struct({
@@ -183,7 +258,7 @@ export const decodePermissionParams = Schema.decodeUnknownOption(
       title: optionalText,
       name: optionalText,
       kind: optionalText,
-      rawInput: Schema.optional(Schema.Unknown),
+      rawInput: Schema.optional(Schema.Json),
       locations: nullable(Locations),
     }),
     options: Schema.Array(

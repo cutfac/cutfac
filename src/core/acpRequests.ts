@@ -2,12 +2,20 @@ import { Option, Schema } from "effect";
 
 import { acpForm } from "./acpForms.ts";
 import {
+  type McpCallInspection,
+  inspectMcpPermission,
+  mcpEvidenceLines,
+  mcpNotices,
+} from "./acpMcpInspect.ts";
+import {
   type AcpId,
   acpError,
   acpResult,
   decodeAcpId,
   decodePermissionParams,
+  hasMcpInputSignal,
 } from "./acpSchema.ts";
+import { commandOf, decodeArgument, toolLines } from "./acpToolDetail.ts";
 import {
   type AgentRequest,
   NOTHING,
@@ -16,7 +24,7 @@ import {
   decodeObject,
   shownText,
 } from "./agentParse.ts";
-import { answers } from "./approval.ts";
+import { type Approval, type ApprovalKind, type ApprovalNotice, answers } from "./approval.ts";
 
 export interface AcpRequestOptions {
   readonly agentTitle: string;
@@ -27,6 +35,7 @@ export interface AcpRequestOptions {
         readonly kind?: string | undefined;
       }) => boolean)
     | undefined;
+  readonly mcpDispatcher?: string | undefined;
 }
 
 const ask = (request: AgentRequest): ParsedLine => ({
@@ -50,28 +59,47 @@ export function acpCancelLine(id: AcpId, method: string): string {
   }
 }
 
-const decodeArgument = Schema.decodeUnknownOption(
-  Schema.Union([Schema.String, Schema.Array(Schema.String)]),
-);
-
 function detailOf(raw: Schema.JsonObject, paths: readonly string[], root: string | undefined) {
-  const lines = new Set<string>();
+  const lines: string[] = [];
   const nested = Option.toArray(decodeObject(raw["arguments"]));
 
   for (const input of [raw, ...nested]) {
-    const values = (key: string) => Option.toArray(decodeArgument(input[key])).flat();
-    const command = values("command");
-
-    if (command.length > 0) lines.add([...command, ...values("args")].join(" "));
+    lines.push(...Option.toArray(commandOf(input)));
 
     for (const key of ["file_path", "filePath", "path", "paths", "pattern", "url"]) {
-      for (const path of values(key)) lines.add(shownText(path, root));
+      for (const path of Option.toArray(decodeArgument(input[key])).flat())
+        lines.push(shownText(path, root));
     }
   }
 
-  for (const path of paths) lines.add(shownText(path, root));
+  return toolLines([...lines, ...paths.map((path) => shownText(path, root))]) || undefined;
+}
 
-  return [...lines].filter((line) => line.trim() !== "").join("\n") || undefined;
+function mcpKind(
+  inspection: McpCallInspection,
+  callKind: string | null | undefined,
+  authoritative: boolean,
+): ApprovalKind {
+  const cleanMcp =
+    authoritative &&
+    inspection.target.status === "valid" &&
+    !inspection.hasCommandField &&
+    !inspection.hasAddressField &&
+    !inspection.hasUnrecognized &&
+    inspection.args !== "conflicting" &&
+    inspection.args !== "invalid";
+
+  if (inspection.hasCommandField) return "command";
+
+  if (cleanMcp) return callKind === "edit" ? "edit" : "mcp";
+
+  if (callKind === "execute") return "command";
+
+  if (callKind === "edit") return "edit";
+
+  if (inspection.hasAddressField) return "network";
+
+  return "tool";
 }
 
 const MAX_REVIEW_BYTES = 64 * 1024;
@@ -113,16 +141,62 @@ export function handleAcpRequest(
 
   const name = call.name?.trim() || undefined;
   const title = call.title?.trim() === "" ? undefined : (call.title ?? undefined);
+  const dispatcher = options.mcpDispatcher !== undefined && name === options.mcpDispatcher;
 
-  const detail = detailOf(
-    Option.getOrElse(decodeObject(call.rawInput), () => ({
-      command: Option.getOrNull(decodeArgument(call.rawInput)),
-    })),
-    call.locations?.map((location) => location.path) ?? [],
-    root,
+  const rawToolCall = Option.getOrElse(
+    decodeObject(params["toolCall"]),
+    (): Schema.JsonObject => ({}),
   );
 
-  if (name === undefined && title === undefined && detail === undefined) return reply(cancel);
+  const rawInputObj = Option.getOrUndefined(decodeObject(call.rawInput));
+
+  const suspectedDispatcher =
+    options.mcpDispatcher !== undefined &&
+    !dispatcher &&
+    name === undefined &&
+    ((rawInputObj !== undefined && hasMcpInputSignal(rawInputObj)) ||
+      hasMcpInputSignal(rawToolCall));
+
+  const restricted = dispatcher || suspectedDispatcher;
+
+  const locations = call.locations?.map((location) => location.path) ?? [];
+  let detail: string | undefined;
+  let kind: ApprovalKind;
+  let network = false;
+  let notices: ReadonlyArray<ApprovalNotice> = [];
+
+  if (restricted) {
+    const { inspection, paths } = inspectMcpPermission(
+      params,
+      call.rawInput,
+      locations,
+      root,
+      dispatcher,
+    );
+
+    const targetLine =
+      dispatcher && inspection.target.status === "valid" ? [inspection.target.label] : [];
+
+    detail = toolLines([...targetLine, ...mcpEvidenceLines(inspection), ...paths]) || undefined;
+    notices = mcpNotices(inspection);
+    kind = mcpKind(inspection, call.kind, dispatcher);
+    network = inspection.hasAddressField;
+  } else {
+    const raw = Option.getOrElse(decodeObject(call.rawInput), (): Schema.JsonObject => ({
+      command: Option.getOrNull(decodeArgument(call.rawInput)),
+    }));
+
+    detail = detailOf(raw, locations, root);
+    kind =
+      call.kind === "execute" || name === "shell" || name === "run_command"
+        ? "command"
+        : call.kind === "edit"
+          ? "edit"
+          : "tool";
+  }
+
+  if (!restricted && name === undefined && title === undefined && detail === undefined)
+    return reply(cancel);
 
   const disallowed =
     /send[_ -]?feedback/i.test(`${name ?? ""} ${title ?? ""}`) ||
@@ -130,27 +204,32 @@ export function handleAcpRequest(
       name,
       title: call.title ?? undefined,
       kind: call.kind ?? undefined,
-    });
+    }) ||
+    restricted;
 
   const always = disallowed === true ? undefined : option("allow_always");
   const deny = option("reject_once");
+  const approvalTitle = restricted ? undefined : (title ?? name);
+
+  let approval: Approval = {
+    id: requestID,
+    tool: name ?? (call.kind?.trim() || options.agentTitle),
+    kind,
+    once: once !== undefined,
+    always: always !== undefined,
+    rules: [],
+  };
+
+  if (approvalTitle !== undefined) approval = { ...approval, title: approvalTitle };
+
+  if (detail !== undefined) approval = { ...approval, detail };
+
+  if (network) approval = { ...approval, network: true };
+
+  if (notices.length > 0) approval = { ...approval, notices };
 
   return ask({
-    approval: {
-      id: requestID,
-      tool: name ?? (call.kind?.trim() || options.agentTitle),
-      title: title ?? name,
-      kind:
-        call.kind === "execute" || name === "shell" || name === "run_command"
-          ? "command"
-          : call.kind === "edit"
-            ? "edit"
-            : "tool",
-      detail,
-      once: once !== undefined,
-      always: always !== undefined,
-      rules: [],
-    },
+    approval,
     answer: (answer) => {
       if (answer !== "allow" && answer !== "always" && answer !== "deny") return cancel;
       const optionId = { allow: once, always, deny }[answer];

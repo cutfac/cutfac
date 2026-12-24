@@ -1,4 +1,4 @@
-import { GlobeIcon, ShieldQuestionIcon } from "lucide-react";
+import { GlobeIcon, ShieldQuestionIcon, TriangleAlertIcon } from "lucide-react";
 import { useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -11,6 +11,10 @@ import { sendFailed } from "../../lib/notify.ts";
 
 /** Answer what the agent asks; resolves once the answer reached the server. */
 export type OnAnswer = (approval: Approval, answer: Answer) => Promise<void>;
+
+type ApprovalNotice = NonNullable<Approval["notices"]>[number];
+
+const INFO_NOTICES = new Set<ApprovalNotice>(["mcp-empty-args", "mcp-supplied-args"]);
 
 /**
  * What the agent asks before it uses a tool, with the answers its own prompt gives in a terminal.
@@ -41,6 +45,7 @@ export function ApprovalCard({
   };
 
   const kind = approval.kind ?? "tool";
+  const notices = approval.notices === undefined ? [] : [...new Set(approval.notices)];
 
   // A tool the board can't name a kind for keeps the agent's own sentence for it, when it gives one.
   const title =
@@ -67,6 +72,25 @@ export function ApprovalCard({
             <pre className="max-h-40 overflow-y-auto rounded-2xl bg-muted px-2.5 py-2 font-mono text-xs break-all whitespace-pre-wrap text-foreground">
               {approval.detail}
             </pre>
+          )}
+          {notices.length === 0 ? null : (
+            <div className="flex flex-col gap-1.5">
+              {notices.map((notice) =>
+                INFO_NOTICES.has(notice) ? (
+                  <p key={notice} className="text-xs text-muted-foreground">
+                    {t.approval.notices[notice]}
+                  </p>
+                ) : (
+                  <div
+                    key={notice}
+                    className="flex items-start gap-1.5 text-xs font-medium text-foreground"
+                  >
+                    <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{t.approval.notices[notice]}</span>
+                  </div>
+                ),
+              )}
+            </div>
           )}
           {approval.reason === undefined ? null : <div>{approval.reason}</div>}
           <div className="flex flex-wrap gap-2">

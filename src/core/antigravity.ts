@@ -150,6 +150,7 @@ export function antigravityInvocation(run: InvocationOptions): AgentInvocation {
       call.name === undefined ||
       call.name.startsWith("cutfac_") ||
       /send_feedback_to_cutfac|send feedback/i.test(`${call.name} ${call.title ?? ""}`),
+    mcpDispatcher: "call_mcp_tool",
   });
 
   const invocation: AgentInvocation = {

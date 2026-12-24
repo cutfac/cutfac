@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 
-import type { ApprovalKind } from "../approvalsApi.ts";
+import type { Approval, ApprovalKind } from "../approvalsApi.ts";
+
+type ApprovalNotice = NonNullable<Approval["notices"]>[number];
 
 /** Rules as the agent writes them, so they read as names rather than prose. */
 const code = (rules: ReadonlyArray<string>) => (
@@ -16,11 +18,21 @@ export const approvalEn = {
       network: `${agent} wants to reach the internet`,
       edit: `${agent} wants to change files`,
       access: `${agent} asks for more access`,
+      mcp: `${agent} wants to call an MCP tool`,
       tool: `${agent} wants to use ${tool}`,
       question: `${agent} asks you`,
     })[kind],
   /** A badge on a request that lets the agent reach the internet. */
   network: "Internet access",
+  notices: {
+    "mcp-empty-args": "No arguments.",
+    "mcp-supplied-args": "Arguments included (hidden).",
+    "mcp-unverified": "Could not verify which MCP server and tool this calls.",
+    "mcp-conflicting": "Conflicting or incomplete tool details (hidden). Check before allowing.",
+    "mcp-command": "Includes a command. Check carefully before allowing.",
+    "mcp-address": "Includes a web or network address. Check before allowing.",
+    "mcp-unrecognized": "Includes extra or hidden details not shown here. Check before allowing.",
+  } satisfies Record<ApprovalNotice, string>,
   allow: "Allow",
   once: "Allow once",
   always: "Always allow",

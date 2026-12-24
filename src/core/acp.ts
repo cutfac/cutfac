@@ -42,6 +42,7 @@ export interface AcpClientOptions {
   readonly isSessionAuthError?: (error: Schema.JsonObject) => boolean;
   readonly signInCommand?: string;
   readonly disallowAlways?: AcpRequestOptions["disallowAlways"];
+  readonly mcpDispatcher?: string | undefined;
 }
 
 export function acpMcpServers(launch: McpLaunch | undefined): ReadonlyArray<AcpMcpServer> {
@@ -149,7 +150,7 @@ export function acpReader(options: AcpClientOptions): AgentInvocation["parse"] &
 } {
   const { agentTitle } = options;
   const requests = acpRequests(options.newSessionId, options);
-  const updates = acpUpdates(agentTitle);
+  const updates = acpUpdates(agentTitle, options.mcpDispatcher);
   const config = acpConfig(options);
 
   const state = {

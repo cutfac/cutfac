@@ -1,12 +1,15 @@
 import { Option, Schema } from "effect";
 
 import { selectedMode } from "./acpConfig.ts";
-import { decodeLocations, decodeSetConfigOptionResult } from "./acpSchema.ts";
+import { inspectMcpInput, mcpEvidenceLines } from "./acpMcpInspect.ts";
+import { decodeLocations, decodeSetConfigOptionResult, mcpTarget } from "./acpSchema.ts";
+import { safeDispatcherLocation, toolLines } from "./acpToolDetail.ts";
 import {
   NOTHING,
   type ParsedLine,
   type RunEvent,
   clamp,
+  clampDetail,
   decodeObject,
   shownText,
   textOf,
@@ -28,6 +31,14 @@ const decodeCommands = Schema.decodeUnknownOption(
   Schema.Array(Schema.Struct({ name: Schema.String })),
 );
 
+type BufferedTool = {
+  readonly label: string;
+  readonly dispatcher: boolean | undefined;
+  readonly target: string | undefined;
+  readonly detail: string | undefined;
+  readonly ordinaryDetail: string | undefined;
+};
+
 const safeName = (name: string) => /^[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,63}$/u.test(name);
 
 function modeEvent(mode: string | null | undefined): ParsedLine {
@@ -36,10 +47,45 @@ function modeEvent(mode: string | null | undefined): ParsedLine {
 
 const compaction = { started: "running", completed: "done", failed: "failed" } as const;
 
-export function acpUpdates(agentTitle: string) {
+function restrictedLocations(
+  locations: ReadonlyArray<{ readonly path: string }>,
+  root: string | undefined,
+) {
+  const addresses: string[] = [];
+  let fallbackPath: string | undefined;
+
+  for (const entry of locations) {
+    const loc = safeDispatcherLocation(entry.path, root);
+
+    if (loc.kind === "address") addresses.push(loc.value);
+    else if (loc.kind === "path" && fallbackPath === undefined) fallbackPath = clamp(loc.value);
+  }
+
+  return { addresses, fallbackPath };
+}
+
+function restrictedDetail(
+  raw: Schema.JsonObject,
+  locationAddresses: readonly string[],
+  root: string | undefined,
+) {
+  const inspection = inspectMcpInput(raw);
+  const shownCommands = new Set(inspection.commands);
+
+  const detail = toolLines([
+    ...mcpEvidenceLines(inspection).map((line) =>
+      shownCommands.has(line) ? clampDetail(line, root) : clamp(line),
+    ),
+    ...locationAddresses.map(clamp),
+  ]);
+
+  return detail === "" ? Option.none<string>() : Option.some(detail);
+}
+
+export function acpUpdates(agentTitle: string, mcpDispatcher?: string) {
   const pending: string[] = [];
   const emittedTools = new Set<string>();
-  const bufferedTools = new Map<string, string>();
+  const bufferedTools = new Map<string, BufferedTool>();
   const state = { last: "" };
 
   function flush(): RunEvent[] {
@@ -54,9 +100,13 @@ export function acpUpdates(agentTitle: string) {
   function drain() {
     const events: RunEvent[] = [];
 
-    for (const name of bufferedTools.values()) {
-      if (name !== "") events.push({ type: "tool", name });
-    }
+    for (const entry of bufferedTools.values())
+      if (entry.label !== "" || (entry.dispatcher === undefined && mcpDispatcher !== undefined))
+        events.push({
+          type: "tool",
+          name: entry.label !== "" ? entry.label : agentTitle,
+          detail: entry.detail,
+        });
 
     bufferedTools.clear();
     events.push(...flush());
@@ -70,29 +120,123 @@ export function acpUpdates(agentTitle: string) {
     if (id !== undefined && emittedTools.has(id)) return NOTHING;
     const buffered = id === undefined ? undefined : bufferedTools.get(id);
     const initial = update["sessionUpdate"] === "tool_call";
-    const rawName = textOf(update, "name") ?? textOf(update, "title");
+    const nameField = textOf(update, "name");
+    const structuredName = nameField?.trim() || undefined;
+    const prior = initial ? undefined : buffered;
+
+    const dispatcher =
+      mcpDispatcher !== undefined &&
+      (structuredName === undefined ? prior?.dispatcher : structuredName === mcpDispatcher);
+
+    const raw = nested(update, "rawInput");
+    const pendingIdentity = mcpDispatcher !== undefined && dispatcher === undefined;
+
+    const rawName =
+      dispatcher === true
+        ? mcpDispatcher
+        : pendingIdentity
+          ? undefined
+          : ((dispatcher === false ? nameField : structuredName) ?? textOf(update, "title"));
+
     const kind = textOf(update, "kind");
-    const path = Option.getOrUndefined(decodeLocations(update["locations"]))?.[0]?.path;
+    const decodedLocations = Option.getOrUndefined(decodeLocations(update["locations"])) ?? [];
+    const path = decodedLocations[0]?.path;
+    const location = path === undefined ? undefined : clampDetail(path, root);
+
+    const target =
+      dispatcher === false ? undefined : Option.getOrUndefined(mcpTarget(raw, prior?.target));
+
+    const restricted = dispatcher === true || pendingIdentity;
+    const safeLocs = restricted ? restrictedLocations(decodedLocations, root) : undefined;
+
+    const ownDetail = restricted
+      ? restrictedDetail(raw, safeLocs?.addresses ?? [], root)
+      : toolDetail(raw, root);
+
+    let evidence: string | undefined;
+
+    if (restricted) {
+      const mergedEvidence = toolLines([
+        prior?.detail ?? "",
+        Option.getOrUndefined(ownDetail) ?? "",
+      ]);
+
+      evidence =
+        mergedEvidence !== ""
+          ? clamp(mergedEvidence)
+          : (prior?.detail ?? (dispatcher === true ? safeLocs?.fallbackPath : undefined));
+    } else {
+      evidence =
+        Option.getOrUndefined(ownDetail) ?? location ?? prior?.ordinaryDetail ?? prior?.detail;
+    }
 
     const detail =
-      Option.getOrUndefined(toolDetail(nested(update, "rawInput"), root)) ??
-      (path === undefined ? undefined : clamp(shownText(path, root)));
+      dispatcher === true && target !== undefined
+        ? clamp(toolLines([target, evidence ?? ""]))
+        : evidence;
 
     const status = textOf(update, "status");
     const finished = status === "completed" || status === "failed";
-    const priorName = buffered === "" ? undefined : buffered;
-    const label = rawName ?? kind;
-    const ready = initial ? id === undefined : finished && (label ?? priorName) !== undefined;
 
-    if (detail === undefined && !ready) {
-      if (id !== undefined && (initial || label !== undefined))
-        bufferedTools.set(id, label === undefined ? "" : clamp(shownText(label, root)));
+    const priorName = pendingIdentity
+      ? undefined
+      : buffered?.label === ""
+        ? undefined
+        : buffered?.label;
+
+    const label = rawName ?? kind;
+
+    const hasPendingSignal =
+      buffered !== undefined ||
+      textOf(update, "title") !== undefined ||
+      kind !== undefined ||
+      Object.keys(raw).length > 0 ||
+      decodedLocations.length > 0;
+
+    const ready =
+      pendingIdentity && finished
+        ? hasPendingSignal
+        : initial
+          ? id === undefined
+          : finished && (label ?? priorName) !== undefined;
+
+    const hold =
+      (pendingIdentity || (dispatcher === true && target === undefined)) &&
+      id !== undefined &&
+      !finished;
+
+    if (hold || (detail === undefined && !ready)) {
+      if (
+        id !== undefined &&
+        (initial ||
+          label !== undefined ||
+          buffered !== undefined ||
+          (pendingIdentity && (!finished || hasPendingSignal)))
+      )
+        bufferedTools.set(id, {
+          label: pendingIdentity
+            ? ""
+            : label === undefined
+              ? (buffered?.label ?? "")
+              : clamp(shownText(label, root)),
+          dispatcher,
+          target,
+          ordinaryDetail: pendingIdentity
+            ? (Option.getOrUndefined(toolDetail(raw, root)) ?? location ?? prior?.ordinaryDetail)
+            : undefined,
+          detail: restricted ? evidence : (detail ?? buffered?.detail),
+        });
 
       return NOTHING;
     }
 
     const name = clamp(
-      shownText(rawName ?? (initial ? undefined : priorName) ?? kind ?? agentTitle, root),
+      shownText(
+        pendingIdentity
+          ? agentTitle
+          : (rawName ?? (initial ? undefined : priorName) ?? kind ?? agentTitle),
+        root,
+      ),
     );
 
     if (id !== undefined) {
