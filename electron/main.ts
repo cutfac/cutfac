@@ -1,5 +1,5 @@
 import { Effect, Fiber, Option, Queue, Ref } from "effect";
-import { app, clipboard, dialog, Menu, nativeTheme, type BrowserWindow } from "electron";
+import { app, BrowserWindow, clipboard, dialog, Menu, nativeTheme, session } from "electron";
 
 import { describeError } from "../src/core/errors.ts";
 import type { OnboardingStep } from "../web/src/desktop.ts";
@@ -25,6 +25,7 @@ import { deactivateThisMac } from "./deactivateMac.ts";
 import { DEV_APP } from "./devApp.ts";
 import { showStartFailure } from "./dialogs.ts";
 import { handleDictation } from "./dictationHandlers.ts";
+import { isGpuWindow } from "./gpuRenderer.ts";
 import { QUITTING_CHANNEL } from "./ipc.ts";
 import { handleLinks } from "./links.ts";
 import { menuTemplate } from "./menu.ts";
@@ -59,6 +60,24 @@ function start(): void {
   // A quit under way ends the app itself, even when an update's installer closes the windows.
   app.on("window-all-closed", () => {
     if (!readNow(appState.quitting)) app.quit();
+  });
+
+  // Electron counts hidden renderers too. Let the board's closed handlers run before checking
+  // whether only a renderer remains; the Dev Panel still keeps the app open.
+  const quitIfOnlyRenderer = Effect.gen(function* () {
+    yield* Effect.yieldNow;
+
+    if (yield* Ref.get(appState.quitting)) return;
+    const remaining = BrowserWindow.getAllWindows();
+
+    if (remaining.length > 0 && remaining.every(isGpuWindow)) app.quit();
+  });
+
+  app.on("browser-window-created", (_event, window) => {
+    if (window.webContents.session !== session.defaultSession) return;
+    window.once("closed", () => {
+      if (!readNow(appState.quitting)) forkInMain(quitIfOnlyRenderer);
+    });
   });
 
   const quitReady = Ref.makeUnsafe(false);

@@ -9,6 +9,7 @@ import {
   Composition,
   COMPOSITION_COMMAND,
   FrameIndex,
+  FrameRange,
   textHeight,
 } from "../core/composition.ts";
 import { downloadComposition } from "../core/compositionDownload.ts";
@@ -71,6 +72,12 @@ const PreviewCaption = Schema.Struct({ caption: Caption, width: Composition.fiel
 const Export = Schema.Struct({
   revision: Schema.NonEmptyString,
   focus: FrameIndex,
+});
+
+const RangeExport = Schema.Struct({
+  revision: Schema.NonEmptyString,
+  focus: FrameIndex,
+  range: Schema.optionalKey(FrameRange),
 });
 
 export const compositionRoutes = HttpRouter.addAll(
@@ -243,7 +250,7 @@ export const compositionRoutes = HttpRouter.addAll(
         "/api/item/composition/export",
         withId((id) =>
           Effect.gen(function* () {
-            const body = yield* HttpServerRequest.schemaBodyJson(Export);
+            const body = yield* HttpServerRequest.schemaBodyJson(RangeExport);
             const runs = yield* RunRegistry;
 
             if (yield* runs.isRunning(id))
@@ -251,7 +258,7 @@ export const compositionRoutes = HttpRouter.addAll(
                 message: "Wait for the current edit before exporting.",
               });
             const item = yield* getItem(id);
-            const plan = yield* exportPlan(item, body.revision, undefined, body.focus);
+            const plan = yield* exportPlan(item, body.revision, body.range, body.focus);
             yield* workOn(id);
 
             const current = yield* renders.current(id);

@@ -1,5 +1,5 @@
 import { BunHttpServer } from "@effect/platform-bun";
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Result } from "effect";
 import {
   FetchHttpClient,
   HttpRouter,
@@ -13,6 +13,7 @@ import { RunRegistry } from "../core/agentRun.ts";
 import type { CliEntry } from "../core/agents.ts";
 import { FootagePreview } from "../core/compositionSource.ts";
 import { EditMaterial } from "../core/editMaterial.ts";
+import { GpuFrameExporter } from "../core/gpuFrameExporter.ts";
 import { ImportRuns } from "../core/importRun.ts";
 import { Renders } from "../core/render.ts";
 import { settleInterruptedRuns } from "../core/runRecovery.ts";
@@ -25,6 +26,7 @@ import { compositionRoutes } from "./composition.ts";
 import { editRoutes } from "./edits.ts";
 import { fileRoutes } from "./files.ts";
 import { filmRowRoutes } from "./filmRow.ts";
+import { desktopGpuToken, gpuLayers } from "./gpu.ts";
 import { requestGuard } from "./guard.ts";
 import { historyRoutes } from "./history.ts";
 import { importRoutes } from "./imports.ts";
@@ -132,12 +134,36 @@ const runtime = (options: ListenOptions) =>
     Layer.provideMerge(EditMaterial.layer),
   );
 
+const serve = (options: ListenOptions) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const handshake = yield* Effect.result(desktopGpuToken(options.hostname));
+      const board = Layer.merge(routes(options), requestGuard(options.hostname));
+
+      if (Result.isFailure(handshake)) {
+        const error = handshake.failure;
+        yield* Effect.logWarning(error.message);
+        // Only the render job needs the failure. Don't start a dispatcher or expose GPU routes.
+        const unavailable = Layer.succeed(GpuFrameExporter, { render: () => Effect.fail(error) });
+
+        return HttpRouter.serve(board.pipe(Layer.provide(unavailable)), { disableLogger: true });
+      }
+
+      const token = handshake.success;
+
+      if (Option.isNone(token)) return HttpRouter.serve(board, { disableLogger: true });
+      const gpu = yield* gpuLayers(token.value);
+
+      return HttpRouter.serve(Layer.merge(board, gpu.routes), { disableLogger: true }).pipe(
+        Layer.provide(gpu.exporter),
+      );
+    }),
+  );
+
 /** The board and its API on a local port. Needs the workspace; brings everything else. */
 export const serverLayer = (options: ListenOptions) =>
   withServerShutdown(
-    HttpRouter.serve(Layer.merge(routes(options), requestGuard(options.hostname)), {
-      disableLogger: true,
-    }).pipe(
+    serve(options).pipe(
       Layer.provide(Layer.mergeAll(runtime(options), ImportRuns.layer, AgentLatest.layer)),
       Layer.provide(FetchHttpClient.layer),
       Layer.provide(

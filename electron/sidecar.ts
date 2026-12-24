@@ -9,6 +9,8 @@ import {
   Fiber,
   Layer,
   Option,
+  Queue,
+  Redacted,
   Ref,
   Schema,
   Scope,
@@ -18,9 +20,12 @@ import { HttpClient } from "effect/http";
 import type { PlatformError } from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { newUuid } from "../src/core/crypto.ts";
 import { STOP_GRACE, whichIn } from "../src/core/process.ts";
 import type { AgentName } from "../src/core/schema.ts";
 import { isWorkspaceRoot } from "../src/core/workspaceRoot.ts";
+import { GPU_READY, GPU_STDIN } from "../src/gpuProtocol.ts";
+import { DEV_ENV } from "./devEnv.ts";
 import { cleanEnv, joinPath, readAccount, readShellEnv, serverEnv } from "./env.ts";
 import { bindPort, freePort, HOST } from "./ports.ts";
 
@@ -154,11 +159,16 @@ const forward = (
   stream: Stream.Stream<Uint8Array, PlatformError>,
   print: (line: string) => Effect.Effect<void>,
   keep: (line: string) => Effect.Effect<void> = () => Effect.void,
+  onReady?: Effect.Effect<void>,
 ) =>
   stream.pipe(
     Stream.decodeText(),
     Stream.splitLines,
-    Stream.runForEach((line) => Effect.andThen(keep(line), print(`[sidecar] ${line}`))),
+    Stream.runForEach((line) =>
+      onReady !== undefined && line === GPU_READY
+        ? onReady
+        : Effect.andThen(keep(line), print(`[sidecar] ${line}`)),
+    ),
   );
 
 const childOptions = (cwd: string, env: Env): ChildProcess.CommandOptions => ({
@@ -176,14 +186,21 @@ const spawn = Effect.fnUntraced(function* (
   cwd: string,
   what: string,
   env: Env,
+  gpu?: Redacted.Redacted<string>,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const ready = yield* Queue.dropping<void>(1);
+  const options = childOptions(cwd, { ...(yield* ServerEnv), ...env });
 
-  const command = ChildProcess.make(
-    launch.command,
-    [...launch.args, ...args],
-    childOptions(cwd, { ...(yield* ServerEnv), ...env }),
-  );
+  const command = ChildProcess.make(launch.command, [...launch.args, ...args], {
+    ...options,
+    ...(gpu !== undefined && {
+      env: { ...options.env, [GPU_STDIN]: "1" },
+      stdin: Stream.fromQueue(ready).pipe(
+        Stream.map(() => new TextEncoder().encode(`${Redacted.value(gpu)}\n`)),
+      ),
+    }),
+  });
 
   const handle = yield* spawner
     .spawn(command)
@@ -199,8 +216,13 @@ const spawn = Effect.fnUntraced(function* (
   const keep = (line: string) =>
     Ref.update(tail, (lines) => [...lines, line].slice(-OUTPUT_TAIL_LINES));
 
+  const onReady = gpu === undefined ? undefined : Effect.asVoid(Queue.offer(ready, undefined));
+
   const output = yield* Effect.all(
-    [forward(handle.stdout, Console.log, keep), forward(handle.stderr, Console.error, keep)],
+    [
+      forward(handle.stdout, Console.log, keep, onReady),
+      forward(handle.stderr, Console.error, keep),
+    ],
     { concurrency: 2, discard: true },
   ).pipe(Effect.ignore, Effect.forkDetach);
 
@@ -326,6 +348,10 @@ const serve = Effect.fnUntraced(function* (options: SidecarOptions, scope: Scope
     yield* setUp(launch, options.workspace, options.agent, options.env);
   }
 
+  const install = yield* Install;
+  const native = install.packaged || !install.launchEnv["CUTFAC_SIDECAR"];
+  const gpu = native ? Redacted.make(yield* newUuid) : undefined;
+
   const server = yield* spawn(
     options.watch ? { ...launch, args: [...launch.watchFlags, ...launch.args] } : launch,
     [
@@ -342,13 +368,27 @@ const serve = Effect.fnUntraced(function* (options: SidecarOptions, scope: Scope
     options.workspace,
     "The local server",
     options.env,
+    gpu,
   ).pipe(Scope.provide(scope));
 
   const url = `http://${HOST}:${port}/`;
 
   yield* untilHealthy(`${url}api/health`, server);
 
-  yield* reportCrashUntilStopped(server, scope, options.onCrash);
+  const rendererScope = yield* Scope.fork(scope);
+
+  if (gpu !== undefined) {
+    const { startGpuRenderer } = yield* Effect.promise(() => import("./gpuRenderer.ts"));
+    const dev = !install.packaged && options.watch ? install.launchEnv[DEV_ENV.url] : undefined;
+
+    yield* startGpuRenderer({ serverUrl: url, boardUrl: dev ?? url, token: gpu }).pipe(
+      Scope.provide(rendererScope),
+    );
+  }
+
+  yield* reportCrashUntilStopped(server, scope, (message) =>
+    Effect.andThen(Scope.close(rendererScope, Exit.void), options.onCrash(message)),
+  );
 
   const { handle } = server;
 

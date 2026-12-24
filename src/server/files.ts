@@ -17,6 +17,8 @@ const SERVABLE = new Map([
   ["png", "image/png"],
   ["webp", "image/webp"],
   ["gif", "image/gif"],
+  ["glb", "model/gltf-binary"],
+  ["gltf", "model/gltf+json"],
   ["md", "text/markdown; charset=utf-8"],
   ["json", "application/json; charset=utf-8"],
   ["srt", "text/plain; charset=utf-8"],
@@ -60,7 +62,6 @@ const decodePath = (encoded: string) =>
 
 /** A workspace file, with byte ranges so the board can scrub video. */
 const fileRoute = Effect.gen(function* () {
-  const ws = yield* Workspace;
   const request = yield* HttpServerRequest.HttpServerRequest;
   const url = HttpServerRequest.toURL(request);
 
@@ -70,7 +71,17 @@ const fileRoute = Effect.gen(function* () {
   });
 
   const rel = yield* decodePath(pathname.slice(FILES_PREFIX.length));
-  const contentType = SERVABLE.get(extension(rel));
+
+  return yield* workspaceFile(rel);
+});
+
+export const workspaceFile = Effect.fn("server.workspaceFile")(function* (
+  rel: string,
+  pin?: { readonly name: string; readonly digest: string },
+) {
+  const ws = yield* Workspace;
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const contentType = SERVABLE.get(extension(pin?.name ?? rel));
 
   if (contentType === undefined) return HttpServerResponse.text("Not servable", { status: 403 });
 
@@ -81,9 +92,19 @@ const fileRoute = Effect.gen(function* () {
 
   if (!(yield* ws.exists(rel))) return HttpServerResponse.text("Not found", { status: 404 });
 
+  if (contentType.startsWith("model/") && Option.isNone(yield* Effect.option(ws.regularFile(rel))))
+    return HttpServerResponse.empty({ status: 403 });
+
+  if (pin !== undefined && (yield* ws.digest(rel)) !== pin.digest)
+    return HttpServerResponse.empty({ status: 409 });
+
   const { size } = yield* ws.stat(rel);
   const range = parseRange(request.headers["range"], size);
-  const headers = { "accept-ranges": "bytes", "cache-control": "no-cache" };
+
+  const headers = {
+    "accept-ranges": "bytes",
+    "cache-control": pin === undefined ? "no-cache" : "no-store",
+  };
 
   switch (range.kind) {
     case "whole":

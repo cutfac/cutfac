@@ -6,6 +6,7 @@ import {
   relativeLayer,
   sourceAt,
   timeline,
+  usesGpuFeatures,
   type Composition,
   type FrameRange,
   type TimelineFrame,
@@ -22,6 +23,7 @@ import {
 import { materialize, CACHE, type Priority } from "./compositionScheduler.ts";
 import { sha256 } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
+import { renderGpuFrames } from "./gpuFrameExporter.ts";
 import { canonicalJson } from "./json.ts";
 import { runChecked } from "./process.ts";
 import { Workspace } from "./workspace.ts";
@@ -261,10 +263,6 @@ export const encodeParts = Effect.fn("composition.encodeParts")(
     priority: Priority,
     engine: string,
   ) {
-    const typeface = parts.some((p) => p.shot.scene.layers.some((l) => l.kind === "text"))
-      ? yield* fontDigest
-      : "";
-
     const mix = soundtrack(film, parts, assets, range);
 
     const musicKey = yield* sha256(
@@ -272,6 +270,26 @@ export const encodeParts = Effect.fn("composition.encodeParts")(
     );
 
     const audio = musicKey + ".m4a";
+    const sound = materialize(audio, dir, priority, (file) => encodeAudio(mix, file));
+    const total = range.until - range.from;
+
+    if (usesGpuFeatures(film)) {
+      const file = `gpu-${range.from}-${range.until}.mp4`;
+
+      const [, mixed] = yield* Effect.all(
+        [renderGpuFrames({ film, range, assets, destination: `${dir}/${file}` }), sound],
+        { concurrency: 2 },
+      );
+
+      yield* report(`Rendered ${total}/${total}`);
+      yield* trimCache(new Set([audio])).pipe(Effect.ignore);
+
+      return { files: [file], audio, encoded: total, mixed };
+    }
+
+    const typeface = parts.some((p) => p.shot.scene.layers.some((l) => l.kind === "text"))
+      ? yield* fontDigest
+      : "";
 
     const plan = yield* Effect.forEach(pictureParts(film, parts), (part) =>
       Effect.map(identify(film, part, assets, engine, typeface), (key) => ({ key, part })),
@@ -292,7 +310,6 @@ export const encodeParts = Effect.fn("composition.encodeParts")(
 
     const queue = [...unique].toSorted((a, b) => distance(a[1]) - distance(b[1]));
     const completed = yield* Ref.make(0);
-    const total = range.until - range.from;
 
     const video = Effect.forEach(
       queue,
@@ -310,10 +327,7 @@ export const encodeParts = Effect.fn("composition.encodeParts")(
       { concurrency: 2 },
     );
 
-    const [results, mixed] = yield* Effect.all(
-      [video, materialize(audio, dir, priority, (file) => encodeAudio(mix, file))],
-      { concurrency: 2 },
-    );
+    const [results, mixed] = yield* Effect.all([video, sound], { concurrency: 2 });
 
     const encoded = results.reduce((n, r) => n + r, 0);
     yield* report(`Encoded ${encoded} new frames, reused ${total - encoded} frames`);
@@ -356,6 +370,17 @@ export const encodePictures = Effect.fn("composition.encodePictures")(
     engine: string,
   ) {
     if (parts.length === 0) return [];
+
+    if (usesGpuFeatures(film))
+      return yield* Effect.forEach(parts, ({ shot, from, until }, index) =>
+        Effect.gen(function* () {
+          const destination = `${dir}/gpu-${index}.mp4`;
+          const range = { from: shot.from + from, until: shot.from + until };
+          yield* renderGpuFrames({ film, range, assets, destination });
+
+          return destination;
+        }),
+      );
 
     const typeface = parts.some((part) => part.shot.scene.layers.some((l) => l.kind === "text"))
       ? yield* fontDigest

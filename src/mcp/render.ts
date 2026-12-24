@@ -10,6 +10,7 @@ import {
   FrameIndex,
   FrameRange,
   LiveComposition,
+  usesGpuFeatures,
 } from "../core/composition.ts";
 import { exportPlan } from "../core/compositionExport.ts";
 import { ScenePatch } from "../core/compositionPatch.ts";
@@ -22,6 +23,7 @@ import {
   saveCommand,
 } from "../core/compositionStore.ts";
 import { Conflict, InvalidRequest } from "../core/errors.ts";
+import { GPU_RENDERER_UNAVAILABLE } from "../core/gpuFrameExporter.ts";
 import { type Item, getItem } from "../core/items.ts";
 import { isPlanning } from "../core/planningResult.ts";
 import { RENDER_STATUSES, Renders, type RenderState } from "../core/render.ts";
@@ -43,9 +45,17 @@ const WAIT = "40 seconds";
 /** Lines of output a result carries when the render didn't fail, enough to see where it is. */
 const SHOWN_LINES = 5;
 
+const GPU_FEATURES =
+  "GPU features (grade, blur, transforms/spring, styled boxes/images, scene3d) need WebGPU preview and Cutfac Desktop's WebCodecs GPU renderer for export; a headless or CLI render cannot encode them.";
+
+const GPU_HANDOFF =
+  "This film needs Cutfac Desktop's GPU renderer; a headless or CLI render cannot encode it. Cutfac Desktop refuses export while an agent run is active: finish this run first, then export from Cutfac Desktop; defer output-dependent verify/review and do not claim the video done until export completes.";
+
 const Compose = tool("compose", {
   description:
-    "Read this item's editable composition.json and the selections in open edit requests with id alone. Save exactly one of command, patch, film with the latest revision for instant preview. Prefer command for a cut, speed, volume, replacement or layer edit. Pass the feedbackId and current selection range on the command. Do not edit unavailable selections. For a selected interval, patch takes its global range, optional feedbackId and just the changed scenes in full. Keep scene IDs, durations and content outside the interval. Use updated.revision for the next edit. No encoding here. Scenes play in order. Times, offsets, from (inclusive), until (exclusive) and fades count frames. Layers draw in array order at center x,y in pixels. Video fills the scene. Use item-relative files and #RRGGBB. Call render with composition set to the returned revision for incremental MP4 output.",
+    "Read this item's editable composition.json and the selections in open edit requests with id alone. Save exactly one of command, patch, film with the latest revision for instant preview. Prefer command for a cut, speed, volume, replacement or layer edit. Pass the feedbackId and current selection range on the command. Do not edit unavailable selections. For a selected interval, patch takes its global range, optional feedbackId and just the changed scenes in full. Keep scene IDs, durations and content outside the interval. Use updated.revision for the next edit. No encoding here. Scenes play in order. Times, offsets, from (inclusive), until (exclusive) and fades count frames, except a 3D model's clipOffset in seconds. 2D layer rotation and gradient angle use degrees; 3D object rotation uses radians. A scene3d layer's toneMappingExposure (0.1 to 4, default 1) is its panel's tone mapping, separate from scene grade.exposure (-4 to 4, default 0). Layers draw in array order at center x,y in pixels. Video fills the scene. Use item-relative files and #RRGGBB. " +
+    `${GPU_FEATURES} ` +
+    "Otherwise call render with composition set to the returned revision for incremental MP4 output.",
   parameters: Schema.Struct({
     id: Id,
     film: Schema.optional(Composition),
@@ -94,6 +104,7 @@ const Compose = tool("compose", {
 const Render = tool("render", {
   description:
     "For an editable film, pass composition (the revision returned by compose), optionally range in frames for a review clip. Omit command, scenes, output and cwd. Set focus to prioritize a frame. " +
+    `${GPU_FEATURES} ` +
     "Run the item's render command and wait for it, so the user watches its progress beside the preview on the board. " +
     "Render through this tool instead of your shell. Pass the command (such as the format's `render` command), the folder to run it in, " +
     "and the media file it writes. It waits up to 40 seconds; while status is running, call render again with just the id to keep waiting. " +
@@ -195,12 +206,15 @@ const styleFrameProduction = (source: Item, film: Composition) =>
 /** The render as the agent reads it: where it is, how long it took, and what to do next. */
 const report = Effect.fnUntraced(function* (state: RenderState, now: number) {
   const { progress } = state;
+  const gpuExporterMissing = state.log.includes(GPU_RENDERER_UNAVAILABLE);
 
   const base =
     state.status === "done" && state.output?.startsWith("review/ranges/") === true
       ? "Pass output as file to review_media with clip-relative times. The master did not change."
       : state.status === "failed" && state.revision !== undefined
-        ? "Read the log, correct the film or assets, then call compose for the latest revision before rendering."
+        ? gpuExporterMissing
+          ? `${GPU_HANDOFF} Read the log for any other error.`
+          : "Read the log, correct the film or assets, then call compose for the latest revision before rendering."
         : NEXT[state.status];
 
   let next = base;
@@ -275,7 +289,7 @@ export const renderHandlers = RenderToolkit.toLayer(
                 });
               yield* workOn(id);
 
-              const updated =
+              const saved =
                 "kind" in change
                   ? yield* saveCommand(
                       id,
@@ -287,12 +301,17 @@ export const renderHandlers = RenderToolkit.toLayer(
                     )
                   : yield* savePatch(id, change, revision, guard(change.feedbackId));
 
+              const { gpu, ...updated } = saved;
+
               yield* memory.remember(id, updated.revision);
 
               return {
                 updated,
                 selections: [],
-                next: "Preview is live. Use updated.revision for the next change or render. For another take call save_variant first.",
+                next:
+                  gpu === true
+                    ? `Preview is live. Use updated.revision for the next change. For another take call save_variant first. ${GPU_HANDOFF}`
+                    : "Preview is live. Use updated.revision for the next change or render. For another take call save_variant first.",
               };
             }
 
@@ -316,13 +335,19 @@ export const renderHandlers = RenderToolkit.toLayer(
               ? editSelections(item, current.value)
               : { selections: [], unavailableSelections: [] };
 
+            const gpu = Option.exists(current, (doc) => usesGpuFeatures(doc.film));
+
             const baseNext =
               resizedArtwork.length > 0
-                ? "Saved. Review resizedArtwork before rendering. Planned and actual sizes are [width, height]. Check that co-moving artwork stays aligned. Correct any unintended scale changes with this revision."
+                ? "Saved. Review resizedArtwork before rendering. Planned and actual sizes are [width, height]. Check that co-moving artwork stays aligned. Correct any unintended scale changes with this revision." +
+                  (gpu ? ` ${GPU_HANDOFF}` : "")
                 : targets.unavailableSelections.length > 0
-                  ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times."
+                  ? "Some selected clips changed or disappeared. Ask the user to select those requests again. Do not use their old times." +
+                    (gpu ? ` ${GPU_HANDOFF}` : "")
                   : Option.isSome(current)
-                    ? "Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
+                    ? gpu
+                      ? `Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. ${GPU_HANDOFF}`
+                      : "Use this revision and the selection’s current frame range for a command or patch. Preview is live. Save takes with save_variant immediately. Render this revision only when an MP4 is needed."
                     : "Send film with version 1, an unused MP4 output, width, height, fps {num,den} and scenes.";
 
             const named =
@@ -335,15 +360,18 @@ export const renderHandlers = RenderToolkit.toLayer(
               named !== undefined &&
               Option.exists(current, (doc) => productionInFilm(named, doc.film));
 
+            const styleNext =
+              hasStyleFrames && feedbackId !== undefined
+                ? gpu
+                  ? ` After the export, call check_style_frames with feedbackId ${feedbackId} before review or resolve.`
+                  : ` Render, then call check_style_frames with feedbackId ${feedbackId} before review or resolve.`
+                : "";
+
             return {
               composition: Option.getOrUndefined(current),
               ...targets,
               ...(resizedArtwork.length > 0 && { resizedArtwork }),
-              next:
-                hasStyleFrames && feedbackId !== undefined
-                  ? baseNext +
-                    ` Render, then call check_style_frames with feedbackId ${feedbackId} before review or resolve.`
-                  : baseNext,
+              next: baseNext + styleNext,
             };
           }),
         ),

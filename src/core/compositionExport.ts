@@ -15,7 +15,7 @@ import {
 import { encodeParts, engineVersion, splitRange, type Report } from "./compositionCache.ts";
 import { assembleParts, type Assets } from "./compositionEncode.ts";
 import { recordPublished, retainMaster } from "./compositionHistory.ts";
-import { currentRevision, pinSource } from "./compositionRevision.ts";
+import { currentRevision, isModelSource, pinSource } from "./compositionRevision.ts";
 import type { Priority } from "./compositionScheduler.ts";
 import { probeSource } from "./compositionSource.ts";
 import {
@@ -86,6 +86,10 @@ export const inspect = Effect.fnUntraced(function* (
     (src) =>
       Effect.gen(function* () {
         const { path, digest } = yield* pinSource(item, src, versions[src]);
+
+        if (isModelSource(src))
+          return [src, { path, digest, audio: false, duration: 0, start: 0 }] as const;
+
         const info = yield* probeSource(path, digest);
 
         if (info.width * info.height > 8192 * 8192)

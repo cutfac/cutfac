@@ -15,6 +15,8 @@ import {
   sourceAt,
   pictureAt,
   secondsAt,
+  usesGpuFeatures,
+  sceneUsesGpuFeatures,
 } from "./composition.ts";
 import {
   layerMotion,
@@ -103,6 +105,12 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
 ) {
   const ws = yield* Workspace;
   const { scene } = part.shot;
+
+  if (usesGpuFeatures(film) || sceneUsesGpuFeatures(scene))
+    return yield* new CommandFailed({
+      message: "GPU features cannot be encoded as CPU segments. Export the film in Cutfac Desktop.",
+    });
+
   const { num, den } = film.fps;
   const rate = `${num}/${den}`;
 
@@ -197,6 +205,9 @@ export const encodePart = Effect.fn("composition.encodePart")(function* (
       );
       continue;
     }
+
+    if (layer.kind === "scene3d")
+      return yield* new CommandFailed({ message: "Render 3D layers in Cutfac Desktop." });
 
     const image =
       layer.kind === "text" ? yield* raster(layer, film.width, dir) : assets.get(layer.src)?.path;
@@ -317,18 +328,33 @@ export const assembleParts = Effect.fn("composition.assembleParts")(function* (
   dir: string,
 ) {
   const ws = yield* Workspace;
-  const list = `${dir}/join.txt`;
   const out = `${dir}/complete.mp4`;
-  yield* ws.writeText(list, files.map((file) => `file ${file}\n`).join(""));
+  const pictures: string[] = [];
+  const gpu = usesGpuFeatures(film);
+
+  if (gpu) {
+    if (files.length !== 1)
+      return yield* new CommandFailed({
+        message: "Expected one GPU video for the requested range.",
+      });
+
+    pictures.push("-f", "mov", "-i", yield* ws.regularFile(`${dir}/${files[0]}`));
+  } else {
+    const list = `${dir}/join.txt`;
+    yield* ws.writeText(list, files.map((file) => `file ${file}\n`).join(""));
+    pictures.push("-f", "concat", "-safe", "1", "-i", yield* ws.abs(list));
+  }
+
   const { num, den } = film.fps;
+
+  // Browser MP4s can use a microsecond clock. Give setts one tick per frame before rescaling.
+  const timestamps = gpu
+    ? ["-r:v", `${num}/${den}`, "-bsf:v", "setts=pts=N:dts=N:duration=1"]
+    : ["-bsf:v", `setts=pts=N*${den}:dts=N*${den}:duration=${den}:time_base=1/${num}`];
+
   yield* ffmpeg([
     "-nostdin",
-    "-f",
-    "concat",
-    "-safe",
-    "1",
-    "-i",
-    yield* ws.abs(list),
+    ...pictures,
     "-i",
     yield* ws.abs(`${dir}/${audio}`),
     "-map",
@@ -341,8 +367,7 @@ export const assembleParts = Effect.fn("composition.assembleParts")(function* (
     "48000",
     "-c",
     "copy",
-    "-bsf:v",
-    `setts=pts=N*${den}:dts=N*${den}:duration=${den}:time_base=1/${num}`,
+    ...timestamps,
     "-video_track_timescale",
     String(num),
     "-movflags",

@@ -117,7 +117,9 @@ folder and call `compose` to validate the saved document. Use the tool for concu
 - Each scene has a stable `id`, frame count, `#RRGGBB` background and back-to-front `layers`.
   Layer IDs are unique within their scene. Position `x` and `y` give the center in canvas pixels.
   A layer can move to `toX` and `toY` between the first and last visible frames. The default
-  easing is `linear`. Other options are `easeIn`, `easeOut` and `easeInOut`. Opacity runs from 0 to 1.
+  easing is `linear`. Other options are `easeIn`, `easeOut`, `easeInOut` and `spring`. Opacity
+  runs from 0 to 1. Optional scene grading and blur, layer transforms, styled boxes and images,
+  and 3D layers are described in [Look, transforms and 3D](#look-transforms-and-3d).
 - `text` uses `text`, `size` in pixels and `color`. Use explicit newlines for up to five lines.
   The centered text surface is one canvas wide. Long lines can clip. The bundled Pretendard Bold
   face works for Korean and Latin text. Verify other scripts or supply a transparent PNG.
@@ -126,9 +128,9 @@ folder and call `compose` to validate the saved document. Use the tool for concu
   outside the clip. Adjacent captions with `linked: true`, the same ID and the same text form one cue
   across a cut.
 - `box` uses `width`, `height` and `color`. `image` uses `width`, `height` and `src`.
-  Images stretch to their rectangle. A scene's `video` fills the canvas with a center crop.
-  The last video frame holds if the clip runs out. `fadeIn` and `fadeOut` count frames
-  from and to black. Leave a frame at full brightness.
+  Images stretch to their rectangle by default; `fit` can crop or letterbox them. A scene's
+  `video` fills the canvas with a center crop. The last video frame holds if the clip runs out.
+  `fadeIn` and `fadeOut` count frames from and to black. Leave a frame at full brightness.
 - A film can have `music` and each scene can have `audio` as well as the video's sound.
   Tracks use item-relative `src`, optional source `offset` in frames and `volume` from 0 to 1.
   A replacement can retain the previous video's sound as `clipAudio`. When present, that track
@@ -140,6 +142,203 @@ folder and call `compose` to validate the saved document. Use the tool for concu
   the composition and a content-addressed copy of referenced assets. If a source changes or
   goes missing, selecting an older draft can relink to those bytes. The editor leaves the
   newer file alone. A large asset's first save includes copying and hashing it.
+
+### Look, transforms and 3D
+
+These optional fields use the WebGPU compositor. Any film containing one takes the GPU path;
+films without them keep the existing paths (see [GPU films](#gpu-films)).
+
+- Scene `grade` applies to the whole frame, including video and every layer: `exposure` -4 to 4
+  (default 0), `contrast` 0–3 (default 1), `saturation` 0–3 (default 1), `temperature` -1 to 1
+  (default 0; cool to warm), `tint` -1 to 1 (default 0; green to magenta) and `vignette` 0–1
+  (default 0). Scene `blur` takes `{ radius }` from 0 to 64 pixels and blurs the whole frame.
+  `grade` and `blur` belong to the whole scene, so a partial patch cannot change them unless it
+  covers the scene.
+- Every layer accepts `scaleX` and `scaleY` (default 1), targets `toScaleX` and `toScaleY`, all
+  from 0.01 to 16; `rotation` (default 0) and `toRotation` in degrees from -3600 to 3600; and
+  `anchorX` and `anchorY` from 0 to 1 (default 0.5), the pivot for scale and rotation. They
+  interpolate between the first and last visible frames like `x`/`y`, using the layer's `easing`,
+  which adds `"spring"` to the existing curves. `spring` can overshoot before settling on its
+  target.
+- A `box` accepts `radius` from 0 to 2048 pixels; `gradient: { to, angle? }` for a linear
+  gradient from `color` to `to` at `angle` in degrees, -360 to 360 (default 0);
+  `border: { color, width }` with width up to 128 pixels; and
+  `shadow: { color, blur, offsetX?, offsetY?, opacity? }` with blur up to 256, offsets -512 to
+  512 (default 0) and opacity 0 to 1 (default 1).
+- An `image` accepts `radius` from 0 to 2048 pixels for rounded corners and `fit`: `"stretch"`
+  (default), `"cover"` to fill and crop, or `"contain"` to letterbox inside its rectangle.
+- A `scene3d` layer draws a 3D view into its layer panel (`x` and `y` give the center; `width` and
+  `height` are canvas pixels) and accepts the layer transforms above. `background` is
+  `"transparent"` (default) or `#RRGGBB`. `environment` is `"studio"` (default) or `"none"`.
+  `toneMappingExposure` from 0.1 to 4 (default 1) sets tone-mapping exposure for the panel. It
+  is separate from scene `grade.exposure` (-4 to 4, default 0), which grades the whole frame.
+- Every `scene3d` layer requires `camera`, with required `fov` (1 to 175 degrees), `position`
+  and `target` (3D vectors that must differ). Optional camera fields are `up` (default
+  `[0, 1, 0]`, non-zero and not parallel to the view), `near` and `far` clipping planes (defaults
+  0.1 and 1000; `far` must exceed `near`), and `orbit: { target, radius, azimuthDeg,
+  elevationDeg }`. `orbit` places the camera around `orbit.target` instead of the static
+  `position` and `target`; `toOrbit` requires `orbit`, and `orbit` cannot be combined with
+  `toPosition` or `toTarget`. Without `orbit`, `toPosition` and `toTarget` animate the camera
+  across the layer's motion with its easing; `toOrbit` animates the orbit the same way.
+- `lights` is optional and takes up to 8 entries of kind `ambient`, `hemisphere`, `directional`,
+  `point` or `spot`. `objects` is required and may be empty; it takes up to 32 entries, each with
+  a unique stable `id`, optional `visible`, and transform `position`, `rotation` (XYZ Euler
+  radians), `scale` (a number or `[x, y, z]`, each component with magnitude 0.001 to 1000) with
+  targets `toPosition`, `toRotation` and `toScale`, plus `castShadow` and `receiveShadow`. Field
+  shapes for lights, transforms and materials are in
+  [gpu-scene3d-types.ts](../web/src/lib/gpu/gpu-scene3d-types.ts).
+- A `primitive` object uses `shape`: `"box"`, `"sphere"`, `"cylinder"`, `"torus"` or `"plane"`,
+  optional `size: [x, y, z]` and PBR `material`: `color`, `metalness`, `roughness`, `emissive`,
+  `emissiveIntensity`, `opacity`, `wireframe`.
+- A `glb` object uses an item-relative `src` ending in `.glb` or `.gltf`. The file must be
+  self-contained: buffers and images embedded in GLB chunks or data URIs, with no external URLs
+  or sidecar files. The file may be at most 128 MiB, with at most 256 images and 256 textures;
+  embedded images must be static PNG, JPEG or WebP (no animated images), at most 8192 pixels per
+  side and at most 32 Mi pixels total per model. Live models share an estimated 512 MiB memory
+  budget, separate from the 512 MiB per-export MP4 cap. Optional fields are `clipName` (the first
+  clip when omitted; a missing named clip is an error), `clipSpeed` (-16 to 16, default 1),
+  `clipOffset` in seconds (-3600 to 3600, default 0), `clipLoop` (default true) and
+  `normalizeHeight` (0.001 to 1000), which scales the model to that height, rests its base on
+  `y = 0` and centers it in X/Z. Clip time is `clipOffset + elapsed × clipSpeed`, where elapsed
+  runs from the layer's motion origin; `clipLoop: false` clamps at the clip end. Speed commands
+  recalculate `clipSpeed` and `clipOffset`; preserve the returned values, not the originals. Put
+  user-supplied models under `references/` and treat them as immutable.
+
+The example below is self-contained: it needs no images, footage or model files. Save the
+resulting JSON as `composition.json` and call `compose` to validate it, or pass `film` to
+`saveFilm` from a local script. Replace the primitive with a `glb` object or add images to use
+user assets.
+
+```ts
+import { defineScene, defineVideo } from "./src/core/composition.ts";
+
+const film = defineVideo({
+  version: 1,
+  output: "[9x16] Look and turntable.mp4",
+  width: 1080,
+  height: 1920,
+  fps: { num: 30, den: 1 },
+  scenes: [
+    defineScene({
+      id: "look",
+      frames: 60,
+      background: "#101f3b",
+      grade: {
+        exposure: 0.35,
+        contrast: 1.15,
+        saturation: 1.2,
+        temperature: 0.15,
+        tint: -0.1,
+        vignette: 0.45,
+      },
+      blur: { radius: 6 },
+      layers: [
+        {
+          kind: "box",
+          id: "card",
+          x: 540,
+          y: 960,
+          width: 760,
+          height: 440,
+          color: "#ffb000",
+          radius: 48,
+          gradient: { to: "#ff4d6d", angle: 90 },
+          border: { color: "#fff8e7", width: 12 },
+          shadow: { color: "#000000", blur: 36, offsetY: 24, opacity: 0.5 },
+          rotation: -12,
+          toRotation: 12,
+          scaleX: 0.8,
+          toScaleX: 1,
+          anchorX: 0.5,
+          anchorY: 0.5,
+          easing: "spring",
+        },
+        {
+          kind: "text",
+          id: "label",
+          x: 540,
+          y: 960,
+          text: "Look\nand motion",
+          size: 92,
+          color: "#ffffff",
+          scaleY: 0.8,
+          toScaleY: 1,
+          easing: "spring",
+        },
+      ],
+    }),
+    defineScene({
+      id: "turntable",
+      frames: 90,
+      background: "#18314b",
+      layers: [
+        {
+          kind: "scene3d",
+          id: "stage",
+          x: 540,
+          y: 960,
+          width: 1080,
+          height: 1080,
+          background: "transparent",
+          environment: "studio",
+          toneMappingExposure: 1.2,
+          camera: {
+            fov: 40,
+            position: [0, 2.2, 5],
+            target: [0, 0.5, 0],
+            orbit: { target: [0, 0.5, 0], radius: 5, azimuthDeg: 0, elevationDeg: 15 },
+            toOrbit: { target: [0, 0.5, 0], radius: 5, azimuthDeg: 120, elevationDeg: 15 },
+          },
+          lights: [
+            { kind: "ambient", intensity: 0.8 },
+            { kind: "directional", position: [3, 4, 5], intensity: 2 },
+          ],
+          objects: [
+            {
+              kind: "primitive",
+              id: "ring",
+              shape: "torus",
+              size: [1.6, 0.5, 1.6],
+              position: [0, 0.6, 0],
+              rotation: [0.25, 0, 0],
+              toRotation: [0.25, 3.14, 0],
+              material: { color: "#f23012", metalness: 0.4, roughness: 0.3 },
+            },
+          ],
+        },
+      ],
+    }),
+  ],
+});
+```
+
+To use user media, add entries such as these; the image and model paths are relative to the item
+folder:
+
+```ts
+const imageLayer = {
+  kind: "image",
+  id: "photo",
+  src: "references/photo.png",
+  x: 540,
+  y: 960,
+  width: 640,
+  height: 640,
+  radius: 32,
+  fit: "cover",
+} as const;
+
+const modelObject = {
+  kind: "glb",
+  id: "toy",
+  src: "references/toy.glb",
+  clipName: "Spin",
+  clipSpeed: 1,
+  clipOffset: 0,
+  clipLoop: true,
+  normalizeHeight: 2,
+} as const;
+```
 
 ## Agent workflow
 
@@ -158,13 +357,16 @@ folder and call `compose` to validate the saved document. Use the tool for concu
    For a new film, a global rearrangement or new project settings, send the complete `film`.
    Use `composition.revision` from that response. Saves leave the last MP4 alone.
    After a conflict, read again before modifying the film.
-3. To check one frame, call `render({ id, composition: revision, range: { from: 360, until: 361 } })`
-   using the **new** revision. For a clip, extend `until`. Pass the returned `output` to
-   `review_media` as `file`, with clip-relative times. Use `times: [0], transitions: []` for a still.
-   These reviews live under `review/ranges/` and leave the master alone.
-4. When the user requests a complete file, call `render({ id, composition: revision, focus: 360 })`. Focus is optional.
-   If the job is running, call `render({ id })` to wait. Check `reuse.encoded` and `reuse.reused`
-   on success. Verify the item and inspect the changed material and neighboring frames.
+3. For a film without GPU features, to check one frame call
+   `render({ id, composition: revision, range: { from: 360, until: 361 } })` using the **new**
+   revision. For a clip, extend `until`. Pass the returned `output` to `review_media` as `file`,
+   with clip-relative times. Use `times: [0], transitions: []` for a still. These reviews live
+   under `review/ranges/` and leave the master alone. For GPU features, see
+   [GPU films](#gpu-films).
+4. When the user requests a complete file: for a film without GPU features, call
+   `render({ id, composition: revision, focus: 360 })` (focus is optional). If the job is running,
+   call `render({ id })` to wait. Check `reuse.encoded` and `reuse.reused` on success. Verify the
+   item and inspect the changed material and neighboring frames.
 5. Derive each take from the same starting film, passing the latest revision to `compose` each
    time. Call `save_variant` after each save; `revision` is optional and defaults to the revision
    that MCP session's last `compose` returned, so it fails only if someone else edited in between
@@ -245,7 +447,7 @@ const patch = {
 Global frames 360–389 correspond to local frames 0–29. For a change across a cut, send both
 scenes with their own local layer ranges. The board joins adjacent changes into one loop for
 review. The tool still reports the individual ranges. Changes to a scene's entire video,
-soundtrack or background require a range that covers the scene.
+soundtrack, background, `grade` or `blur` require a range that covers the scene.
 
 When the read revision has a verified MP4, the board can extract request attachments directly
 from its pinned copy. A clip starting on a scene boundary can copy the video stream. For other
@@ -341,6 +543,24 @@ Content checksums allow a missing or corrupt cache entry to be regenerated.
 Set it to 0 to discard saved segments at the end of a job. Scratch files, reviews, media
 history and source assets are separate. With exports stopped, deleting `.cutfac/segments/`
 only removes reusable work. Retain `history/`, `edits/` and the item files.
+
+### GPU films
+
+A scene uses the GPU renderer when it has `grade` or `blur`, or when a layer uses `spring`,
+transforms, styled box or image fields, or `scene3d`. Presence selects the path even at a neutral
+value; remove those fields to return to the FFmpeg pipeline above.
+
+The preview draws those scenes with WebGPU. Cutfac Desktop's GPU renderer draws frames with
+WebGPU and encodes H.264 with WebCodecs (up to 512 MiB per export), while sound uses the existing
+audio path. Browsers without WebGPU cannot preview GPU scenes. Rendering or exporting them
+requires Cutfac Desktop: the CLI and a standalone headless server have no GPU renderer, so
+`render` reports that the film needs Cutfac Desktop.
+
+Cutfac Desktop refuses export while an agent run is active: finish the agent run first, then
+export from Cutfac Desktop. Defer output-dependent verify/review (and `check_style_frames` for a
+production) until the MP4 exists, and do not claim the video done until export completes. A frame
+fits at most 8 visible 3D layers, whose panels cover at most 4096 × 4096 pixels in total and hold
+at most 32 GLB models combined, within the per-layer limits above.
 
 ## Reproduce locally
 
