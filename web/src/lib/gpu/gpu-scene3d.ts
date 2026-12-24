@@ -1,0 +1,326 @@
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import * as THREE from "three/webgpu";
+
+import {
+  addLight,
+  applyTransform,
+  createMaterial,
+  createPrimitiveGeometry,
+  disposeObject3D,
+  GlbAssetCache,
+  updateMaterial,
+} from "./gpu-scene3d-assets";
+import { resolveCamera } from "./gpu-scene3d-math";
+import type { Gpu3DPrimitiveObject, Gpu3DSceneSpec } from "./gpu-scene3d-types";
+
+declare const GPUTextureUsage: {
+  readonly COPY_DST: GPUTextureUsageFlags;
+  readonly TEXTURE_BINDING: GPUTextureUsageFlags;
+};
+
+interface Primitive {
+  readonly geometryKey: string;
+  readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+}
+
+export class GpuScene3DRenderer {
+  private boundDevice: GPUDevice | undefined;
+  private previousUncapturedErrorHandler: GPUDevice["onuncapturederror"] = null;
+  private canvas: OffscreenCanvas | undefined;
+  private gpuContext: GPUCanvasContext | undefined;
+  private renderer: THREE.WebGPURenderer | undefined;
+  private outputTexture: GPUTexture | undefined;
+  private outputWidth = 0;
+  private outputHeight = 0;
+  private outputFormat: GPUTextureFormat | undefined;
+  private studioEnvironment: THREE.CubeRenderTarget | undefined;
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+  private readonly lightGroup = new THREE.Group();
+  private readonly primitiveGroup = new THREE.Group();
+  private readonly glbGroup = new THREE.Group();
+  private readonly glbCache = new GlbAssetCache();
+  private readonly primitives = new Map<string, Primitive>();
+  private readonly activePrimitives = new Set<string>();
+  private readonly activeModels = new Set<THREE.Object3D>();
+  private lightSignature: string | undefined;
+  private pending: Promise<GPUTexture> | undefined;
+  private disposePromise: Promise<void> | undefined;
+
+  constructor() {
+    this.scene.add(this.lightGroup, this.primitiveGroup, this.glbGroup);
+  }
+
+  private async releaseRenderer(): Promise<void> {
+    this.outputTexture?.destroy();
+    this.outputTexture = undefined;
+    this.scene.environment = null;
+    this.studioEnvironment?.dispose();
+    this.studioEnvironment = undefined;
+    disposeObject3D(this.lightGroup);
+    this.lightGroup.clear();
+    this.lightSignature = undefined;
+
+    try {
+      await this.renderer?.dispose();
+    } finally {
+      if (this.boundDevice) {
+        this.boundDevice.onuncapturederror = this.previousUncapturedErrorHandler;
+      }
+
+      this.previousUncapturedErrorHandler = null;
+      this.gpuContext?.unconfigure();
+      this.renderer = undefined;
+      this.boundDevice = undefined;
+      this.canvas = undefined;
+      this.gpuContext = undefined;
+    }
+  }
+
+  private async ensureRenderer(targetDevice: GPUDevice, width: number, height: number) {
+    if (this.boundDevice === targetDevice && this.renderer && this.canvas && this.gpuContext) {
+      if (this.canvas.width !== width || this.canvas.height !== height) {
+        this.renderer.setSize(width, height, false);
+      }
+
+      return { renderer: this.renderer, gpuContext: this.gpuContext };
+    }
+
+    if (this.renderer) await this.releaseRenderer();
+
+    const canvas = new OffscreenCanvas(width, height);
+    const gpuContext = canvas.getContext("webgpu");
+
+    if (!gpuContext || !("configure" in gpuContext))
+      throw new Error("WebGPU canvas context unavailable for 3D scene");
+
+    const renderer = new THREE.WebGPURenderer({
+      canvas,
+      device: targetDevice,
+      alpha: true,
+      antialias: true,
+    });
+
+    renderer.setPixelRatio(1);
+    renderer.setSize(width, height, false);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+
+    this.previousUncapturedErrorHandler = targetDevice.onuncapturederror;
+    this.boundDevice = targetDevice;
+    this.canvas = canvas;
+    this.gpuContext = gpuContext;
+    this.renderer = renderer;
+
+    try {
+      await renderer.init();
+    } catch (error) {
+      await this.releaseRenderer();
+      throw error;
+    }
+
+    return { renderer, gpuContext };
+  }
+
+  private syncEnvironment(renderer: THREE.WebGPURenderer, spec: Gpu3DSceneSpec): void {
+    if (spec.environment === "none") {
+      this.scene.environment = null;
+    } else {
+      if (!this.studioEnvironment) {
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        const room = new RoomEnvironment();
+
+        try {
+          this.studioEnvironment = pmrem.fromScene(room, 0.04);
+        } finally {
+          room.dispose();
+          pmrem.dispose();
+        }
+      }
+
+      this.scene.environment = this.studioEnvironment.texture;
+    }
+
+    const background = spec.background ?? "transparent";
+
+    if (background === "transparent") {
+      this.scene.background = null;
+      renderer.setClearColor(0x000000, 0);
+    } else {
+      this.scene.background = new THREE.Color(background);
+      renderer.setClearColor(background, 1);
+    }
+
+    renderer.toneMappingExposure = spec.toneMappingExposure ?? 1;
+  }
+
+  private syncCamera(spec: Gpu3DSceneSpec): void {
+    const resolved = resolveCamera(spec.camera);
+    this.camera.fov = resolved.fov;
+    this.camera.aspect = spec.width / spec.height;
+    this.camera.near = resolved.near;
+    this.camera.far = resolved.far;
+    this.camera.up.set(...resolved.up);
+    this.camera.position.set(...resolved.position);
+    this.camera.lookAt(...resolved.target);
+    this.camera.updateProjectionMatrix();
+  }
+
+  private syncLights(spec: Gpu3DSceneSpec): void {
+    const lights = spec.lights ?? [];
+    const signature = JSON.stringify(lights);
+
+    if (signature === this.lightSignature) return;
+
+    disposeObject3D(this.lightGroup);
+    this.lightGroup.clear();
+
+    for (const light of lights) addLight(this.lightGroup, light);
+
+    this.lightSignature = signature;
+  }
+
+  private syncPrimitive(spec: Gpu3DPrimitiveObject, key: string): void {
+    this.activePrimitives.add(key);
+    const geometryKey = `${spec.shape}:${spec.size?.join(",") ?? "1,1,1"}`;
+    const current = this.primitives.get(key);
+    let mesh: Primitive["mesh"];
+
+    if (current?.geometryKey === geometryKey) {
+      mesh = current.mesh;
+      updateMaterial(mesh.material, spec.material);
+    } else {
+      if (current) {
+        current.mesh.removeFromParent();
+        disposeObject3D(current.mesh);
+      }
+
+      mesh = new THREE.Mesh(
+        createPrimitiveGeometry(spec.shape, spec.size),
+        createMaterial(spec.material),
+      );
+      this.primitives.set(key, { geometryKey, mesh });
+      this.primitiveGroup.add(mesh);
+    }
+
+    mesh.castShadow = spec.castShadow ?? false;
+    mesh.receiveShadow = spec.receiveShadow ?? false;
+    applyTransform(mesh, spec);
+  }
+
+  private async syncObjects(spec: Gpu3DSceneSpec): Promise<void> {
+    this.activePrimitives.clear();
+    this.activeModels.clear();
+
+    for (const [index, object] of spec.objects.entries()) {
+      if (object.kind === "primitive") {
+        this.syncPrimitive(object, object.id ?? `primitive:${index}`);
+      } else {
+        const wrapper = await this.glbCache.sync(object);
+        this.activeModels.add(wrapper);
+
+        if (wrapper.parent !== this.glbGroup) this.glbGroup.add(wrapper);
+      }
+    }
+
+    for (const [key, { mesh }] of this.primitives) {
+      if (this.activePrimitives.has(key)) continue;
+
+      mesh.removeFromParent();
+      disposeObject3D(mesh);
+      this.primitives.delete(key);
+    }
+
+    for (let index = this.glbGroup.children.length - 1; index >= 0; index--) {
+      const wrapper = this.glbGroup.children[index];
+
+      if (wrapper && !this.activeModels.has(wrapper)) wrapper.removeFromParent();
+    }
+
+    this.glbCache.evictInactive(this.activeModels);
+  }
+
+  private copyOutput(device: GPUDevice, source: GPUTexture): GPUTexture {
+    const { width, height, format } = source;
+    const size = { width, height, depthOrArrayLayers: 1 };
+
+    if (
+      !this.outputTexture ||
+      width !== this.outputWidth ||
+      height !== this.outputHeight ||
+      format !== this.outputFormat
+    ) {
+      this.outputTexture?.destroy();
+      this.outputTexture = device.createTexture({
+        size,
+        format,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.outputWidth = width;
+      this.outputHeight = height;
+      this.outputFormat = format;
+    }
+
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToTexture({ texture: source }, { texture: this.outputTexture }, size);
+    device.queue.submit([encoder.finish()]);
+
+    return this.outputTexture;
+  }
+
+  private async render(spec: Gpu3DSceneSpec, targetDevice: GPUDevice): Promise<GPUTexture> {
+    const { renderer, gpuContext } = await this.ensureRenderer(
+      targetDevice,
+      spec.width,
+      spec.height,
+    );
+
+    this.syncEnvironment(renderer, spec);
+    this.syncCamera(spec);
+    this.syncLights(spec);
+    await this.syncObjects(spec);
+    renderer.render(this.scene, this.camera);
+
+    return this.copyOutput(targetDevice, gpuContext.getCurrentTexture());
+  }
+
+  /** The returned texture belongs to this renderer and is reused on subsequent frames. */
+  async renderToTexture(spec: Gpu3DSceneSpec, targetDevice: GPUDevice): Promise<GPUTexture> {
+    if (this.disposePromise) throw new Error("3D scene renderer disposed");
+
+    if (this.pending) throw new Error("3D scene renderer is busy");
+
+    this.pending = this.render(spec, targetDevice);
+
+    try {
+      return await this.pending;
+    } finally {
+      this.pending = undefined;
+    }
+  }
+
+  dispose(): Promise<void> {
+    this.disposePromise ??= this.teardown();
+
+    return this.disposePromise;
+  }
+
+  private async teardown(): Promise<void> {
+    try {
+      await this.pending;
+    } catch {
+      // The render caller already receives this failure.
+    }
+
+    disposeObject3D(this.primitiveGroup);
+    this.primitives.clear();
+    this.primitiveGroup.clear();
+    this.glbCache.dispose();
+    this.glbGroup.clear();
+    this.activeModels.clear();
+    this.activePrimitives.clear();
+    this.scene.clear();
+    await this.releaseRenderer();
+  }
+}
