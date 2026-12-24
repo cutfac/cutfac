@@ -28,7 +28,7 @@ import type { PointerInput } from "../../lib/item-pointer.ts";
 import { statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
 import type { PromptSuggestion } from "../../lib/requests.ts";
 import { hasRange, type Target } from "../../lib/target.ts";
-import { SendTarget, VersionsPicker } from "./composer-pickers.tsx";
+import { VersionsPicker } from "./composer-pickers.tsx";
 import { useDictation } from "./dictation.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { PointerChips } from "./pointer-chips.tsx";
@@ -319,7 +319,6 @@ export function ComposerBox({
                 <span className="text-xs">{MOD_KEY}↵</span>
               </InputGroupButton>
             ) : null}
-            <SendTarget statuses={statuses} agent={agent} picks={picks} />
             {readOnly ? null : voice.controls}
             {voice.locked ? null : Option.isSome(stop) ? (
               <InputGroupButton
