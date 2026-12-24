@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { defineScene, defineVideo, type Visual } from "../src/core/composition.ts";
 import type { LiveFilm } from "../web/src/lib/composition-clip.ts";
 import { PREVIEW_BYTES } from "../web/src/lib/composition-images.ts";
+import { posterKey } from "../web/src/lib/composition-poster.ts";
 
 let plan: typeof import("../web/src/lib/composition-paint.ts").plan;
 
@@ -169,4 +170,71 @@ test("plan replans only the scene whose image asset stamp changed", () => {
   const image = planned[4]?.layers.find(({ layer }) => layer.kind === "image");
   expect(image?.asset?.url).toContain("/sticker.png?v=2");
   expect(planned).toEqual(plan(next, 1, PREVIEW_BYTES));
+});
+
+test("same-revision edits invalidate styled plans and posters without sharing stretched rasters", () => {
+  const doc = { ...fixture(), editing: true };
+  const previous = plan(doc, 1, PREVIEW_BYTES);
+
+  const next = {
+    ...doc,
+    film: {
+      ...doc.film,
+      scenes: doc.film.scenes.map((scene, index) => {
+        if (index === 0) return { ...scene, grade: { exposure: 1 } };
+
+        if (index === 1)
+          return { ...scene, layers: scene.layers.map((layer) => ({ ...layer, rotation: 15 })) };
+
+        if (index !== 4) return scene;
+
+        return {
+          ...scene,
+          layers: scene.layers.map((layer) =>
+            layer.kind === "image" ? { ...layer, fit: "contain" as const } : layer,
+          ),
+        };
+      }),
+    },
+  };
+
+  const updated = plan(next, 1, PREVIEW_BYTES, previous);
+  expect(updated[0]?.scene.grade).toEqual({ exposure: 1 });
+  expect(updated[1]?.layers[0]?.layer.rotation).toBe(15);
+  expect(updated[4]?.layers[2]?.asset?.key).not.toBe(previous[4]?.layers[2]?.asset?.key);
+  expect(posterKey(next, updated, 0)).not.toBe(posterKey(doc, previous, 0));
+});
+
+test("model replacements invalidate their shots and posters without requesting a caption raster", () => {
+  const original = fixture();
+
+  const model: Visual = {
+    kind: "scene3d",
+    id: "toy",
+    x: 100,
+    y: 100,
+    width: 200,
+    height: 200,
+    camera: { fov: 45, position: [0, 0, 5], target: [0, 0, 0] },
+    objects: [{ kind: "glb", id: "toy", src: "toy.glb" }],
+  };
+
+  const doc = {
+    ...original,
+    assets: { "toy.glb": "one" },
+    film: {
+      ...original.film,
+      scenes: original.film.scenes.map((scene, i) =>
+        i === 0 ? { ...scene, layers: [model] } : scene,
+      ),
+    },
+  };
+
+  const previous = plan(doc, 1, PREVIEW_BYTES);
+  const next = { ...doc, assets: { "toy.glb": "two" } };
+  const updated = plan(next, 1, PREVIEW_BYTES, previous);
+  expect(updated[0]?.layers[0]?.asset).toBeUndefined();
+  expect(updated[0]).not.toBe(previous[0]);
+  expect(updated[1]).toBe(previous[1]);
+  expect(posterKey(next, updated, 0)).not.toBe(posterKey(doc, previous, 0));
 });

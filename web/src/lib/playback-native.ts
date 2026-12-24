@@ -45,6 +45,10 @@ export class NativePlayback {
     return frame && matches(frame.timestamp, time) ? frame : undefined;
   }
 
+  missed(time: number) {
+    return this.#sameRate && !this.at(time);
+  }
+
   hold = (previous: number, time: number) => {
     if (!this.#active) return false;
     const { shot, element, fps } = this.#active;

@@ -9,7 +9,7 @@ export const PartRange = Schema.Struct({ from: Schema.Finite, until: Schema.Fini
 
 const PartLayer = Schema.Struct({
   id: Schema.String,
-  kind: Schema.Literals(["text", "box", "image"]),
+  kind: Schema.Literals(["text", "box", "image", "scene3d"]),
   mine: Schema.optional(Schema.String),
   theirs: Schema.optional(Schema.String),
 });

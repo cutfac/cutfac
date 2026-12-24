@@ -1,8 +1,9 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import { writeReviewedFilm } from "./compositionReview.ts";
 import {
   encodeFilm,
+  InvalidModel,
   matchesRevision,
   rememberRevision,
   type Revision,
@@ -186,7 +187,11 @@ export const commitRevision = Effect.fn("composition.commitRevision")(function* 
 
   yield* mutateHistory(item, (doc, save) =>
     Effect.gen(function* () {
-      const base = Option.isSome(before) ? yield* captureDraft(item, doc, before.value) : doc;
+      const base = Option.isSome(before)
+        ? yield* captureDraft(item, doc, before.value).pipe(
+            Effect.catchIf(Schema.is(InvalidModel), () => Effect.succeed(doc)),
+          )
+        : doc;
 
       const changed = yield* withRevision(
         item,

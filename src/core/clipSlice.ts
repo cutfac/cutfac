@@ -1,5 +1,6 @@
 import { sourceAt, type Scene, type Track, type Visual } from "./compositionScene.ts";
-import type { ClipSpan, FrameCount } from "./compositionTime.ts";
+import { secondsAt, type ClipSpan, type FrameCount, type FrameRate } from "./compositionTime.ts";
+import { hasMotion } from "./compositionTransform.ts";
 
 export function clipSpan(scene: Scene, from = 0, until = scene.frames): ClipSpan {
   const source = scene.clip ?? { id: scene.id, from: 0, until: scene.frames };
@@ -28,7 +29,7 @@ function sliceLayers(scene: Scene, from: number, until: number): Visual[] {
     const end = layer.until ?? scene.frames;
 
     if (start >= until || end <= from) return [];
-    const moving = layer.toX !== undefined || layer.toY !== undefined;
+    const moving = hasMotion(layer);
     const motion = layer.motion ?? { from: start, until: end };
     const linked = layer.kind === "text" && (start < from || end > until);
 
@@ -66,7 +67,55 @@ export function sliceClip(scene: Scene, from: number, until: number, id: string)
   };
 }
 
-export function retimeClip(scene: Scene, rate: number): Scene {
+function retimeLayer(
+  layer: Visual,
+  from: number,
+  until: number,
+  scale: number,
+  fps: FrameRate | undefined,
+): Visual {
+  const path = layer.motion;
+
+  const timed = {
+    ...layer,
+    from,
+    until,
+    ...(path !== undefined && {
+      motion: {
+        from: Math.min(from, Math.round(path.from * scale)),
+        until: Math.max(until, Math.round(path.until * scale)),
+      },
+    }),
+  };
+
+  if (timed.kind !== "scene3d" || !timed.objects.some((object) => object.kind === "glb"))
+    return timed;
+
+  // Keep the fractional model frame in seconds; motion origins must be integers.
+  const elapsed = path === undefined ? 0 : (layer.from ?? 0) - path.from;
+
+  const resumed =
+    fps === undefined ? Math.round(elapsed * scale) : Math.floor(elapsed * scale + 1e-7);
+
+  const extra = fps === undefined ? 0 : secondsAt(fps, Math.max(0, elapsed - resumed / scale));
+
+  return {
+    ...timed,
+    ...(timed.motion !== undefined && { motion: { ...timed.motion, from: from - resumed } }),
+    objects: timed.objects.map((object) => {
+      if (object.kind !== "glb") return object;
+      const speed = object.clipSpeed ?? 1;
+
+      return {
+        ...object,
+        clipSpeed: speed / scale,
+        ...(extra > 1e-9 && { clipOffset: (object.clipOffset ?? 0) + extra * speed }),
+      };
+    }),
+  };
+}
+
+export function retimeClip(scene: Scene, rate: number, fps?: FrameRate): Scene {
   const clip = clipSpan(scene);
   const frames: FrameCount = Math.max(1, Math.round((clip.until - clip.from) / rate));
 
@@ -92,16 +141,8 @@ export function retimeClip(scene: Scene, rate: number): Scene {
     layers: scene.layers.map((layer) => {
       const from = Math.min(frames - 1, at(layer.from ?? 0));
       const until = Math.max(from + 1, at(layer.until ?? scene.frames));
-      const path = layer.motion;
 
-      return {
-        ...layer,
-        from,
-        until,
-        ...(path !== undefined && {
-          motion: { from: Math.min(from, at(path.from)), until: Math.max(until, at(path.until)) },
-        }),
-      };
+      return retimeLayer(layer, from, until, scale, fps);
     }),
   };
 }

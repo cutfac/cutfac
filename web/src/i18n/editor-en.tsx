@@ -206,7 +206,7 @@ export const editorEn = {
         shot: "Shot",
         footage: "Footage",
         voice: "Voice",
-        look: "Background and fades",
+        look: "Background, fades and scene effects",
         order: "Layer order",
         music: "Music",
       },
@@ -214,6 +214,7 @@ export const editorEn = {
         text: "Caption",
         box: "Shape",
         image: "Image",
+        scene3d: "3D scene",
       },
       blocked: {
         file: "This version is a file, so this part can't be taken on its own. Pick the whole version, or ask the agent to change just this part.",

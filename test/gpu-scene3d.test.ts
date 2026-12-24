@@ -235,6 +235,7 @@ describe("camera resolution", () => {
     });
 
     expect([high.fov, high.near, high.far]).toEqual([175, 0.1, 5]);
+    expect(resolveCamera({ ...base, near: 0.1, far: 0.15 }).far).toBe(0.15);
     expect([low.fov, low.near, low.far]).toEqual([1, 0.001, 0.101]);
     expect([nonFinite.fov, nonFinite.near, nonFinite.far]).toEqual([45, 0.1, 1000]);
     expect(nonFinite.up).toEqual([0, 1, 0]);

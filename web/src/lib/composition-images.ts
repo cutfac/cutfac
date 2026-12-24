@@ -2,6 +2,7 @@ export interface PaintRequest {
   key: string;
   url: string;
   body?: string;
+  preserveAspect?: boolean;
   width: number;
   height: number;
 }
@@ -16,7 +17,57 @@ export const PREVIEW_BYTES = 96 * 1024 * 1024;
 
 const bytes = (image: Pick<Raster, "width" | "height">) => image.width * image.height * 4;
 
-export async function loadBitmap(url: string, signal: AbortSignal, request: PaintRequest) {
+async function intrinsicSize(blob: Blob, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const image = new Image();
+  const url = URL.createObjectURL(blob);
+  const loaded = Promise.withResolvers<void>();
+  const abort = () => loaded.reject(signal.reason);
+  const ready = () => loaded.resolve();
+  const failed = () => loaded.reject(new Error("Image metadata unavailable"));
+  signal.addEventListener("abort", abort, { once: true });
+  image.addEventListener("load", ready);
+  image.addEventListener("error", failed);
+
+  try {
+    image.src = url;
+    await loaded.promise;
+    signal.throwIfAborted();
+    const { naturalWidth: width, naturalHeight: height } = image;
+
+    if (!width || !height) throw new Error("Image has no pixels");
+
+    return { width, height };
+  } finally {
+    signal.removeEventListener("abort", abort);
+    image.removeEventListener("load", ready);
+    image.removeEventListener("error", failed);
+    image.src = "";
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function decodeFitted(blob: Blob, signal: AbortSignal, request: PaintRequest) {
+  const { width, height } = await intrinsicSize(blob, signal);
+  signal.throwIfAborted();
+  const pixels = request.width * request.height;
+
+  const scale = Math.min(
+    1,
+    Math.sqrt(pixels / (width * height)),
+    Math.min(8192, pixels) / Math.max(width, height),
+  );
+
+  return createImageBitmap(blob, {
+    resizeWidth: Math.max(1, Math.floor(width * scale)),
+    resizeHeight: Math.max(1, Math.floor(height * scale)),
+    resizeQuality: "high",
+  });
+}
+
+async function fetchBlob(url: string, signal: AbortSignal, request: PaintRequest) {
+  signal.throwIfAborted();
+
   const response = await fetch(
     url,
     request.body === undefined
@@ -33,11 +84,47 @@ export async function loadBitmap(url: string, signal: AbortSignal, request: Pain
   const blob = await response.blob();
   signal.throwIfAborted();
 
-  return createImageBitmap(blob, {
-    resizeWidth: request.width,
-    resizeHeight: request.height,
-    resizeQuality: "high",
-  });
+  return blob;
+}
+
+// Even when the output is small, the browser may allocate native-size scratch space.
+// Reserve the slot before fetching so canceled requests never queue large blobs.
+const fitted = new Set<() => void>();
+
+export async function loadBitmap(url: string, signal: AbortSignal, request: PaintRequest) {
+  if (!request.preserveAspect)
+    return createImageBitmap(await fetchBlob(url, signal, request), {
+      resizeWidth: request.width,
+      resizeHeight: request.height,
+      resizeQuality: "high",
+    });
+
+  signal.throwIfAborted();
+  const slot = Promise.withResolvers<void>();
+  const abort = () => slot.reject(signal.reason);
+  fitted.add(slot.resolve);
+
+  if (fitted.size === 1) slot.resolve();
+  else signal.addEventListener("abort", abort, { once: true });
+
+  try {
+    await slot.promise;
+    const blob = await fetchBlob(url, signal, request);
+    const bitmap = await decodeFitted(blob, signal, request);
+
+    if (signal.aborted) {
+      bitmap.close();
+      signal.throwIfAborted();
+    }
+
+    return bitmap;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    const active = fitted.values().next().value === slot.resolve;
+    fitted.delete(slot.resolve);
+
+    if (active) fitted.values().next().value?.();
+  }
 }
 
 export class BitmapCache<T extends Raster> {

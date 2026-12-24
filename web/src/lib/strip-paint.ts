@@ -1,6 +1,6 @@
 import { Option } from "effect";
 
-import { fadeAt } from "../../../src/core/composition.ts";
+import { fadeAt, sceneUsesGpuFeatures } from "../../../src/core/composition.ts";
 import type { PaintResult, StripSize, StripSlot } from "./composite-strip.ts";
 import type { LiveFilm } from "./composition-clip.ts";
 import { BitmapCache, loadBitmap, type PaintRequest } from "./composition-images.ts";
@@ -67,8 +67,8 @@ function release(element: HTMLVideoElement) {
 
 /** Draws one timeline slot from a composition, keeping the planned scenes and layer bitmaps. */
 export function createStripPainter() {
-  let previous: PreparedShot[] | undefined;
-  let generation = 0;
+  let previous: { doc: LiveFilm; width: number; shots: PreparedShot[] } | undefined;
+  let current: AbortController | undefined;
   const cache = new BitmapCache<ImageBitmap>(BITMAP_BYTES);
   let video: HTMLVideoElement | undefined;
   let videoSrc = "";
@@ -123,7 +123,6 @@ export function createStripPainter() {
     src: string,
     time: number,
     signal: AbortSignal,
-    run: number,
   ): Promise<HTMLVideoElement | undefined> {
     clearTimeout(releaseTimer);
     releaseTimer = undefined;
@@ -174,9 +173,9 @@ export function createStripPainter() {
 
       return element;
     } catch (error) {
-      if (run === generation && videoSrc === src) detachVideo();
+      if (current?.signal === signal && videoSrc === src) detachVideo();
 
-      if (signal.aborted || run !== generation) throw error;
+      if (signal.aborted) throw error;
 
       return undefined;
     }
@@ -216,8 +215,9 @@ export function createStripPainter() {
     size: StripSize,
     signal: AbortSignal,
   ): Promise<PaintResult> => {
-    const run = ++generation;
+    current?.abort(new Error("Superseded"));
     const render = new AbortController();
+    current = render;
     const abort = () => render.abort(new Error("Aborted"));
 
     if (signal.aborted) abort();
@@ -232,25 +232,65 @@ export function createStripPainter() {
       active.throwIfAborted();
       const width = Math.max(1, Math.round(size.width));
       const height = Math.max(1, Math.round(size.height));
-      const planned = plan(doc, width / doc.film.width, PLAN_BYTES, previous);
-      previous = planned;
-      const shot = planned[slot.shot];
+
+      if (previous?.doc !== doc || previous.width !== width)
+        previous = {
+          doc,
+          width,
+          shots: plan(doc, width / doc.film.width, PLAN_BYTES, previous?.shots),
+        };
+      const shot = previous.shots[slot.shot];
 
       if (!shot) throw new Error(`No shot at ${slot.shot}`);
 
       const [frame, layers] = await Promise.all([
         Option.isSome(slot.video)
-          ? videoAt(slot.video.value.src, slot.video.value.time, active, run)
+          ? videoAt(slot.video.value.src, slot.video.value.time, active)
           : Promise.resolve(undefined),
         layerBitmaps(shot, slot.frame, active),
       ]);
 
-      if (run !== generation) throw new Error("Superseded");
       active.throwIfAborted();
 
       const complete = layers.complete && (!Option.isSome(slot.video) || frame !== undefined);
 
-      if (Option.isSome(slot.video) && videoSrc) releaseWhenIdle();
+      const { width: filmWidth, height: filmHeight } = doc.film;
+      const fade = fadeAt(shot.scene, slot.frame);
+      const gpu = sceneUsesGpuFeatures(shot.scene);
+
+      if (gpu && globalThis.navigator?.gpu) {
+        try {
+          const { paintGpuSlot } = await import("./strip-gpu.ts");
+
+          const picture = await paintGpuSlot(
+            doc,
+            {
+              width: filmWidth,
+              height: filmHeight,
+              pixelWidth: width,
+              pixelHeight: height,
+              scene: shot.scene,
+              frame: slot.frame,
+              layers: layers.active,
+              getBitmap: (key) => layers.bitmaps.get(key),
+              ...(frame && { video: frame }),
+              fade,
+            },
+            JPEG_QUALITY,
+            active,
+          );
+
+          active.throwIfAborted();
+
+          if (picture) {
+            finished = true;
+
+            return { picture, complete };
+          }
+        } catch {
+          active.throwIfAborted();
+        }
+      }
 
       const canvas = document.createElement("canvas");
       canvas.width = width;
@@ -259,7 +299,6 @@ export function createStripPainter() {
 
       if (!ctx) throw new Error("Canvas unavailable");
 
-      const { width: filmWidth, height: filmHeight } = doc.film;
       const scale = Math.min(width / filmWidth, height / filmHeight);
       const dx = (width - filmWidth * scale) / 2;
       const dy = (height - filmHeight * scale) / 2;
@@ -280,8 +319,6 @@ export function createStripPainter() {
         );
       }
 
-      const fade = fadeAt(shot.scene, slot.frame);
-
       if (fade < 1) {
         ctx.fillStyle = "#000";
         ctx.globalAlpha = 1 - fade;
@@ -293,12 +330,17 @@ export function createStripPainter() {
 
       finished = true;
 
-      return { picture, complete };
+      return { picture, complete: complete && !gpu };
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
 
-      if (!finished && run === generation && videoSrc) detachVideo();
+      if (current === render) {
+        current = undefined;
+
+        if (!finished || Option.isNone(slot.video)) detachVideo();
+        else if (videoSrc) releaseWhenIdle();
+      }
     }
   };
 }

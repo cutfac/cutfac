@@ -8,8 +8,8 @@ import type { Feedback, Region, Media } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { MIN_BOX, boxBetween, editBox, isHandle, type Handle, type Point } from "../../lib/box.ts";
 import {
-  captionsAt,
   editCaption,
+  hitCaption,
   matchesCaptionBase,
   withCaption,
 } from "../../lib/caption-edit.ts";
@@ -194,13 +194,10 @@ export function Stage({
     setDrag({ kind: "draw", from: drag.from, to, drawing });
   }
 
-  function titleAt(y: number, time: number) {
+  function titleAt({ x, y }: Point, time: number) {
     if (!live || edit || !drawable || region) return;
-    const pixel = y * live.film.height;
 
-    return captionsAt(live.film, time).find(
-      ({ bounds }) => pixel >= bounds.y && pixel < bounds.y + bounds.height,
-    );
+    return hitCaption(live.film, x, y, time);
   }
 
   function onPointerUp() {
@@ -230,7 +227,7 @@ export function Stage({
 
       if (
         state.paused &&
-        (titleAt(drag.from.y, state.time) ||
+        (titleAt(drag.from, state.time) ||
           (live && clips.canEdit && hitGraphic(live, drag.from.x, drag.from.y, state.time)))
       ) {
         pendingPlay.current = window.setTimeout(() => {
@@ -286,17 +283,14 @@ export function Stage({
 
             if (!live || !(e.target instanceof Element) || e.target.closest("button")) return;
             const rect = e.currentTarget.getBoundingClientRect();
-            const hit = titleAt((e.clientY - rect.top) / rect.height, firstClick.current);
+            const x = (e.clientX - rect.left) / rect.width;
+            const y = (e.clientY - rect.top) / rect.height;
+            const hit = titleAt({ x, y }, firstClick.current);
 
             if (!hit) {
               if (!clips.canEdit || region || !drawable) return;
 
-              const graphic = hitGraphic(
-                live,
-                (e.clientX - rect.left) / rect.width,
-                (e.clientY - rect.top) / rect.height,
-                firstClick.current,
-              );
+              const graphic = hitGraphic(live, x, y, firstClick.current);
 
               if (graphic) {
                 player.pause();

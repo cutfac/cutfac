@@ -1,0 +1,208 @@
+import {
+  activeLayers,
+  placement,
+  progressAt,
+  secondsAt,
+  type FrameRate,
+  type Scene,
+  type Visual,
+} from "../../../src/core/composition.ts";
+import { scene3dCapacity } from "../../../src/core/compositionScene3d.ts";
+import { normalizeScale } from "./gpu/gpu-scene3d-math.ts";
+import type { Gpu3DObject, Gpu3DSceneSpec, Vec3 } from "./gpu/gpu-scene3d-types.ts";
+import type { GpuScene3DRenderer, ModelBudget } from "./gpu/gpu-scene3d.ts";
+
+type SceneLayer = Extract<Visual, { kind: "scene3d" }>;
+
+const zero: Vec3 = [0, 0, 0];
+
+export function evaluateScene3DLayer(
+  layer: SceneLayer,
+  span: ReturnType<typeof placement>,
+  frame: number,
+  fps: FrameRate,
+  sourceUrl: (src: string) => string,
+): Gpu3DSceneSpec {
+  const t = progressAt(layer, span, frame);
+  const elapsed = secondsAt(fps, frame - span.origin);
+  const mix = (a: number, b = a) => (t === 1 ? b : a + (b - a) * t);
+
+  const mixSize = (a: number, b = a) => {
+    const value = mix(a, b);
+
+    if (a > 0 && b > 0) return Math.max(Math.min(1e-6, a, b), value);
+
+    if (a < 0 && b < 0) return Math.min(Math.max(-1e-6, a, b), value);
+
+    return value;
+  };
+
+  const vector = (a: Vec3, b: Vec3 = a, interpolate = mix): Vec3 => [
+    interpolate(a[0], b[0]),
+    interpolate(a[1], b[1]),
+    interpolate(a[2], b[2]),
+  ];
+
+  const { orbit, toOrbit, toPosition: cameraEnd, toTarget, ...camera } = layer.camera;
+
+  return {
+    width: layer.width,
+    height: layer.height,
+    ...(layer.background !== undefined && { background: layer.background }),
+    ...(layer.environment !== undefined && { environment: layer.environment }),
+    ...(layer.toneMappingExposure !== undefined && {
+      toneMappingExposure: layer.toneMappingExposure,
+    }),
+    ...(layer.lights && { lights: layer.lights }),
+    camera: {
+      ...camera,
+      position: vector(camera.position, cameraEnd),
+      target: vector(camera.target, toTarget),
+      ...(orbit && {
+        orbit: {
+          target: vector(orbit.target, toOrbit?.target ?? toTarget),
+          radius: mixSize(orbit.radius, toOrbit?.radius),
+          azimuthDeg: mix(orbit.azimuthDeg, toOrbit?.azimuthDeg),
+          elevationDeg: mix(orbit.elevationDeg, toOrbit?.elevationDeg),
+        },
+      }),
+    },
+    objects: layer.objects.map(({ toPosition, toRotation, toScale, ...object }): Gpu3DObject => {
+      const transform = {
+        position: vector(object.position ?? zero, toPosition),
+        rotation: vector(object.rotation ?? zero, toRotation),
+        scale: vector(
+          normalizeScale(object.scale),
+          normalizeScale(toScale ?? object.scale),
+          mixSize,
+        ),
+      };
+
+      if (object.kind === "primitive") return { ...object, ...transform };
+      const { clipSpeed = 1, clipOffset = 0, ...model } = object;
+
+      return {
+        ...model,
+        ...transform,
+        src: sourceUrl(model.src),
+        clipTime: clipOffset + elapsed * clipSpeed,
+      };
+    }),
+  };
+}
+
+export class CompositionScenes {
+  readonly #renderers = new Map<string, GpuScene3DRenderer>();
+  readonly #lifetime = new AbortController();
+  #budget: ModelBudget | undefined;
+  #device: GPUDevice | undefined;
+  #pending: Promise<ReadonlyMap<string, GPUTexture>> | undefined;
+  #disposed: Promise<void> | undefined;
+
+  async render(
+    device: GPUDevice,
+    scene: Scene,
+    frame: number,
+    fps: FrameRate,
+    sourceUrl: (src: string) => string,
+    signal?: AbortSignal,
+  ): Promise<ReadonlyMap<string, GPUTexture>> {
+    this.#lifetime.signal.throwIfAborted();
+
+    if (this.#pending) throw new Error("3D composition is busy");
+
+    const active = signal
+      ? AbortSignal.any([signal, this.#lifetime.signal])
+      : this.#lifetime.signal;
+
+    this.#pending = this.#render(device, scene, frame, fps, sourceUrl, active);
+
+    try {
+      return await this.#pending;
+    } finally {
+      this.#pending = undefined;
+    }
+  }
+
+  async #render(
+    device: GPUDevice,
+    scene: Scene,
+    frame: number,
+    fps: FrameRate,
+    sourceUrl: (src: string) => string,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+
+    const panels = activeLayers(scene, frame, frame + 1).filter(
+      (layer) => layer.kind === "scene3d",
+    );
+
+    const capacity = scene3dCapacity(panels);
+
+    if (capacity !== true) throw new Error(capacity);
+    const active = new Map<string, Gpu3DSceneSpec>();
+
+    for (const layer of panels) {
+      const span = placement(layer, scene.frames);
+      active.set(layer.id, evaluateScene3DLayer(layer, span, frame, fps, sourceUrl));
+    }
+
+    for (const [id, renderer] of this.#renderers) {
+      const spec = active.get(id);
+
+      if (device === this.#device && spec) {
+        renderer.retainModels(spec);
+        continue;
+      }
+
+      this.#renderers.delete(id);
+      await renderer.dispose();
+    }
+
+    this.#device = device;
+    const textures = new Map<string, GPUTexture>();
+    signal.throwIfAborted();
+
+    if (active.size === 0) return textures;
+    const { GpuScene3DRenderer, ModelBudget } = await import("./gpu/gpu-scene3d.ts");
+    this.#budget ??= new ModelBudget();
+
+    for (const [id, spec] of active) {
+      signal.throwIfAborted();
+      const renderer = this.#renderers.get(id) ?? new GpuScene3DRenderer(this.#budget);
+      this.#renderers.set(id, renderer);
+
+      try {
+        textures.set(id, await renderer.renderToTexture(spec, device, signal));
+      } catch (error) {
+        this.#renderers.delete(id);
+        await renderer.dispose();
+        throw error;
+      }
+
+      signal.throwIfAborted();
+    }
+
+    return textures;
+  }
+
+  dispose(): Promise<void> {
+    this.#lifetime.abort();
+
+    return (this.#disposed ??= this.#teardown());
+  }
+
+  async #teardown() {
+    try {
+      await this.#pending;
+    } catch {
+      // The render caller receives the failure.
+    }
+
+    const closing = Array.from(this.#renderers.values(), (renderer) => renderer.dispose());
+    this.#renderers.clear();
+    this.#device = undefined;
+    await Promise.all(closing);
+  }
+}

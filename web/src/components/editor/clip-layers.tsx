@@ -11,61 +11,18 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 import type { ClipCommand } from "../../../../src/core/clipCommands.ts";
-import {
-  frameAt,
-  layerBounds,
-  placement,
-  timeline,
-  totalFrames,
-  type Composition,
-} from "../../../../src/core/composition.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { framesOf, previewCommand } from "../../lib/clip-edit.ts";
 import type { LiveFilm } from "../../lib/composition-preview.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
+import { graphicsAt, resizeDelta } from "../../lib/layer-hit.ts";
 import { sendFailed } from "../../lib/notify.ts";
 import { cancelCause, markCause } from "../../lib/paint-timing.ts";
 import { usePlayer, type Player } from "../../lib/player.ts";
 import { percent } from "../../lib/target.ts";
 import type { ClipEditing } from "./use-clip-editing.ts";
 
-export function graphicsAt(film: Composition, time: number) {
-  const frame = Math.min(totalFrames(film) - 1, frameAt(film.fps, time));
-  const shot = timeline(film).find((s) => s.until > frame);
-
-  if (!shot) return [];
-  const { scene, from } = shot;
-  const index = frame - from;
-
-  return scene.layers.toReversed().flatMap((layer) => {
-    if (layer.kind === "text" || layer.opacity === 0) return [];
-    const span = placement(layer, scene.frames);
-
-    if (index < span.from || index >= span.until) return [];
-
-    return [
-      {
-        sceneId: scene.id,
-        layer,
-        frame,
-        range: { from: from + span.from, until: from + span.until },
-        bounds: layerBounds(layer, span, index, film.width),
-      },
-    ];
-  });
-}
-
-export function hitGraphic(doc: LiveFilm, x: number, y: number, time: number) {
-  const { film } = doc;
-
-  return graphicsAt(film, time).find(
-    ({ bounds: b }) =>
-      b.x <= x * film.width &&
-      x * film.width < b.x + b.width &&
-      b.y <= y * film.height &&
-      y * film.height < b.y + b.height,
-  );
-}
+export { graphicsAt, hitGraphic } from "../../lib/layer-hit.ts";
 
 interface LayerProps {
   doc: LiveFilm;
@@ -200,8 +157,12 @@ export function LayerHandles({
 
     if (doc.revision !== start.revision) return finish();
     const size = start.node.getBoundingClientRect();
-    const dx = Math.round(((e.clientX - start.x) * width) / size.width);
-    const dy = Math.round(((e.clientY - start.y) * height) / size.height);
+    const x = ((e.clientX - start.x) * width) / size.width;
+    const y = ((e.clientY - start.y) * height) / size.height;
+
+    const { x: dx, y: dy } =
+      start.mode === "resize" ? resizeDelta(bounds, x, y) : { x: Math.round(x), y: Math.round(y) };
+
     const change = command(start.mode, dx, dy);
 
     if (done) {
@@ -283,12 +244,14 @@ export function LayerHandles({
 
   return (
     <div
-      className="absolute top-(--y) left-(--x) z-10 h-(--h) w-(--w) touch-none rounded-sm ring-2 ring-selection"
+      className="absolute top-(--y) left-(--x) z-10 h-(--h) w-(--w) origin-(--pivot) transform-(--panel) touch-none rounded-sm ring-2 ring-selection"
       style={{
         "--x": percent((offset?.mode === "resize" ? bounds.x - offset.dx : box.x) / width),
         "--y": percent((offset?.mode === "resize" ? bounds.y - offset.dy : box.y) / height),
         "--w": percent(Math.max(2, box.width) / width),
         "--h": percent(Math.max(2, box.height) / height),
+        "--pivot": `${percent(bounds.anchorX)} ${percent(bounds.anchorY)}`,
+        "--panel": `rotate(${bounds.rotation}rad) scale(${bounds.scaleX}, ${bounds.scaleY})`,
       }}
     >
       <button

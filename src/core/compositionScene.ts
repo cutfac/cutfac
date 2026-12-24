@@ -1,57 +1,32 @@
 import { Schema } from "effect";
 
 import {
-  ClipSpan,
-  measure,
-  type FrameCount,
-  type SceneFrame,
-  type SourceFrame,
-} from "./compositionTime.ts";
+  color,
+  count,
+  integer,
+  localFile,
+  motion,
+  name,
+  panel,
+  point,
+  positionFields,
+  size,
+  unit,
+} from "./compositionFields.ts";
+import { Scene3D, scene3dCapacity } from "./compositionScene3d.ts";
+import { ClipSpan, measure, type FrameCount, type SourceFrame } from "./compositionTime.ts";
 
-const frame = measure<SceneFrame>();
+export { color, localFile, name } from "./compositionFields.ts";
 
-const count = measure<FrameCount>();
+export { Scene3D };
 
-const integer = (minimum: number, maximum: number) =>
-  Schema.Int.check(Schema.isBetween({ minimum, maximum }));
-
-const unit = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
-
-const name = Schema.NonEmptyString.check(
-  Schema.isMaxLength(96),
-  Schema.isPattern(/^[\p{L}\p{N}_-]+$/u),
-);
-
-const color = Schema.String.check(Schema.isPattern(/^#[\da-fA-F]{6}$/u));
+export type Scene3DLayer = Scene3D;
 
 export const dimension = integer(16, 4096).check(Schema.isMultipleOf(2));
 
-const point = integer(-16384, 16384);
+export const imageFile = localFile.check(Schema.isPattern(/\.(png|webp|jpe?g)$/iu));
 
-export const localFile = Schema.NonEmptyString.check(
-  Schema.isMaxLength(512),
-  Schema.isPattern(/^(?:[^\s./\\:\p{Cc}][^/\\:\p{Cc}]*\/)*[^\s./\\:\p{Cc}][^/\\:\p{Cc}]*$/u),
-);
-
-const positionFields = {
-  id: name,
-  originId: Schema.optionalKey(name),
-  x: point,
-  y: point,
-  toX: Schema.optionalKey(point),
-  toY: Schema.optionalKey(point),
-  opacity: Schema.optionalKey(unit),
-  easing: Schema.optionalKey(Schema.Literals(["linear", "easeIn", "easeOut", "easeInOut"])),
-  from: Schema.optionalKey(frame),
-  until: Schema.optionalKey(frame),
-};
-
-const motion = Schema.optionalKey(
-  Schema.Struct({
-    from: measure<SceneFrame>(-10_368_000),
-    until: frame,
-  }),
-);
+export const imagePlacement = { id: name, x: point, y: point, width: size, height: size };
 
 export const Caption = Schema.Struct({
   ...positionFields,
@@ -68,22 +43,68 @@ export const Caption = Schema.Struct({
 
 export type Caption = typeof Caption.Type;
 
-const size = integer(1, 4096);
+const radius = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 2048 }));
 
-const panel = { ...positionFields, motion, width: size, height: size };
+const gradientAngle = Schema.Finite.check(Schema.isBetween({ minimum: -360, maximum: 360 }));
 
-export const imageFile = localFile.check(Schema.isPattern(/\.(png|webp|jpe?g)$/iu));
+const borderWidth = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 128 }));
 
-export const imagePlacement = { id: name, x: point, y: point, width: size, height: size };
+const shadowBlur = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 256 }));
+
+const shadowOffset = Schema.Finite.check(Schema.isBetween({ minimum: -512, maximum: 512 }));
+
+const Grade = Schema.Struct({
+  exposure: Schema.optionalKey(Schema.Finite.check(Schema.isBetween({ minimum: -4, maximum: 4 }))),
+  contrast: Schema.optionalKey(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 3 }))),
+  saturation: Schema.optionalKey(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 3 }))),
+  temperature: Schema.optionalKey(
+    Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 })),
+  ),
+  tint: Schema.optionalKey(Schema.Finite.check(Schema.isBetween({ minimum: -1, maximum: 1 }))),
+  vignette: Schema.optionalKey(unit),
+});
+
+const Blur = Schema.Struct({
+  radius: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 64 })),
+});
 
 export const Visual = Schema.Union([
   Caption,
-  Schema.Struct({ ...panel, kind: Schema.Literal("box"), color }),
+  Schema.Struct({
+    ...panel,
+    kind: Schema.Literal("box"),
+    color,
+    radius: Schema.optionalKey(radius),
+    gradient: Schema.optionalKey(
+      Schema.Struct({
+        to: color,
+        angle: Schema.optionalKey(gradientAngle),
+      }),
+    ),
+    border: Schema.optionalKey(
+      Schema.Struct({
+        color,
+        width: borderWidth,
+      }),
+    ),
+    shadow: Schema.optionalKey(
+      Schema.Struct({
+        color,
+        blur: shadowBlur,
+        offsetX: Schema.optionalKey(shadowOffset),
+        offsetY: Schema.optionalKey(shadowOffset),
+        opacity: Schema.optionalKey(unit),
+      }),
+    ),
+  }),
   Schema.Struct({
     ...panel,
     kind: Schema.Literal("image"),
     src: imageFile,
+    radius: Schema.optionalKey(radius),
+    fit: Schema.optionalKey(Schema.Literals(["stretch", "cover", "contain"])),
   }),
+  Scene3D,
 ]);
 
 export type Visual = typeof Visual.Type;
@@ -128,6 +149,8 @@ export const Scene = Schema.Struct({
   clip: Schema.optionalKey(ClipSpan),
   frames: measure<FrameCount>(1, 432000),
   background: color,
+  grade: Schema.optionalKey(Grade),
+  blur: Schema.optionalKey(Blur),
   video: Schema.optionalKey(footage),
   audio: Schema.optionalKey(voice),
   clipAudio: Schema.optionalKey(footage),
@@ -170,6 +193,26 @@ export const Scene = Schema.Struct({
 
       if ((layer.from ?? 0) >= end || end > scene.frames)
         return `Layer ${layer.id} must have a non-empty range inside the scene`;
+    }
+
+    const visible3d = scene.layers.filter(
+      (layer): layer is Scene3D => layer.kind === "scene3d" && layer.opacity !== 0,
+    );
+
+    const starts = new Set<number>();
+
+    for (const layer of visible3d) starts.add(layer.from ?? 0);
+
+    for (const begin of starts) {
+      if (begin >= scene.frames) continue;
+
+      const active = visible3d.filter(
+        (layer) => (layer.from ?? 0) <= begin && begin < (layer.until ?? scene.frames),
+      );
+
+      const capacity = scene3dCapacity(active);
+
+      if (capacity !== true) return capacity;
     }
 
     return true;

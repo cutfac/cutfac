@@ -1,4 +1,4 @@
-import type { FrameRate, Shot } from "../../../src/core/composition.ts";
+import { sceneUsesGpuFeatures, type FrameRate, type Shot } from "../../../src/core/composition.ts";
 import type { LiveFilm } from "./composition-clip.ts";
 import {
   exactFrameCurrent,
@@ -229,7 +229,7 @@ export class ExactPlayback {
     return stream;
   }
 
-  #eligible(url: string, speed: number | undefined, filmFps: FrameRate): boolean {
+  #eligible(url: string, shot: Shot, filmFps: FrameRate): boolean {
     let status = this.#statuses.status(url);
 
     if (status === "unsupported" || status === "failed") return false;
@@ -241,7 +241,11 @@ export class ExactPlayback {
       status = undefined;
     }
 
-    if ((speed ?? 1) !== 1) return true;
+    const speed = shot.scene.video?.speed;
+
+    // The media element's drawable picture can lead or trail the GPU scene clock even at 1×.
+    if ((speed ?? 1) !== 1 || (sceneUsesGpuFeatures(shot.scene) && this.#decodable(url)))
+      return true;
 
     if (status === "ok" && this.#statuses.rateKnown(url)) {
       const exact = usesExactPlayback(speed, filmFps, status, this.#statuses.fps(url));
@@ -258,15 +262,7 @@ export class ExactPlayback {
       return exact;
     }
 
-    if (status !== undefined) return false;
-
-    if (this.#live(url)) return false;
-
-    if (!this.#decodable(url)) {
-      this.#statuses.unsupported(url);
-
-      return false;
-    }
+    if (status !== undefined || this.#live(url)) return false;
 
     this.#ensureProbe(url, filmFps);
 
@@ -287,7 +283,7 @@ export class ExactPlayback {
     this.#pauseRelease.cancel();
     this.#filmRate = filmFps.num / filmFps.den;
 
-    if (!this.#eligible(cached.url, video.speed, filmFps)) return undefined;
+    if (!this.#eligible(cached.url, shot, filmFps)) return undefined;
 
     if (this.#broken.has(cached.key)) return undefined;
     const spec = this.#slots[slot];

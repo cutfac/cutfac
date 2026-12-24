@@ -21,6 +21,12 @@ import {
   type TimelineFrame,
   type SceneFrame,
 } from "./compositionTime.ts";
+import { hasMotion, sameEffects, sceneUsesGpuFeatures } from "./compositionTransform.ts";
+
+export { sceneUsesGpuFeatures };
+
+export const usesGpuFeatures = (film: Composition): boolean =>
+  film.scenes.some(sceneUsesGpuFeatures);
 
 export {
   Caption,
@@ -102,6 +108,15 @@ export const totalFrames = (film: Composition): FrameCount =>
 export const captionKey = (caption: Caption, width: number) =>
   [width, caption.size, caption.color, caption.text].join(":");
 
+export function layerSources(layer: Visual): readonly string[] {
+  if (layer.kind === "image") return [layer.src];
+
+  if (layer.kind === "scene3d")
+    return layer.objects.flatMap((object) => (object.kind === "glb" ? [object.src] : []));
+
+  return [];
+}
+
 export function sources(film: Composition) {
   const paths = new Set<string>();
 
@@ -114,7 +129,7 @@ export function sources(film: Composition) {
 
     if (scene.clipAudio !== undefined) paths.add(scene.clipAudio.src);
 
-    for (const layer of scene.layers) if (layer.kind === "image") paths.add(layer.src);
+    for (const layer of scene.layers) for (const src of layerSources(layer)) paths.add(src);
   }
 
   return [...paths];
@@ -165,9 +180,27 @@ export function progressAt(layer: Visual, span: ReturnType<typeof placement>, in
       return t * (2 - t);
     case "easeInOut":
       return t * t * (3 - 2 * t);
+    case "spring":
+      return t === 0 || t === 1
+        ? t
+        : 1 - Math.exp(-7 * t) * (Math.cos(9 * t) + (7 / 9) * Math.sin(9 * t));
     default:
       return t;
   }
+}
+
+function boundsAt(
+  layer: Visual,
+  span: ReturnType<typeof placement>,
+  t: number,
+  canvasWidth: number,
+) {
+  const width = layer.kind === "text" ? canvasWidth : layer.width;
+  const height = layer.kind === "text" ? textHeight(layer) : layer.height;
+  const x = Math.round(layer.x - width / 2 + span.dx * t);
+  const y = Math.round(layer.y - height / 2 + span.dy * t);
+
+  return { x, y, width, height };
 }
 
 export function layerBounds(
@@ -176,13 +209,30 @@ export function layerBounds(
   index: SceneFrame,
   canvasWidth: number,
 ) {
-  const t = progressAt(layer, span, index);
-  const width = layer.kind === "text" ? canvasWidth : layer.width;
-  const height = layer.kind === "text" ? textHeight(layer) : layer.height;
-  const x = Math.round(layer.x - width / 2 + span.dx * t);
-  const y = Math.round(layer.y - height / 2 + span.dy * t);
+  return boundsAt(layer, span, progressAt(layer, span, index), canvasWidth);
+}
 
-  return { x, y, width, height };
+export function layerTransform(
+  layer: Visual,
+  span: ReturnType<typeof placement>,
+  index: SceneFrame,
+  canvasWidth: number,
+) {
+  const t = progressAt(layer, span, index);
+  const interpolate = (start: number, end = start) => (t === 1 ? end : start + (end - start) * t);
+
+  const scale = (start = 1, end = start) =>
+    t > 1 ? Math.max(0.01, interpolate(start, end)) : interpolate(start, end);
+
+  return {
+    ...boundsAt(layer, span, t, canvasWidth),
+    scaleX: scale(layer.scaleX, layer.toScaleX),
+    scaleY: scale(layer.scaleY, layer.toScaleY),
+    rotation: interpolate(layer.rotation ?? 0, layer.toRotation) * (Math.PI / 180),
+    anchorX: layer.anchorX ?? 0.5,
+    anchorY: layer.anchorY ?? 0.5,
+    opacity: layer.opacity ?? 1,
+  };
 }
 
 export function fadeAt(scene: Scene, index: SceneFrame) {
@@ -243,7 +293,7 @@ export function relativeLayer(
   until: SceneFrame,
 ): Visual {
   const span = placement(layer, frames);
-  const moves = span.dx !== 0 || span.dy !== 0;
+  const moves = hasMotion(layer);
   const { originId: _, ...visible } = layer;
 
   return {
@@ -284,7 +334,7 @@ function layerChanges(a: Scene, b: Scene, offset: number, replaced: ReadonlySet<
 
     if (
       faded ||
-      last.some((layer) => layer.kind === "image" && replaced.has(layer.src)) ||
+      last.some((layer) => layerSources(layer).some((src) => replaced.has(src))) ||
       !sameLayers(first.map(slice), last.map(slice))
     ) {
       const prior = changes.at(-1);
@@ -337,6 +387,7 @@ export function changedRanges(
       !stable.has(scene.id) ||
       prior.frames !== scene.frames ||
       prior.background !== scene.background ||
+      !sameEffects(prior, scene) ||
       prior.fadeInOffset !== scene.fadeInOffset ||
       prior.fadeOutOffset !== scene.fadeOutOffset ||
       !sameTrack(prior.video, scene.video) ||

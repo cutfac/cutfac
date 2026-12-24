@@ -1,4 +1,4 @@
-import { layerBounds, type Scene } from "../../../src/core/composition.ts";
+import { layerTransform, type Scene, type Visual } from "../../../src/core/composition.ts";
 import type { PaintLayer } from "./composition-paint.ts";
 import {
   GpuCompositor,
@@ -8,7 +8,9 @@ import {
   type GpuContextHandle,
   type GpuFrameSpec,
   type GpuLayerSpec,
+  type GpuRectLayer,
   type GpuRectUv,
+  type GpuTransform2D,
 } from "./gpu/index.ts";
 import type { ScrubTile } from "./scrub-preview.ts";
 
@@ -26,7 +28,38 @@ export interface CompositionPaintInput {
   readonly cached?: OffscreenCanvas;
   readonly scrub?: ScrubTile;
   readonly video?: HTMLVideoElement | VideoFrame;
+  readonly textures?: ReadonlyMap<string, GPUTexture>;
   readonly fade: number;
+}
+
+function rect(layer: Extract<Visual, { kind: "box" }>, transform: GpuTransform2D): GpuRectLayer {
+  const { gradient, border, shadow, radius } = layer;
+  const fill = parseCssColor(layer.color);
+  const shade = shadow && parseCssColor(shadow.color);
+
+  return {
+    kind: "rect",
+    transform,
+    fill,
+    ...(radius !== undefined && { cornerRadius: radius }),
+    ...(gradient && {
+      gradient: {
+        startColor: fill,
+        endColor: parseCssColor(gradient.to),
+        angleRad: (gradient.angle ?? 0) * (Math.PI / 180),
+      },
+    }),
+    ...(border && { border: { color: parseCssColor(border.color), width: border.width } }),
+    ...(shadow &&
+      shade && {
+        shadow: {
+          offsetX: shadow.offsetX ?? 0,
+          offsetY: shadow.offsetY ?? 0,
+          blur: shadow.blur,
+          color: [shade[0], shade[1], shade[2], shade[3] * (shadow.opacity ?? 1)],
+        },
+      }),
+  };
 }
 
 export function buildCompositionGpuFrame(input: CompositionPaintInput): GpuFrameSpec {
@@ -69,60 +102,77 @@ export function buildCompositionGpuFrame(input: CompositionPaintInput): GpuFrame
     layers.push({
       kind: "video",
       source: input.video,
+      colorConversion: "canvas",
       transform: fullFrame,
       fit: "cover",
     });
   }
 
-  for (const entry of input.layers) {
-    const bounds = layerBounds(entry.layer, entry.span, input.frame, input.width);
-    const opacity = entry.layer.opacity ?? 1;
+  if (input.scene.video && !layers.length) throw new Error(`Missing video for ${input.scene.id}`);
+  const rendered3d = new Set<string>();
 
-    if (entry.layer.kind === "box") {
-      layers.push({
-        kind: "rect",
-        transform: {
-          x: bounds.x,
-          y: bounds.y,
-          width: bounds.width,
-          height: bounds.height,
-          opacity,
-        },
-        fill: parseCssColor(entry.layer.color),
-      });
+  for (const { layer, span, asset } of input.layers) {
+    if (input.frame < span.from || input.frame >= span.until) continue;
+    const transform = layerTransform(layer, span, input.frame, input.width);
+
+    if (layer.kind === "box") {
+      layers.push(rect(layer, transform));
 
       continue;
     }
 
-    if (!entry.asset) continue;
-    const bitmap = input.getBitmap(entry.asset.key);
+    if (layer.kind === "scene3d") {
+      if (layer.opacity === 0) continue;
+      const texture = input.textures?.get(layer.id);
 
-    if (bitmap)
-      layers.push({
-        kind: "bitmap",
-        cacheKey: entry.asset.key,
-        source: bitmap,
-        transform: {
-          x: bounds.x,
-          y: bounds.y,
-          width: bounds.width,
-          height: bounds.height,
-          opacity,
-        },
-        fit: "stretch",
-      });
+      if (!texture) throw new Error(`Missing 3D texture for ${layer.id}`);
+      layers.push({ kind: "texture", texture, transform, fit: "stretch" });
+      rendered3d.add(layer.id);
+
+      continue;
+    }
+
+    const source = asset && input.getBitmap(asset.key);
+
+    if (!asset || !source) {
+      if (layer.opacity === 0) continue;
+      throw new Error(`Missing bitmap for ${layer.id}`);
+    }
+
+    layers.push({
+      kind: "bitmap",
+      cacheKey: asset.key,
+      source,
+      transform,
+      fit: layer.kind === "image" ? (layer.fit ?? "stretch") : "stretch",
+      ...(layer.kind === "image" && layer.radius !== undefined && { cornerRadius: layer.radius }),
+    });
   }
 
-  if (input.fade < 1)
-    return {
-      width: input.width,
-      height: input.height,
-      background,
-      layers,
-      postFx: { fade: Math.max(0, Math.min(1, input.fade)) },
-    };
+  for (const layer of input.scene.layers) {
+    if (
+      layer.kind === "scene3d" &&
+      layer.opacity !== 0 &&
+      (layer.from ?? 0) <= input.frame &&
+      input.frame < (layer.until ?? input.scene.frames) &&
+      !rendered3d.has(layer.id)
+    )
+      throw new Error(`Missing 3D layer ${layer.id}`);
+  }
 
-  return { width: input.width, height: input.height, background, layers };
+  const { grade, blur } = input.scene;
+  const frame = { width: input.width, height: input.height, background, layers };
+
+  if (!grade && blur === undefined && input.fade >= 1) return frame;
+
+  return {
+    ...frame,
+    postFx: {
+      ...(grade && { grade }),
+      ...(blur && { blur }),
+      ...(input.fade < 1 && { fade: Math.max(0, input.fade) }),
+    },
+  };
 }
 
 function compositorOptions(
@@ -156,11 +206,11 @@ function draw2dPoster(canvas: HTMLCanvasElement, still: OffscreenCanvas): boolea
 }
 
 export function drawCompositionPoster(
-  gpu: CompositionGpuSurface,
+  gpu: CompositionGpuSurface | undefined,
   canvas: HTMLCanvasElement,
   still: OffscreenCanvas,
 ): boolean {
-  return gpu.backend === "webgpu" ? gpu.renderPoster(still) : draw2dPoster(canvas, still);
+  return gpu?.backend === "webgpu" ? gpu.renderPoster(still) : draw2dPoster(canvas, still);
 }
 
 export class CompositionGpuSurface {
@@ -176,6 +226,10 @@ export class CompositionGpuSurface {
     return this.#backend;
   }
 
+  get device() {
+    return this.#compositor?.device;
+  }
+
   constructor(canvas: HTMLCanvasElement, onReady: () => void, textureBudgetBytes?: number) {
     this.#canvas = canvas;
     this.#onReady = onReady;
@@ -188,18 +242,16 @@ export class CompositionGpuSurface {
     }
 
     this.#backend = "pending";
-    void this.#connect();
+    void this.#connect().catch(this.#lost);
   }
 
   async #connect() {
     const surface = new OffscreenCanvas(1, 1);
     const handle = await acquireSharedGpuDevice();
 
-    if (this.#disposed || !handle) {
-      this.#backend = "2d";
+    if (this.#disposed) return;
 
-      return;
-    }
+    if (!handle) return this.#lost();
 
     const compositor = await GpuCompositor.create(
       compositorOptions(surface, handle, this.#budget, this.#lost),
@@ -211,17 +263,10 @@ export class CompositionGpuSurface {
       return;
     }
 
-    if (!compositor) {
-      this.#backend = "2d";
+    if (!compositor || compositor.isLost) {
+      compositor?.dispose();
 
-      return;
-    }
-
-    if (compositor.isLost) {
-      compositor.dispose();
-      this.#backend = "2d";
-
-      return;
+      return this.#lost();
     }
 
     this.#surface = surface;
@@ -240,11 +285,11 @@ export class CompositionGpuSurface {
       return;
 
     this.#backend = "pending";
-    void this.#connect();
+    void this.#connect().catch(this.#lost);
   }
 
   #lost = () => {
-    if (this.#disposed) return;
+    if (this.#disposed || this.#backend === "2d") return;
     this.#compositor?.dispose();
     this.#compositor = undefined;
     this.#surface = undefined;
@@ -285,13 +330,17 @@ export class CompositionGpuSurface {
 
     if (this.#backend !== "webgpu" || !compositor || !surface) return false;
 
-    const rendered = compositor.renderFrame(
-      buildCompositionGpuFrame(input),
-      input.pixelWidth,
-      input.pixelHeight,
-    );
+    try {
+      const rendered = compositor.renderFrame(
+        buildCompositionGpuFrame(input),
+        input.pixelWidth,
+        input.pixelHeight,
+      );
 
-    return rendered && this.#present(surface);
+      return rendered && this.#present(surface);
+    } catch {
+      return false;
+    }
   }
 
   #present(surface: OffscreenCanvas): boolean {
@@ -313,5 +362,6 @@ export class CompositionGpuSurface {
     this.#compositor?.dispose();
     this.#compositor = undefined;
     this.#surface = undefined;
+    this.#backend = "2d";
   }
 }

@@ -189,7 +189,7 @@ function resolveNear(near: number | undefined): number {
 function resolveFar(far: number | undefined, near: number): number {
   if (far === undefined || !Number.isFinite(far)) return Math.max(near + 0.1, 1000);
 
-  return Math.max(near + 0.1, far);
+  return far > near ? far : near + 0.1;
 }
 
 export function resolveCamera(camera: Gpu3DCamera): ResolvedGpu3DCamera {

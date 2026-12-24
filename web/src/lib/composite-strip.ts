@@ -6,11 +6,11 @@ import {
   timeline,
   totalFrames,
   type Composition,
-  type Scene,
 } from "../../../src/core/composition.ts";
 import { FRAME_HEIGHT, PREVIEW_FRAMES } from "../../../src/core/videoPreviewSchema.ts";
 import { playbackUrl } from "../api/client.ts";
 import { sourceUrl, type LiveFilm } from "./composition-clip.ts";
+import { sceneStamps } from "./composition-paint.ts";
 import type { Frames } from "./filmstrip.ts";
 import { createStripPainter } from "./strip-paint.ts";
 import type { TimelineWindow } from "./timeline-window.ts";
@@ -34,20 +34,6 @@ export function stripSize(film: Composition): StripSize {
     width: Math.max(1, Math.round(film.width * scale)),
     height: Math.max(1, Math.round(film.height * scale)),
   };
-}
-
-function stamps(doc: LiveFilm, scene: Scene) {
-  const paths = new Set<string>();
-
-  if (scene.video) paths.add(scene.video.src);
-
-  if (scene.audio) paths.add(scene.audio.src);
-
-  if (scene.clipAudio) paths.add(scene.clipAudio.src);
-
-  for (const layer of scene.layers) if (layer.kind === "image") paths.add(layer.src);
-
-  return [...paths].map((path) => [path, doc.assets[path] ?? null]);
 }
 
 export function stripSlots(
@@ -91,7 +77,7 @@ export function stripSlots(
       size.height,
       local,
       shot.scene,
-      stamps(doc, shot.scene),
+      sceneStamps(doc, shot.scene),
     ]);
 
     return { key, shot: index, frame: local, video };

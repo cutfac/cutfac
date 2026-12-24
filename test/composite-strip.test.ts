@@ -120,6 +120,39 @@ test("replacing an image asset's stamp changes only the slots of the scene that 
   });
 });
 
+test("replacing a model invalidates only the slots that use its scene", () => {
+  const model: Visual = {
+    kind: "scene3d",
+    id: "display",
+    x: 540,
+    y: 960,
+    width: 400,
+    height: 400,
+    camera: { fov: 45, position: [0, 0, 5], target: [0, 0, 0] },
+    objects: [
+      { kind: "glb", id: "stand", src: "stand.glb" },
+      { kind: "glb", id: "product", src: "product.glb" },
+    ],
+  };
+
+  const doc = {
+    ...main,
+    film: {
+      ...main.film,
+      scenes: [scene("intro", 60), { ...scene("showcase", 60), layers: [model] }],
+    },
+    assets: { "stand.glb": "one", "product.glb": "one" },
+  };
+
+  const before = stripSlots(doc, undefined, size);
+  const assets = { ...doc.assets, "product.glb": "two" };
+  const after = stripSlots({ ...doc, assets }, undefined, size);
+
+  before.forEach((slot, index) => {
+    expect(after[index]?.key === slot.key).toBe(slot.shot !== 1);
+  });
+});
+
 test("shifting a later scene keeps the keys of slots whose scene-local frame did not move", () => {
   const beforeFilm = film([scene("opening", 30), scene("closer", 60)]);
   const afterFilm = film([scene("opening", 30), scene("split", 1), scene("closer", 60)]);
@@ -212,6 +245,43 @@ test("wide compositions keep their aspect when the width is capped", () => {
   });
 
   expect(stripSize(wide)).toEqual({ width: 224, height: 63 });
+});
+
+test("adding blur to a painted scene keeps a canvas-only fallback out of the exact cache", async () => {
+  const { createStripPainter } = await import("../web/src/lib/strip-paint.ts");
+  const paint = createStripPainter();
+  const background = scene("background", 60);
+  const doc = live(film([background]));
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const gpu = Object.getOwnPropertyDescriptor(navigator, "gpu");
+  const context = { setTransform() {}, fillRect() {} };
+
+  const canvas = {
+    getContext: (kind: string) => (kind === "2d" ? context : null),
+    toDataURL: () => "fallback",
+  };
+
+  Object.assign(globalThis, { document: { createElement: () => canvas } });
+
+  try {
+    Object.defineProperty(navigator, "gpu", { configurable: true, value: undefined });
+
+    for (const shot of [background, { ...background, blur: { radius: 10 } }]) {
+      const current = { ...doc, film: { ...doc.film, scenes: [shot] } };
+      const slot = stripSlots(current, undefined, size)[0];
+
+      if (!slot) throw new Error("Missing slot");
+      const result = await paint(current, slot, size, new AbortController().signal);
+
+      expect(result.complete).toBe(shot === background);
+    }
+  } finally {
+    if (gpu) Object.defineProperty(navigator, "gpu", gpu);
+    else Reflect.deleteProperty(navigator, "gpu");
+
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
 });
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));

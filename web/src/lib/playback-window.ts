@@ -1,4 +1,4 @@
-import type { Shot } from "../../../src/core/composition.ts";
+import { sceneUsesGpuFeatures, type Shot } from "../../../src/core/composition.ts";
 import type { PaintRequest } from "./composition-images.ts";
 import type { PaintLayer, PreparedShot } from "./composition-paint.ts";
 
@@ -9,6 +9,8 @@ export interface PaintWindow {
   until: number;
   layers: PaintLayer[];
   keys: string[];
+  gpu: boolean;
+  scene3d: boolean;
 }
 
 export interface PlannedWindow {
@@ -31,6 +33,7 @@ export function planPaintWindow(
   let until = shot.scene.frames;
 
   for (const entry of shot.layers) {
+    if (entry.layer.opacity === 0) continue;
     const span = entry.span;
 
     if (span.from > frame) {
@@ -60,7 +63,16 @@ export function planPaintWindow(
   }
 
   return {
-    window: { shot, next, layers, from, until, keys: [...visible] },
+    window: {
+      shot,
+      next,
+      layers,
+      from,
+      until,
+      keys: [...visible],
+      gpu: sceneUsesGpuFeatures(shot.scene),
+      scene3d: layers.some(({ layer }) => layer.kind === "scene3d"),
+    },
     requests,
     visible,
   };

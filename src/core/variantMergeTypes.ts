@@ -1,4 +1,4 @@
-import type { Composition, FrameRange } from "./composition.ts";
+import type { Composition, FrameRange, Visual } from "./composition.ts";
 
 export type MergeSide = "mine" | "theirs";
 
@@ -22,7 +22,7 @@ export interface MergeItem {
   readonly scene: string;
   readonly layer?: {
     readonly id: string;
-    readonly kind: "text" | "box" | "image";
+    readonly kind: Visual["kind"];
     /** 텍스트 레이어의 각 쪽 문구. 그쪽에 레이어가 없으면 생략. */
     readonly mine?: string;
     readonly theirs?: string;

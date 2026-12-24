@@ -158,7 +158,7 @@ function splice(film: Composition, command: Exclude<ClipCommand, LayerCommand>) 
           scenes.push(replace(clip, command, from + start - range.from));
           break;
         case "speed":
-          scenes.push(retimeClip(clip, command.rate));
+          scenes.push(retimeClip(clip, command.rate, film.fps));
           break;
         default:
           scenes.push(clip);

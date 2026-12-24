@@ -193,7 +193,7 @@ export const editorKo: EditorMessages = {
         shot: "샷",
         footage: "영상",
         voice: "음성",
-        look: "배경·전환",
+        look: "배경·전환·장면 효과",
         order: "레이어 순서",
         music: "음악",
       },
@@ -201,6 +201,7 @@ export const editorKo: EditorMessages = {
         text: "자막",
         box: "도형",
         image: "이미지",
+        scene3d: "3D 장면",
       },
       blocked: {
         file: "파일로 저장된 시안이라 이 구간만 가져올 수 없어요. 전체 버전을 고르거나 이 부분만 에이전트에게 요청해 보세요.",

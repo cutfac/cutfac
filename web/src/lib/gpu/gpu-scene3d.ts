@@ -8,10 +8,13 @@ import {
   createPrimitiveGeometry,
   disposeObject3D,
   GlbAssetCache,
+  ModelBudget,
   updateMaterial,
 } from "./gpu-scene3d-assets";
 import { resolveCamera } from "./gpu-scene3d-math";
 import type { Gpu3DPrimitiveObject, Gpu3DSceneSpec } from "./gpu-scene3d-types";
+
+export { ModelBudget };
 
 declare const GPUTextureUsage: {
   readonly COPY_DST: GPUTextureUsageFlags;
@@ -23,9 +26,14 @@ interface Primitive {
   readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
 }
 
+// Three writes a single device property during async init. Serialize that handoff
+// across previews so no renderer captures another's handler as its own.
+const initializing = new WeakMap<GPUDevice, Promise<void>>();
+
 export class GpuScene3DRenderer {
   private boundDevice: GPUDevice | undefined;
-  private previousUncapturedErrorHandler: GPUDevice["onuncapturederror"] = null;
+  private deviceError: GPUDevice["onuncapturederror"] = null;
+  private readonly lifetime = new AbortController();
   private canvas: OffscreenCanvas | undefined;
   private gpuContext: GPUCanvasContext | undefined;
   private renderer: THREE.WebGPURenderer | undefined;
@@ -39,19 +47,26 @@ export class GpuScene3DRenderer {
   private readonly lightGroup = new THREE.Group();
   private readonly primitiveGroup = new THREE.Group();
   private readonly glbGroup = new THREE.Group();
-  private readonly glbCache = new GlbAssetCache();
+  private readonly glbCache: GlbAssetCache;
   private readonly primitives = new Map<string, Primitive>();
   private readonly activePrimitives = new Set<string>();
-  private readonly activeModels = new Set<THREE.Object3D>();
   private lightSignature: string | undefined;
   private pending: Promise<GPUTexture> | undefined;
   private disposePromise: Promise<void> | undefined;
 
-  constructor() {
+  constructor(budget?: ModelBudget) {
+    this.glbCache = new GlbAssetCache(budget);
     this.scene.add(this.lightGroup, this.primitiveGroup, this.glbGroup);
   }
 
+  retainModels(spec: Gpu3DSceneSpec): void {
+    this.glbCache.retain(spec.objects);
+  }
+
   private async releaseRenderer(): Promise<void> {
+    if (this.deviceError)
+      this.boundDevice?.removeEventListener("uncapturederror", this.deviceError);
+    this.deviceError = null;
     this.outputTexture?.destroy();
     this.outputTexture = undefined;
     this.scene.environment = null;
@@ -64,11 +79,6 @@ export class GpuScene3DRenderer {
     try {
       await this.renderer?.dispose();
     } finally {
-      if (this.boundDevice) {
-        this.boundDevice.onuncapturederror = this.previousUncapturedErrorHandler;
-      }
-
-      this.previousUncapturedErrorHandler = null;
       this.gpuContext?.unconfigure();
       this.renderer = undefined;
       this.boundDevice = undefined;
@@ -107,14 +117,37 @@ export class GpuScene3DRenderer {
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = true;
 
-    this.previousUncapturedErrorHandler = targetDevice.onuncapturederror;
     this.boundDevice = targetDevice;
     this.canvas = canvas;
     this.gpuContext = gpuContext;
     this.renderer = renderer;
 
+    const previous = initializing.get(targetDevice) ?? Promise.resolve();
+
+    const setup = previous.then(async () => {
+      this.lifetime.signal.throwIfAborted();
+      const previousHandler = targetDevice.onuncapturederror;
+
+      try {
+        await renderer.init();
+        const handler = targetDevice.onuncapturederror;
+
+        if (handler && handler !== previousHandler) {
+          this.deviceError = handler;
+          targetDevice.addEventListener("uncapturederror", handler);
+        }
+      } finally {
+        targetDevice.onuncapturederror = previousHandler;
+      }
+    });
+
+    initializing.set(
+      targetDevice,
+      setup.catch(() => {}),
+    );
+
     try {
-      await renderer.init();
+      await setup;
     } catch (error) {
       await this.releaseRenderer();
       throw error;
@@ -126,6 +159,8 @@ export class GpuScene3DRenderer {
   private syncEnvironment(renderer: THREE.WebGPURenderer, spec: Gpu3DSceneSpec): void {
     if (spec.environment === "none") {
       this.scene.environment = null;
+      this.studioEnvironment?.dispose();
+      this.studioEnvironment = undefined;
     } else {
       if (!this.studioEnvironment) {
         const pmrem = new THREE.PMREMGenerator(renderer);
@@ -209,16 +244,15 @@ export class GpuScene3DRenderer {
     applyTransform(mesh, spec);
   }
 
-  private async syncObjects(spec: Gpu3DSceneSpec): Promise<void> {
+  private async syncObjects(spec: Gpu3DSceneSpec, signal: AbortSignal): Promise<void> {
     this.activePrimitives.clear();
-    this.activeModels.clear();
+    this.retainModels(spec);
 
     for (const [index, object] of spec.objects.entries()) {
       if (object.kind === "primitive") {
         this.syncPrimitive(object, object.id ?? `primitive:${index}`);
       } else {
-        const wrapper = await this.glbCache.sync(object);
-        this.activeModels.add(wrapper);
+        const wrapper = await this.glbCache.sync(object, signal);
 
         if (wrapper.parent !== this.glbGroup) this.glbGroup.add(wrapper);
       }
@@ -231,14 +265,6 @@ export class GpuScene3DRenderer {
       disposeObject3D(mesh);
       this.primitives.delete(key);
     }
-
-    for (let index = this.glbGroup.children.length - 1; index >= 0; index--) {
-      const wrapper = this.glbGroup.children[index];
-
-      if (wrapper && !this.activeModels.has(wrapper)) wrapper.removeFromParent();
-    }
-
-    this.glbCache.evictInactive(this.activeModels);
   }
 
   private copyOutput(device: GPUDevice, source: GPUTexture): GPUTexture {
@@ -269,29 +295,45 @@ export class GpuScene3DRenderer {
     return this.outputTexture;
   }
 
-  private async render(spec: Gpu3DSceneSpec, targetDevice: GPUDevice): Promise<GPUTexture> {
+  private async render(
+    spec: Gpu3DSceneSpec,
+    targetDevice: GPUDevice,
+    signal: AbortSignal,
+  ): Promise<GPUTexture> {
+    signal.throwIfAborted();
+
     const { renderer, gpuContext } = await this.ensureRenderer(
       targetDevice,
       spec.width,
       spec.height,
     );
 
+    signal.throwIfAborted();
     this.syncEnvironment(renderer, spec);
     this.syncCamera(spec);
     this.syncLights(spec);
-    await this.syncObjects(spec);
+    await this.syncObjects(spec, signal);
+    signal.throwIfAborted();
     renderer.render(this.scene, this.camera);
 
     return this.copyOutput(targetDevice, gpuContext.getCurrentTexture());
   }
 
   /** The returned texture belongs to this renderer and is reused on subsequent frames. */
-  async renderToTexture(spec: Gpu3DSceneSpec, targetDevice: GPUDevice): Promise<GPUTexture> {
+  async renderToTexture(
+    spec: Gpu3DSceneSpec,
+    targetDevice: GPUDevice,
+    signal?: AbortSignal,
+  ): Promise<GPUTexture> {
     if (this.disposePromise) throw new Error("3D scene renderer disposed");
 
     if (this.pending) throw new Error("3D scene renderer is busy");
 
-    this.pending = this.render(spec, targetDevice);
+    this.pending = this.render(
+      spec,
+      targetDevice,
+      signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal,
+    );
 
     try {
       return await this.pending;
@@ -301,6 +343,7 @@ export class GpuScene3DRenderer {
   }
 
   dispose(): Promise<void> {
+    this.lifetime.abort();
     this.disposePromise ??= this.teardown();
 
     return this.disposePromise;
@@ -318,7 +361,6 @@ export class GpuScene3DRenderer {
     this.primitiveGroup.clear();
     this.glbCache.dispose();
     this.glbGroup.clear();
-    this.activeModels.clear();
     this.activePrimitives.clear();
     this.scene.clear();
     await this.releaseRenderer();

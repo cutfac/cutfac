@@ -1,11 +1,18 @@
+import { Option } from "effect";
 import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
 import * as THREE from "three/webgpu";
 
+import {
+  modelMemoryBytes,
+  MAX_LIVE_MODEL_BYTES,
+  MAX_MODEL_BYTES,
+} from "../../../../src/core/compositionModel.ts";
 import { computeAutoFitScale, normalizeScale, resolveClipTime } from "./gpu-scene3d-math";
 import type {
   Gpu3DGlbObject,
   Gpu3DLight,
   Gpu3DMaterial,
+  Gpu3DObject,
   Gpu3DPrimitiveObject,
   Gpu3DTransform,
   Vec3,
@@ -171,7 +178,11 @@ export function disposeObject3D(root: THREE.Object3D): void {
     material.dispose();
   }
 
-  for (const texture of textures) texture.dispose();
+  for (const texture of textures) {
+    texture.dispose();
+
+    if ("ImageBitmap" in globalThis && texture.image instanceof ImageBitmap) texture.image.close();
+  }
 
   for (const geometry of geometries) geometry.dispose();
 
@@ -192,6 +203,55 @@ function bufferFor(data: ArrayBuffer | Uint8Array): ArrayBuffer {
   return new Uint8Array(data).buffer;
 }
 
+async function fetchModel(
+  src: string,
+  budget: ModelBudget,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+  const response = await fetch(src, { redirect: "error", ...(signal && { signal }) });
+
+  if (!response.ok || !response.body) throw new Error(`Model unavailable (${response.status})`);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let length = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+
+    if (done) break;
+    length += value.byteLength;
+
+    if (length > budget.available) {
+      await reader.cancel();
+      throw new Error("3D model exceeds the 128 MiB file or 512 MiB shared live model budget");
+    }
+
+    chunks.push(value);
+  }
+
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return bytes.buffer;
+}
+
+function modelLoader() {
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((url) => {
+    // GLTFLoader makes temporary blob URLs for images in buffer views. The
+    // byte guard rejects all model-supplied blob URLs before parsing.
+    if (url.startsWith("data:") || url.startsWith("blob:")) return url;
+    throw new Error("External 3D resources are not allowed");
+  });
+
+  return new GLTFLoader(manager);
+}
+
 class GlbAsset {
   readonly wrapper = new THREE.Group();
   private readonly inner = new THREE.Group();
@@ -207,6 +267,7 @@ class GlbAsset {
     readonly source: string | ArrayBufferLike,
     readonly offset: number,
     readonly length: number,
+    private readonly release: () => void,
   ) {
     const bounds = new THREE.Box3().setFromObject(gltf.scene);
     this.boundsMin = bounds.min.toArray();
@@ -259,6 +320,9 @@ class GlbAsset {
     const clip =
       spec.clipName === undefined ? clips[0] : clips.find((c) => c.name === spec.clipName);
 
+    if (!clip && spec.clipName !== undefined)
+      throw new Error(`Unknown animation clip "${spec.clipName}" in model "${spec.id}"`);
+
     if (spec.clipTime === undefined || this.action?.getClip() !== clip) this.resetAnimation();
 
     if (!clip || spec.clipTime === undefined) return;
@@ -277,19 +341,56 @@ class GlbAsset {
   }
 
   dispose(): void {
+    this.release();
     this.resetAnimation();
     this.wrapper.removeFromParent();
     disposeObject3D(this.wrapper);
   }
 }
 
-const MAX_CACHED_GLB_ASSETS = 32;
+export class ModelBudget {
+  private live = 0;
+
+  get available() {
+    return Math.min(MAX_MODEL_BYTES, MAX_LIVE_MODEL_BYTES - this.live);
+  }
+
+  reserve(bytes: Uint8Array, id: string): () => void {
+    const cost = modelMemoryBytes(bytes);
+
+    if (Option.isNone(cost))
+      throw new Error(
+        `Model "${id}" must be a self-contained GLB or glTF 2.0 file within memory limits, with static PNG, JPEG or WebP textures up to 8192 per side and 32 megapixels total`,
+      );
+
+    if (this.live + cost.value > MAX_LIVE_MODEL_BYTES)
+      throw new Error(`Model "${id}" exceeds the shared 512 MiB live 3D model budget`);
+    this.live += cost.value;
+
+    return () => {
+      this.live -= cost.value;
+    };
+  }
+}
 
 export class GlbAssetCache {
-  private readonly loader = new GLTFLoader();
+  private readonly loader = modelLoader();
   private readonly assets = new Map<string, GlbAsset>();
 
-  async sync(spec: Gpu3DGlbObject): Promise<THREE.Group> {
+  constructor(private readonly budget = new ModelBudget()) {}
+
+  retain(objects: readonly Gpu3DObject[]): void {
+    for (const [id, asset] of this.assets) {
+      const current = objects.find((object) => object.kind === "glb" && object.id === id);
+
+      if (current?.kind === "glb" && (current.src === undefined || current.src === asset.source))
+        continue;
+      this.assets.delete(id);
+      asset.dispose();
+    }
+  }
+
+  async sync(spec: Gpu3DGlbObject, signal?: AbortSignal): Promise<THREE.Group> {
     const source =
       spec.src !== undefined
         ? spec.src
@@ -302,30 +403,40 @@ export class GlbAssetCache {
     let asset = this.assets.get(spec.id);
 
     if (!asset || asset.source !== source || asset.offset !== offset || asset.length !== length) {
-      const gltf =
-        spec.src !== undefined
-          ? await this.loader.loadAsync(spec.src)
-          : await this.loader.parseAsync(bufferFor(spec.data), "");
-
+      this.assets.delete(spec.id);
       asset?.dispose();
-      asset = new GlbAsset(gltf, source, offset, length);
+
+      if (length > this.budget.available)
+        throw new Error("3D model exceeds the 128 MiB file or 512 MiB shared live model budget");
+
+      const data =
+        spec.src !== undefined
+          ? await fetchModel(spec.src, this.budget, signal)
+          : bufferFor(spec.data);
+
+      signal?.throwIfAborted();
+      const release = this.budget.reserve(new Uint8Array(data), spec.id);
+
+      try {
+        const gltf = await this.loader.parseAsync(data, "");
+        asset = new GlbAsset(gltf, source, offset, length, release);
+      } catch (error) {
+        release();
+        throw error;
+      }
+
+      this.assets.set(spec.id, asset);
     }
 
-    this.assets.delete(spec.id);
-    this.assets.set(spec.id, asset);
-    asset.sync(spec);
+    try {
+      signal?.throwIfAborted();
+      asset.sync(spec);
 
-    return asset.wrapper;
-  }
-
-  evictInactive(active: ReadonlySet<THREE.Object3D>): void {
-    for (const [id, asset] of this.assets) {
-      if (this.assets.size <= MAX_CACHED_GLB_ASSETS) break;
-
-      if (active.has(asset.wrapper)) continue;
-
-      this.assets.delete(id);
+      return asset.wrapper;
+    } catch (error) {
+      this.assets.delete(spec.id);
       asset.dispose();
+      throw error;
     }
   }
 

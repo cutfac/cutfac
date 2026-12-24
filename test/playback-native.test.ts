@@ -98,6 +98,18 @@ test("a cut, pause or seek never waits for the previous picture", () => {
   });
 });
 
+test("an adjacent native picture is a miss even when the clock has no refresh to spare", () => {
+  withPlayback((native, video) => {
+    video.frameDuration = 33_333;
+    expect(native.hold(0, 1 / 30)).toBeFalse();
+    expect(native.missed(1 / 30)).toBeTrue();
+    video.pts = 100_000;
+    expect(native.hold(1 / 30, 2 / 30)).toBeFalse();
+    expect(native.missed(2 / 30)).toBeTrue();
+    expect(native.missed(3 / 30)).toBeFalse();
+  });
+});
+
 test.each([null, 41_667])(
   "a 24 fps picture still current at film frame 6 cannot delay 30 fps playback (duration %p)",
   (duration) => {
@@ -109,6 +121,7 @@ test.each([null, 41_667])(
       native.hold(5 / 30, 5.5 / 30);
       expect(native.hold(5.5 / 30, 6 / 30)).toBe(false);
       expect(native.at(5 / 30)).toBeUndefined();
+      expect(native.missed(6 / 30)).toBeFalse();
     });
   },
 );

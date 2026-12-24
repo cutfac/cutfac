@@ -10,6 +10,7 @@ import {
   type Shot,
   type Visual,
 } from "./composition.ts";
+import { hasMotion } from "./compositionTransform.ts";
 
 export const binding = { feedbackId: Schema.optionalKey(Schema.NonEmptyString) };
 
@@ -92,7 +93,7 @@ function replaceLayer(
     const sliced = span.from < from || until < span.until;
 
     const path =
-      sliced && (span.dx !== 0 || span.dy !== 0)
+      sliced && hasMotion(layer)
         ? { motion: layer.motion ?? { from: span.from, until: span.until } }
         : {};
 

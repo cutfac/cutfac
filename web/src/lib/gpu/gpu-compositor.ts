@@ -122,6 +122,8 @@ export class GpuCompositor {
   private readonly up: Pipeline;
   private readonly targets = new Map<number, GPUTexture>();
   private readonly transient: GPUTexture[] = [];
+  private readonly videoSurfaces: OffscreenCanvasRenderingContext2D[] = [];
+  private videos = 0;
   private buffer: GPUBuffer | undefined;
   private data = new Float32Array(0);
   private offset = 0;
@@ -256,6 +258,27 @@ export class GpuCompositor {
     return texture.createView();
   }
 
+  // Chromium's external-texture path does not match drawImage's HDR tone mapping or BT.601 conversion.
+  private convertVideo(source: HTMLVideoElement | VideoFrame, width: number, height: number) {
+    const index = this.videos++;
+
+    const ctx =
+      this.videoSurfaces[index] ??
+      new OffscreenCanvas(width, height).getContext("2d", { colorSpace: "srgb" });
+
+    if (!ctx) throw new Error("Video color conversion unavailable");
+    this.videoSurfaces[index] = ctx;
+    const { canvas } = ctx;
+
+    if (canvas.width !== width) canvas.width = width;
+
+    if (canvas.height !== height) canvas.height = height;
+    ctx.globalCompositeOperation = "copy";
+    ctx.drawImage(source, 0, 0, width, height);
+
+    return this.cache.getOrUpload(this.device, canvas).createView();
+  }
+
   private sample(layer: Exclude<GpuLayerSpec, { kind: "rect" }>) {
     if (layer.kind === "video") {
       const { source } = layer;
@@ -266,6 +289,12 @@ export class GpuCompositor {
       const height = "videoHeight" in source ? source.videoHeight : source.displayHeight;
 
       if (width <= 0 || height <= 0) return undefined;
+
+      if (layer.colorConversion === "canvas") {
+        const input = this.convertVideo(source, width, height);
+
+        return { width, height, input, program: this.texture, premultiplied: true };
+      }
 
       try {
         const input = this.device.importExternalTexture({ source });
@@ -344,7 +373,7 @@ export class GpuCompositor {
 
     const sample = this.sample(layer);
 
-    if (!sample) return;
+    if (!sample) throw new Error(`Unavailable ${layer.kind} source`);
     const { width, height, input, program, premultiplied } = sample;
     const { transform, fit = "cover", srcRect } = layer;
     const fitted = computeFitTransform(width, height, transform, fit, srcRect);
@@ -379,6 +408,7 @@ export class GpuCompositor {
     )
       return false;
     this.cache.beginFrame();
+    this.videos = 0;
 
     try {
       const { canvas } = this.options;
@@ -438,6 +468,9 @@ export class GpuCompositor {
     if (this.disposed) return;
     this.disposed = true;
     this.cache.dispose();
+
+    for (const ctx of this.videoSurfaces) ctx.canvas.width = 0;
+    this.videoSurfaces.length = 0;
     this.buffer?.destroy();
     this.buffer = undefined;
     this.data = new Float32Array(0);

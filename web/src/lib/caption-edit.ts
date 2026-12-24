@@ -10,7 +10,7 @@ import {
   Caption,
   frameAt,
   frameUntil,
-  layerBounds,
+  layerTransform,
   placement,
   secondsAt,
   timeline,
@@ -21,6 +21,7 @@ import {
   type Shot,
 } from "../../../src/core/composition.ts";
 import type { LiveFilm } from "./composition-preview.ts";
+import { containsPoint } from "./layer-hit.ts";
 import type { Target } from "./target.ts";
 
 export interface CaptionEdit {
@@ -54,8 +55,18 @@ export function captionsAt(film: Composition, time: number) {
 
     if (index < span.from || index >= span.until) return [];
 
-    return [{ caption: layer, shot, bounds: layerBounds(layer, span, index, film.width) }];
+    return [{ caption: layer, shot, bounds: layerTransform(layer, span, index, film.width) }];
   });
+}
+
+export function hitCaption(film: Composition, x: number, y: number, time: number) {
+  const pixel = y * film.height;
+
+  return captionsAt(film, time).find(({ bounds }) =>
+    bounds.rotation === 0 && bounds.scaleX === 1 && bounds.scaleY === 1
+      ? pixel >= bounds.y && pixel < bounds.y + bounds.height
+      : containsPoint(bounds, x * film.width, pixel),
+  );
 }
 
 export function editCaption(

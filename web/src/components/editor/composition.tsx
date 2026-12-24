@@ -14,7 +14,11 @@ import { Button } from "@/components/ui/button";
 
 import { type LiveComposition, secondsAt } from "../../../../src/core/composition.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { CompositionPreview, type LiveFilm } from "../../lib/composition-preview.ts";
+import {
+  CompositionPreview,
+  type LiveFilm,
+  type PreviewFailure,
+} from "../../lib/composition-preview.ts";
 import { EditorContext } from "../../lib/editor-context.ts";
 import { useSessionField } from "../../lib/editor-session.ts";
 import { FilmStore, filmStore } from "../../lib/film-store.ts";
@@ -66,10 +70,18 @@ export function CompositionCanvas({ doc, player, budget }: CanvasProps) {
   const previews = session?.player === player ? session.previews : undefined;
   const ref = useRef<HTMLCanvasElement>(null);
   const engine = useRef<CompositionPreview | undefined>(undefined);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<PreviewFailure>();
   useLayoutEffect(() => {
     if (!ref.current) return;
-    const renderer = new CompositionPreview(ref.current, player, setFailed, budget, previews);
+
+    const renderer = new CompositionPreview(
+      ref.current,
+      player,
+      (_, reason) => setFailure(reason),
+      budget,
+      previews,
+    );
+
     engine.current = renderer;
     const unregister = registerFrameCanvas(player, ref.current);
 
@@ -77,27 +89,30 @@ export function CompositionCanvas({ doc, player, budget }: CanvasProps) {
       unregister();
       renderer.dispose();
       engine.current = undefined;
+      setFailure(undefined);
     };
   }, [player, budget, previews]);
-  useLayoutEffect(() => engine.current?.update(doc), [doc]);
+  useLayoutEffect(() => engine.current?.update(doc));
 
   return (
     <>
       <canvas ref={ref} aria-label={t.live} className="size-full" />
-      {failed ? (
+      {failure ? (
         <div
           role="alert"
           className="absolute inset-x-2 bottom-2 rounded-lg bg-background/90 p-2 text-xs text-destructive"
         >
-          {t.assetError}
-          <Button
-            variant="ghost"
-            size="xs"
-            onPointerDown={(event) => event.stopPropagation()}
-            onClick={() => engine.current?.retry()}
-          >
-            {t.retry}
-          </Button>
+          <SelectionArea>{t[failure]}</SelectionArea>
+          {failure !== "gpuUnavailable" ? (
+            <Button
+              variant="ghost"
+              size="xs"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={() => engine.current?.retry()}
+            >
+              {t.retry}
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </>

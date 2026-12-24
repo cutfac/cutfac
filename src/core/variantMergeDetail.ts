@@ -38,6 +38,8 @@ function withVoice(base: Scene, source: Scene): Scene {
 function withLook(base: Scene, source: Scene): Scene {
   const {
     background: _background,
+    grade: _grade,
+    blur: _blur,
     fadeIn: _fadeIn,
     fadeOut: _fadeOut,
     fadeInOffset: _fadeInOffset,
@@ -48,6 +50,8 @@ function withLook(base: Scene, source: Scene): Scene {
   return {
     ...rest,
     background: source.background,
+    ...(source.grade !== undefined && { grade: source.grade }),
+    ...(source.blur !== undefined && { blur: source.blur }),
     ...(source.fadeIn !== undefined && { fadeIn: source.fadeIn }),
     ...(source.fadeOut !== undefined && { fadeOut: source.fadeOut }),
     ...(source.fadeInOffset !== undefined && { fadeInOffset: source.fadeInOffset }),

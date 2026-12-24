@@ -6,6 +6,7 @@ import {
   Composition,
   MAX_COMPOSITION_BYTES,
   changedRanges,
+  usesGpuFeatures,
   type LiveComposition,
 } from "./composition.ts";
 import { commitRevision, openRequest, type RevisionEdit } from "./compositionHistory.ts";
@@ -168,7 +169,9 @@ const writeFilm = Effect.fn("composition.saveFilm")(function* (
 
   if ("kind" in input && input.kind === "replace") yield* checkReplacement(item, next, input);
 
-  const result = { revision: next.revision, changes };
+  const result = usesGpuFeatures(next.film)
+    ? { revision: next.revision, changes, gpu: true as const }
+    : { revision: next.revision, changes };
 
   if (Option.exists(current, (d) => d.revision === next.revision) && edit === undefined)
     return result;

@@ -8,6 +8,7 @@ import {
   sources,
   type LiveComposition,
 } from "./composition.ts";
+import { isSelfContainedModel, MAX_MODEL_BYTES } from "./compositionModel.ts";
 import { newUuid, sha256 } from "./crypto.ts";
 import { Conflict, InvalidRequest, NotFound, type WorkspaceError } from "./errors.ts";
 import { byteLength, fileKey } from "./fileName.ts";
@@ -23,6 +24,34 @@ export const revisionFile = (key: string) => `history/compositions/revisions/${f
 
 export const assetFile = (digest: string, src: string) =>
   `history/compositions/assets/${digest}.${extension(src)}`;
+
+export const isModelSource = (src: string) => /\.(glb|gltf)$/iu.test(src);
+
+export class InvalidModel extends InvalidRequest.extend<InvalidModel>("InvalidModel")({
+  src: Schema.String,
+}) {}
+
+const modelMessage = (src: string) =>
+  `Use a self-contained GLB or glTF model up to 128 MiB for ${src}. Embed all buffers and use only static embedded PNG, JPEG, or WebP textures. Limit each texture to 8192 pixels per side and all textures combined to 32 Mi pixels per model.`;
+
+const missingSource = (src: string) =>
+  new InvalidRequest({ message: `Missing ${src}. Reconnect it or change the source in the film.` });
+
+const oversized = Effect.fnUntraced(function* (file: string) {
+  const ws = yield* Workspace;
+  yield* ws.regularFile(file);
+
+  return (yield* ws.stat(file)).size > MAX_MODEL_BYTES;
+});
+
+const validateModel = Effect.fnUntraced(function* (src: string, file: string) {
+  if (!isModelSource(src)) return;
+  const ws = yield* Workspace;
+  const bytes = yield* ws.peekBytes(yield* ws.regularFile(file), MAX_MODEL_BYTES + 1);
+
+  if (!isSelfContainedModel(bytes))
+    return yield* new InvalidModel({ src, message: modelMessage(src) });
+});
 
 const Draft = Schema.fromJsonString(
   Schema.Struct({
@@ -64,22 +93,42 @@ function revisionOf(film: Composition, assets: Revision["assets"], text: string)
   );
 }
 
-export const prepareRevision = Effect.fn("composition.prepareRevision")(function* (
+const describe = Effect.fn("composition.describeRevision")(function* (
   item: FilmFolder,
   film: Composition,
+  mode: "read" | "save",
 ) {
   const ws = yield* Workspace;
   const text = yield* encodeFilm(film);
+  const paths = sources(film);
 
   const entries = yield* Effect.forEach(
-    sources(film),
+    paths,
     (src) =>
       Effect.gen(function* () {
         const file = `${item.dir}/${src}`;
 
-        return [src, (yield* ws.exists(file)) ? yield* ws.identity(file) : "missing"] as const;
+        const model = isModelSource(src);
+
+        if (!(yield* ws.exists(file))) {
+          if (model && mode === "save") return yield* missingSource(src);
+
+          return [src, "missing"] as const;
+        }
+
+        if (model && (yield* oversized(file))) {
+          if (mode === "save") return yield* new InvalidRequest({ message: modelMessage(src) });
+
+          return [src, "missing"] as const;
+        }
+
+        const stamp = yield* ws.identity(file);
+
+        if (model && mode === "save") yield* validateModel(src, file);
+
+        return [src, stamp] as const;
       }),
-    { concurrency: 8 },
+    { concurrency: mode === "save" && paths.some(isModelSource) ? 2 : 8 },
   );
 
   const assets = Object.fromEntries(entries);
@@ -87,8 +136,12 @@ export const prepareRevision = Effect.fn("composition.prepareRevision")(function
   return { text, doc: { film, assets, revision: yield* revisionOf(film, assets, text) } };
 });
 
+// A save can write the first draft before history capture. Reads must still allow source repair.
+export const prepareRevision = (item: FilmFolder, film: Composition) =>
+  describe(item, film, "save");
+
 export const describeFilm = (item: FilmFolder, film: Composition) =>
-  prepareRevision(item, film).pipe(
+  describe(item, film, "read").pipe(
     Effect.catchTag("SchemaError", Effect.die),
     Effect.map(({ doc }) => doc),
   );
@@ -113,6 +166,9 @@ export interface SourceCheck {
 const holds = Effect.fnUntraced(function* (file: string, digest: string) {
   const ws = yield* Workspace;
 
+  if (isModelSource(file) && (yield* oversized(file).pipe(Effect.orElseSucceed(() => true))))
+    return false;
+
   return Option.contains(yield* Effect.option(ws.digest(file)), digest);
 });
 
@@ -125,14 +181,9 @@ const sourcePin = Effect.fnUntraced(function* (
   const ws = yield* Workspace;
   const file = `${item.dir}/${src}`;
 
-  if (stamp === "missing")
-    return yield* new InvalidRequest({
-      message: `Missing ${src}. Reconnect it or change the source in the film.`,
-    });
-
   const conflict = new Conflict({ message: `${src} changed. Read the film and try again.` });
 
-  const read = <A>(effect: Effect.Effect<A, WorkspaceError>) =>
+  const read = <A, R>(effect: Effect.Effect<A, WorkspaceError, R>) =>
     effect.pipe(
       Effect.catchTag("WorkspaceError", (error) =>
         Effect.gen(function* () {
@@ -144,6 +195,14 @@ const sourcePin = Effect.fnUntraced(function* (
       ),
     );
 
+  if (
+    isModelSource(src) &&
+    (stamp !== "missing" || (yield* ws.exists(file))) &&
+    (yield* read(oversized(file)))
+  )
+    return yield* new InvalidRequest({ message: modelMessage(src) });
+
+  if (stamp === "missing") return yield* missingSource(src);
   const digest = yield* read(ws.digest(file));
   const pin = `${item.dir}/${assetFile(digest, src)}`;
 
@@ -187,8 +246,11 @@ export const stageSource = Effect.fn("composition.stageSource")(function* (
   const ws = yield* Workspace;
   const { file, pin, digest, conflict, read } = yield* sourcePin(item, src, stamp, check);
 
-  if (file === pin || (yield* holds(pin, digest)))
+  if (file === pin || (yield* holds(pin, digest))) {
+    yield* validateModel(src, pin);
+
     return { digest, pin, staged: Option.none() } satisfies StagedSource;
+  }
 
   yield* ws.safeDirectory(`${directory(item)}/assets`);
   const staged = `${directory(item)}/assets/.staged-${yield* newUuid}.${extension(src)}`;
@@ -196,8 +258,12 @@ export const stageSource = Effect.fn("composition.stageSource")(function* (
   yield* Effect.gen(function* () {
     yield* read(ws.importFile(yield* read(ws.regularFile(file)), staged));
 
+    if (isModelSource(src) && (yield* oversized(staged))) return yield* conflict;
+
     if ((yield* ws.digest(staged)) !== digest || (yield* read(ws.identity(file))) !== stamp)
       return yield* conflict;
+
+    yield* validateModel(src, staged);
   }).pipe(Effect.onError(() => Effect.ignore(ws.remove(staged))));
 
   return { digest, pin, staged: Option.some(staged) } satisfies StagedSource;
@@ -257,11 +323,15 @@ export const pinSource = Effect.fn("composition.pinSource")(function* (
     return { path: yield* ws.regularFile(path), digest: source.digest };
   }
 
-  const source = yield* stageSource(item, src, stamp);
+  return yield* Effect.acquireUseRelease(
+    stageSource(item, src, stamp),
+    Effect.fnUntraced(function* (source) {
+      yield* publishSource(source);
 
-  yield* publishSource(source).pipe(Effect.onError(() => discardSource(source)));
-
-  return { path: yield* ws.regularFile(source.pin), digest: source.digest };
+      return { path: yield* ws.regularFile(source.pin), digest: source.digest };
+    }),
+    discardSource,
+  );
 });
 
 export const rememberRevision = Effect.fn("composition.rememberRevision")(function* (
@@ -327,7 +397,7 @@ export const openRevision = Effect.fn("composition.openRevision")(function* (
       continue;
     const saved = assetFile(digest, src);
 
-    if ((yield* ws.digest(`${item.dir}/${saved}`)) !== digest)
+    if (!(yield* holds(`${item.dir}/${saved}`, digest)))
       return yield* new Conflict({ message: `Cannot recover the original ${src}.` });
     replacements.set(src, saved);
   }
@@ -345,7 +415,16 @@ export const openRevision = Effect.fn("composition.openRevision")(function* (
       ...(scene.video && { video: relink(scene.video) }),
       ...(scene.audio && { audio: relink(scene.audio) }),
       ...(scene.clipAudio && { clipAudio: relink(scene.clipAudio) }),
-      layers: scene.layers.map((layer) => (layer.kind === "image" ? relink(layer) : layer)),
+      layers: scene.layers.map((layer) => {
+        if (layer.kind === "image") return relink(layer);
+
+        if (layer.kind !== "scene3d") return layer;
+
+        return {
+          ...layer,
+          objects: layer.objects.map((object) => (object.kind === "glb" ? relink(object) : object)),
+        };
+      }),
     })),
   };
 

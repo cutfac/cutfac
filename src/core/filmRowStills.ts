@@ -1,6 +1,6 @@
 import { Effect, Option } from "effect";
 
-import { type Composition, type LiveComposition, secondsAt } from "./composition.ts";
+import { type Composition, type LiveComposition, layerSources, secondsAt } from "./composition.ts";
 import { encodePictures, engineVersion, frameParts } from "./compositionCache.ts";
 import type { Part } from "./compositionEncode.ts";
 import { inspect } from "./compositionExport.ts";
@@ -85,7 +85,7 @@ const pictureSources = (parts: ReadonlyArray<Part>) => {
 
     if (scene.video !== undefined) paths.add(scene.video.src);
 
-    for (const layer of scene.layers) if (layer.kind === "image") paths.add(layer.src);
+    for (const layer of scene.layers) for (const src of layerSources(layer)) paths.add(src);
   }
 
   return [...paths];

@@ -75,11 +75,13 @@ export const SelectionAnchor = Schema.Struct({
   layer: Schema.optionalKey(
     Schema.Struct({
       id: Schema.NonEmptyString,
-      kind: Schema.Literals(["text", "image", "box"]),
+      kind: Schema.Literals(["text", "image", "box", "scene3d"]),
       x: Schema.Finite,
       y: Schema.Finite,
       w: Schema.Finite,
       h: Schema.Finite,
+      widthY: Schema.optionalKey(Schema.Finite),
+      heightX: Schema.optionalKey(Schema.Finite),
     }),
   ),
 });

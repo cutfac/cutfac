@@ -447,29 +447,29 @@ describe("CSS color parsing", () => {
 
 describe("composition scene to GPU frame adapter", () => {
   test("converts background, animated box, bitmap image and fade in layer order", () => {
-    const frame = buildCompositionGpuFrame(input);
-    expect(frame).toEqual({
+    const neutral = { scaleX: 1, scaleY: 1, rotation: 0, anchorX: 0.5, anchorY: 0.5 };
+    expect(buildCompositionGpuFrame(input)).toEqual({
       width: 640,
       height: 360,
       background: [0x10 / 255, 0x20 / 255, 0x30 / 255, 1],
       layers: [
         {
           kind: "rect",
-          transform: { x: 140, y: 110, width: 120, height: 80, opacity: 0.5 },
+          transform: { ...neutral, x: 140, y: 110, width: 120, height: 80, opacity: 0.5 },
           fill: [1, 0x88 / 255, 0, 1],
         },
         {
           kind: "bitmap",
           cacheKey: "still-key",
           source: stubs.bitmap,
-          transform: { x: 220, y: 130, width: 200, height: 100, opacity: 1 },
+          transform: { ...neutral, x: 220, y: 130, width: 200, height: 100, opacity: 1 },
           fit: "stretch",
         },
         {
           kind: "bitmap",
           cacheKey: "still-key",
           source: stubs.bitmap,
-          transform: { x: 0, y: 182, width: 640, height: 36, opacity: 0 },
+          transform: { ...neutral, x: 0, y: 182, width: 640, height: 36, opacity: 0 },
           fit: "stretch",
         },
       ],

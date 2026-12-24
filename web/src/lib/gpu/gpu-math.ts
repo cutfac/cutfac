@@ -127,13 +127,21 @@ export function computeFitTransform(
   if (ratio === 1) return transform;
   const width = transform.width * Math.min(1, ratio);
   const height = transform.height * Math.min(1, 1 / ratio);
+  const dx = (transform.width - width) / 2;
+  const dy = (transform.height - height) / 2;
 
   return {
     ...transform,
     width,
     height,
-    x: transform.x + (transform.width - width) / 2,
-    y: transform.y + (transform.height - height) / 2,
+    x: transform.x + dx,
+    y: transform.y + dy,
+    ...(transform.anchorX !== undefined && {
+      anchorX: (transform.width * transform.anchorX - dx) / width,
+    }),
+    ...(transform.anchorY !== undefined && {
+      anchorY: (transform.height * transform.anchorY - dy) / height,
+    }),
   };
 }
 

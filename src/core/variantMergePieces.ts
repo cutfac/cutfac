@@ -4,6 +4,7 @@ import { clipSpan, sliceClip } from "./clipSlice.ts";
 import { timeline, type Composition, type FrameRange } from "./composition.ts";
 import { Scene, Visual, footage, voice } from "./compositionScene.ts";
 import type { ClipSpan } from "./compositionTime.ts";
+import { sameEffects } from "./compositionTransform.ts";
 
 export type Doc = "base" | "current" | "variant";
 
@@ -98,6 +99,7 @@ export function sameVoiceGroup(a: Scene, b: Scene): boolean {
 export function sameLookGroup(a: Scene, b: Scene): boolean {
   return (
     a.background === b.background &&
+    sameEffects(a, b) &&
     a.fadeIn === b.fadeIn &&
     a.fadeOut === b.fadeOut &&
     a.fadeInOffset === b.fadeInOffset &&

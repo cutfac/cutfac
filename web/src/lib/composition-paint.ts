@@ -1,103 +1,35 @@
+import { Equal } from "effect";
+
 import {
   captionKey,
   layerBounds,
+  layerSources,
   placement,
   textHeight,
   timeline,
   type Scene,
   type Shot,
-  type Track,
   type Visual,
 } from "../../../src/core/composition.ts";
 import { apiUrl } from "../api/client.ts";
 import { sourceUrl, type LiveFilm } from "./composition-clip.ts";
 import type { PaintRequest } from "./composition-images.ts";
 
-type Fields<T> = { readonly [K in keyof Required<T>]: (a: T[K], b: T[K]) => boolean };
-
-const same = <T>(a: T, b: T) => a === b;
-
-function sameBy<T extends object>(fields: Fields<T>, a: T | undefined, b: T | undefined) {
-  if (a === b) return true;
-
-  if (!a || !b) return false;
-
-  for (const key in fields) if (!fields[key](a[key], b[key])) return false;
-
-  return true;
-}
-
-type Layer<K extends Visual["kind"]> = Extract<Visual, { kind: K }>;
-
-const position = {
-  kind: same,
-  id: same,
-  originId: same,
-  x: same,
-  y: same,
-  toX: same,
-  toY: same,
-  opacity: same,
-  easing: same,
-  from: same,
-  until: same,
-  motion: (a, b) => sameBy({ from: same, until: same }, a, b),
-} satisfies Fields<Pick<Visual, keyof Visual>>;
-
-const caption: Fields<Layer<"text">> = {
-  ...position,
-  text: same,
-  size: same,
-  color: same,
-  linked: same,
-};
-
-const box: Fields<Layer<"box">> = { ...position, width: same, height: same, color: same };
-
-const image: Fields<Layer<"image">> = { ...position, width: same, height: same, src: same };
-
-function sameVisual(a: Visual, b: Visual) {
-  if (a.kind === "text" && b.kind === "text") return sameBy(caption, a, b);
-
-  if (a.kind === "box" && b.kind === "box") return sameBy(box, a, b);
-
-  if (a.kind === "image" && b.kind === "image") return sameBy(image, a, b);
-
-  return false;
-}
-
-const track: Fields<Track> = { src: same, offset: same, volume: same, speed: same, phase: same };
-
-const sameTrack = (a: Track | undefined, b: Track | undefined) => sameBy(track, a, b);
-
-const sceneFields: Fields<Scene> = {
-  id: same,
-  frames: same,
-  background: same,
-  fadeIn: same,
-  fadeOut: same,
-  fadeInOffset: same,
-  fadeOutOffset: same,
-  clip: (a, b) => sameBy({ id: same, from: same, until: same }, a, b),
-  video: sameTrack,
-  audio: sameTrack,
-  clipAudio: sameTrack,
-  layers: (a, b) =>
-    a.length === b.length &&
-    a.every((layer, index) => {
-      const other = b[index];
-
-      return other !== undefined && sameVisual(layer, other);
-    }),
-};
-
 function request(doc: LiveFilm, layer: Visual): PaintRequest | undefined {
-  if (layer.kind === "box") return;
+  if (layer.kind === "box" || layer.kind === "scene3d") return;
 
   if (layer.kind === "image") {
     const url = sourceUrl(doc, layer.src);
 
-    return { key: url, url, width: layer.width, height: layer.height };
+    const preserveAspect = layer.fit === "cover" || layer.fit === "contain";
+
+    return {
+      key: preserveAspect ? `${url}:natural` : url,
+      url,
+      width: layer.width,
+      height: layer.height,
+      preserveAspect,
+    };
   }
 
   return {
@@ -128,7 +60,7 @@ export interface PreparedShot extends Shot {
   readonly basis: PaintBasis;
 }
 
-function stamps(doc: LiveFilm, scene: Scene): PaintBasis["stamps"] {
+export function sceneStamps(doc: LiveFilm, scene: Scene): PaintBasis["stamps"] {
   const paths = new Set<string>();
 
   if (scene.video) paths.add(scene.video.src);
@@ -137,7 +69,7 @@ function stamps(doc: LiveFilm, scene: Scene): PaintBasis["stamps"] {
 
   if (scene.clipAudio) paths.add(scene.clipAudio.src);
 
-  for (const layer of scene.layers) if (layer.kind === "image") paths.add(layer.src);
+  for (const layer of scene.layers) for (const path of layerSources(layer)) paths.add(path);
 
   return [...paths].map((path) => [path, doc.assets[path]] as const);
 }
@@ -160,7 +92,7 @@ function reusable(
   )
     return false;
 
-  if (!sameBy(sceneFields, known.scene, shot.scene)) return false;
+  if (!Equal.equals(known.scene, shot.scene)) return false;
 
   return basis.stamps.every(([path, stamp]) => doc.assets[path] === stamp);
 }
@@ -209,7 +141,7 @@ export function plan(
         width: doc.film.width,
         scaleLimit,
         budget,
-        stamps: stamps(doc, shot.scene),
+        stamps: sceneStamps(doc, shot.scene),
       },
     };
   });

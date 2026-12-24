@@ -47,6 +47,10 @@ export const renderEn = {
   ready: "Live · MP4 ready",
   retry: "Retry",
   assetError: "A source could not be loaded. Check the file and try again.",
+  gpuUnavailable:
+    "This scene needs WebGPU. Open it in a browser or on a device that supports WebGPU.",
+  gpuError: "The GPU couldn't draw this scene. Try again.",
+  scene3dError: "Couldn't preview the 3D scene. Check the model and camera settings.",
   invalid: "Cannot update the preview. Check composition.json.",
   reviewRange: (range: string) => `Review changes at ${range}`,
   exporting: "Exporting",

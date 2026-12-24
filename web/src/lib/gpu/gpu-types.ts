@@ -49,6 +49,7 @@ type SampledLayer = {
 export type GpuVideoLayer = SampledLayer & {
   readonly kind: "video";
   readonly source: VideoFrame | HTMLVideoElement;
+  readonly colorConversion?: "canvas";
 };
 
 export type GpuBitmapLayer = SampledLayer & {
