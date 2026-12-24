@@ -34,7 +34,11 @@
   ·
   <a href="https://cutfac.com/agents">MCP server</a>
   ·
+  <a href="https://cutfac.com/changelog">Changelog</a>
+  <br />
   <a href="#quick-start">Build from source</a>
+  ·
+  <a href="https://cutfac.com/engineering">Engineering</a>
   ·
   <a href="docs/architecture.md">Architecture</a>
   ·
@@ -56,10 +60,19 @@
 
 ## Features
 
-- **Point at what to change.** Select a part of the timeline or draw a box on the video, then say
-  what to change. Compare before and after, and keep it or undo it.
-- **Ask for versions.** Get a few takes of one change and keep the best.
-- **One board for every video**, from drafting to review to done.
+- **Plan on a canvas.** Start blank, sketch on storyboard cuts and tag arrows as **Camera**,
+  **Subject** or **Entrance**. Try three variations at once and combine cuts from different rows.
+  Detach the canvas beside the editor and drag references both ways.
+- **Point at what to change.** Select a range or draw a box on the video, then say what to change.
+- **Keep just part of a version.** Take the opening from your agent's version and keep your own
+  ending. If edits overlap, preview them and choose what to keep. One Undo reverses the whole step.
+- **Reference any video or cut.** Drag a video, a selected range, a storyboard cut or a saved version
+  into a request. Pin a video under **Always reference** to include it every time.
+- **One board, one tab per video.** Switch tabs without losing your place or an unfinished request.
+- **Instant previews.** Cutfac reuses unchanged scenes and shows Undo and Redo immediately.
+  Timeline thumbnails include captions, images and shapes before export.
+- **Playback and export.** Playback follows source frames on supported clips, even at a different
+  speed. Exports use RGB fades and convert HDR to SDR to better match the preview.
 - **Templates from any link.** Turn a post, a repo or an Agent Skill into a reusable template.
 - **Teach it your product.** Paste a link or pick a folder, and every video after fits it.
 - **Your own agent.** Claude Code, Codex or OpenCode runs on your machine through the built-in MCP server.
@@ -104,15 +117,21 @@ supply the workspace's Cutfac MCP server directly, even with `--no-connect`.
 
 ## Editing a video
 
-Open a video, drag across the timeline to pick a part, drag on the video to mark an area, and type
-what should change. Your agent gets the clip, the marked frame and the timecodes, edits the file,
-and streams its steps into the chat. Then compare and keep or restore. Set how many versions to
-make next to the message box to compare several takes.
+Open a video in its own tab. To plan it first, sketch on the canvas, select a few cuts and choose
+**Try 3 variations**. Pick your favorites across rows and choose **Combine into new row**.
+Detach the canvas to see which cut is playing as you edit.
 
-With an [editable film](docs/compositions.md), compare drafts before exporting. Double-click a
-caption to change its text, size or color. Drag it into place and apply the change. On an existing
-video, **Add caption** creates an editable overlay and keeps the original file. Switch videos in the
-sidebar to resume a selection or an unsent request during the same session.
+Drag across the timeline to pick a part or draw a box on the video. Type what should change.
+For a reference, drag a cut from the canvas or a clip from another video into the message box.
+Pin a reference under **Always reference** to include it in every request for the video you're editing.
+
+Choose how many versions to make next to the message box. Your agent gets the clip, marked frame
+and timecodes, edits the file and streams its steps into the chat. Compare the takes, then keep
+a whole version or select just the range you want. Your edits elsewhere stay in place.
+
+With an [editable film](docs/compositions.md), double-click a caption to change its text, size or
+color. Drag it into place and apply the change. On an existing video, **Add caption** creates an
+editable overlay and keeps the original file.
 
 While the agent works, press Enter to steer the current edit or answer a question in your own
 words. Press Command-Enter (Ctrl-Enter on Windows and Linux) to queue a separate request. Switch
