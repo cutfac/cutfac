@@ -8,6 +8,7 @@ import {
   HttpStaticServer,
 } from "effect/http";
 
+import { AgentLatest } from "../core/agentLatest.ts";
 import { RunRegistry } from "../core/agentRun.ts";
 import type { CliEntry } from "../core/agents.ts";
 import { FootagePreview } from "../core/compositionSource.ts";
@@ -137,7 +138,7 @@ export const serverLayer = (options: ListenOptions) =>
     HttpRouter.serve(Layer.merge(routes(options), requestGuard(options.hostname)), {
       disableLogger: true,
     }).pipe(
-      Layer.provide(Layer.mergeAll(runtime(options), ImportRuns.layer)),
+      Layer.provide(Layer.mergeAll(runtime(options), ImportRuns.layer, AgentLatest.layer)),
       Layer.provide(FetchHttpClient.layer),
       Layer.provide(
         BunHttpServer.layer({

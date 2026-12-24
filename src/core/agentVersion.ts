@@ -1,5 +1,6 @@
 import { Effect, Option, Semaphore } from "effect";
 
+import { AgentLatest, homebrewInstall } from "./agentLatest.ts";
 import { CommandFailed } from "./errors.ts";
 import { realProgram, run, runChecked, which } from "./process.ts";
 import { AGENTS, type AgentName } from "./schema.ts";
@@ -39,6 +40,8 @@ export const parseAgentVersion = (output: string) =>
 export const isOlderVersion = (version: string, minimum: string) =>
   Bun.semver.order(version, minimum) < 0;
 
+const majorOf = (version: string) => version.split(".")[0];
+
 /** An installed agent CLI, as it describes itself. */
 export interface AgentRelease {
   readonly version: string;
@@ -48,9 +51,6 @@ export interface AgentRelease {
 
 export const versionOf = (release: Option.Option<AgentRelease>) =>
   Option.getOrUndefined(Option.map(release, (known) => known.version));
-
-/** A program Homebrew installed, under the cask or formula it came from. */
-const HOMEBREW = /\/(Caskroom|Cellar)\/([^/]+)\//;
 
 /** The first Codex with `codex update`, which updates through whatever installed it. */
 const CODEX_UPDATES_ITSELF = "0.126.0";
@@ -64,10 +64,12 @@ export const CODEX_INSTALLER = "curl -fsSL https://chatgpt.com/codex/install.sh 
  * older Codex is updated through what installed it, as its own update notice says.
  */
 function updateArgs(agent: AgentName, release: AgentRelease): readonly [string, ...string[]] {
-  const [, kind, name] = HOMEBREW.exec(release.installedAt) ?? [];
+  const brew = homebrewInstall(release.installedAt);
 
-  if (name !== undefined && /^[a-z0-9][a-z0-9@+._-]*$/i.test(name)) {
-    return kind === "Caskroom" ? ["brew", "upgrade", "--cask", name] : ["brew", "upgrade", name];
+  if (Option.isSome(brew)) {
+    return brew.value.kind === "cask"
+      ? ["brew", "upgrade", "--cask", brew.value.name]
+      : ["brew", "upgrade", brew.value.name];
   }
 
   if (agent === "opencode") return [agent, "upgrade"];
@@ -111,6 +113,28 @@ export function outdatedAgent(
   );
 }
 
+/** A newer release of an installed agent, and what to run to get it. */
+export interface AgentUpdate {
+  readonly latest: string;
+  readonly update: string;
+}
+
+export function availableAgentUpdate(
+  agent: AgentName,
+  release: Option.Option<AgentRelease>,
+  latest: Option.Option<string>,
+): Option.Option<AgentUpdate> {
+  if (Option.isNone(release) || Option.isNone(latest)) return Option.none();
+
+  if (Option.isSome(outdatedAgent(agent, release))) return Option.none();
+
+  if (majorOf(latest.value) !== majorOf(MIN_AGENT_VERSION[agent])) return Option.none();
+
+  if (!isOlderVersion(release.value.version, latest.value)) return Option.none();
+
+  return Option.some({ latest: latest.value, update: updateCommand(agent, release.value) });
+}
+
 /** What the user's agent is told when the installed `agent` is too old, for it to pass on. */
 export const outdatedNotice = (agent: AgentName, version: string, outdated: OutdatedAgent) =>
   `${AGENT_TITLE[agent]} ${version} is older than ${outdated.minimum}, the oldest version Cutfac ` +
@@ -142,6 +166,29 @@ export const installedRelease = (agent: AgentName) =>
   Effect.flatMap(which(agent), (bin) =>
     Option.match(bin, { onNone: () => Effect.succeedNone, onSome: detectAgentRelease }),
   );
+
+export const probeAgentVersion = Effect.fn("agentVersion.probe")(function* (
+  agent: AgentName,
+  bin: string,
+) {
+  const latestService = yield* AgentLatest;
+  const installedAt = yield* realProgram(bin);
+
+  const [version, latest] = yield* Effect.zipWith(
+    reportedVersion(bin),
+    latestService.latest(agent, installedAt),
+    (foundVersion, foundLatest) => [foundVersion, foundLatest] as const,
+    { concurrent: true },
+  );
+
+  const release = Option.map(version, (known) => ({ version: known, installedAt }));
+
+  return {
+    version: versionOf(release),
+    outdated: Option.getOrUndefined(outdatedAgent(agent, release)),
+    updateAvailable: Option.getOrUndefined(availableAgentUpdate(agent, release, latest)),
+  };
+});
 
 /** One notice for each installed agent that is older than Cutfac supports. */
 export const agentVersionNotices = Effect.fn("agentVersion.notices")(function* () {
@@ -192,7 +239,12 @@ export const updateAgent = Effect.fn("agentVersion.update")(function* (agent: Ag
     return yield* new CommandFailed({ message: "Could not check the installed version." });
   }
 
-  if (Option.isNone(outdatedAgent(agent, release))) return;
+  if (Option.isNone(outdatedAgent(agent, release))) {
+    const latestService = yield* AgentLatest;
+    const latest = yield* latestService.latest(agent, release.value.installedAt);
+
+    if (Option.isNone(availableAgentUpdate(agent, release, latest))) return;
+  }
 
   const [program, ...args] = updateArgs(agent, release.value);
   const bin = yield* which(program);

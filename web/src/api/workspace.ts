@@ -48,6 +48,9 @@ export const AgentStatus = Schema.Struct({
   defaultModel: Schema.optionalKey(Schema.String),
   version: Schema.optionalKey(Schema.String),
   outdated: Schema.optionalKey(Schema.Struct({ minimum: Schema.String, update: Schema.String })),
+  updateAvailable: Schema.optionalKey(
+    Schema.Struct({ latest: Schema.String, update: Schema.String }),
+  ),
 });
 
 export type AgentStatus = typeof AgentStatus.Type;

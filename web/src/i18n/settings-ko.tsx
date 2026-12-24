@@ -49,6 +49,9 @@ export const settingsKo: SettingsMessages = {
     notInstalled: "설치 안 됨",
     agentOutdated: (agent, version, minimum) =>
       `${agent} ${version} 사용 중 · 컷팩은 ${minimum} 이상을 지원해요.`,
+    agentUpdateAvailable: (agent, version, latest) =>
+      `${agent} ${latest} 버전이 나왔어요 (현재 ${version}).`,
+    dismissUpdate: (agent) => `${agent} 업데이트 알림 닫기`,
     updateFailed: "업데이트를 확인하지 못했어요. 터미널에서 아래 명령을 실행해 주세요.",
     agentUpdated: (agent, version) => `${agent} ${version} 버전을 사용할 수 있어요.`,
   },

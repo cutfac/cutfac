@@ -21,6 +21,7 @@ import {
   type Schema,
 } from "effect";
 
+import { AgentLatest } from "../src/core/agentLatest.ts";
 import { which } from "../src/core/process.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { LicensePublicKey } from "../src/license.ts";
@@ -118,6 +119,10 @@ export async function makeFakeAgents(): Promise<FakeAgents> {
   return { dir, calls, layer, bin, remove };
 }
 
+export const noAgentLatest = Layer.succeed(AgentLatest, {
+  latest: () => Effect.succeedNone,
+});
+
 export class FakeAgentDir extends Context.Service<
   FakeAgentDir,
   {
@@ -158,7 +163,11 @@ export const fakeAgents = Layer.unwrap(
         return file;
       }).pipe(Effect.orDie);
 
-    return Layer.merge(Layer.succeed(FakeAgentDir, FakeAgentDir.of({ dir, calls, bin })), path);
+    return Layer.mergeAll(
+      Layer.succeed(FakeAgentDir, FakeAgentDir.of({ dir, calls, bin })),
+      path,
+      noAgentLatest,
+    );
   }),
 ).pipe(Layer.provide(BunServices.layer), Layer.orDie);
 

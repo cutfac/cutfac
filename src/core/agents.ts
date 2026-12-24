@@ -1,13 +1,7 @@
 import { Effect, Option, Schema } from "effect";
 
 import { claudeConfiguredModel, codexConfiguredModel } from "./agentConfig.ts";
-import {
-  type AgentRelease,
-  type OutdatedAgent,
-  detectAgentRelease,
-  outdatedAgent,
-  versionOf,
-} from "./agentVersion.ts";
+import { type AgentUpdate, type OutdatedAgent, probeAgentVersion } from "./agentVersion.ts";
 import { registerCodex, registeredName } from "./codexEntries.ts";
 import { listsRegistered } from "./codexRuns.ts";
 import { WorkspaceError } from "./errors.ts";
@@ -53,6 +47,8 @@ export interface AgentStatus extends AgentModels {
   readonly version?: string | undefined;
   /** Set when that release is older than Cutfac supports, with how to update it. */
   readonly outdated?: OutdatedAgent | undefined;
+  /** Set when a newer release is out than the installed one, with how to update it. */
+  readonly updateAvailable?: AgentUpdate | undefined;
 }
 
 export { LEGACY_SERVER_NAME, SERVER_NAME, codexServerName } from "./serverNames.ts";
@@ -368,6 +364,12 @@ export const connectAgent = (agent: AgentName, launch: McpLaunch) => connectors[
  * models it can run. An entry for another root, as in a copied workspace, is not connected, so
  * connecting again fixes it.
  */
+const NOT_INSTALLED: Pick<AgentStatus, "version" | "outdated" | "updateAvailable"> = {
+  version: undefined,
+  outdated: undefined,
+  updateAvailable: undefined,
+};
+
 export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
   const ws = yield* Workspace;
 
@@ -381,29 +383,29 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
   const openCode = yield* which("opencode");
 
   const openCodeStatus = Option.match(openCode, {
-    onNone: () => Effect.succeed([false, NO_MODELS, Option.none<AgentRelease>()] as const),
+    onNone: () => Effect.succeed([false, NO_MODELS, NOT_INSTALLED] as const),
     onSome: (bin) =>
-      Effect.all([openCodeConnected, openCodeModels(bin), detectAgentRelease(bin)], {
+      Effect.all([openCodeConnected, openCodeModels(bin), probeAgentVersion("opencode", bin)], {
         concurrency: "unbounded",
       }),
   });
 
   const claudeStatus = Option.match(claude, {
-    onNone: () => Effect.succeed([NO_MODELS, Option.none<AgentRelease>()] as const),
+    onNone: () => Effect.succeed([NO_MODELS, NOT_INSTALLED] as const),
     onSome: (bin) =>
       Effect.all(
         [
           Effect.zipWith(claudeCatalog(bin), claudeConfiguredModel(), claudeChoices, {
             concurrent: true,
           }),
-          detectAgentRelease(bin),
+          probeAgentVersion("claude", bin),
         ],
         { concurrency: "unbounded" },
       ),
   });
 
   const codexStatus = Option.match(codex, {
-    onNone: () => Effect.succeed([false, NO_MODELS, Option.none<AgentRelease>()] as const),
+    onNone: () => Effect.succeed([false, NO_MODELS, NOT_INSTALLED] as const),
     onSome: (bin) =>
       Effect.all(
         [
@@ -412,16 +414,16 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
             ...offers,
             defaultModel: codexDefaultModel(offers, configured),
           })),
-          detectAgentRelease(bin),
+          probeAgentVersion("codex", bin),
         ],
         { concurrency: "unbounded" },
       ),
   });
 
   const [
-    [claudeOffers, claudeRelease],
-    [codexConnected, codexOffers, codexRelease],
-    [ocConnected, ocOffers, ocRelease],
+    [claudeOffers, claudeProbe],
+    [codexConnected, codexOffers, codexProbe],
+    [ocConnected, ocOffers, ocProbe],
   ] = yield* Effect.all([claudeStatus, codexStatus, openCodeStatus], { concurrency: "unbounded" });
 
   const status: ReadonlyArray<AgentStatus> = [
@@ -429,24 +431,21 @@ export const agentStatus = Effect.fn("agents.agentStatus")(function* () {
       agent: "claude",
       installed: Option.isSome(claude),
       connected: claudeConnected,
-      version: versionOf(claudeRelease),
-      outdated: Option.getOrUndefined(outdatedAgent("claude", claudeRelease)),
+      ...claudeProbe,
       ...claudeOffers,
     },
     {
       agent: "codex",
       installed: Option.isSome(codex),
       connected: codexConnected,
-      version: versionOf(codexRelease),
-      outdated: Option.getOrUndefined(outdatedAgent("codex", codexRelease)),
+      ...codexProbe,
       ...codexOffers,
     },
     {
       agent: "opencode",
       installed: Option.isSome(openCode),
       connected: ocConnected,
-      version: versionOf(ocRelease),
-      outdated: Option.getOrUndefined(outdatedAgent("opencode", ocRelease)),
+      ...ocProbe,
       ...ocOffers,
     },
   ];

@@ -117,6 +117,10 @@ let knownStatuses: ReadonlyArray<AgentStatus> | undefined;
 
 let checkedAt = -Infinity;
 
+let statusRevision = 0;
+
+let refreshSeq = 0;
+
 let checkingAgents: ReturnType<typeof api.agents> | undefined;
 
 export function checkAgents() {
@@ -132,8 +136,29 @@ const agentListeners = new Set<(list: ReadonlyArray<AgentStatus>) => void>();
 export function publishAgentStatuses(list: ReadonlyArray<AgentStatus>) {
   knownStatuses = list;
   checkedAt = performance.now();
+  statusRevision += 1;
 
   for (const listener of agentListeners) listener(list);
+}
+
+export const agentStatusRevision = () => statusRevision;
+
+export function refreshAgentStatuses() {
+  const turn = ++refreshSeq;
+  const pending = checkingAgents;
+
+  const start = () => {
+    const before = statusRevision;
+
+    return api.agents().then(
+      (fresh) => {
+        if (turn === refreshSeq && statusRevision === before) publishAgentStatuses(fresh);
+      },
+      () => undefined,
+    );
+  };
+
+  return pending === undefined ? start() : pending.then(start, start);
 }
 
 /**

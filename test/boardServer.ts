@@ -15,7 +15,7 @@ import { ReportKey } from "../src/errorReports.ts";
 import { DesktopData } from "../src/plan.ts";
 import { routes } from "../src/server/app.ts";
 import { setUpClaudePlugins } from "./pluginFixtures.ts";
-import { testLicenseKey, type FakeAgents, type TestWorkspace } from "./support.ts";
+import { noAgentLatest, testLicenseKey, type FakeAgents, type TestWorkspace } from "./support.ts";
 
 Object.assign(globalThis, { location: { search: "?api=http://cutfac.test" } });
 
@@ -171,6 +171,7 @@ export async function startBoardServer(t: TestWorkspace, fakes: FakeAgents): Pro
       Layer.mergeAll(
         RunRegistry.layer(undefined).pipe(Layer.provideMerge(EditMaterial.layer)),
         ImportRuns.layer,
+        noAgentLatest,
         FetchHttpClient.layer,
         BunHttpPlatform.layer,
         // The release runs the tests with its PostHog key in the environment.

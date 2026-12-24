@@ -9,7 +9,7 @@ import { ImportRuns } from "../src/core/importRun.ts";
 import type { Workspace } from "../src/core/workspace.ts";
 import { DesktopData } from "../src/plan.ts";
 import { routes } from "../src/server/app.ts";
-import type { TestServices } from "./support.ts";
+import { noAgentLatest, type TestServices } from "./support.ts";
 
 export const jsonOf = (response: Response) =>
   Effect.promise((): Promise<Schema.Json> => response.json());
@@ -58,6 +58,7 @@ export const boardServer = (
       Layer.mergeAll(
         runs,
         ImportRuns.layer,
+        noAgentLatest,
         FetchHttpClient.layer,
         BunHttpPlatform.layer,
         Layer.succeed(DesktopData, Option.fromUndefinedOr(options.desktopData)),

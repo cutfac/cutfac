@@ -50,6 +50,9 @@ export const settingsEn = {
     notInstalled: "Not installed",
     agentOutdated: (agent: string, version: string, minimum: string) =>
       `You have ${agent} ${version}. Cutfac supports ${minimum} or later.`,
+    agentUpdateAvailable: (agent: string, version: string, latest: string) =>
+      `${agent} ${latest} is available (you have ${version}).`,
+    dismissUpdate: (agent: string) => `Dismiss ${agent} update notice`,
     updateFailed: "Couldn't verify the update. Try this in Terminal.",
     agentUpdated: (agent: string, version: string) => `${agent} ${version} is ready.`,
   },
