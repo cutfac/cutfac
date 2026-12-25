@@ -22,7 +22,7 @@ import {
   type VideoCallback,
 } from "./audio-capture.ts";
 import {
-  sampleOnAnimationFrames,
+  createPlaybackSampler,
   type BarcodeSpec,
   type CanvasSample,
   type OverlaySpec,
@@ -280,26 +280,43 @@ async function play(seconds: number, spec?: PlaySpec): Promise<ParityPlayResult>
   if (player.getState().muted !== muted) player.toggleMute();
 
   const geometry = geometryFor(doc.film, spec?.geometry);
+  const sampler = createPlaybackSampler(stage, geometry, Math.ceil(seconds * 240) + 64);
 
   await startAudioCapture();
   beginVideoCallbacks();
 
-  const samples: PlaybackSample[] = [];
-
   return new Promise<ParityPlayResult>((resolve, reject) => {
-    let stopSampling: (() => void) | undefined;
+    let frameId = 0;
+    let count = 0;
     let finished = false;
     let firstStamp: number | undefined;
 
-    const finish = () => {
+    const finish = (failure?: Error) => {
       if (finished) return;
       finished = true;
       activeCancel = undefined;
-      stopSampling?.();
+      cancelAnimationFrame(frameId);
       player.pause();
       void stopAudioCapture().then(
         (audio) => {
           const callbacks = endVideoCallbacks();
+
+          if (failure !== undefined) {
+            reject(failure);
+
+            return;
+          }
+
+          let samples: PlaybackSample[];
+
+          try {
+            samples = sampler.read();
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error(String(error)));
+
+            return;
+          }
+
           const first = samples[0];
           const last = samples.at(-1);
 
@@ -323,24 +340,32 @@ async function play(seconds: number, spec?: PlaySpec): Promise<ParityPlayResult>
       );
     };
 
-    activeCancel = finish;
-    player.play();
-    stopSampling = sampleOnAnimationFrames(stage, geometry, (sample) => {
-      if (firstStamp === undefined) firstStamp = sample.t;
-      samples.push({ ...sample, clock: player.getState().time });
+    const tick = (t: number) => {
+      if (finished) return;
 
-      const elapsed = (sample.t - (firstStamp ?? sample.t)) / 1000;
+      try {
+        sampler.capture(t, player.getState().time);
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
 
-      if (samples.length > 1 && (player.getState().paused || elapsed >= seconds)) {
-        finish();
-
-        return false;
+        return;
       }
 
-      return true;
-    });
+      count++;
+      firstStamp ??= t;
 
-    if (finished) stopSampling();
+      if (count > 1 && (player.getState().paused || (t - firstStamp) / 1000 >= seconds)) {
+        finish();
+
+        return;
+      }
+
+      frameId = requestAnimationFrame(tick);
+    };
+
+    activeCancel = () => finish();
+    player.play();
+    frameId = requestAnimationFrame(tick);
   });
 }
 

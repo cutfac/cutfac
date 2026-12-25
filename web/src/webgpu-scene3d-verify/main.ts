@@ -235,8 +235,8 @@ function rgbDiff(a: Uint8ClampedArray, b: Uint8ClampedArray, offset: number) {
 }
 
 function checkAlpha(red: Uint8ClampedArray, blue: Uint8ClampedArray) {
-  const a = rgbaAt(red, 0.92, 0.92);
-  const b = rgbaAt(blue, 0.92, 0.92);
+  const a = rgbaAt(red, 0.96, 0.04);
+  const b = rgbaAt(blue, 0.96, 0.04);
   const cornerShowsBackground = a[0] > 180 && a[2] < 60 && b[2] > 180 && b[0] < 60;
   let invariant = 0;
   let count = 0;
