@@ -98,16 +98,56 @@ priv fn wlib_num_text(v: f64) -> str {
     }
 }
 
-// Reserve an empty directory while holding the workspace lock. The reservation
-// excludes other web creates; save_format is an upsert with its own edit lock
-// and must only run after this helper returns.
-priv fn wlib_reserve_template(
+// A claim may only be unlinked or replaced while it is still our original
+// empty directory. Neither operation descends into it.
+priv fn wlib_empty_claim(
     ws: cutfac.core.Workspace,
-    title: str,
-    chosen: str,
-) -> Option<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
-    let parent = ws.config.paths.formats.clone()
-    let base = if chosen.is_empty() { cutfac.core.slugify(title) } else { chosen.clone() }
+    dir: str,
+    claim: std.sys.Stat,
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(owner) = claim.file_id() else { return .None }
+    let .Ok(path) = try ws.checked_path(dir) else { return .None }
+    let .Ok(entries) = try ws.list_dir(dir) else { return .None }
+    if !entries.is_empty() { return .None }
+    let .Ok(now) = try ws.stat(dir) else { return .None }
+    if claim.kind != .Dir || now.kind != .Dir || now.file_id() != .Some(owner) ||
+        now.modified.ns != claim.modified.ns || now.changed.ns != claim.changed.ns {
+        return .None
+    }
+    .Some(path)
+}
+
+priv fn wlib_release_empty_claim(ws: cutfac.core.Workspace, dir: str, claim: std.sys.Stat) needs { std.sys.Fs } {
+    let lock = try { ws.lock_edit()? } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.Io { .. } |
+        cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } => return
+    }
+    defer cutfac.core.unlock_edit(move lock)
+    if wlib_empty_claim(ws, dir, claim) is .Some(path) {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            // If the directory gained content or changed permissions, leave it alone.
+            std.sys.IoError { .. } => return
+        }
+    }
+}
+
+priv struct WlibTemplateRequest {
+    title: str
+    chosen: str
+    yaml_text: str
+    readme: str
+    template_item: str
+}
+
+// Reserve the public name before any copying, so a competing create doesn't
+// leave a second full copy behind. Release the lock before calling save_format.
+priv fn wlib_reserve_template(
+    ws: cutfac.core.Workspace, title: str, chosen: str,
+) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let parent = ws.config.paths.formats
+    let base = if chosen.is_empty() { cutfac.core.slugify(title) } else { chosen }
     if !wlib_safe_rel(parent) || !wlib_safe_id(base) {
         fail .InvalidConfig { message: "Invalid template folder" }
     }
@@ -120,16 +160,59 @@ priv fn wlib_reserve_template(
         if !wlib_safe_id(id) || !wlib_safe_rel(dir) {
             fail .InvalidConfig { message: "Invalid template folder" }
         }
-        let _ = ws.checked_path(dir)?
-        if !ws.exists(dir)? {
-            ws.mkdir(dir)?
-            if ws.stat(dir)?.kind != .Dir || !ws.list_dir(dir)?.is_empty() { return .None }
-            return .Some(id)
-        }
+        if ws.claim_folder(dir)? { return .Some((id, ws.stat(dir)?)) }
         if !chosen.is_empty() { return .None }
         n += 1
     }
     .None
+}
+
+// save_format is an upsert and may fail partway through copying an item. Do
+// that work in a hidden sibling; never recurse into a failed copy for cleanup.
+priv fn wlib_create_template(
+    ws: cutfac.core.Workspace, request: WlibTemplateRequest,
+) -> Option<str> needs { std.sys.Fs } fails { cutfac.core.WorkspaceError } {
+    let .Some(reserved) = wlib_reserve_template(ws, request.title, request.chosen)? else { return .None }
+    let id = reserved.0
+    let parent = ws.config.paths.formats
+    let dir = "$parent/$id"
+    errdefer wlib_release_empty_claim(ws, dir, reserved.1)
+    if wlib_empty_claim(ws, dir, reserved.1) is .None {
+        fail .Io { message: "Cannot verify template destination" }
+    }
+    let prefix = ".cutfac-template-${cutfac.core.slugify(id)}"
+    let index: u64 = 1
+    let stage_id = "$prefix-$index"
+    while !ws.claim_folder("$parent/$stage_id")? {
+        if index >= 64 { fail .Io { message: "No free template staging folder" } }
+        index += 1
+        stage_id = "$prefix-$index"
+    }
+    let stage = "$parent/$stage_id"
+    let source = ws.stat(stage)?
+    errdefer wlib_release_empty_claim(ws, stage, source)
+    if wlib_empty_claim(ws, stage, source) is .None {
+        fail .Io { message: "Cannot verify template staging folder" }
+    }
+    let _ = cutfac.core.save_format(ws, stage_id, request.yaml_text, request.readme, request.template_item)?
+
+    // As in core's workspace migration, rename only over our own empty
+    // reservation. The publication lock unwinds before either cleanup runs.
+    let lock = ws.lock_edit()?
+    defer cutfac.core.unlock_edit(move lock)
+    let src = ws.checked_path(stage)?
+    if ws.stat(stage)?.file_id() != source.file_id() || ws.stat("$stage/format.yaml")?.kind != .File {
+        fail .Io { message: "Staged template changed" }
+    }
+    let .Some(dst) = wlib_empty_claim(ws, dir, reserved.1) else {
+        fail .Io { message: "Template destination changed" }
+    }
+    try {
+        std.sys.Fs.rename(src, dst)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { message: "Could not publish template" }
+    }
+    .Some(id)
 }
 
 priv fn wlib_template_post(
@@ -333,35 +416,10 @@ priv fn wlib_template_post(
         min_text,
         max_text,
     )
-    let reserved = try {
-        wlib_reserve_template(ws, title, chosen)?
-    } catch {
-        cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(
-            ko, 400,
-            "Check the templates folder and choose a valid folder name.",
-            "템플릿 폴더를 확인하고 올바른 폴더 이름을 선택하세요.",
-        )
-        cutfac.core.WorkspaceError.Io { .. } | cutfac.core.WorkspaceError.NotFound { .. } => return web_error(
-            ko, 500,
-            "Can’t create the template folder. Check workspace permissions and try again.",
-            "템플릿 폴더를 만들 수 없어요. 워크스페이스 권한을 확인하고 다시 시도하세요.",
-        )
-    }
-    let .Some(target_id) = reserved else {
-        return web_error(
-            ko, 409,
-            "That template folder is in use. Choose another name or leave the folder name blank.",
-            "이미 사용 중인 템플릿 폴더예요. 다른 이름을 입력하거나 폴더 이름을 비워 두세요.",
-        )
-    }
-    let detail = try {
-        cutfac.core.save_format(
-            ws,
-            target_id,
-            yaml_text,
-            readme_out,
-            template_item,
-        )?
+    let created = try {
+        wlib_create_template(ws, WlibTemplateRequest {
+            title, chosen, yaml_text, readme: readme_out, template_item,
+        })?
     } catch {
         cutfac.core.WorkspaceError.InvalidConfig { .. } => return web_error(
             ko,
@@ -372,8 +430,8 @@ priv fn wlib_template_post(
         cutfac.core.WorkspaceError.PathEscape { .. } => return web_error(
             ko,
             400,
-            "The template folder would be outside the workspace, so nothing was saved. Check the title and folder name.",
-            "템플릿 폴더가 워크스페이스 밖에 생기게 되어 저장하지 않았어요. 제목과 폴더 이름을 확인해 주세요.",
+            "Check the template folder and source video for unsafe paths or symbolic links, then try again.",
+            "템플릿 폴더와 원본 영상에 안전하지 않은 경로나 심볼릭 링크가 있는지 확인하고 다시 시도하세요.",
         )
         cutfac.core.WorkspaceError.NotFound { .. } => return web_error(
             ko,
@@ -388,8 +446,13 @@ priv fn wlib_template_post(
             "템플릿을 쓰지 못했어요. 워크스페이스에 쓸 수 있는지 확인한 뒤 다시 시도해 주세요.",
         )
     }
-    let saved_id = detail.id.trim().clone()
-    let final_id = if saved_id.is_empty() || !wlib_safe_id(saved_id) { target_id.clone() } else { saved_id.clone() }
+    let .Some(final_id) = created else {
+        return web_error(
+            ko, 409,
+            "That template folder is in use. Choose another name or leave the folder name blank.",
+            "이미 사용 중인 템플릿 폴더예요. 다른 이름을 입력하거나 폴더 이름을 비워 두세요.",
+        )
+    }
     let lang = wlib_lang(ko)
     web_redirect("/templates?format=${web_u(final_id)}&lang=$lang")
 }

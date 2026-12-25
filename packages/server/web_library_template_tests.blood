@@ -1,0 +1,33 @@
+namespace cutfac.server
+
+test "web template retry reuses the requested folder after a rejected item copy without replacing an existing template" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = wt_setup()?
+        let (item, _) = cutfac.core.create_item(ws, "Example", "", "", "")?
+        let dir = cutfac.core.item_dir(ws, item)?
+        ws.write_text("$dir/clip.mp4", "original clip")?
+        // The item loads, but copying its tree must reject an unsafe child.
+        let link = ws.resolve("$dir/link")?
+        std.sys.Fs.symlink(ws.resolve("$dir/clip.mp4")?, link)?
+        let form = "action=template&id=&lang=en&title=Example&template_id=demo&template_item=$item"
+        let .Some(rejected) = wt_post(ws, form) else { assert false; return }
+        assert rejected.status == 400
+        assert !ws.exists("formats/demo")?
+        std.sys.Fs.remove(link)?
+        let .Some(saved) = wt_post(ws, form) else { assert false; return }
+        assert saved.status == 303
+        let reopened = cutfac.core.open_workspace("/studio")?
+        assert reopened.read_text("formats/demo/template/clip.mp4")? == "original clip"
+        // Even with a declared prerequisite, the destination page can attest
+        // only to the saved files. This route has no host environment provider.
+        let raw = reopened.read_text("formats/demo/format.yaml")?
+        reopened.write_text("formats/demo/format.yaml", "$raw\nrequires:\n  - example-tool\n")?
+        let .Some(en) = wt_get(reopened, wt_header(saved, "Location")) else { assert false; return }
+        let .Some(ko) = wt_get(reopened, "/templates?format=demo&lang=ko") else { assert false; return }
+        assert en.body.contains("File checks passed") && en.body.contains("doesn’t check whether required programs are installed")
+        assert ko.body.contains("파일 검사 통과") && ko.body.contains("프로그램이 설치되어 있는지는 확인하지 않아요")
+        let .Some(conflict) = wt_post(reopened, "action=template&title=Replacement&template_id=demo") else { assert false; return }
+        assert conflict.status == 409
+        assert cutfac.core.get_format(reopened, "demo")?.title == "Example"
+    }
+}
