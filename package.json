@@ -21,6 +21,8 @@
     "dev": "bun --watch src/cli.ts serve",
     "dev:web": "vite",
     "build": "vite build",
+    "build:trial": "vite build --mode trial",
+    "serve:trial": "bun src/trial.ts",
     "serve": "bun run src/cli.ts serve",
     "mcp": "bun run src/cli.ts mcp",
     "test": "bun test",

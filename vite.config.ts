@@ -7,13 +7,20 @@ import { defineConfig } from "vite";
 
 const server = `http://localhost:${process.env["CUTFAC_PORT"] ?? 4317}`;
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   root: "web",
   plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss()],
   // Vite's dependency scan doesn't follow `new Worker(new URL(...))`, so scan the workers as entries too.
   optimizeDeps: { entries: ["**/*.html", "src/**/*-worker.ts"] },
   resolve: { alias: { "@": fileURLToPath(new URL("./web/src", import.meta.url)) } },
-  build: { outDir: "../dist/web", emptyOutDir: true },
+  build:
+    mode === "trial"
+      ? {
+          outDir: "../dist/trial",
+          emptyOutDir: true,
+          rolldownOptions: { input: fileURLToPath(new URL("./web/try.html", import.meta.url)) },
+        }
+      : { outDir: "../dist/web", emptyOutDir: true },
   server: {
     // Keep the board's own Host, so the server sees its requests as same-origin.
     proxy: {
@@ -33,4 +40,4 @@ export default defineConfig({
       "/files": { target: server, changeOrigin: false },
     },
   },
-});
+}));
