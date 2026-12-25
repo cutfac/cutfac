@@ -206,7 +206,7 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
   agent: AgentName,
   invocation: AgentInvocation,
   storedSession: string | undefined,
-  conversation: Pick<Conversation<R>, "emit" | "save" | "ask" | "ready">,
+  conversation: Pick<Conversation<R>, "emit" | "save" | "ask" | "ready" | "track">,
 ) {
   const ws = yield* Workspace;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -274,6 +274,12 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
 
       const handle = yield* spawner.spawn(command);
 
+      // Descendants can hold stdout open after the agent exits. Revoke at exit, not at EOF.
+      const exitCode =
+        conversation.track === undefined
+          ? handle.exitCode
+          : Effect.scoped(Effect.andThen(conversation.track(handle.pid), handle.exitCode));
+
       // The spawner closes its stdin pump before killing the process group on scope exit.
       // Give it time to flush cancellation and EOF, even if the agent never finishes the turn.
       const cancel = Effect.gen(function* () {
@@ -285,8 +291,9 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
         yield* handle.exitCode.pipe(Effect.timeoutOption("500 millis"), Effect.ignore);
       });
 
-      const [, stderr, code] = yield* Effect.all(
+      const [code, , stderr] = yield* Effect.all(
         [
+          exitCode,
           handle.stdout.pipe(
             Stream.decodeText(),
             Stream.splitLines,
@@ -295,7 +302,6 @@ const attemptAgent = Effect.fnUntraced(function* <R>(
           isAcpAgent(agent)
             ? handle.stderr.pipe(Stream.runDrain, Effect.as(""))
             : handle.stderr.pipe(Stream.decodeText(), Stream.mkString),
-          handle.exitCode,
         ],
         { concurrency: "unbounded" },
       ).pipe(Effect.onInterrupt(() => cancel));
@@ -346,6 +352,7 @@ export interface Conversation<R> {
   /** Who answers what an attended agent asks; with no one, it is turned down. */
   readonly ask?: Ask | undefined;
   readonly ready?: Deferred.Deferred<Steer> | undefined;
+  readonly track?: ((pid: number) => Effect.Effect<void, never, Scope.Scope>) | undefined;
 }
 
 export interface TurnResult {

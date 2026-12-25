@@ -210,11 +210,11 @@ const newVideoLines = Effect.fnUntraced(function* (item: Item, format: Format | 
     `- The item has no video yet. If asked to make one, use ${folder}, with a name like \`[${aspect}] ${item.id.split("/").at(-1) ?? "video"}.mp4\` (the bracket is the aspect ratio).`,
     "",
     "For editable scenes, titles, animation, video and audio, prefer compose for live preview. Use an existing template renderer when needed.",
-    `For a new cut, follow the item brief. Render an ${video} that fits the request.`,
+    `For a new cut, follow the item brief. Render an ${video} that fits the request only when the user asks for a final video file.`,
     `The board shows your work as you go. Save the shots in shotlist.md in the item folder, one short line per scene starting with its time (0:00). If you already have a draft still, save it as ${DRAFT_FRAME} there (JPEG up to 1 MiB).`,
     PREVIEW_HINT,
     SCENE_HINT,
-    "Write the video to a hidden temporary name and rename it when complete.",
+    "For a template renderer, write the video to a hidden temporary name and rename it when complete.",
   ];
 });
 
@@ -249,14 +249,17 @@ const versionLines = (wanted: number, language: string) =>
     ? [
         "",
         `The user asked for ${wanted} versions to compare side by side and pick from. Make ${wanted} clearly different takes on the request, not small tweaks of one.`,
-        `Start every take from the same original. For an editable film use compose for each take, then call save_variant (it saves the revision your last compose returned unless you pass revision), otherwise render to the same media name. Check the result and call save_variant with this feedback id and a few words in ${language} on how it differs. Reusing a label replaces that take.`,
+        `Start every take from the same original. For an editable film compose each take and compare matching clips rendered while each is live; otherwise render to the same media name. Before the next edit call save_variant with this feedback id and a few words in ${language} on how it differs. It defaults to your last compose revision. Reusing a label replaces that take. Picking or restoring a take makes it live; reread compose before rendering it.`,
         "Call resolve_feedback once, after the last version. The board then puts the media back as it was until the user picks one.",
         "",
       ]
     : [];
 
 const mediaClosingLines = [
-  "For requested media deliverables, use the render tool with a composition revision, ffmpeg or the format's render command. Call it again with just the id while it is running. Afterwards run verify_item. For a video, call review_media with `times` in and around the changed part and go through its checklist. For an image, open it at phone size.",
+  "Use the render tool for CPU and GPU films with the exact live compose revision (updated.revision after command or patch). For a frame call render({id, composition: revision, range: {from: n, until: n+1}, focus: n}); extend until for a clip. Frames are global [from, until), focus optional. Pass the successful output as file to review_media with clip-relative seconds (times: [0], transitions: [] for a one-frame MP4). No master or verify_item for ranges.",
+  "Only for a user-requested final MP4 call render({id, composition: revision, publish: true}), never with range. This writes the local master, not a public post. For production, including a saved film, ensure the requested master is current before check_style_frames with the production feedbackId for approved artwork. A clip cannot replace that master. For file-based work use render with ffmpeg or the format's render command.",
+  "While running repeat render({id}) to wait up to 40 seconds each time. Report revision, digest, mixed and reuse when returned. After a successful full render run verify_item. For a video, call review_media with `times` in and around the changed part and go through its checklist. For an image, open it at phone size.",
+  "For GPU films desktopRender true means Desktop is connected and authorized, not guaranteed hardware support. Render in this run. If unavailable or expired, check that Cutfac Desktop has this workspace open under the same macOS user, check run ownership and reread compose. If WebGPU or H.264 encoding is unavailable, suggest a compatible Mac or ask before removing GPU features. Report any blocker and leave unfinished requests open.",
 ];
 
 const generalClosingLines = (language: string, onBoard: boolean) => [

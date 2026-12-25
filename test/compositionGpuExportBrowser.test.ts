@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import type { Composition, Visual } from "../src/core/composition.ts";
 import { exportCompositionGpu } from "../web/src/lib/composition-gpu-export.ts";
 import { GpuCompositor } from "../web/src/lib/gpu/gpu-compositor.ts";
-import { GpuVideoExporter } from "../web/src/lib/gpu/gpu-export.ts";
+import { GpuVideoExporter, probeGpuProfile } from "../web/src/lib/gpu/gpu-export.ts";
 import type { GpuFrameSpec } from "../web/src/lib/gpu/gpu-types.ts";
 
 function render(layers: Visual[], signal: AbortSignal) {
@@ -25,48 +25,88 @@ function render(layers: Visual[], signal: AbortSignal) {
   });
 }
 
-const exportPair = (codec?: string) =>
-  GpuVideoExporter.exportFrames(
-    { width: 1920, height: 1080, fps: 60, ...(codec && { codec }) },
-    2,
-    () => ({ width: 1920, height: 1080, background: [0, 0, 0, 1], layers: [] }),
-  );
+const config = { width: 1920, height: 1080, fps: 60 };
 
-test("offline AVC defaults to non-reordering profiles and refuses missing or reordered output", async () => {
+const exportSegment = (count: number, codec?: string) =>
+  GpuVideoExporter.exportFrames({ ...config, ...(codec && { codec }) }, count, () => ({
+    width: 1920,
+    height: 1080,
+    background: [0, 0, 0, 1],
+    layers: [],
+  }));
+
+test("offline AVC segments share the probed profile and reject invalid or oversized encoder output", async () => {
   const previous = Object.getOwnPropertyDescriptors(globalThis);
 
   const device: EventTarget = Object.assign(new EventTarget(), {
+    limits: { maxTextureDimension2D: 8192 },
     pushErrorScope() {},
     popErrorScope: async () => null,
     queue: { onSubmittedWorkDone: async () => {} },
   });
 
-  const surface: Pick<GpuCompositor, "device" | "renderFrame" | "dispose"> = {
-    // SAFETY: the encoder only needs the device's error scopes and completion fence.
+  let releases = 0;
+
+  const adapterInfo = {
+    vendor: "apple",
+    architecture: "apple-m2",
+    device: "",
+    description: "",
+    isFallbackAdapter: false,
+  };
+
+  const surface: Pick<
+    GpuCompositor,
+    "device" | "renderFrame" | "dispose" | "format" | "adapterInfo"
+  > = {
+    adapterInfo,
+    // SAFETY: this replaces the device's limits, error scopes and completion fence.
     device: device as GPUDevice,
+    format: "bgra8unorm",
     renderFrame: () => true,
-    dispose() {},
+    dispose() {
+      releases++;
+    },
   };
 
   using create = spyOn(GpuCompositor, "create");
   // SAFETY: the stub replaces the whole compositor, not its internal WebGPU resources.
   create.mockResolvedValue(surface as GpuCompositor);
   let selected: VideoEncoderConfig | undefined;
-  let timestamps: number[] = [];
+
+  class Chunk implements EncodedVideoChunk {
+    readonly duration = 16667;
+    constructor(
+      readonly timestamp: number,
+      readonly type: EncodedVideoChunk["type"] = "key",
+      readonly byteLength = 5,
+    ) {}
+    copyTo(destination: Parameters<EncodedVideoChunk["copyTo"]>[0]) {
+      if (destination instanceof Uint8Array) destination.set([0, 0, 0, 1, 0x65]);
+    }
+  }
+
+  let chunks: Chunk[] = [];
 
   class Encoder {
     static async isConfigSupported() {
       return { supported: true };
     }
     constructor(private readonly init: VideoEncoderInit) {}
-    configure(config: VideoEncoderConfig) {
-      selected = config;
+    configure(settings: VideoEncoderConfig) {
+      selected = settings;
     }
     encode() {}
     async flush() {
-      for (const timestamp of timestamps) {
-        // SAFETY: the invalid timestamp must reject before any encoded payload is read.
-        this.init.output({ timestamp } as EncodedVideoChunk);
+      for (const chunk of chunks) {
+        this.init.output(chunk, {
+          decoderConfig: {
+            codec: "avc1.42e02a",
+            codedWidth: config.width,
+            codedHeight: config.height,
+            description: new Uint8Array([1, 66, 224, 42, 255, 225, 0, 1, 103, 1, 0, 1, 104]),
+          },
+        });
       }
     }
     close() {}
@@ -74,6 +114,7 @@ test("offline AVC defaults to non-reordering profiles and refuses missing or reo
 
   Object.defineProperties(globalThis, {
     VideoEncoder: { configurable: true, value: Encoder },
+    EncodedVideoChunk: { configurable: true, value: Chunk },
     OffscreenCanvas: { configurable: true, value: EventTarget },
     VideoFrame: {
       configurable: true,
@@ -84,13 +125,39 @@ test("offline AVC defaults to non-reordering profiles and refuses missing or reo
   });
 
   try {
-    await expect(exportPair()).rejects.toThrow("AVC encoder dropped frames");
+    const profile = await probeGpuProfile(config);
+    expect(profile).toMatch(/^[0-9a-f]{64}$/);
+    expect(releases).toBe(1);
+    await expect(probeGpuProfile({ ...config, width: 8194 })).rejects.toThrow("texture limits");
+    expect(releases).toBe(2);
+    adapterInfo.architecture = "apple-m3";
+    expect(await probeGpuProfile(config)).not.toBe(profile);
+    adapterInfo.architecture = "apple-m2";
+    expect(await probeGpuProfile({ ...config, hardwareAcceleration: "prefer-software" })).not.toBe(
+      profile,
+    );
+    await expect(exportSegment(2)).rejects.toThrow("AVC encoder dropped frames");
     expect(selected).toMatchObject({ codec: "avc1.42e02a", latencyMode: "quality" });
-    timestamps = [16667, 0];
-    await expect(exportPair("avc1.64002a")).rejects.toThrow("dropped or reordered frame 0");
+    chunks = [new Chunk(16667), new Chunk(0)];
+    await expect(exportSegment(2, "avc1.64002a")).rejects.toThrow("dropped or reordered frame 0");
     expect(selected?.codec).toBe("avc1.64002a");
+    chunks = [new Chunk(0, "delta")];
+    await expect(exportSegment(1)).rejects.toThrow("initial key frame");
+    chunks = [new Chunk(0, "key", 32 * 1024 * 1024 + 1)];
+    await expect(exportSegment(1)).rejects.toThrow(
+      new RangeError("GPU segment exceeds the upload limit."),
+    );
+    chunks = [new Chunk(0)];
+    expect((await exportSegment(1)).stats.profile).toBe(profile);
+    chunks.push(new Chunk(16667, "delta"));
+    expect((await exportSegment(2)).stats.profile).toBe(profile);
   } finally {
-    for (const key of ["VideoEncoder", "OffscreenCanvas", "VideoFrame"] as const) {
+    for (const key of [
+      "VideoEncoder",
+      "EncodedVideoChunk",
+      "OffscreenCanvas",
+      "VideoFrame",
+    ] as const) {
       const descriptor = previous[key];
 
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);

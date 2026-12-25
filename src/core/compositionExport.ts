@@ -2,7 +2,8 @@ import { Effect, Option, Predicate, Schema } from "effect";
 
 import {
   type Composition,
-  type FrameRange,
+  FrameIndex,
+  FrameRange,
   type TimelineFrame,
   afterFrames,
   type LiveComposition,
@@ -11,9 +12,11 @@ import {
   sources,
   totalFrames,
   timeline,
+  usesGpuFeatures,
 } from "./composition.ts";
 import { encodeParts, engineVersion, splitRange, type Report } from "./compositionCache.ts";
 import { assembleParts, type Assets } from "./compositionEncode.ts";
+import { verifyGpuClock } from "./compositionGpuProbe.ts";
 import { recordPublished, retainMaster } from "./compositionHistory.ts";
 import { currentRevision, isModelSource, pinSource } from "./compositionRevision.ts";
 import type { Priority } from "./compositionScheduler.ts";
@@ -27,22 +30,35 @@ import {
 } from "./compositionStore.ts";
 import { newUuid, sha256 } from "./crypto.ts";
 import { CommandFailed, Conflict, InvalidRequest, StaleRevision } from "./errors.ts";
-import { NO_REVISION } from "./itemRevision.ts";
-import { type Item } from "./items.ts";
+import { getItem, type Item } from "./itemRead.ts";
+import { NO_REVISION, ownerOf } from "./itemRevision.ts";
 import { parseProbe, probeStreams } from "./media.ts";
-import { stopPath } from "./renderState.ts";
+import { isPlanning } from "./planningResult.ts";
+import { commitRender, type ExportOutcome, type RenderCheck } from "./renderCommit.ts";
+import { checkStop } from "./renderState.ts";
 import { Workspace } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
-
-class ExportStopped extends Schema.TaggedError<ExportStopped>()("ExportStopped", {}) {}
 
 export interface ExportPlan {
   readonly revision: string;
   readonly output: string;
+  readonly owner?: string;
   readonly focus?: TimelineFrame | undefined;
   readonly range?: FrameRange | undefined;
   readonly download?: LiveComposition;
   readonly record?: boolean | undefined;
+}
+
+export const recordExport = (item: Item, output: string) =>
+  !item.doc.feedback.some(
+    (f) => !isPlanning(f) && f.status === "open" && (f.media === undefined || f.media === output),
+  );
+
+interface ExportControl {
+  readonly check: RenderCheck;
+  readonly receipt: boolean;
+  /** Called once, together with publishing the output or deciding it already is. */
+  readonly commit: (outcome: ExportOutcome) => Effect.Effect<void>;
 }
 
 export const exportPlan = Effect.fn("composition.plan")(function* (
@@ -64,15 +80,20 @@ export const exportPlan = Effect.fn("composition.plan")(function* (
       current: current.value.revision,
     });
 
-  if (range !== undefined && range.until > totalFrames(film))
+  const frames = totalFrames(film);
+
+  if (range !== undefined && (!Schema.is(FrameRange)(range) || range.until > frames))
     return yield* new InvalidRequest({ message: "Range is outside the video." });
+
+  if (focus !== undefined && (!Schema.is(FrameIndex)(focus) || focus >= frames))
+    return yield* new InvalidRequest({ message: "Focus is outside the video." });
 
   const output =
     range === undefined
       ? film.output
       : `review/ranges/${revision}-${range.from}-${range.until}.mp4`;
 
-  return { revision, range, focus, output };
+  return { revision, range, focus, output, owner: ownerOf(item), gpu: usesGpuFeatures(film) };
 });
 
 export const inspect = Effect.fnUntraced(function* (
@@ -130,11 +151,15 @@ export const verifyCompositionMedia = Effect.fnUntraced(function* (
   file: string,
 ) {
   const ws = yield* Workspace;
-  const output = yield* probeStreams(yield* ws.regularFile(file));
+  const path = yield* ws.regularFile(file);
+  const output = yield* probeStreams(path);
   const info = parseProbe(output);
   const picture = output.streams?.find((s) => s.codec_type === "video");
   const audio = output.streams?.find((s) => s.codec_type === "audio");
   const expected = secondsAt(film.fps, frames);
+  const gpu = usesGpuFeatures(film);
+  // Both ends of the range round independently to a sample, then ffprobe rounds to µs.
+  const audioTolerance = gpu ? 1.1 / 48000 : Math.max(0.001, secondsAt(film.fps, 1));
 
   if (
     info.width !== film.width ||
@@ -143,12 +168,21 @@ export const verifyCompositionMedia = Effect.fnUntraced(function* (
     info.audioCodec !== "aac" ||
     Number(picture?.nb_frames) !== frames ||
     Math.abs(Number(picture?.duration ?? 0) - expected) > 0.0001 ||
-    Math.abs(Number(audio?.duration ?? 0) - expected) > Math.max(0.001, secondsAt(film.fps, 1))
+    Math.abs(Number(audio?.duration ?? 0) - expected) > audioTolerance ||
+    (gpu &&
+      (output.streams?.length !== 2 ||
+        picture?.pix_fmt !== "yuv420p" ||
+        picture.time_base !== `1/${film.fps.num}` ||
+        audio?.time_base !== "1/48000" ||
+        info.videoStart !== 0 ||
+        info.audioStart !== 0))
   ) {
     return yield* new CommandFailed({
       message: `Export mismatch: expected ${frames} frames (${expected}s), found ${picture?.nb_frames} frames (${picture?.duration}s video, ${audio?.duration}s audio). The previous file is safe.`,
     });
   }
+
+  if (gpu) yield* verifyGpuClock(path, frames, film.fps.den);
 });
 
 const checkRevision = Effect.fnUntraced(function* (
@@ -246,8 +280,13 @@ export const renderRange = Effect.fn("composition.renderRange")(function* (
 });
 
 export const exportComposition = Effect.fn("composition.export")(
-  function* (item: Item, plan: ExportPlan, report: Report) {
+  function* (item: Item, plan: ExportPlan, report: Report, control?: ExportControl) {
     const ws = yield* Workspace;
+    const check = control?.check ?? checkStop(item.id);
+    const receipt = control?.receipt === true;
+
+    if (plan.owner !== undefined && ownerOf(item) !== plan.owner)
+      return yield* new Conflict({ message: "This video was replaced. Read it again." });
 
     const snapshot =
       plan.download === undefined ? yield* liveComposition(item) : Option.some(plan.download);
@@ -269,9 +308,11 @@ export const exportComposition = Effect.fn("composition.export")(
 
     if (
       plan.output !== expected ||
-      range.from < 0 ||
-      range.from >= range.until ||
-      range.until > totalFrames(film)
+      !Schema.is(FrameRange)(range) ||
+      range.until > totalFrames(film) ||
+      (receipt &&
+        plan.focus !== undefined &&
+        (!Schema.is(FrameIndex)(plan.focus) || plan.focus >= totalFrames(film)))
     ) {
       return yield* new InvalidRequest({ message: "Check the export name and range." });
     }
@@ -300,12 +341,17 @@ export const exportComposition = Effect.fn("composition.export")(
     if (!whole) yield* ws.safeDirectory(`${item.dir}/review/ranges`);
     const track = whole && plan.record === true;
 
+    const commit = (delivery: ExportOutcome["delivered"]) =>
+      control === undefined
+        ? Effect.void
+        : control.commit({ encoded, reused: frames - encoded, mixed, delivered: delivery });
+
     const delivered = yield* withFilmLock(
       item,
       Effect.gen(function* () {
         const lockedWs = yield* Workspace;
 
-        if (yield* lockedWs.exists(stopPath(item.id))) return yield* new ExportStopped();
+        yield* check;
 
         const result = Option.orElse(built, () =>
           Option.map(before, ({ digest }) => ({ digest, file: dest })),
@@ -322,45 +368,96 @@ export const exportComposition = Effect.fn("composition.export")(
               yield* currentRevision(item),
               (current) => current.revision === doc.revision,
             )
-          )
-            return Option.some({ digest, output: pinned });
+          ) {
+            const kept = Option.some({ digest, output: pinned });
+            yield* commit(kept);
+
+            return kept;
+          }
         }
 
-        yield* checkRevision(item, doc, assets);
-
-        if (yield* lockedWs.exists(stopPath(item.id))) return yield* new ExportStopped();
-
-        if (!whole) {
-          yield* lockedWs.publish(Option.getOrThrow(built).file, dest);
-
-          return Option.none<{ digest: string; output: string }>();
-        }
-
-        if (!Option.makeEquivalence(sameStamp)(before, yield* assertOutput(item, film))) {
+        if (whole && !Option.makeEquivalence(sameStamp)(before, yield* assertOutput(item, film))) {
           return yield* new Conflict({
             message: "The video changed during the export. The newer file is safe.",
           });
         }
 
-        if (Option.isSome(built)) {
-          const { file, digest } = built.value;
+        const { file, digest } = Option.getOrThrow(result);
 
-          if (
-            !doc.published ||
-            !Option.exists(before, (s) => s.digest === digest && s.plan === signature)
-          )
-            yield* publishFilm(item, doc, digest, content, file, signature);
+        const validate = Effect.fnUntraced(function* (checkedFile: string) {
+          yield* checkRevision(item, doc, assets);
+
+          if (receipt) {
+            const current = yield* getItem(item.id);
+
+            if (ownerOf(current) !== ownerOf(item))
+              return yield* new Conflict({ message: "This video was replaced. Read it again." });
+
+            if ((yield* lockedWs.digest(checkedFile)) !== digest)
+              return yield* new Conflict({ message: "The rendered video changed. Render again." });
+
+            if (whole && checkedFile !== dest) {
+              const replaced = Option.isNone(before)
+                ? yield* lockedWs.exists(dest)
+                : (yield* lockedWs.digest(dest)) !== before.value.digest;
+
+              if (replaced)
+                return yield* new Conflict({ message: "The video changed during the export." });
+            }
+          }
+
+          yield* check;
+        });
+
+        const delivery: ExportOutcome["delivered"] =
+          receipt || Option.isSome(copy)
+            ? Option.some({ digest, output: expected })
+            : Option.none();
+
+        const moves =
+          Option.isSome(built) &&
+          (!doc.published ||
+            !Option.exists(before, (s) => s.digest === digest && s.plan === signature));
+
+        if (!whole) {
+          yield* commitRender(validate(file), lockedWs.publish(file, dest), commit(delivery));
+        } else if (moves) {
+          yield* validate(file);
+          yield* publishFilm(
+            item,
+            doc,
+            digest,
+            content,
+            file,
+            signature,
+            receipt ? validate(file) : check,
+            commit(delivery),
+          );
+        } else {
+          yield* commitRender(validate(file), Effect.void, commit(delivery));
         }
 
+        // A board download joining this job resolves a digest through its immutable copy.
+        if (receipt && whole)
+          yield* retainMaster(item, dest, digest).pipe(
+            Effect.catch((error) =>
+              report(`MP4 saved. Could not keep a copy for downloads: ${error.message}`),
+            ),
+            Effect.uninterruptible,
+          );
+
         if (track)
-          yield* recordPublished(item, doc).pipe(
+          yield* Effect.gen(function* () {
+            if (!receipt || recordExport(yield* getItem(item.id), expected))
+              yield* recordPublished(item, doc);
+          }).pipe(
             Effect.catch((error) =>
               report(`MP4 saved. Could not add it to history: ${error.message}`),
             ),
             Effect.uninterruptible,
           );
 
-        return Option.map(copy, ({ digest }) => ({ digest, output: expected }));
+        return delivery;
       }),
     );
 

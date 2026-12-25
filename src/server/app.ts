@@ -18,11 +18,14 @@ import { ImportRuns } from "../core/importRun.ts";
 import { Renders } from "../core/render.ts";
 import { settleInterruptedRuns } from "../core/runRecovery.ts";
 import { ScrubPreview } from "../core/scrubPreview.ts";
+import { agentProcessesLayer } from "../desktopPeer.ts";
+import { serveDesktopRenders } from "../desktopRender.ts";
 import { adoptionRoutes } from "./adoption.ts";
 import { agentRoutes } from "./agents.ts";
 import { approvalRoutes } from "./approvals.ts";
 import { briefRoutes } from "./brief.ts";
 import { compositionRoutes } from "./composition.ts";
+import { desktopRenderHandler } from "./desktopRenderDispatch.ts";
 import { editRoutes } from "./edits.ts";
 import { fileRoutes } from "./files.ts";
 import { filmRowRoutes } from "./filmRow.ts";
@@ -81,8 +84,7 @@ const staticRoutes = Layer.mergeAll(
   ),
 );
 
-/** Every route of the board's API, the workspace files, and the board itself. */
-export const routes = (options: ServerOptions) => {
+const boardApi = (options: ServerOptions) => {
   const api = Layer.mergeAll(
     staticRoutes,
     workspaceRoutes,
@@ -95,9 +97,7 @@ export const routes = (options: ServerOptions) => {
     filmRowRoutes,
     editRoutes,
     historyRoutes,
-    compositionRoutes.pipe(
-      Layer.provide([Renders.layer, FootagePreview.layer, ScrubPreview.layer]),
-    ),
+    compositionRoutes.pipe(Layer.provide([FootagePreview.layer, ScrubPreview.layer])),
     approvalRoutes,
     renderRoutes,
     importRoutes(options.cli),
@@ -111,6 +111,10 @@ export const routes = (options: ServerOptions) => {
 
   return options.webDir === undefined ? api : Layer.merge(api, boardRoutes(options.webDir));
 };
+
+/** Every route of the board's API, the workspace files, and the board itself. */
+export const routes = (options: ServerOptions) =>
+  boardApi(options).pipe(Layer.provide(Renders.layer));
 
 /** Settles runs a previous server left behind, then remakes material it left half made. */
 const recovery = Layer.effectDiscard(
@@ -138,25 +142,36 @@ const serve = (options: ListenOptions) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const handshake = yield* Effect.result(desktopGpuToken(options.hostname));
-      const board = Layer.merge(routes(options), requestGuard(options.hostname));
+      const board = Layer.merge(boardApi(options), requestGuard(options.hostname));
+      const shared = Layer.merge(runtime(options), Renders.layer);
 
       if (Result.isFailure(handshake)) {
         const error = handshake.failure;
         yield* Effect.logWarning(error.message);
-        // Only the render job needs the failure. Don't start a dispatcher or expose GPU routes.
-        const unavailable = Layer.succeed(GpuFrameExporter, { render: () => Effect.fail(error) });
 
-        return HttpRouter.serve(board.pipe(Layer.provide(unavailable)), { disableLogger: true });
+        // Only GPU work needs the failure. Don't start a dispatcher or expose GPU routes.
+        const unavailable = Layer.succeed(GpuFrameExporter, {
+          compatibility: () => Effect.fail(error),
+          render: () => Effect.fail(error),
+        });
+
+        return HttpRouter.serve(board, { disableLogger: true }).pipe(
+          Layer.provide(shared),
+          Layer.provide(unavailable),
+        );
       }
 
       const token = handshake.success;
 
-      if (Option.isNone(token)) return HttpRouter.serve(board, { disableLogger: true });
+      if (Option.isNone(token))
+        return HttpRouter.serve(board, { disableLogger: true }).pipe(Layer.provide(shared));
       const gpu = yield* gpuLayers(token.value);
+      const socket = Layer.effectDiscard(Effect.flatMap(desktopRenderHandler, serveDesktopRenders));
 
-      return HttpRouter.serve(Layer.merge(board, gpu.routes), { disableLogger: true }).pipe(
-        Layer.provide(gpu.exporter),
-      );
+      return Layer.merge(
+        HttpRouter.serve(Layer.merge(board, gpu.routes), { disableLogger: true }),
+        socket,
+      ).pipe(Layer.provide(shared), Layer.provide([gpu.exporter, agentProcessesLayer]));
     }),
   );
 
@@ -164,7 +179,7 @@ const serve = (options: ListenOptions) =>
 export const serverLayer = (options: ListenOptions) =>
   withServerShutdown(
     serve(options).pipe(
-      Layer.provide(Layer.mergeAll(runtime(options), ImportRuns.layer, AgentLatest.layer)),
+      Layer.provide([ImportRuns.layer, AgentLatest.layer]),
       Layer.provide(FetchHttpClient.layer),
       Layer.provide(
         BunHttpServer.layer({

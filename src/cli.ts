@@ -29,6 +29,7 @@ import { Workspace } from "./core/workspace.ts";
 import { CONFIG_FILE, initWorkspace } from "./core/workspaceRoot.ts";
 import { trustCreated } from "./core/workspaceTrust.ts";
 import { errorReports } from "./errorReports.ts";
+import { RenderStdio } from "./mcp/renderStdio.ts";
 import { McpRun } from "./mcp/runGuard.ts";
 import * as Mcp from "./mcp/server.ts";
 import { appData } from "./plan.ts";
@@ -299,7 +300,7 @@ const mcp = Command.make(
       return yield* Layer.launch(
         Mcp.makeMcpLayer({ feedback: !board && !noFeedback }).pipe(
           Layer.provide([
-            McpRun.layer(token),
+            Layer.merge(RenderStdio.layer, McpRun.layer(token)),
             appData,
             Workspace.layer(workspace),
             processLog("mcp"),

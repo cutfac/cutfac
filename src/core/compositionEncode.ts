@@ -329,23 +329,24 @@ export const assembleParts = Effect.fn("composition.assembleParts")(function* (
 ) {
   const ws = yield* Workspace;
   const out = `${dir}/complete.mp4`;
-  const pictures: string[] = [];
   const gpu = usesGpuFeatures(film);
 
   if (gpu) {
-    if (files.length !== 1)
+    if (files.length === 0 || files.some((file) => !/^[\w-]+\.mp4$/.test(file)))
       return yield* new CommandFailed({
-        message: "Expected one GPU video for the requested range.",
+        message: "Export mismatch: expected GPU video segments.",
       });
 
-    pictures.push("-f", "mov", "-i", yield* ws.regularFile(`${dir}/${files[0]}`));
-  } else {
-    const list = `${dir}/join.txt`;
-    yield* ws.writeText(list, files.map((file) => `file ${file}\n`).join(""));
-    pictures.push("-f", "concat", "-safe", "1", "-i", yield* ws.abs(list));
+    yield* Effect.forEach(new Set(files), (file) => ws.regularFile(`${dir}/${file}`), {
+      concurrency: 8,
+      discard: true,
+    });
   }
 
+  const list = `${dir}/join.txt`;
+  yield* ws.writeText(list, files.map((file) => `file ${file}\n`).join(""));
   const { num, den } = film.fps;
+  const sound = `${dir}/${audio}`;
 
   // Browser MP4s can use a microsecond clock. Give setts one tick per frame before rescaling.
   const timestamps = gpu
@@ -354,9 +355,27 @@ export const assembleParts = Effect.fn("composition.assembleParts")(function* (
 
   yield* ffmpeg([
     "-nostdin",
-    ...pictures,
+    "-f",
+    "concat",
+    "-safe",
+    "1",
+    // GPU segments share an avcC. Annex B conversion would insert headers into their packets.
+    ...(gpu
+      ? [
+          "-xerror",
+          "-auto_convert",
+          "0",
+          "-protocol_whitelist",
+          "file",
+          "-format_whitelist",
+          "concat,mov",
+        ]
+      : []),
     "-i",
-    yield* ws.abs(`${dir}/${audio}`),
+    yield* ws.abs(list),
+    ...(gpu ? ["-protocol_whitelist", "file", "-f", "mov"] : []),
+    "-i",
+    gpu ? yield* ws.regularFile(sound) : yield* ws.abs(sound),
     "-map",
     "0:v:0",
     "-map",
@@ -371,7 +390,8 @@ export const assembleParts = Effect.fn("composition.assembleParts")(function* (
     "-video_track_timescale",
     String(num),
     "-movflags",
-    "+faststart",
+    // A browser can signal only the matrix and range in MP4, not the AVC bitstream.
+    gpu ? "+faststart+write_colr" : "+faststart",
     yield* ws.abs(out),
   ]);
 

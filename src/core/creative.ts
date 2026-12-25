@@ -135,6 +135,9 @@ export function creativeInstructions(request: CreativeRequest, language: string)
           (picked === undefined || (s.id !== undefined && picked.has(s.id))),
       ) === true;
 
+    const render =
+      "Render the resulting revision with render({id, composition: revision, publish: true}) only for a user-requested final MP4 if that live revision is not already published locally. Wait for success before checking the master. Do not publish externally or post anywhere. For a draft or edit without a requested final, use render with the live revision and a global frame range instead, without publish. Review the returned clip with review_media using clip-relative seconds.";
+
     if (adopt !== undefined) {
       const cuts = adopt.shots.join(", ");
 
@@ -144,10 +147,12 @@ export function creativeInstructions(request: CreativeRequest, language: string)
         ...composition,
         `Apply ONLY cuts ${cuts} to the current film. Read the live composition first: call compose with the item id and no film. Rebuild only the scenes whose ids are ${cuts} so they match these cuts: their visual, line, purpose and seconds. Each cut's still shows how that part of the film looks now; follow its path.`,
         "Keep every other scene, the music and all audio exactly as they are. Keep the film's width, height, fps, scene ids and scene order. Do not edit, trim, move, reorder or restyle scenes outside the adopted cuts.",
-        "Compose the whole film with film and this production feedbackId, keeping the adopted scene ids. Render the resulting revision. Review the changed range. Then resolve.",
+        "Compose the whole film with film and this production feedbackId, keeping the adopted scene ids. Review the changed range.",
+        render,
         ...(framed
           ? [
-              "The adopted cuts include approved style frames. In the scene with each adopted shot id that has a frame, use the pinned image layers from that shot.frame with their original IDs, paths and order at the frame canvas size. Animate individual layers with native motion, light and timing so a key moment matches the approved frame. Never flatten, replace or redraw them. If all frame layers are omitted from that scene, compose inserts them beneath additional layers. Check resizedArtwork in the returned composition. After rendering, verify it with check_style_frames and this production feedbackId instead of comparing layer values by hand: it checks every frame of each adopted cut against its approved frame, including paired layers that drift apart mid-motion. Open each pair image and fix the mismatches it reports (resized, moved, apart or hidden approved layers) yourself; when an adopted shot is reported changed, it no longer plays as one continuous part of the film, so restore the scene with that shot id as one continuous part; then check again before resolving. Pass notes for intended differences; the user can choose a representative frame on the board and their choice wins.",
+              "The adopted cuts include approved style frames. In the scene with each adopted shot id that has a frame, use the pinned image layers from that shot.frame with their original IDs, paths and order at the frame canvas size. Animate individual layers with native motion, light and timing so a key moment matches the approved frame. Never flatten, replace or redraw them. If all frame layers are omitted from that scene, compose inserts them beneath additional layers. Check resizedArtwork in the returned composition. Verify the current master, not a review clip, with check_style_frames and this production feedbackId instead of comparing layer values by hand: it checks every frame of each adopted cut against its approved frame, including paired layers that drift apart mid-motion. Open each pair image and fix the mismatches it reports (resized, moved, apart or hidden approved layers) yourself; when an adopted shot is reported changed, it no longer plays as one continuous part of the film, so restore the scene with that shot id as one continuous part; then check again before resolving. Pass notes for intended differences; the user can choose a representative frame on the board and their choice wins.",
+              "If the required check needs a new master and none was requested, ask before rendering it and leave the request open.",
             ]
           : []),
       ];
@@ -157,13 +162,16 @@ export function creativeInstructions(request: CreativeRequest, language: string)
       ...material,
       chosen,
       ...composition,
-      "Produce the approved video now. Follow the chosen production method, shot order, timing, visual direction and sound. The latest shots override earlier scripts and conversation. Use sketches as framing guides. Respect intentional silence. Do not publish.",
+      "Produce the approved video now. Follow the chosen production method, shot order, timing, visual direction and sound. The latest shots override earlier scripts and conversation. Use sketches as framing guides. Respect intentional silence.",
+      "Prefer an editable film. Pass this production feedbackId alongside film to compose, using the supplied shot ids as scene ids for matching shots. Keep dialogue and captions editable.",
+      render,
       ...(framed
         ? [
-            "This storyboard already contains approved artwork. You MUST use compose with film and this production feedbackId. Use one scene per supplied shot ID, in order, at the frame canvas size. Use the pinned image layers from shot.frame with their original IDs, paths and order. Animate individual layers with native motion, light and timing so a key moment matches the approved frame. Never flatten, replace or redraw them. If all frame layers are omitted from that scene, compose inserts them beneath additional layers. For remaining shots match the approved visual language. Check resizedArtwork in the returned composition. Render the resulting revision, then verify it with check_style_frames and this production feedbackId instead of comparing layer values by hand: it checks every frame of each cut against its approved frame, including paired layers that drift apart mid-motion. Open each pair image and fix the mismatches it reports (resized, moved, apart or hidden approved layers) yourself; when a shot is reported changed, it no longer plays as one continuous part of the film, so restore the scene with that shot id as one continuous part; then check again before resolving. Pass notes for intended differences; the user can choose a representative frame on the board and their choice wins.",
+            "This storyboard already contains approved artwork. You MUST use compose with film and this production feedbackId. Use one scene per supplied shot ID, in order, at the frame canvas size. Use the pinned image layers from shot.frame with their original IDs, paths and order. Animate individual layers with native motion, light and timing so a key moment matches the approved frame. Never flatten, replace or redraw them. If all frame layers are omitted from that scene, compose inserts them beneath additional layers. For remaining shots match the approved visual language. Check resizedArtwork in the returned composition. Verify the current master, not a review clip, with check_style_frames and this production feedbackId instead of comparing layer values by hand: it checks every frame of each cut against its approved frame, including paired layers that drift apart mid-motion. Open each pair image and fix the mismatches it reports (resized, moved, apart or hidden approved layers) yourself; when a shot is reported changed, it no longer plays as one continuous part of the film, so restore the scene with that shot id as one continuous part; then check again before resolving. Pass notes for intended differences; the user can choose a representative frame on the board and their choice wins.",
+            "If the required check needs a new master and none was requested, ask before rendering it and leave the request open.",
           ]
         : []),
-      "Prefer an editable film. Pass this production feedbackId alongside film to compose, using the supplied shot ids as scene ids for matching shots. Keep dialogue and captions editable. Render the resulting revision. Compare the opening, payoff, timing, typography and sound with the approved plan when reviewing.",
+      "Compare the opening, payoff, timing, typography and sound with the approved plan when reviewing.",
     ];
   }
 

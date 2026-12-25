@@ -1,7 +1,8 @@
-import { type Cause, Effect, Queue, Schema, Stream } from "effect";
+import { type Cause, Effect, Predicate, Queue, Schema, Stream } from "effect";
 
 import { CommandFailed } from "./errors.ts";
 import type { Item } from "./items.ts";
+import type { RenderCommit } from "./renderCommit.ts";
 import { inspectScene, joinScenes } from "./sceneMedia.ts";
 import { originalDir, originalFile, publishScene, type Sequence } from "./scenes.ts";
 import { Workspace } from "./workspace.ts";
@@ -21,7 +22,11 @@ export type SceneReport = (line: string) => Effect.Effect<void>;
 
 const encodeShots = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.JsonObject)));
 
-const finishScene = Effect.fnUntraced(function* (parent: Item, plan: Sequence) {
+const finishScene = Effect.fnUntraced(function* (
+  parent: Item,
+  plan: Sequence,
+  commit?: RenderCommit,
+) {
   const ws = yield* Workspace;
   const number = plan.clips.length + 1;
   const shot = plan.shots[number - 1];
@@ -46,6 +51,8 @@ const finishScene = Effect.fnUntraced(function* (parent: Item, plan: Sequence) {
       message: `Match scene ${number}'s size, frame rate, time base, pixel format and audio to the first scene. Retry with the same scenes and output to resume.`,
     });
   }
+
+  if (commit !== undefined) yield* commit.check;
 
   return yield* publishScene(parent, plan, info);
 });
@@ -77,6 +84,7 @@ export const renderScenes = Effect.fn("scenes.render")(
       report: SceneReport,
     ) => Effect.Effect<number, CommandFailed>,
     advance: (index: number) => Effect.Effect<void>,
+    commit?: RenderCommit,
   ) {
     const shots = yield* remainingShots(parent, initial);
 
@@ -115,7 +123,7 @@ export const renderScenes = Effect.fn("scenes.render")(
               () => plan,
               (current, index) =>
                 index === current.clips.length + 1
-                  ? finishScene(parent, current)
+                  ? finishScene(parent, current, commit)
                   : Effect.fail(
                       new CommandFailed({
                         message: "Report each finished scene once in playback order.",
@@ -134,16 +142,20 @@ export const renderScenes = Effect.fn("scenes.render")(
           // A one-shot command closes its output by exiting and needs no stdout protocol.
           if (next.clips.length > plan.clips.length) return next;
 
-          const published = yield* finishScene(parent, plan);
+          const published = yield* finishScene(parent, plan, commit);
           yield* advanceAfter(shot.index);
 
           return published;
         }),
     );
 
-    yield* joinScenes(parent, latest, "originals");
+    yield* joinScenes(parent, latest, "originals", commit);
 
     return 0;
   },
-  Effect.mapError((error) => new CommandFailed({ message: error.message })),
+  Effect.mapError((error) =>
+    Predicate.isTagged(error, "ExportStopped")
+      ? error
+      : new CommandFailed({ message: error.message }),
+  ),
 );

@@ -1,6 +1,6 @@
 import type { OnBeforeRequestListenerDetails } from "electron";
 
-import { GPU_API, GPU_PAGE } from "../src/gpuProtocol.ts";
+import { GPU_API, GPU_PAGE, gpuJobPath } from "../src/gpuProtocol.ts";
 
 type Request = Pick<
   OnBeforeRequestListenerDetails,
@@ -29,6 +29,7 @@ export function gpuRequest(
   page: GpuPage,
   contentsId: number,
   request: Request,
+  jobId: number,
 ): "deny" | "asset" | "job" {
   if (request.webContentsId !== contentsId || request.resourceType === "subFrame") return "deny";
   const url = URL.parse(request.url);
@@ -52,12 +53,14 @@ export function gpuRequest(
 
   if (url.origin !== page.origin) return "deny";
 
-  if (fetch && url.pathname.startsWith(`${GPU_API}/`) && !url.search) {
-    const route = url.pathname.slice(GPU_API.length);
+  if (fetch && url.pathname.startsWith(`${GPU_API}/`)) {
+    const route = url.pathname.slice(GPU_API.length + 1);
 
-    if (get && (route === "/manifest" || /^\/(source|caption)\/\d+$/.test(route))) return "job";
+    if (url.href !== page.origin + gpuJobPath(route, jobId)) return "deny";
 
-    if (request.method === "POST" && (route === "/result" || route === "/failed")) return "job";
+    if (get && (route === "manifest" || /^(source|caption)\/\d+$/.test(route))) return "job";
+
+    if (request.method === "POST" && route === "result") return "job";
   }
 
   if (!get) return "deny";

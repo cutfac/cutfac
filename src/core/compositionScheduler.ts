@@ -1,5 +1,7 @@
 import { Clock, Deferred, Effect, Exit, Option, Ref, Schema, Scope } from "effect";
+import type { ChildProcessSpawner } from "effect/process";
 
+import { retainTemporaryPins } from "./compositionRevision.ts";
 import { newUuid } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
 import { processAlive } from "./process.ts";
@@ -12,13 +14,18 @@ export type Priority = "selection" | "export";
 
 const rank = { selection: 0, export: 1 };
 
-const limits = { picture: 2, sound: 1 };
+const limits = { picture: 2, sound: 1, gpu: 1 };
 
 type Lane = keyof typeof limits;
+
+type Encode<E, R> = (file: string, dir: string) => Effect.Effect<void, E, R>;
+
+type Inspect<R> = (file: string) => Effect.Effect<string, CommandFailed, R>;
 
 interface Receipt {
   readonly file: string;
   readonly fresh: boolean;
+  readonly format: string;
 }
 
 interface Task {
@@ -32,17 +39,24 @@ interface Task {
   phase: "waiting" | "running" | "finished";
 }
 
-const jobs = Ref.makeUnsafe(new Map<string, Task>());
+interface Queue {
+  readonly tasks: Map<string, Task>;
+  readonly running: Record<Lane, number>;
+}
 
-function dispatch(tasks: ReadonlyMap<string, Task>, lane: Lane, now: number) {
-  let free = limits[lane];
+const jobs = Ref.makeUnsafe<Queue>({
+  tasks: new Map(),
+  running: { picture: 0, sound: 0, gpu: 0 },
+});
+
+function dispatch(queue: Queue, lane: Lane, now: number) {
+  let free = limits[lane] - queue.running[lane];
+
+  if (free === 0) return;
   const waiting: Task[] = [];
 
-  for (const task of tasks.values()) {
-    if (task.lane !== lane) continue;
-
-    if (task.phase === "running") free--;
-    else if (task.phase === "waiting" && task.demand.size > 0) waiting.push(task);
+  for (const task of queue.tasks.values()) {
+    if (task.lane === lane && task.phase === "waiting") waiting.push(task);
   }
 
   const cost = (task: Task) =>
@@ -53,6 +67,7 @@ function dispatch(tasks: ReadonlyMap<string, Task>, lane: Lane, now: number) {
 
   for (const task of waiting) {
     if (free-- <= 0) break;
+    queue.running[lane]++;
     task.phase = "running";
     Deferred.doneUnsafe(task.ready, Effect.void);
   }
@@ -60,11 +75,12 @@ function dispatch(tasks: ReadonlyMap<string, Task>, lane: Lane, now: number) {
 
 const finish = Effect.fnUntraced(function* (task: Task) {
   const now = yield* Clock.currentTimeMillis;
-  yield* Ref.update(jobs, (tasks) => {
+  yield* Ref.update(jobs, (queue) => {
+    if (task.phase === "running") queue.running[task.lane]--;
     task.phase = "finished";
-    dispatch(tasks, task.lane, now);
+    dispatch(queue, task.lane, now);
 
-    return tasks;
+    return queue;
   });
 });
 
@@ -72,8 +88,8 @@ const subscribe = Effect.fnUntraced(function* (key: string, lane: Lane, priority
   const token = Symbol();
   const now = yield* Clock.currentTimeMillis;
 
-  return yield* Ref.modify(jobs, (tasks) => {
-    const previous = tasks.get(key);
+  return yield* Ref.modify(jobs, (queue) => {
+    const previous = queue.tasks.get(key);
 
     const task: Task = previous ?? {
       scope: Scope.makeUnsafe(),
@@ -86,21 +102,22 @@ const subscribe = Effect.fnUntraced(function* (key: string, lane: Lane, priority
     };
 
     task.demand.set(token, priority);
-    tasks.set(key, task);
-    dispatch(tasks, lane, now);
+    queue.tasks.set(key, task);
+    dispatch(queue, lane, now);
 
-    return [{ task, token, owner: previous === undefined }, tasks] as const;
+    return [{ task, token, owner: previous === undefined }, queue] as const;
   });
 });
 
 const release = Effect.fnUntraced(function* (key: string, task: Task, token: symbol) {
-  const last = yield* Ref.modify(jobs, (tasks) => {
+  const last = yield* Ref.modify(jobs, (queue) => {
     task.demand.delete(token);
 
-    if (task.demand.size > 0) return [false, tasks];
-    tasks.delete(key);
+    if (task.demand.size > 0) return [false, queue];
+    // Stop accepting subscribers now, but keep the lane occupied until the encoder retires.
+    queue.tasks.delete(key);
 
-    return [true, tasks];
+    return [true, queue];
   });
 
   if (last) yield* Scope.close(task.scope, Exit.void);
@@ -154,76 +171,96 @@ function withClaim<A, E, R>(
 }
 
 const reuse = Effect.fnUntraced(
-  function* (saved: string, file: string) {
+  function* <R>(saved: string, file: string, inspect: Inspect<R>) {
     const ws = yield* Workspace;
 
-    if (!(yield* ws.exists(saved))) return false;
+    if (!(yield* ws.exists(saved))) return Option.none<string>();
     const expected = yield* ws.peekText(yield* ws.regularFile(saved + ".sha256"), 65);
-    yield* ws.regularFile(saved);
-    yield* ws.copy(saved, file);
 
-    return expected === (yield* ws.digest(file));
+    return yield* Effect.acquireUseRelease(
+      ws.importFile(yield* ws.regularFile(saved), file),
+      () =>
+        Effect.flatMap(ws.digest(file), (digest) =>
+          digest === expected ? Effect.asSome(inspect(file)) : Effect.succeedNone,
+        ),
+      (_, exit) =>
+        Exit.isSuccess(exit) && Option.isSome(exit.value)
+          ? Effect.void
+          : Effect.ignore(ws.remove(file)),
+    );
   },
-  Effect.orElseSucceed(() => false),
+  Effect.orElseSucceed(Option.none<string>),
 );
 
-const run = Effect.fnUntraced(function* <E extends { readonly message: string }, R>(
+const run = Effect.fnUntraced(function* <E extends { readonly message: string }, R, I>(
   task: Task,
   name: string,
-  scratch: string,
-  encode: (file: string, dir: string) => Effect.Effect<void, E, R>,
+  encode: Encode<E, R>,
+  inspect: Inspect<I>,
+  refresh: boolean,
 ) {
   yield* Deferred.await(task.ready);
   const ws = yield* Workspace;
+  const scratch = `${CACHE}/.encode-${yield* newUuid}`;
   const saved = `${CACHE}/${name}`;
   const file = `${scratch}/${name}`;
-  yield* ws.safeDirectory(scratch);
+  yield* Effect.acquireRelease(ws.safeDirectory(scratch), () => Effect.ignore(ws.remove(scratch)));
   const slots = Array.from({ length: limits[task.lane] }, (_, i) => `${task.lane}-${i}`);
 
   return yield* withClaim(
     ws,
     [name],
     Effect.gen(function* () {
-      if (yield* reuse(saved, file)) return { file, fresh: false };
-      yield* withClaim(ws, slots, encode(file, scratch));
+      if (!refresh) {
+        const hit = yield* reuse(saved, file, inspect);
+
+        if (Option.isSome(hit)) return { file, fresh: false, format: hit.value };
+      }
+
+      yield* withClaim(ws, slots, Effect.scoped(Effect.suspend(() => encode(file, scratch))));
       const digest = yield* ws.digest(file);
+      const format = yield* inspect(file);
       yield* ws
         .importFile(yield* ws.regularFile(file), saved)
         .pipe(Effect.andThen(ws.writeText(saved + ".sha256", digest)), Effect.ignore);
 
-      return { file, fresh: true };
+      return { file, fresh: true, format };
     }),
   );
 });
 
-export const materialize = Effect.fn("composition.materialize")(function* <
-  E extends { readonly message: string },
-  R,
->(
+const schedule = Effect.fnUntraced(function* <E extends { readonly message: string }, R, I>(
   name: string,
   dir: string,
   priority: Priority,
-  encode: (file: string, dir: string) => Effect.Effect<void, E, R>,
+  encode: Encode<E, R>,
+  lane: Lane,
+  inspect: Inspect<I>,
+  refresh = false,
 ) {
   const ws = yield* Workspace;
-  const key = `${ws.root}/${name}`;
+  const key = `${lane}:${refresh ? "refresh" : "reuse"}:${ws.root}/${name}`;
   const dest = `${dir}/${name}`;
 
-  if (yield* reuse(`${CACHE}/${name}`, dest)) return false;
-  const lane = name.endsWith(".mp4") ? "picture" : "sound";
+  if (!refresh && !(yield* Ref.get(jobs)).tasks.has(key)) {
+    const hit = yield* reuse(`${CACHE}/${name}`, dest, inspect);
+
+    if (Option.isSome(hit)) return { fresh: false, format: hit.value };
+  }
 
   const acquire = Effect.gen(function* () {
     const lease = yield* subscribe(key, lane, priority);
     const { task, owner } = lease;
 
     if (owner) {
-      const scratch = `${CACHE}/.encode-${yield* newUuid}`;
-      yield* Scope.addFinalizer(task.scope, Effect.ignore(ws.remove(scratch)));
-      yield* run(task, name, scratch, encode).pipe(
+      yield* retainTemporaryPins(task.scope);
+      const files = yield* Scope.fork(task.scope);
+      yield* run(task, name, encode, inspect, refresh).pipe(
+        Scope.provide(files),
         Effect.mapError((e) => new CommandFailed({ message: e.message })),
         Effect.onExit((exit) => Effect.andThen(finish(task), Deferred.done(task.result, exit))),
         Effect.exit,
-        Effect.forkIn(task.scope),
+        Effect.forkIn(task.scope, { startImmediately: true }),
       );
     }
 
@@ -235,13 +272,37 @@ export const materialize = Effect.fn("composition.materialize")(function* <
     ({ task }) =>
       Effect.gen(function* () {
         const result = yield* Deferred.await(task.result);
-        yield* ws.copy(result.file, dest);
+        yield* ws.importFile(yield* ws.regularFile(result.file), dest);
 
-        if (!result.fresh || task.counted === true) return false;
+        const fresh = result.fresh && task.counted !== true;
         task.counted = true;
 
-        return true;
+        return { fresh, format: result.format };
       }),
     ({ task, token }) => release(key, task, token),
   );
+});
+
+export const materialize = Effect.fn("composition.materialize")(function* <
+  E extends { readonly message: string },
+  R,
+>(name: string, dir: string, priority: Priority, encode: Encode<E, R>) {
+  const lane = name.endsWith(".mp4") ? "picture" : "sound";
+  const result = yield* schedule(name, dir, priority, encode, lane, () => Effect.succeed(lane));
+
+  return result.fresh;
+});
+
+export const materializeGpu = Effect.fn("composition.materializeGpu")(function* <
+  E extends { readonly message: string },
+  R,
+>(
+  name: string,
+  dir: string,
+  priority: Priority,
+  encode: Encode<E, R>,
+  inspect: Inspect<Workspace | ChildProcessSpawner.ChildProcessSpawner>,
+  refresh = false,
+) {
+  return yield* schedule(name, dir, priority, encode, "gpu", inspect, refresh);
 });

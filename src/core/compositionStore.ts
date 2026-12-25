@@ -385,13 +385,36 @@ export const assertOutput = Effect.fn("composition.assertOutput")(function* (
   return Option.some({ ...stamp, digest, plan: last.value.plan });
 });
 
-export const publishFilm = Effect.fn("composition.publish")(function* (
+const withSnapshot = Effect.fnUntraced(function* <E, R>(
+  file: string,
+  text: string,
+  commit: Effect.Effect<void, E, R>,
+) {
+  const ws = yield* Workspace;
+
+  if (yield* ws.exists(file)) {
+    yield* ws.regularFile(file);
+    const previous = yield* ws.readText(file);
+
+    if (previous === text) return yield* commit;
+    yield* ws.writeText(file, text);
+
+    return yield* commit.pipe(Effect.onError(() => Effect.ignore(ws.writeText(file, previous))));
+  }
+
+  yield* ws.writeText(file, text);
+  yield* commit.pipe(Effect.onError(() => Effect.ignore(ws.remove(file))));
+});
+
+export const publishFilm = Effect.fn("composition.publish")(function* <E = never, R = never>(
   item: Item,
   doc: LiveComposition,
   digest: string,
   content: Readonly<Record<string, string>>,
   file: string,
   plan: string,
+  beforeMove: Effect.Effect<void, E, R> = Effect.void,
+  committed: Effect.Effect<void> = Effect.void,
 ) {
   const ws = yield* Workspace;
   yield* ws.safeDirectory(directory(item));
@@ -399,20 +422,17 @@ export const publishFilm = Effect.fn("composition.publish")(function* (
 
   const text = yield* encodeSnapshot({ ...doc, master, digest, content, plan });
 
-  yield* ws.writeText(`${directory(item)}/${digest}.json`, text);
-  const previous = yield* readSnapshot(latest(item));
+  const move = Effect.interruptible(beforeMove).pipe(
+    Effect.andThen(ws.publish(file, `${item.dir}/${doc.film.output}`)),
+    Effect.andThen(committed),
+  );
 
-  const rollback = Option.match(previous, {
-    onNone: () => ws.remove(latest(item)),
-    onSome: (value) =>
-      Effect.flatMap(encodeSnapshot(value), (data) => ws.writeText(latest(item), data)),
-  });
-
-  yield* ws.writeText(latest(item), text);
-  yield* ws
-    .publish(file, `${item.dir}/${doc.film.output}`)
-    .pipe(Effect.onError(() => Effect.ignore(rollback)));
-}, Effect.uninterruptible);
+  yield* withSnapshot(
+    `${directory(item)}/${digest}.json`,
+    text,
+    withSnapshot(latest(item), text, move),
+  ).pipe(Effect.uninterruptible);
+});
 
 export const restoreComposition = Effect.fn("composition.restore")(function* (
   item: Item,

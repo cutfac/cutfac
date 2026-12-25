@@ -20,7 +20,7 @@ const VerifyItem = tool("verify_item", {
     "Run ffprobe on each video in the item and check codec, aspect, resolution, audio, stream start, and the " +
     "format's rules. For an editable film, also check whether its output MP4 exists, matches the film's " +
     "frame count and duration, and is the latest edit; these checks matter when the MP4 is the deliverable, " +
-    "and a draft kept only in the film needs no MP4. Call it after every render and fix each failed check " +
+    "and a draft kept only in the film needs no MP4. Call it after a successful full render, never for a review range. Fix each failed check " +
     "before the item goes to review. It changes nothing; review_media shows what a viewer sees.",
   parameters: Schema.Struct({ id: Id }),
   success: Schema.Struct({
@@ -52,7 +52,7 @@ const ReviewMedia = tool("review_media", {
     id: Id,
     file: Schema.String.annotate(
       describe(
-        "the video file name or a review/ranges/ output from render. Times are relative to that clip.",
+        "the video file name or the returned review/ranges/ output from render. Use clip-relative seconds; for a one-frame MP4 use times: [0], transitions: [].",
       ),
     ),
     times: Schema.optional(

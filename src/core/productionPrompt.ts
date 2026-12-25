@@ -20,8 +20,10 @@ export const savedFilmLines = Effect.fnUntraced(function* (item: Item, f: Feedba
   const framed = f.creative.plan?.shots.some((shot) => shot.frame !== undefined) === true;
 
   return [
+    "This production's film is already saved. Read the live film with compose and do not rebuild it. For a requested final MP4, reuse the current master or, if the live revision is unpublished, call render({id, composition: revision, publish: true}) and wait for success before checking the master. Without a requested final, leave drafts unpublished and review edits with a range.",
     framed
-      ? "This production's film is already saved. Read the live film with compose and do not rebuild it. Call check_style_frames with this feedbackId, open its pairs, fix only what it reports, then call resolve_feedback with this feedbackId."
-      : "This production's film is already saved. Read the live film with compose and do not rebuild it. Review it against the plan, fix only what is wrong, then call resolve_feedback with this feedbackId.",
+      ? "Call check_style_frames with this feedbackId only on the current master, not a review clip. If a new master is needed but not requested, ask first and leave the request open. Open the pairs, fix only what the check reports and repeat the render and check before resolving."
+      : "Review it against the plan and fix only what is wrong.",
+    "Call resolve_feedback with this feedbackId only after the requested work and all required checks succeed.",
   ];
 });

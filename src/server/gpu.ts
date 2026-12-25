@@ -4,6 +4,7 @@ import {
   Crypto,
   Deferred,
   Effect,
+  Exit,
   Layer,
   Option,
   Redacted,
@@ -16,12 +17,20 @@ import {
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { captionPixels } from "../core/caption.ts";
+import type { Composition } from "../core/composition.ts";
 import { newUuid } from "../core/crypto.ts";
 import { CommandFailed } from "../core/errors.ts";
 import { GpuFrameExporter, type GpuFrameJob } from "../core/gpuFrameExporter.ts";
 import { Workspace } from "../core/workspace.ts";
-import { gpuMedia } from "../gpuManifest.ts";
-import { GPU_API, GPU_READY, GPU_STDIN, GPU_UNAVAILABLE } from "../gpuProtocol.ts";
+import { gpuMedia, type GpuProbe } from "../gpuManifest.ts";
+import {
+  GPU_API,
+  GPU_READY,
+  GPU_SEGMENT_BYTES,
+  GPU_SEGMENT_TOO_LARGE,
+  GPU_STDIN,
+  GPU_UNAVAILABLE,
+} from "../gpuProtocol.ts";
 import { workspaceFile } from "./files.ts";
 import { ServerShutdown } from "./sse.ts";
 
@@ -53,13 +62,17 @@ export const desktopGpuToken = Effect.fn("gpu.desktopToken")(function* (hostname
   return Option.some(Redacted.make(token.value));
 });
 
+type Work =
+  | { readonly probe: typeof GpuProbe.Type }
+  | { readonly job: GpuFrameJob; readonly media: ReturnType<typeof gpuMedia> };
+
 interface Pending {
   readonly key: Redacted.Redacted<string>;
-  readonly job: GpuFrameJob;
-  readonly media: ReturnType<typeof gpuMedia>;
+  readonly work: Work;
   readonly started: Deferred.Deferred<void>;
-  readonly result: Deferred.Deferred<Uint8Array, CommandFailed>;
-  readonly retired: Deferred.Deferred<void>;
+  readonly bytes: Ref.Ref<Option.Option<Uint8Array>>;
+  readonly result: Deferred.Deferred<string, CommandFailed>;
+  readonly retired: Deferred.Deferred<boolean>;
 }
 
 const fail = (message: string) => new CommandFailed({ message });
@@ -77,10 +90,19 @@ const index = HttpRouter.schemaPathParams(
 const upload = HttpServerRequest.schemaHeaders(
   Schema.Struct({
     "content-type": Schema.Literal("video/mp4"),
-    "content-length": Schema.FiniteFromString.check(
-      Schema.isInt(),
-      Schema.isBetween({ minimum: 1, maximum: 512 * 1024 * 1024 }),
-    ),
+    "content-length": Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThan(0)),
+  }),
+);
+
+const completion = HttpServerRequest.schemaHeaders(
+  Schema.Struct({
+    "x-cutfac-compatibility": Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+  }),
+);
+
+const failure = HttpServerRequest.schemaHeaders(
+  Schema.Struct({
+    "x-cutfac-failure": Schema.Literals(["startup", "size", "device", "encode"]),
   }),
 );
 
@@ -100,12 +122,12 @@ const authorized = (
   );
 };
 
-const rendererFailure = (code: string | undefined) => {
+const rendererFailure = (code: string) => {
   switch (code) {
     case "startup":
       return fail("The desktop GPU renderer closed unexpectedly. Restart Cutfac and try again.");
     case "size":
-      return fail("GPU export exceeds 512 MiB. Export a shorter range.");
+      return fail(GPU_SEGMENT_TOO_LARGE);
     case "device":
       return fail("WebGPU or H.264 encoding is unavailable. Check this device's GPU support.");
     default:
@@ -113,19 +135,76 @@ const rendererFailure = (code: string | undefined) => {
   }
 };
 
-const receive = Effect.fn("gpu.receive")(function* (pending: Pending) {
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const headers = yield* upload;
-  const bytes = new Uint8Array(yield* request.arrayBuffer);
-
-  if (bytes.length !== headers["content-length"]) return empty(400);
-
+const reject = Effect.fn("gpu.reject")(function* (
+  pending: Pending,
+  error: CommandFailed,
+  status: number,
+) {
   if (yield* Deferred.isDone(pending.retired)) return empty(410);
 
-  return empty((yield* Deferred.succeed(pending.result, bytes)) ? 204 : 409);
+  if (!(yield* Deferred.fail(pending.result, error))) return empty(409);
+  yield* Deferred.succeed(pending.started, undefined);
+  yield* Deferred.await(pending.retired);
+
+  return empty(status);
 });
 
-const source = Effect.fn("gpu.source")(function* ({ job, media }: Pending) {
+const receive = Effect.fn("gpu.receive")(function* (pending: Pending) {
+  if ("probe" in pending.work || !(yield* Deferred.isDone(pending.started))) return empty(409);
+
+  if (Option.isSome(yield* Ref.get(pending.bytes))) return empty(409);
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const length = (yield* upload)["content-length"];
+
+  if (length > GPU_SEGMENT_BYTES) return yield* reject(pending, rendererFailure("size"), 413);
+  const bytes = new Uint8Array(length);
+
+  const received = yield* request.stream.pipe(
+    Stream.runFoldEffect(
+      () => 0,
+      (offset, chunk) => {
+        if (offset + chunk.length > length) return Effect.fail(fail("Invalid GPU upload length."));
+        bytes.set(chunk, offset);
+
+        return Effect.succeed(offset + chunk.length);
+      },
+    ),
+    Effect.raceFirst(Effect.as(Deferred.await(pending.retired), -1)),
+  );
+
+  if (received < 0) return empty(410);
+
+  if (received !== length) return empty(400);
+
+  if (yield* Deferred.isDone(pending.result)) return empty(409);
+
+  if (yield* Deferred.isDone(pending.retired)) return empty(410);
+  yield* Ref.set(pending.bytes, Option.some(bytes));
+
+  return empty(204);
+});
+
+// Uploads are provisional. Only the main process can confirm the page finished in this lease.
+const complete = Effect.fn("gpu.complete")(function* (pending: Pending) {
+  const compatibility = (yield* completion)["x-cutfac-compatibility"];
+
+  if (!(yield* Deferred.isDone(pending.started))) return empty(409);
+
+  if ("job" in pending.work) {
+    if (Option.isNone(yield* Ref.get(pending.bytes))) return empty(409);
+
+    if (pending.work.job.compatibility !== compatibility)
+      return yield* reject(pending, fail("GPU renderer compatibility changed. Export again."), 409);
+  }
+
+  if (!(yield* Deferred.succeed(pending.result, compatibility))) return empty(409);
+
+  return empty((yield* Deferred.await(pending.retired)) ? 204 : 410);
+});
+
+const source = Effect.fn("gpu.source")(function* ({ work }: Pending) {
+  if ("probe" in work) return empty(404);
+  const { job, media } = work;
   const name = media.sources[(yield* index).index];
 
   if (name === undefined) return empty(404);
@@ -137,7 +216,9 @@ const source = Effect.fn("gpu.source")(function* ({ job, media }: Pending) {
   return yield* workspaceFile(ws.rel(pin.path), { name, digest: pin.digest });
 });
 
-const caption = Effect.fn("gpu.caption")(function* ({ job, media }: Pending) {
+const caption = Effect.fn("gpu.caption")(function* ({ work }: Pending) {
+  if ("probe" in work) return empty(404);
+  const { job, media } = work;
   const layer = media.captions[(yield* index).index];
 
   if (layer === undefined) return empty(404);
@@ -150,20 +231,21 @@ export const gpuLayers = Effect.fn("gpu.layers")(function* (token: Redacted.Reda
   const crypto = yield* Crypto.Crypto;
   const shutdown = yield* ServerShutdown;
   const lock = yield* Semaphore.make(1);
+  const uploading = yield* Semaphore.make(1);
   const slot = yield* Ref.make(yield* Deferred.make<Pending>());
 
-  const render = Effect.fn("gpu.render")(function* (job: GpuFrameJob) {
-    const ws = yield* Workspace;
+  const submit = Effect.fn("gpu.submit")(function* (work: Work) {
     const active = yield* Ref.get(slot);
     const next = yield* Deferred.make<Pending>();
     const started = yield* Deferred.make<void>();
-    const result = yield* Deferred.make<Uint8Array, CommandFailed>();
-    const retired = yield* Deferred.make<void>();
+    const bytes = yield* Ref.make(Option.none<Uint8Array>());
+    const result = yield* Deferred.make<string, CommandFailed>();
+    const retired = yield* Deferred.make<boolean>();
     const key = Redacted.make(yield* newUuid.pipe(Effect.provideService(Crypto.Crypto, crypto)));
-    const pending = { job, media: gpuMedia(job), key, started, result, retired };
-    const release = Ref.set(slot, next).pipe(Effect.andThen(Deferred.succeed(retired, undefined)));
+    const pending = { key, work, started, bytes, result, retired };
+    const probe = "probe" in work;
 
-    const bytes = yield* Effect.acquireUseRelease(
+    const compatibility = yield* Effect.acquireUseRelease(
       Deferred.succeed(active, pending),
       () =>
         Deferred.await(started).pipe(
@@ -174,17 +256,40 @@ export const gpuLayers = Effect.fn("gpu.layers")(function* (token: Redacted.Reda
           }),
           Effect.andThen(Deferred.await(result)),
           Effect.timeoutOrElse({
-            duration: "30 minutes",
-            orElse: () => Effect.fail(fail("GPU export timed out. Export a shorter range.")),
+            duration: probe ? "1 minute" : "30 minutes",
+            orElse: () =>
+              Effect.fail(
+                fail(probe ? GPU_UNAVAILABLE : "GPU export timed out. Export a shorter range."),
+              ),
           }),
+          Effect.raceFirst(Effect.andThen(shutdown.signal, Effect.fail(fail(GPU_UNAVAILABLE)))),
         ),
-      () => release,
+      (_, exit) =>
+        Ref.set(slot, next).pipe(Effect.andThen(Deferred.succeed(retired, Exit.isSuccess(exit)))),
     );
 
+    return { compatibility, bytes: yield* Ref.get(bytes) };
+  });
+
+  const compatibility = Effect.fn("gpu.compatibility")(function* ({
+    width,
+    height,
+    fps,
+  }: Composition) {
+    const result = yield* submit({ probe: { width, height, fps: fps.num / fps.den } });
+
+    return result.compatibility;
+  }, lock.withPermits(1));
+
+  const render = Effect.fn("gpu.render")(function* (job: GpuFrameJob) {
+    const ws = yield* Workspace;
+    const { bytes } = yield* submit({ job, media: gpuMedia(job) });
+
+    if (Option.isNone(bytes)) return yield* rendererFailure("encode");
     const parent = job.destination.split("/").slice(0, -1).join("/");
 
     yield* ws.safeDirectory(parent).pipe(
-      Effect.andThen(ws.writeBytes(job.destination, bytes)),
+      Effect.andThen(ws.writeBytes(job.destination, bytes.value)),
       Effect.mapError(() => fail("Could not save the GPU video. Check workspace disk space.")),
     );
   }, lock.withPermits(1));
@@ -195,15 +300,16 @@ export const gpuLayers = Effect.fn("gpu.layers")(function* (token: Redacted.Reda
     if (!authorized(request, token)) return empty(403);
     const active = yield* Ref.get(slot);
 
-    const ready = yield* Deferred.await(active).pipe(
+    return yield* Deferred.await(active).pipe(
       Effect.timeoutOption("20 seconds"),
-      Effect.raceFirst(Effect.as(shutdown.signal, Option.none<Pending>())),
+      Effect.map(
+        Option.match({
+          onNone: () => empty(204),
+          onSome: ({ key }) => HttpServerResponse.text(Redacted.value(key), { headers: noStore }),
+        }),
+      ),
+      Effect.raceFirst(Effect.as(shutdown.signal, empty(503))),
     );
-
-    return Option.match(ready, {
-      onNone: () => empty(204),
-      onSome: ({ key }) => HttpServerResponse.text(Redacted.value(key), { headers: noStore }),
-    });
   });
 
   const route = <E, R>(
@@ -225,18 +331,23 @@ export const gpuLayers = Effect.fn("gpu.layers")(function* (token: Redacted.Reda
 
         if (yield* Deferred.isDone(pending.retired)) return empty(410);
 
+        if (yield* Deferred.isDone(pending.result)) return empty(409);
+
         return yield* handle(pending).pipe(Effect.orElseSucceed(() => empty(400)));
       }),
     );
 
   const routes = Layer.mergeAll(
     HttpRouter.add("GET", `${GPU_API}/next`, next),
-    route("GET", "manifest", ({ started, job: { film, range } }) =>
-      Effect.as(
+    route("GET", "manifest", ({ started, work }) => {
+      const manifest =
+        "probe" in work ? work.probe : { film: work.job.film, range: work.job.range };
+
+      return Effect.as(
         Deferred.succeed(started, undefined),
-        HttpServerResponse.jsonUnsafe({ film, range }, { headers: noStore }),
-      ),
-    ),
+        HttpServerResponse.jsonUnsafe(manifest, { headers: noStore }),
+      );
+    }),
     route("GET", "source/:index", source),
     route("GET", "caption/:index", caption),
     route("GET", "wait", ({ retired }) =>
@@ -246,18 +357,19 @@ export const gpuLayers = Effect.fn("gpu.layers")(function* (token: Redacted.Reda
         Effect.map((done) => empty(Option.isSome(done) ? 204 : 202)),
       ),
     ),
-    route("POST", "result", receive),
-    route("POST", "failed", ({ started, result }) =>
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const failure = rendererFailure(request.headers["x-cutfac-failure"]);
-        yield* Deferred.succeed(started, undefined);
-        yield* Deferred.fail(result, failure);
-
-        return empty(204);
-      }),
+    route("POST", "result", (pending) =>
+      receive(pending).pipe(
+        uploading.withPermitsIfAvailable(1),
+        Effect.map(Option.getOrElse(() => empty(409))),
+      ),
+    ),
+    route("POST", "complete", complete),
+    route("POST", "failed", (pending) =>
+      Effect.flatMap(failure, (headers) =>
+        reject(pending, rendererFailure(headers["x-cutfac-failure"]), 204),
+      ),
     ),
   );
 
-  return { routes, exporter: Layer.succeed(GpuFrameExporter, { render }) };
+  return { routes, exporter: Layer.succeed(GpuFrameExporter, { compatibility, render }) };
 });

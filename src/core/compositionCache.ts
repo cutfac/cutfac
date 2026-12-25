@@ -1,4 +1,4 @@
-import { Config, Effect, Ref, Schema } from "effect";
+import { Config, Effect, Option, Ref, Schema } from "effect";
 
 import { fontDigest } from "./caption.ts";
 import {
@@ -20,10 +20,12 @@ import {
   encodePart,
   filterThreads,
 } from "./compositionEncode.ts";
+import { encodeGpuPictures } from "./compositionGpuCache.ts";
+import { gpuParts, pictureQueue } from "./compositionGpuPlan.ts";
 import { materialize, CACHE, type Priority } from "./compositionScheduler.ts";
 import { sha256 } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
-import { renderGpuFrames } from "./gpuFrameExporter.ts";
+import { gpuCompatibility } from "./gpuFrameExporter.ts";
 import { canonicalJson } from "./json.ts";
 import { runChecked } from "./process.ts";
 import { Workspace } from "./workspace.ts";
@@ -251,6 +253,73 @@ export const engineVersion = Effect.map(
   (version) => "cutfac-" + ENCODE_REVISION + ":" + version.slice(0, 4096),
 );
 
+const preparePictures = Effect.fnUntraced(function* (
+  film: Composition,
+  parts: readonly Part[],
+  assets: Assets,
+  dir: string,
+  priority: Priority,
+  engine: string,
+  movie?: { focus: TimelineFrame; total: number; report: Report },
+) {
+  const progress = (done: number) =>
+    movie === undefined ? Effect.void : movie.report(`Rendered ${done}/${movie.total}`);
+
+  const gpu = usesGpuFeatures(film) ? Option.some(yield* gpuCompatibility(film)) : Option.none();
+
+  const slices = Option.isSome(gpu)
+    ? gpuParts(film, parts)
+    : movie === undefined
+      ? parts
+      : pictureParts(film, parts);
+
+  const typeface = slices.some((part) => part.shot.scene.layers.some((l) => l.kind === "text"))
+    ? yield* fontDigest
+    : "";
+
+  if (Option.isSome(gpu)) {
+    return {
+      video: encodeGpuPictures(
+        { film, assets, dir, priority, compatibility: gpu.value, typeface },
+        slices,
+        movie?.focus,
+        progress,
+      ),
+    };
+  }
+
+  const plan = yield* Effect.forEach(slices, (part) =>
+    Effect.map(identify(film, part, assets, engine, typeface), (key) => ({ key, part })),
+  );
+
+  const queue = pictureQueue(plan, movie?.focus);
+  const completed = yield* Ref.make(0);
+
+  const video = Effect.gen(function* () {
+    const results = yield* Effect.forEach(
+      queue,
+      ({ key, part, count }) =>
+        Effect.gen(function* () {
+          const fresh = yield* materialize(key + ".mp4", dir, priority, (file, scratch) =>
+            encodePart(film, part, assets, scratch, file),
+          );
+
+          const done = yield* Ref.updateAndGet(completed, (n) => n + count);
+          yield* progress(done);
+
+          return fresh ? part.until - part.from : 0;
+        }),
+      { concurrency: 2 },
+    );
+
+    const encoded = results.reduce((n, r) => n + r, 0);
+
+    return { files: plan.map(({ key }) => key + ".mp4"), encoded };
+  });
+
+  return { video };
+});
+
 export const encodeParts = Effect.fn("composition.encodeParts")(
   function* (
     film: Composition,
@@ -263,6 +332,14 @@ export const encodeParts = Effect.fn("composition.encodeParts")(
     priority: Priority,
     engine: string,
   ) {
+    const total = range.until - range.from;
+
+    const { video } = yield* preparePictures(film, parts, assets, dir, priority, engine, {
+      focus,
+      total,
+      report,
+    });
+
     const mix = soundtrack(film, parts, assets, range);
 
     const musicKey = yield* sha256(
@@ -271,67 +348,8 @@ export const encodeParts = Effect.fn("composition.encodeParts")(
 
     const audio = musicKey + ".m4a";
     const sound = materialize(audio, dir, priority, (file) => encodeAudio(mix, file));
-    const total = range.until - range.from;
-
-    if (usesGpuFeatures(film)) {
-      const file = `gpu-${range.from}-${range.until}.mp4`;
-
-      const [, mixed] = yield* Effect.all(
-        [renderGpuFrames({ film, range, assets, destination: `${dir}/${file}` }), sound],
-        { concurrency: 2 },
-      );
-
-      yield* report(`Rendered ${total}/${total}`);
-      yield* trimCache(new Set([audio])).pipe(Effect.ignore);
-
-      return { files: [file], audio, encoded: total, mixed };
-    }
-
-    const typeface = parts.some((p) => p.shot.scene.layers.some((l) => l.kind === "text"))
-      ? yield* fontDigest
-      : "";
-
-    const plan = yield* Effect.forEach(pictureParts(film, parts), (part) =>
-      Effect.map(identify(film, part, assets, engine, typeface), (key) => ({ key, part })),
-    );
-
-    const unique = new Map<string, Part>();
-    const counts = new Map<string, number>();
-
-    const distance = ({ shot, from, until }: Part) =>
-      Math.max(shot.from + from - focus, focus - shot.from - until + 1, 0);
-
-    for (const { key, part } of plan) {
-      const prior = unique.get(key);
-
-      if (prior === undefined || distance(part) < distance(prior)) unique.set(key, part);
-      counts.set(key, (counts.get(key) ?? 0) + part.until - part.from);
-    }
-
-    const queue = [...unique].toSorted((a, b) => distance(a[1]) - distance(b[1]));
-    const completed = yield* Ref.make(0);
-
-    const video = Effect.forEach(
-      queue,
-      ([key, part]) =>
-        Effect.gen(function* () {
-          const fresh = yield* materialize(key + ".mp4", dir, priority, (file, scratch) =>
-            encodePart(film, part, assets, scratch, file),
-          );
-
-          const done = yield* Ref.updateAndGet(completed, (n) => n + (counts.get(key) ?? 0));
-          yield* report(`Rendered ${done}/${total}`);
-
-          return fresh ? part.until - part.from : 0;
-        }),
-      { concurrency: 2 },
-    );
-
-    const [results, mixed] = yield* Effect.all([video, sound], { concurrency: 2 });
-
-    const encoded = results.reduce((n, r) => n + r, 0);
+    const [{ files, encoded }, mixed] = yield* Effect.all([video, sound], { concurrency: 2 });
     yield* report(`Encoded ${encoded} new frames, reused ${total - encoded} frames`);
-    const files = plan.map((p) => p.key + ".mp4");
     yield* trimCache(new Set([...files, audio])).pipe(Effect.ignore);
 
     return { files, audio, encoded, mixed };
@@ -347,10 +365,7 @@ export const frameParts = Effect.fn("composition.frameParts")(function* (
 
   return yield* Effect.forEach(frames, (frame) =>
     Effect.gen(function* () {
-      const [part, ...rest] = pictureParts(
-        film,
-        splitRange(shots, { from: frame, until: frame + 1 }),
-      );
+      const [part, ...rest] = splitRange(shots, { from: frame, until: frame + 1 });
 
       if (part === undefined || rest.length > 0)
         return yield* new CommandFailed({ message: `No single picture at frame ${frame}` });
@@ -371,44 +386,8 @@ export const encodePictures = Effect.fn("composition.encodePictures")(
   ) {
     if (parts.length === 0) return [];
 
-    if (usesGpuFeatures(film))
-      return yield* Effect.forEach(parts, ({ shot, from, until }, index) =>
-        Effect.gen(function* () {
-          const destination = `${dir}/gpu-${index}.mp4`;
-          const range = { from: shot.from + from, until: shot.from + until };
-          yield* renderGpuFrames({ film, range, assets, destination });
-
-          return destination;
-        }),
-      );
-
-    const typeface = parts.some((part) => part.shot.scene.layers.some((l) => l.kind === "text"))
-      ? yield* fontDigest
-      : "";
-
-    const plan = yield* Effect.forEach(parts, (part) =>
-      Effect.map(identify(film, part, assets, engine, typeface), (key) => ({ key, part })),
-    );
-
-    const unique = new Map<string, Part>();
-
-    for (const { key, part } of plan) {
-      if (!unique.has(key)) unique.set(key, part);
-    }
-
-    yield* Effect.forEach(
-      [...unique],
-      ([key, part]) =>
-        Effect.asVoid(
-          materialize(key + ".mp4", dir, priority, (file, scratch) =>
-            encodePart(film, part, assets, scratch, file),
-          ),
-        ),
-      { concurrency: 2 },
-    );
-
-    const files = plan.map(({ key }) => key + ".mp4");
-
+    const { video } = yield* preparePictures(film, parts, assets, dir, priority, engine);
+    const { files } = yield* video;
     yield* trimCache(new Set(files)).pipe(Effect.ignore);
 
     return files.map((file) => `${dir}/${file}`);

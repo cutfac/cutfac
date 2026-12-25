@@ -1,10 +1,11 @@
 import { Effect, Option } from "effect";
 
 import { clipArgs } from "./editContext.ts";
-import { CommandFailed, Conflict, InvalidRequest } from "./errors.ts";
+import { CommandFailed, Conflict, InvalidRequest, type WorkspaceError } from "./errors.ts";
 import { recordMedia } from "./historyMedia.ts";
 import { getItem, shortId, type Item } from "./items.ts";
 import { ffmpeg, parseProbe, probeStreams } from "./media.ts";
+import { commitRender, type RenderCommit } from "./renderCommit.ts";
 import {
   activeBatch,
   originalFile,
@@ -68,12 +69,20 @@ const checkUnchanged = Effect.fnUntraced(function* (file: string, expected: File
   }
 });
 
+interface Published {
+  readonly stat: FileStat;
+  readonly from: Option.Option<string>;
+  readonly to: Option.Option<string>;
+}
+
 const publish = Effect.fnUntraced(function* (
   item: Item,
   media: string,
   temp: string,
   expected: FileStat | undefined,
   history: boolean,
+  record: (published: Published) => Effect.Effect<void, WorkspaceError, Workspace>,
+  commit?: RenderCommit,
 ) {
   const ws = yield* Workspace;
   const dest = `${item.dir}/${media}`;
@@ -83,14 +92,27 @@ const publish = Effect.fnUntraced(function* (
   const from = history ? yield* savedVersion(item, media, expected) : Option.none<string>();
 
   if (history) yield* checkUnchanged(dest, expected);
-  yield* ws.importFile(yield* ws.abs(temp), dest);
+  const move = ws.importFile(yield* ws.abs(temp), dest);
 
-  if (history) yield* recordMedia(item, [{ media }], { cause: "edit" });
+  const settle = Effect.gen(function* () {
+    if (history) yield* recordMedia(item, [{ media }], { cause: "edit" });
 
-  const stat = yield* ws.stat(dest);
-  const to = history ? yield* savedVersion(item, media, stat) : Option.none<string>();
+    const stat = yield* ws.stat(dest);
+    const to = history ? yield* savedVersion(item, media, stat) : Option.none<string>();
+    yield* record({ stat, from, to });
+  });
 
-  return { stat, from, to };
+  if (commit === undefined) return yield* Effect.andThen(move, settle);
+
+  // The published file and the metadata that describes it are recorded together.
+  yield* commitRender(commit.check, move, commit.committed).pipe(
+    Effect.andThen(
+      Effect.catch(settle, (error) =>
+        commit.warn(`MP4 saved. Could not save its scene sequence: ${error.message}`),
+      ),
+    ),
+    Effect.uninterruptible,
+  );
 });
 
 // Decode each AAC track with its own priming, padding or trimming it to its picture before joining.
@@ -121,6 +143,7 @@ export const joinScenes = Effect.fn("scenes.join")(function* (
   parent: Item,
   plan: Sequence,
   source: "originals" | readonly number[],
+  commit?: RenderCommit,
 ) {
   const ws = yield* Workspace;
   const dir = sceneDir(parent, plan);
@@ -237,23 +260,21 @@ export const joinScenes = Effect.fn("scenes.join")(function* (
 
     for (const { file, stamp } of parts) yield* checkUnchanged(file, stamp);
 
-    const {
-      stat: master,
-      from,
-      to,
-    } = yield* publish(parent, output, temp, plan.master, !originals);
-
     const clips = originals
       ? plan.clips
       : parts.map(({ stamp, info, saved }) => ({ ...stamp, duration: info.duration, saved }));
 
-    const assemblies = { ...plan.assemblies };
+    const saveJoined = ({ stat: master, from, to }: Published) => {
+      const assemblies = { ...plan.assemblies };
 
-    if (Option.isSome(from)) assemblies[from.value] = plan.clips;
+      if (Option.isSome(from)) assemblies[from.value] = plan.clips;
 
-    if (Option.isSome(to)) assemblies[to.value] = clips;
+      if (Option.isSome(to)) assemblies[to.value] = clips;
 
-    yield* saveSequence(parent, { ...plan, clips, master, assemblies, joined: true });
+      return saveSequence(parent, { ...plan, clips, master, assemblies, joined: true });
+    };
+
+    yield* publish(parent, output, temp, plan.master, !originals, saveJoined, commit);
   }).pipe(Effect.ensuring(Effect.ignore(Effect.all([ws.remove(list), ws.remove(temp)]))));
 });
 
@@ -304,6 +325,6 @@ export const trimScene = Effect.fn("scenes.trim")(function* (
       });
     }
 
-    yield* publish(item, SCENE_FILE, temp, before, true);
+    yield* publish(item, SCENE_FILE, temp, before, true, () => Effect.void);
   }).pipe(Effect.ensuring(Effect.ignore(ws.remove(temp))));
 });

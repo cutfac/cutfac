@@ -4,6 +4,7 @@ import { loadAcpImages } from "./acp.ts";
 import { agentBin, agentInvocation } from "./agentCommand.ts";
 import type { RunEvent } from "./agentParse.ts";
 import { runPermissions } from "./agentPermissions.ts";
+import { AgentProcesses } from "./agentProcesses.ts";
 import {
   type CliEntry,
   codexRunServers,
@@ -221,11 +222,9 @@ const performEdit = Effect.fnUntraced(function* (
   const bin = yield* agentBin(agent);
   const trust = yield* requireTrust(agent);
 
-  const servers = yield* runServers(cli, agent, bin, {
-    item: itemId,
-    request: feedbackId,
-    run: runId,
-  });
+  const token = { item: itemId, request: feedbackId, run: runId };
+  const servers = yield* runServers(cli, agent, bin, token);
+  const processes = yield* Effect.serviceOption(AgentProcesses);
 
   const permissions = yield* runPermissions(agent);
   const images = yield* editImages(item, f);
@@ -239,6 +238,10 @@ const performEdit = Effect.fnUntraced(function* (
       converse({
         agent,
         stored: item.doc.sessions[agent],
+        track:
+          cli !== undefined && Option.isSome(processes)
+            ? (pid) => processes.value.track(token, pid)
+            : undefined,
         invocation: (session) =>
           Effect.map(buildEditPrompt(item, f, agent, session.sessionId), (prompt) =>
             agentInvocation(agent, {

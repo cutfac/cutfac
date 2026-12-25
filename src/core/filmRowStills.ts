@@ -104,14 +104,12 @@ const preparePictures = Effect.fnUntraced(function* (
   yield* Effect.acquireRelease(ws.safeDirectory(scratch), () => Effect.ignore(ws.remove(scratch)));
   const scenes = parts.map((part) => part.shot.scene);
 
-  const assets = yield* withTemporaryPins(
-    inspect(item, { ...film, scenes }, live.assets, pictureSources(parts)),
-  );
+  const assets = yield* inspect(item, { ...film, scenes }, live.assets, pictureSources(parts));
 
   const engine = yield* engineVersion;
 
   return yield* encodePictures(film, parts, assets, scratch, "selection", engine);
-});
+}, withTemporaryPins);
 
 const publishStills = Effect.fnUntraced(function* (item: Item, staged: readonly StagedSource[]) {
   const ws = yield* Workspace;

@@ -8,8 +8,17 @@ import {
   layerSources,
   timeline,
 } from "./core/composition.ts";
+import { dimension } from "./core/compositionScene.ts";
 
 export const GpuManifest = Schema.Struct({ film: Composition, range: FrameRange });
+
+export const GpuProbe = Schema.Struct({
+  width: dimension,
+  height: dimension,
+  fps: Schema.Finite.check(Schema.isBetween({ minimum: 1, maximum: 120 })),
+});
+
+export const GpuWork = Schema.Union([GpuProbe, GpuManifest]);
 
 /** Both ends number only the pictures needed for this range, never the audio or a disk path. */
 export function gpuMedia({ film, range }: typeof GpuManifest.Type) {

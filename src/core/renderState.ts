@@ -16,13 +16,15 @@ export const RENDERS_DIR = `${STATE_DIR}/renders`;
 
 const statePath = (item: string) => `${RENDERS_DIR}/${fileKey(item)}.json`;
 
-/** Left by the board to ask the process running the render to stop it. */
-export const stopPath = (item: string) => `${RENDERS_DIR}/${fileKey(item)}.stop`;
+/** Old renders use the item alone. New stop requests must never land on the next render. */
+export const stopPath = (item: string, jobId?: string) =>
+  `${RENDERS_DIR}/${fileKey(item)}${jobId === undefined ? "" : `-${fileKey(jobId)}`}.stop`;
 
 export const RENDER_STATUSES = ["running", "done", "failed", "stopped"] as const;
 
 export const RenderState = Schema.Struct({
   item: Schema.String,
+  jobId: Schema.optional(Schema.String.check(Schema.isUUID(4))),
   command: Schema.String,
   /** Workspace-relative folder the command runs in; empty for the root. */
   cwd: Schema.String,
@@ -37,6 +39,8 @@ export const RenderState = Schema.Struct({
   revision: Schema.optional(Schema.String),
   digest: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
   reuse: Schema.optional(Schema.Struct({ encoded: Schema.Int, reused: Schema.Int })),
+  /** Whether the export mixed a new AAC track instead of reusing a cached one. */
+  mixed: Schema.optional(Schema.Boolean),
   preview: Schema.optional(RenderPreview),
   progress: RenderProgress,
   /** Epoch milliseconds. */
@@ -89,6 +93,30 @@ const readRenderAt = Effect.fn("render.readRenderAt")(function* (path: string) {
 const isRunning = (state: Option.Option<RenderState>) =>
   Option.isSome(state) && state.value.status === "running";
 
+export const ownsRender = Effect.fn("render.ownsRender")(function* (initial: RenderState) {
+  return Option.exists(
+    yield* readRender(initial.item),
+    (state) =>
+      state.status === "running" &&
+      state.item === initial.item &&
+      state.jobId === initial.jobId &&
+      state.owner === initial.owner &&
+      state.command === initial.command &&
+      state.label === initial.label &&
+      state.output === initial.output &&
+      state.revision === initial.revision &&
+      state.startedAt === initial.startedAt,
+  );
+});
+
+export const discardRunning = Effect.fn("render.discardRunning")(function* (initial: RenderState) {
+  const ws = yield* Workspace;
+
+  if (!(yield* ownsRender(initial))) return;
+  yield* ws.remove(statePath(initial.item));
+  yield* ws.remove(stopPath(initial.item, initial.jobId));
+});
+
 /** The items whose render is going on now, sorted. */
 export const runningRenders = Effect.fn("render.runningRenders")(function* () {
   const ws = yield* Workspace;
@@ -110,14 +138,27 @@ export const writeRender = Effect.fn("render.writeRender")(function* (state: Ren
   yield* ws.writeText(statePath(state.item), text);
 });
 
+export class ExportStopped extends Schema.TaggedError<ExportStopped>()("ExportStopped", {}) {}
+
+export const checkStop = Effect.fn("render.checkStop")(function* (item: string, jobId?: string) {
+  const ws = yield* Workspace;
+
+  if (yield* ws.exists(stopPath(item, jobId))) return yield* new ExportStopped();
+});
+
 /** Ask the process running the item's render to stop it; it checks twice a second. */
 export const requestStop = Effect.fn("render.requestStop")(function* (item: string) {
   const ws = yield* Workspace;
+  const state = yield* readRender(item);
 
-  if (!isRunning(yield* readRender(item))) return;
+  if (Option.isNone(state) || state.value.status !== "running") return;
+  const marker = stopPath(item, state.value.jobId);
 
-  yield* ws.writeText(stopPath(item), "");
-});
+  yield* ws.writeText(marker, "");
+
+  if (state.value.jobId !== undefined && !(yield* ownsRender(state.value)))
+    yield* Effect.ignore(ws.remove(marker));
+}, Effect.uninterruptible);
 
 /** How often a running render saves how far it is and checks whether it was asked to stop. */
 export const TICK = Duration.millis(500);

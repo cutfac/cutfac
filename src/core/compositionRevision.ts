@@ -1,4 +1,4 @@
-import { Context, Effect, Option, Schema, Scope } from "effect";
+import { Context, Effect, Exit, Option, Ref, Schema, Scope } from "effect";
 
 import {
   Composition,
@@ -295,15 +295,41 @@ export const discardSource = Effect.fnUntraced(function* (source: StagedSource) 
   yield* Effect.ignore(ws.remove(source.staged.value));
 });
 
-const TemporaryPins = Context.Reference<Option.Option<Scope.Scope>>("cutfac/TemporaryPins", {
+interface PinLease {
+  readonly scope: Scope.Scope;
+  readonly retain: Effect.Effect<void, never, Scope.Scope>;
+}
+
+const TemporaryPins = Context.Reference<Option.Option<PinLease>>("cutfac/TemporaryPins", {
   defaultValue: Option.none,
 });
 
-/** For speculative renders: keep even newly discovered source media private to this scope. */
-export const withTemporaryPins = <A, E, R>(render: Effect.Effect<A, E, R>) =>
-  Effect.flatMap(Effect.scope, (scope) =>
-    Effect.provideService(render, TemporaryPins, Option.some(scope)),
+/** A speculative render and the shared encoders it starts can finish in either order. */
+export const withTemporaryPins = Effect.fnUntraced(function* <A, E, R>(
+  render: Effect.Effect<A, E, R>,
+) {
+  const scope = yield* Scope.make();
+  const users = yield* Ref.make(0);
+
+  const retain = Effect.acquireRelease(
+    Ref.update(users, (n) => n + 1),
+    () =>
+      Effect.flatMap(
+        Ref.updateAndGet(users, (n) => n - 1),
+        (n) => (n === 0 ? Scope.close(scope, Exit.void) : Effect.void),
+      ),
   );
+
+  yield* retain;
+
+  return yield* Effect.provideService(render, TemporaryPins, Option.some({ scope, retain }));
+});
+
+export const retainTemporaryPins = Effect.fnUntraced(function* (scope: Scope.Scope) {
+  const pins = yield* TemporaryPins;
+
+  if (Option.isSome(pins)) yield* Scope.provide(pins.value.retain, scope);
+});
 
 export const pinSource = Effect.fn("composition.pinSource")(function* (
   item: FilmFolder,
@@ -315,7 +341,7 @@ export const pinSource = Effect.fn("composition.pinSource")(function* (
 
   if (Option.isSome(temporary)) {
     const source = yield* Effect.acquireRelease(stageSource(item, src, stamp), discardSource).pipe(
-      Effect.provideService(Scope.Scope, temporary.value),
+      Scope.provide(temporary.value.scope),
     );
 
     const path = Option.getOrElse(source.staged, () => source.pin);

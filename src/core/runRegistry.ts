@@ -51,6 +51,8 @@ export type Steer = (
 export interface ActiveRun<I> {
   readonly input: I;
   readonly steer: Steer;
+  /** Still holds the key, but a stop or final save has already begun. */
+  readonly ending?: true;
 }
 
 /** The first line of `text`, kept short enough for a status or an error line. */
@@ -431,7 +433,13 @@ export const makeRunRegistry = Effect.fnUntraced(function* <I, R>(spec: RunSpec<
 
       if (channel === undefined || run === undefined) return Option.none<ActiveRun<I>>();
 
-      return Option.some({ input: run.input, steer: steerVia(emitTo(channel, run), run) });
+      const ending = run.halted || run.settling || Ref.getUnsafe(closing);
+
+      return Option.some({
+        input: run.input,
+        steer: steerVia(emitTo(channel, run), run),
+        ...(ending && { ending: true as const }),
+      });
     });
 
   const pending = (key: string) =>
