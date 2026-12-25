@@ -7,7 +7,8 @@ import remarkGfm from "remark-gfm";
 import { Button } from "@/components/ui/button";
 
 import { useMessages } from "../../i18n/index.ts";
-import { remarkTimes, timeOfHref } from "../../lib/reply-times.ts";
+import { remarkReplies } from "../../lib/reply-markdown.ts";
+import { timeOfHref } from "../../lib/reply-times.ts";
 import { replyBlocks, replyMarkdown } from "../../lib/replyBlocks.ts";
 
 /** Where a time named in a reply goes when clicked: the video it can pick a part of. */
@@ -101,10 +102,15 @@ export function Reply({ text }: { text: string }) {
   return (
     <div className="typeset typeset-chat">
       {times === undefined ? (
-        <Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }]]}>{text}</Markdown>
+        <Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkReplies]}>
+          {text}
+        </Markdown>
       ) : (
         <Markdown
-          remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkTimes]}
+          remarkPlugins={[
+            [remarkGfm, { singleTilde: false }],
+            [remarkReplies, { timestamps: true }],
+          ]}
           components={TIME_LINKS}
         >
           {text}

@@ -1,6 +1,22 @@
 import { expect, test } from "bun:test";
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import Markdown from "react-markdown";
+
+import { remarkReplies } from "../web/src/lib/reply-markdown.ts";
 import { timeSpans } from "../web/src/lib/reply-times.ts";
+
+test("quoted Korean titles with a particle stay bold alongside playable times, without changing examples", () => {
+  const text = "**「봄밤」**을 0:03에 보여 주세요. `**「예시」**는` 그대로.";
+
+  const html = renderToStaticMarkup(
+    createElement(Markdown, { remarkPlugins: [[remarkReplies, { timestamps: true }]] }, text),
+  );
+
+  expect(html).toContain('<strong>「봄밤」</strong>을 <a href="#t=3">0:03</a>에');
+  expect(html).toContain("<code>**「예시」**는</code>");
+});
 
 const picked = (reply: string) =>
   timeSpans(reply).map(({ text, from, to }) => ({ text, from, to }));
