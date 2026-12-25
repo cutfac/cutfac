@@ -1562,8 +1562,22 @@ priv fn proc_pump_active(
 
     let write_ok = proc_write_pending(mut r, mut child)
     if !write_ok {
+        let exit_opt = proc_try_exit(mut child)
+        if exit_opt is .None {
+            let tries: u64 = 0
+            while tries < 10 {
+                std.sys.Clock.sleep(std.time.nanos(10_000_000))
+                exit_opt = proc_try_exit(mut child)
+                if exit_opt is .Some(_) { break }
+                tries += 1
+            }
+        }
+        let msg = match exit_opt {
+            .Some(exit) => proc_exit_message(exit),
+            .None => "Could not send input to the agent",
+        }
         std.sys.IoChild.abort(move child)
-        proc_finish(ws, mut r, "failed", "Could not send input to the agent", "", true)
+        proc_finish(ws, mut r, "failed", msg, "", true)
         return
     }
     if r.answered_pending && r.out_buf.len() <= r.out_pos {

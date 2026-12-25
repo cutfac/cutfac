@@ -143,6 +143,12 @@ jobs:
             tools/desktop tools/acceptance skills | tar -x -C "$NATIVE/src"
           test -f "$NATIVE/src/packages/desktop/package.blood"
 
+          mkdir -p "$NATIVE/home/Library/Fonts"
+          cp "$NATIVE/src"/samples/fonts/*.otf "$NATIVE/src"/samples/fonts/*.ttf "$NATIVE/home/Library/Fonts/"
+          if command -v fc-cache >/dev/null 2>&1; then
+            HOME="$NATIVE/home" fc-cache -f "$NATIVE/home/Library/Fonts" >/dev/null 2>&1 || true
+          fi
+
           # Fetch and all later assertions share only the disposable home and cache.
           cat > "$NATIVE/run" <<'SH'
           #!/bin/bash
@@ -193,18 +199,20 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 10
         run: |
-          "$NATIVE/run" /bin/bash -euo pipefail <<'SH'
+          cd -P "${NATIVE:?}/src"
           for dev in /Applications/Xcode*.app/Contents/Developer; do
             [ -d "$dev" ] || continue
             export DEVELOPER_DIR="$dev"
             if xcodebuild -version | awk '$1 == "Xcode" && $2 + 0 >= 26 { ok=1 } END { exit !ok }' &&
                xcrun --find actool; then
-              exec tools/desktop/package-check.sh --binary "$PWD/target/cutfac"
+              exec /usr/bin/env PATH="$NATIVE/home/.blood/bin:$SYSTEM_PATH" \
+                TMPDIR="$NATIVE/tmp/" BLOOD_TOOLCHAIN_AUTO="$BLOOD_TOOLCHAIN_AUTO" \
+                DEVELOPER_DIR="$dev" \
+                tools/desktop/package-check.sh --binary "$PWD/target/cutfac"
             fi
           done
           echo 'Xcode 26+ with actool is required for Icon Composer assets' >&2
           exit 1
-          SH
 
       - name: Process integration acceptance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

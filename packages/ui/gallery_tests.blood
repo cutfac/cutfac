@@ -316,9 +316,7 @@ priv fn gallery_test_pixel_red(
 
 test "gallery decodes a real isolated video cover into a 9:16 GPU thumbnail" {
     provide { std.sys.Host, ui.WindowHost } {
-        let target_dir = std.path.join(std.sys.Env.var("PWD") ?? ".", "target")
-        std.sys.Fs.make_dir_all(target_dir.clone())?
-        let t = std.test.TempDir.new_in(target_dir, "cutfac-gallery-")?
+        let t = std.test.TempDir.with_prefix("cutfac-gallery-")?
         defer std.test.TempDir.close_quiet(move t)
         let root = std.path.join(std.test.TempDir.path(t), "studio")
         let _ = cutfac.core.init_workspace(root.clone(), "Gallery Native", "claude")?
