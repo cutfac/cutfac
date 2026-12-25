@@ -22,18 +22,34 @@ test "web film create from first cut persists caption frames and split refuses s
         assert first_loc.contains("id=film-clip") && first_loc.contains("tab=plan") && first_loc.contains("lang=ko")
         let planning_raw = ws.read_text("items/$id/planning.json")?
         assert planning_raw.contains(caption)
+        let storyboard = cutfac.core.load_planning(ws, id)
+        assert storyboard.canvas.len() == 1
+        assert storyboard.canvas[0].kind == "row" && storyboard.canvas[0].id == "main"
         let .Some(plan2) = wt_get(ws, plan_path) else { assert false; return }
         assert plan2.status == 200
         assert plan2.body.contains(caption)
         assert !plan2.body.contains("name=\"op\" value=\"first\"")
-        let plan_rev = wt_hidden_after(plan2.body, "name=\"op\" value=\"note\"", "revision")
-        assert !plan_rev.is_empty() && plan_rev != rev0
+        let note_rev = wt_hidden_after(plan2.body, "name=\"op\" value=\"note\"", "revision")
+        assert !note_rev.is_empty() && note_rev != rev0
+        // Adding a note materializes the derived row alongside it, bound to the first board.
+        let note = "action=plan&id=film-clip&lang=ko&tab=plan&op=note&revision=$note_rev&text=Sunrise"
+        let .Some(noted) = wt_post(ws, note) else { assert false; return }
+        assert noted.status == 303
+        let saved_plan = ws.read_text("items/$id/planning.json")?
+        let book = std.json.Value.parse(saved_plan)?
+        let canvas = cutfac.core.pj_get(book, "canvas") ?? .Null
+        let items = cutfac.core.pj_get(canvas, "items") ?? .Null
+        let row = cutfac.core.pj_list_find(items, "id", "main") ?? .Null
+        let board_id = cutfac.core.pj_get_str(book, "current") ?? ""
+        assert !board_id.is_empty() && cutfac.core.pj_get_str(row, "version") == .Some(board_id)
+        let added = cutfac.core.pj_list_find(items, "kind", "note") ?? .Null
+        assert cutfac.core.pj_get_str(added, "text") == .Some("Sunrise")
         // Film tab before creation offers the real create form carrying the live plan revision.
         let film_path = "/item?id=film-clip&lang=ko&tab=film"
         let .Some(film) = wt_get(ws, film_path) else { assert false; return }
         assert film.status == 200
         let create_rev = wt_hidden_after(film.body, "name=\"op\" value=\"create\"", "revision")
-        assert create_rev == plan_rev
+        assert create_rev == cutfac.core.text_revision(saved_plan)
         assert cutfac.core.load_composition(ws, id).is_none()
         let create = "action=compose&id=film-clip&lang=ko&tab=film&op=create&revision=$create_rev"
         let .Some(created) = wt_post(ws, create) else { assert false; return }

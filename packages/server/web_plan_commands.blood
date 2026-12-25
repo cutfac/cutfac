@@ -329,6 +329,21 @@ priv fn wp_post_plan(ws: cutfac.core.Workspace, p: Vec<(str, str)>, ko: bool) ->
         }
         let at_iso = cutfac.core.persistence_now_iso()
         let existing_book = wp_jval(root, "planning")
+        // planning_json projects an empty canvas before the first board. Only omit
+        // that projection: an explicitly saved canvas, even an empty one, is user data.
+        if book.nodes.is_empty() {
+            let projected = if live_rev.starts_with("derived:") {
+                true
+            } else {
+                let raw = ws.read_text(cutfac.core.planning_file_rel(ws, id)) ?? return wp_stale_plan_error(ko)
+                if cutfac.core.text_revision(raw) != live_rev { return wp_stale_plan_error(ko) }
+                let .Some(saved) = wp_json_parse(raw) else { return wp_stale_plan_error(ko) }
+                !cutfac.core.pj_has(saved, "canvas")
+            }
+            if projected && existing_book is .Some(shown) {
+                existing_book = .Some(cutfac.core.pj_remove(shown, "canvas"))
+            }
+        }
         let first = WpFirstCut { title, why, visual, line, purpose, seconds }
         let request = match wp_plan_first_request(revision, existing_book, legacy_raw, first, at_iso) {
             .Ok(v) => v
