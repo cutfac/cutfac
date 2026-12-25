@@ -9,7 +9,7 @@ pub extern service MenuKit {
     fn pop(pool: u64) = "objc_autoreleasePoolPop"
     fn selector(name: MenuObject) -> u64 = "NSSelectorFromString"
     fn queue_key(name: std.ffi.CStr) -> u64 = "sel_registerName"
-    fn get(obj: MenuObject, key: u64) -> MenuObject = "objc_getAssociatedObject"
+    fn get(obj: MenuObject, key: u64) -> Option<MenuObject> = "objc_getAssociatedObject"
     fn set(obj: MenuObject, key: u64, value: MenuObject, policy: u64) = "objc_setAssociatedObject"
     @objc_class("NSApplication") fn application() -> MenuObject
     @objc_class("NSMutableArray") fn array() -> MenuObject
@@ -34,8 +34,8 @@ pub extern service MenuKit {
     @objc("setKeyEquivalentModifierMask:") fn modifiers(item: MenuObject, mask: u64)
     @objc("setTarget:") fn target(item: MenuObject, queue: MenuObject)
     @objc("setRepresentedObject:") fn represent(item: MenuObject, value: MenuObject)
-    @objc("representedObject") fn represented(item: MenuObject) -> MenuObject
-    @objc("firstObject") fn first(queue: MenuObject) -> MenuObject
+    @objc("representedObject") fn represented(item: MenuObject) -> Option<MenuObject>
+    @objc("firstObject") fn first(queue: MenuObject) -> Option<MenuObject>
     @objc("removeObjectAtIndex:") fn remove(queue: MenuObject, index: u64)
     @objc("setMessageText:") fn message(alert: MenuObject, title: MenuObject)
     @objc("setInformativeText:") fn detail(alert: MenuObject, text: MenuObject)
@@ -71,10 +71,13 @@ pub fn install_menu(locale: str) needs { MenuKit, HostNative } {
     let pool = MenuKit.push()
     defer MenuKit.pop(pool)
     let app = MenuKit.shared(MenuKit.application())
-    let queue = MenuKit.get(app, menu_key())
-    if queue.raw == 0 {
-        queue = MenuKit.later(MenuKit.create(MenuKit.array()))
-        MenuKit.set(app, menu_key(), queue, 1)
+    let queue = match MenuKit.get(app, menu_key()) {
+        .Some(existing) => existing
+        .None => {
+            let created = MenuKit.later(MenuKit.create(MenuKit.array()))
+            MenuKit.set(app, menu_key(), created, 1)
+            created
+        }
     }
     let bar = MenuKit.later(MenuKit.create(MenuKit.menu()))
     let enqueue = MenuKit.selector(menu_text("addObject:"))
@@ -105,16 +108,16 @@ pub fn install_menu(locale: str) needs { MenuKit, HostNative } {
 pub fn take_menu_action() -> str needs { MenuKit } {
     let pool = MenuKit.push()
     defer MenuKit.pop(pool)
-    let queue = MenuKit.get(MenuKit.shared(MenuKit.application()), menu_key())
-    if queue.raw == 0 { return "" }
-    let item = MenuKit.first(queue)
-    if item.raw == 0 { return "" }
+    let .Some(queue) = MenuKit.get(MenuKit.shared(MenuKit.application()), menu_key()) else { return "" }
+    let .Some(item) = MenuKit.first(queue) else { return "" }
     // UTF8String is borrowed. CStr.to_str copies it into an owned Blood str
     // before removing the sender or draining the autorelease pool.
-    let text = MenuKit.utf8(MenuKit.represented(item))
-    let action = match text {
-        .Some(s) => s.to_str() ?? "",
-        .None => "",
+    let action = match MenuKit.represented(item) {
+        .Some(rep) => match MenuKit.utf8(rep) {
+            .Some(s) => s.to_str() ?? ""
+            .None => ""
+        }
+        .None => ""
     }
     MenuKit.remove(queue, 0)
     action

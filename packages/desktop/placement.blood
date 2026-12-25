@@ -20,7 +20,7 @@ pub extern service PlacementKit {
     @objc_class("NSApplication") fn application() -> PlacementObject
     @objc_class("NSScreen") fn screen() -> PlacementObject
     @objc("sharedApplication") fn shared(cls: PlacementObject) -> PlacementObject
-    @objc("mainWindow") fn main_window(app: PlacementObject) -> PlacementObject
+    @objc("mainWindow") fn main_window(app: PlacementObject) -> Option<PlacementObject>
     @objc_class("NSPanel") fn panel() -> PlacementObject
     @objc("isKindOfClass:") fn kind(obj: PlacementObject, cls: PlacementObject) -> bool
     @objc("styleMask") fn style(window: PlacementObject) -> u64
@@ -106,8 +106,8 @@ priv fn placement_save(dir: str, frame: PlacementRect, zoomed: bool) needs { std
 }
 
 priv fn placement_target() -> Option<(PlacementObject, PlacementObject, f64)> needs { PlacementKit } {
-    let window = PlacementKit.main_window(PlacementKit.shared(PlacementKit.application()))
-    if window.raw == 0 || PlacementKit.kind(window, PlacementKit.panel()) { return .None }
+    let .Some(window) = PlacementKit.main_window(PlacementKit.shared(PlacementKit.application())) else { return .None }
+    if PlacementKit.kind(window, PlacementKit.panel()) { return .None }
     // Only titled, resizable windows. Ignore panels and transient full-screen frames.
     let style = PlacementKit.style(window)
     if (style & 9) != 9 || (style & (16 | 16384)) != 0 { return .None }
