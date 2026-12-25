@@ -187,7 +187,7 @@ priv fn agent_has_field(c: std.json.Cursor, key: str) -> bool {
             .None => false
         }
     } catch {
-        _ => false
+        std.json.Bad { .. } => false
     }
     present
 }
@@ -438,7 +438,7 @@ priv fn agent_film_revision(ws: cutfac.core.Workspace, id: str) -> str needs { s
     let raw = try {
         cutfac.core.compose_json(ws, id.clone(), "{}")?
     } catch {
-        _ => return ""
+        cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return ""
     }
     let c = std.json.Cursor.new(raw)
     let comp = try {
@@ -447,11 +447,11 @@ priv fn agent_film_revision(ws: cutfac.core.Workspace, id: str) -> str needs { s
             .None => return ""
         }
     } catch {
-        _ => return ""
+        std.json.Bad { .. } => return ""
     }
-    let kind = try { comp.kind()? } catch { _ => return "" }
+    let kind = try { comp.kind()? } catch { std.json.Bad { .. } => return "" }
     if kind == .Null { return "" }
-    let rev = try { comp.opt_str("revision")? } catch { _ => return "" }
+    let rev = try { comp.opt_str("revision")? } catch { std.json.Bad { .. } => return "" }
     match rev {
         .Some(s) => s,
         .None => ""
@@ -462,10 +462,10 @@ priv fn agent_planning_revision(ws: cutfac.core.Workspace, id: str) -> str needs
     let raw = try {
         cutfac.core.planning_json(ws, id.clone(), "{}")?
     } catch {
-        _ => return ""
+        cutfac.core.PlanningError.Conflict { .. } | cutfac.core.PlanningError.CanvasFull { .. } | cutfac.core.PlanningError.ItemNotFound { .. } | cutfac.core.PlanningError.OutOfSelection { .. } | cutfac.core.PlanningError.CannotRemoveRow { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return ""
     }
     let c = std.json.Cursor.new(raw)
-    let rev = try { c.opt_str("revision")? } catch { _ => return "" }
+    let rev = try { c.opt_str("revision")? } catch { std.json.Bad { .. } => return "" }
     match rev {
         .Some(s) => s,
         .None => ""
@@ -769,7 +769,7 @@ priv fn agent_store_feedback_extras(
     extras_json: str,
 ) -> Result<(), HttpReply> needs { std.sys.Fs } {
     if extras_json.is_empty() { return .Ok(()) }
-    let raw_opt: Option<str> = try { .Some(cutfac.core.read_item_raw(ws, id.clone())?) } catch { _ => .None }
+    let raw_opt: Option<str> = try { .Some(cutfac.core.read_item_raw(ws, id.clone())?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
     let .Some(raw) = raw_opt else {
         return .Err(agent_error_reply(404, "Item not found"))
     }
@@ -814,7 +814,7 @@ priv fn agent_store_feedback_extras(
 }
 
 priv fn agent_steer_marker_rel(ws: cutfac.core.Workspace, id: str, key: str) -> Option<str> needs { std.sys.Fs } {
-    let dir_opt: Option<str> = try { .Some(cutfac.core.item_dir(ws, id.clone())?) } catch { _ => .None }
+    let dir_opt: Option<str> = try { .Some(cutfac.core.item_dir(ws, id.clone())?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
     let .Some(dir) = dir_opt else {
         return .None
     }
@@ -840,7 +840,7 @@ priv fn agent_steer_marker_read(
     }
     let raw = try { ws.read_text(rel)? } catch {
         cutfac.core.WorkspaceError.NotFound { .. } => return .None
-        _ => return .Some(AgentSteerRecord { pending: true })
+        cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .Some(AgentSteerRecord { pending: true })
     }
     let rec = std.json.decode<AgentSteerRecord>(raw) ?? AgentSteerRecord { pending: true }
     if rec.run_id.is_empty() || rec.agent.is_empty() || rec.feedback_id.is_empty() {
@@ -855,7 +855,7 @@ priv fn agent_steer_marker_write(
     key: str,
     rec: AgentSteerRecord,
 ) -> Result<(), HttpReply> needs { std.sys.Fs } {
-    let dir_opt: Option<str> = try { .Some(cutfac.core.item_dir(ws, id.clone())?) } catch { _ => .None }
+    let dir_opt: Option<str> = try { .Some(cutfac.core.item_dir(ws, id.clone())?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
     let .Some(dir) = dir_opt else {
         return .Err(agent_error_reply(404, "Item not found"))
     }
@@ -880,7 +880,7 @@ priv fn agent_answer_already(
     run_id: str,
     request_id: str,
 ) -> bool needs { std.sys.Fs } {
-    let store = try { cutfac.core.run_load(ws)? } catch { _ => return false }
+    let store = try { cutfac.core.run_load(ws)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     let .Some(ii) = cutfac.core.run_find_item(store, item) else { return false }
     let .Some(ri) = cutfac.core.run_find_run(store.items[ii], run_id) else { return false }
     let answered = store.items[ii].runs[ri].answered
@@ -927,7 +927,7 @@ priv fn agent_settings_ready(settings: cutfac.core.Workspace) -> cutfac.core.Wor
         std.sys.Fs.make_dir_all(settings.root.clone())?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     settings.clone()
 }
@@ -939,7 +939,7 @@ priv fn agent_connected(ws: cutfac.core.Workspace, rel: str) -> bool needs { std
     let text = try {
         ws.read_text(rel)?
     } catch {
-        _ => return false
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false
     }
     if text.is_empty() { return false }
     std.text.contains(text, ws.root)
@@ -953,7 +953,7 @@ priv fn agent_permission_list(ws: cutfac.core.Workspace, settings: cutfac.core.W
     while i < agents.len() {
         let a = agents[i]
         let mode = try {
-            cutfac.core.agent_permission(settings.clone(), a)?
+            cutfac.core.agent_permission(settings, a)?
         } catch {
             err => return .Err(agent_workspace_reply(err, "Permissions unavailable"))
         }
@@ -1018,7 +1018,7 @@ priv fn agent_get_agents(host: AgentRouteHost, ws: cutfac.core.Workspace) -> Htt
     while i < agents.len() {
         let a = agents[i]
         let mode = try {
-            cutfac.core.agent_permission(settings.clone(), a)?
+            cutfac.core.agent_permission(settings, a)?
         } catch {
             err => return agent_workspace_reply(err, "Agent permissions unavailable")
         }
@@ -1117,7 +1117,7 @@ priv fn agent_validate_pointers(
                 return .Err(stale_reply("owner", doc2.created.clone()))
             }
         }
-        let _ = doc.clone()
+        let _ = doc
         i += 1
     }
     .Ok(())
@@ -1338,7 +1338,7 @@ priv fn agent_media_exists(ws: cutfac.core.Workspace, id: str, media: str) -> Re
         let st = std.sys.Fs.stat(full)?
         st.kind == .File
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     if !is_file {
         return .Err(agent_error_reply(400, "No media named $m on $id"))
@@ -1404,13 +1404,13 @@ priv fn agent_ws_size(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.sy
     let full = try {
         ws.checked_path(rel.clone())?
     } catch {
-        _ => return 0
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return 0
     }
     let size = try {
         let st = std.sys.Fs.stat(full)?
         st.len
     } catch {
-        _ => 0
+        std.sys.IoError { .. } => 0
     }
     size
 }
@@ -1479,7 +1479,7 @@ priv fn ws_run_history(ws: cutfac.core.Workspace, item: str) -> Option<Vec<cutfa
     let runs = try {
         .Some(cutfac.core.run_history(ws, item)?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     runs
 }
@@ -1739,7 +1739,7 @@ priv fn agent_handle_imports_create(host: AgentRouteHost, ws: cutfac.core.Worksp
         .Ok(cutfac.core.import_turn(ws, rec.id.clone(), "start", "", attachments)?)
     } catch {
         err => {
-            let _ = try { cutfac.core.close_import(ws, rec.id.clone())? } catch { _ => () }
+            let _ = try cutfac.core.close_import(ws, rec.id.clone())
             return agent_workspace_reply(err, "Could not start import")
         }
     }
@@ -1821,11 +1821,7 @@ priv fn agent_stop_import_runs(ws: cutfac.core.Workspace, id: str) needs { std.s
     while i < runs.len() {
         let st = runs[i].status.clone()
         if st == "running" || st == "waiting" || st == "queued" {
-            let _ = try {
-                cutfac.core.cancel_run(ws, item.clone(), runs[i].id.clone())?
-            } catch {
-                _ => ()
-            }
+            let _ = try cutfac.core.cancel_run(ws, item, runs[i].id.clone())
         }
         i += 1
     }
@@ -1940,7 +1936,7 @@ priv fn agent_prepare_material(
 ) -> cutfac.core.EditMaterial needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { cutfac.core.WorkspaceError } {
     let dir = cutfac.core.item_dir(ws, id)?
     let source_rel = "$dir/${expected.media}"
-    let source: Option<std.sys.Stat> = try { .Some(ws.stat(source_rel)?) } catch { _ => .None }
+    let source: Option<std.sys.Stat> = try { .Some(ws.stat(source_rel)?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
     let material = cutfac.core.prepare_edit_material(ws, id, expected.id)?
     let lock = ws.lock_edit()?
     defer cutfac.core.unlock_edit(move lock)
@@ -2437,10 +2433,10 @@ priv fn agent_handle_edit_stop(ws: cutfac.core.Workspace, query: str) -> HttpRep
         let st = runs[i].status.clone()
         if st == "running" || st == "waiting" {
             let _ = try {
-                cutfac.core.cancel_run(ws, id.clone(), runs[i].id.clone())?
+                cutfac.core.cancel_run(ws, id, runs[i].id.clone())?
                 true
             } catch {
-                _ => false
+                cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
             }
             stopped = true
         }
@@ -2545,7 +2541,7 @@ priv fn agent_handle_edit_cancel(ws: cutfac.core.Workspace, query: str, body: st
             }
             if matches {
                 let agent_result_16: Result<(), HttpReply> = try {
-                    .Ok(cutfac.core.cancel_run(ws, id.clone(), r.id.clone())?)
+                    .Ok(cutfac.core.cancel_run(ws, id, r.id.clone())?)
                 } catch {
                     err => .Err(agent_workspace_reply(err, "Could not cancel waiting request"))
                 }
@@ -3192,14 +3188,14 @@ priv fn agent_handle_approval(
         }
     } else if trimmed.starts_with("{") {
         let obj = std.json.Cursor.new(trimmed.clone())
-        let kind = try { obj.kind()? } catch { _ => return agent_error_reply(400, "Invalid answer") }
+        let kind = try { obj.kind()? } catch { std.json.Bad { .. } => return agent_error_reply(400, "Invalid answer") }
         if kind != .Object {
             return agent_error_reply(400, "Invalid answer")
         }
         let answers_ok = match agent_raw_field(obj, "answers") {
             .Ok(.Some(raw_answers)) => {
                 let ac = std.json.Cursor.new(raw_answers)
-                let ak = try { ac.kind()? } catch { _ => return agent_error_reply(400, "Invalid answer") }
+                let ak = try { ac.kind()? } catch { std.json.Bad { .. } => return agent_error_reply(400, "Invalid answer") }
                 ak == .Object
             }
             _ => false
@@ -3259,12 +3255,12 @@ priv fn agent_handle_approval(
 // Persistent stream ticks
 
 priv fn agent_snapshot_file_sig(ws: cutfac.core.Workspace, rel: str) -> str needs { std.sys.Fs } {
-    let agent_result_28: Result<str, HttpReply> = try { .Ok(ws.checked_path(rel.clone())?) } catch { _ => return "" }
+    let agent_result_28: Result<str, HttpReply> = try { .Ok(ws.checked_path(rel.clone())?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return "" }
     let full = match agent_result_28 {
         .Ok(v) => v,
         .Err(_) => return ""
     }
-    let agent_result_29: Result<std.sys.Stat, HttpReply> = try { .Ok(std.sys.Fs.stat(full.clone())?) } catch { _ => return "" }
+    let agent_result_29: Result<std.sys.Stat, HttpReply> = try { .Ok(std.sys.Fs.stat(full.clone())?) } catch { std.sys.IoError { .. } => return "" }
     let st = match agent_result_29 {
         .Ok(v) => v,
         .Err(_) => return ""
@@ -3272,7 +3268,7 @@ priv fn agent_snapshot_file_sig(ws: cutfac.core.Workspace, rel: str) -> str need
     let size = st.len
     let mtime = st.modified.ns
     let content_hash = if size <= 65536 {
-        let agent_result_30: Result<Vec<u8>, HttpReply> = try { .Ok(ws.read_bytes(rel.clone())?) } catch { _ => .Ok([]) }
+        let agent_result_30: Result<Vec<u8>, HttpReply> = try { .Ok(ws.read_bytes(rel.clone())?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .Ok([]) }
         match agent_result_30 {
             .Ok(bytes) => std.enc.hex_32(std.crypto.sha256(bytes)),
             .Err(_) => ""
@@ -3417,7 +3413,7 @@ priv fn agent_snapshot_change_wire(
     let outside = false
     while i < changed.len() {
         let path = changed[i].clone()
-        if path.starts_with(prefix.clone()) {
+        if path.starts_with(prefix) {
             if !outside {
                 let rel = path[prefix.len()..path.len()].clone()
                 let seen = false
@@ -3455,7 +3451,7 @@ priv fn agent_snapshot_change_wire(
 priv fn agent_compact_json(raw: str) -> str {
     let t = raw.trim()
     if t.is_empty() { return "null" }
-    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(t.clone())?) } catch { _ => .None }
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(t.clone())?) } catch { std.json.Bad { .. } => .None }
     match value {
         .Some(v) => std.json.Value.encode(v),
         .None => "null"
@@ -3463,7 +3459,7 @@ priv fn agent_compact_json(raw: str) -> str {
 }
 
 priv fn agent_read_composition(ws: cutfac.core.Workspace, id: str) -> str needs { std.sys.Fs } {
-    let raw = try { cutfac.core.compose_json(ws, id.clone(), "{}")? } catch { _ => return id.clone() }
+    let raw = try { cutfac.core.compose_json(ws, id.clone(), "{}")? } catch { cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return id.clone() }
     match agent_raw_field(std.json.Cursor.new(raw), "composition") {
         .Ok(.Some(data)) => agent_compact_json(data),
         _ => id.clone()
@@ -3495,7 +3491,7 @@ priv fn agent_append_run_stream(
     mut frames: std.bytes.Bytes,
 ) -> AgentStreamState needs { std.sys.Fs } {
     // Read the subject and its events from the same validated store generation.
-    let store = try { cutfac.core.run_load(ws)? } catch { _ => return state.clone() }
+    let store = try { cutfac.core.run_load(ws)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return state.clone() }
     let .Some(ii) = cutfac.core.run_find_item(store, item_key) else { return state.clone() }
     let st = store.items[ii]
     let i = st.events.len()
@@ -3526,7 +3522,7 @@ priv fn agent_append_run_stream(
 
 priv fn agent_global_pending_sig(ws: cutfac.core.Workspace) -> str needs { std.sys.Fs } {
     let lines: Vec<str> = []
-    let store = try { cutfac.core.run_load(ws)? } catch { _ => return "" }
+    let store = try { cutfac.core.run_load(ws)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return "" }
     let i = 0u64
     while i < store.items.len() {
         let st = store.items[i]
@@ -3630,7 +3626,7 @@ priv fn agent_delivery_lock(ws: cutfac.core.Workspace) -> std.os.Fd from {} need
             std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
             true
         } else { false }
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
     if !locked {
         std.sys.Fs.close_quiet(move fd)
         fail cutfac.core.WorkspaceError.Io { message: "Agent request busy" }
@@ -3736,7 +3732,7 @@ fn route_agents_in(
             // Serialize HTTP key lookup and delivery, including concurrent answers, without
             // nesting a workspace edit lock around core mutations that acquire it themselves.
             let gate = try { agent_delivery_lock(ws)? } catch {
-                _ => return .Some(agent_error_reply(409, "Agent request busy; retry"))
+                std.sys.IoError { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .Some(agent_error_reply(409, "Agent request busy; retry"))
             }
             defer cutfac.core.unlock_edit(move gate)
             if path == "/api/item/edit" { return .Some(agent_handle_edit(host, ws, query, body)) }
@@ -3817,7 +3813,7 @@ pub fn stream_tick(
         let .Some(id) = agent_stream_done_or_id(query) else {
             return ("", "", true)
         }
-        let rec_opt: Option<cutfac.core.ImportRecord> = try { .Some(cutfac.core.get_import(ws, id.clone())?) } catch { _ => .None }
+        let rec_opt: Option<cutfac.core.ImportRecord> = try { .Some(cutfac.core.get_import(ws, id.clone())?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
         let .Some(rec) = rec_opt else {
             return ("", "", true)
         }

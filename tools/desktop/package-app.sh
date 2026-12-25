@@ -583,6 +583,7 @@ if ! (cd "$REPO_ROOT" && xcrun actool \
     --app-icon icon \
     --output-partial-info-plist "$OUTPUT_DIR/$STAGE_NAME/icon-out/partial-info.plist" \
     "$ACTOOL_ICON") > "$STAGE/actool.log" 2>&1; then
+    cat "$STAGE/actool.log" >&2 || true
     die "actool failed to compile the icon bundle"
 fi
 [ -s "$ICON_OUT/icon.icns" ] || die "actool produced no icon.icns"

@@ -28,7 +28,7 @@ priv fn px_t_run(tool: str, args: Vec<str>) needs { std.sys.Process } {
             _ => false
         }
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     assert ok
 }

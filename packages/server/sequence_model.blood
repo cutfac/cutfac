@@ -135,7 +135,7 @@ priv fn seq_last_find(hay: str, needle: str) -> Option<u64> {
     let last: Option<u64> = .None
     let searching = true
     while searching {
-        match seq_find_from(hay.clone(), needle.clone(), from) {
+        match seq_find_from(hay, needle, from) {
             .Some(at) => {
                 last = .Some(at)
                 from = at + 1
@@ -217,7 +217,7 @@ pub fn seq_original_file(parent_dir: str, batch: str, number: u64) -> str {
 // Media stats, history and render state
 
 pub fn seq_stat(ws: cutfac.core.Workspace, rel: str) -> Option<SeqStat> needs { std.sys.Fs } {
-    let st = try { ws.stat(rel)? } catch { _ => return .None }
+    let st = try { ws.stat(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     if st.kind != .File {
         return .None
     }
@@ -266,7 +266,7 @@ priv fn seq_history_root(versions: Vec<cutfac.core.HistoryVersion>, version: cut
         if cur.source.is_empty() {
             return cur
         }
-        match seq_find_history_version(versions.clone(), cur.source.clone()) {
+        match seq_find_history_version(versions, cur.source.clone()) {
             .Some(source) => {
                 cur = source
                 steps += 1
@@ -279,7 +279,7 @@ priv fn seq_history_root(versions: Vec<cutfac.core.HistoryVersion>, version: cut
 
 /// The first saved version id with the same content as the head holding `stat`, or None.
 pub fn seq_saved_version(ws: cutfac.core.Workspace, item_id: str, media: str, st: SeqStat) -> Option<str> needs { std.sys.Fs } {
-    let history = try { cutfac.core.load_history_checked(ws, item_id.clone())? } catch { _ => return .None }
+    let history = try { cutfac.core.load_history_checked(ws, item_id.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     let .Some(head) = history.heads.lookup(media.clone()) else { return .None }
     if head.size.to_f64() != st.size {
         return .None
@@ -295,7 +295,7 @@ pub fn seq_saved_version(ws: cutfac.core.Workspace, item_id: str, media: str, st
     while i < history.versions.len() {
         let candidate = history.versions[i].clone()
         if candidate.media == media {
-            let cand_root = seq_history_root(history.versions.clone(), candidate.clone())
+            let cand_root = seq_history_root(history.versions, candidate.clone())
             if cand_root.file == root.file {
                 return .Some(candidate.id.clone())
             }
@@ -307,11 +307,11 @@ pub fn seq_saved_version(ws: cutfac.core.Workspace, item_id: str, media: str, st
 
 pub fn seq_read_render_state(ws: cutfac.core.Workspace, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     let rel = "$SEQ_RENDERS_DIR/${cutfac.core.file_key(id)}.json"
-    let raw = try { ws.read_text(rel)? } catch { _ => return .None }
+    let raw = try { ws.read_text(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     if raw.trim().is_empty() {
         return .None
     }
-    let value = try { std.json.Value.parse(raw)? } catch { _ => return .None }
+    let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
     if !value.is_object() {
         return .None
     }
@@ -334,7 +334,7 @@ pub fn seq_render_scene_batch(ws: cutfac.core.Workspace, id: str) -> str needs {
 
 /// Any persisted run that has not reported its end yet.
 pub fn seq_run_active(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
-    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { _ => return true }
+    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return true }
     let i: u64 = 0
     while i < runs.len() {
         let st = runs[i].status.clone()
@@ -348,7 +348,7 @@ pub fn seq_run_active(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sy
 
 /// Whether the item has a run waiting on the board for an approval or answer.
 pub fn seq_run_pending(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
-    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { _ => return true }
+    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return true }
     let i: u64 = 0
     while i < runs.len() {
         if runs[i].status == "waiting" && (!runs[i].pending_id.is_empty() || !runs[i].pending_kind.is_empty()) {
@@ -399,7 +399,7 @@ priv fn seq_clips_from_json(list: std.json.Value) -> Option<Vec<SeqClip>> {
     let out: Vec<SeqClip> = []
     let i: u64 = 0
     while i < list.len() {
-        let .Some(item) = cutfac.core.pj_list_at(list.clone(), i) else { return .None }
+        let .Some(item) = cutfac.core.pj_list_at(list, i) else { return .None }
         match seq_clip_from_json(item) {
             .Some(clip) => out.push(clip)
             .None => return .None
@@ -414,8 +414,8 @@ priv fn seq_parse_plan(raw: str) -> Option<SeqPlan> {
     if raw.trim().is_empty() {
         return .None
     }
-    let json_text = try { cutfac.core.yaml_to_json(raw)? } catch { _ => return .None }
-    let root = try { std.json.Value.parse(json_text)? } catch { _ => return .None }
+    let json_text = try { cutfac.core.yaml_to_json(raw)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
+    let root = try { std.json.Value.parse(json_text)? } catch { std.json.Bad { .. } => return .None }
     if !root.is_object() {
         return .None
     }
@@ -428,7 +428,7 @@ priv fn seq_parse_plan(raw: str) -> Option<SeqPlan> {
     let shots: Vec<SeqShot> = []
     let si: u64 = 0
     while si < shots_v.len() {
-        let .Some(shot_v) = cutfac.core.pj_list_at(shots_v.clone(), si) else { return .None }
+        let .Some(shot_v) = cutfac.core.pj_list_at(shots_v, si) else { return .None }
         let .Some(title) = cutfac.core.pj_get_str(shot_v.clone(), "title") else { return .None }
         let .Some(dur_v) = cutfac.core.pj_get(shot_v, "duration") else { return .None }
         let .Some(duration) = seq_json_num(dur_v) else { return .None }
@@ -620,7 +620,7 @@ priv fn seq_read_plan_raw(ws: cutfac.core.Workspace, parent_dir: str, batch: str
 }
 
 pub fn seq_plan_unchanged(ws: cutfac.core.Workspace, rel: str, expected: str) -> bool needs { std.sys.Fs } {
-    let raw = try { ws.read_text(rel)? } catch { _ => return false }
+    let raw = try { ws.read_text(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     cutfac.core.text_revision(raw) == expected
 }
 
@@ -642,16 +642,16 @@ pub fn seq_write_plan(ws: cutfac.core.Workspace, parent_dir: str, plan: SeqPlan)
 
 pub fn seq_active_batch(ws: cutfac.core.Workspace, parent_dir: str) -> Option<str> needs { std.sys.Fs } {
     let rel = seq_current_rel(parent_dir)
-    let exists = try { ws.exists(rel.clone())? } catch { _ => return .None }
+    let exists = try { ws.exists(rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     if !exists {
         return .None
     }
-    let raw = try { ws.read_text(rel)? } catch { _ => return .None }
+    let raw = try { ws.read_text(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     if raw.trim().is_empty() {
         return .None
     }
-    let json_text = try { cutfac.core.yaml_to_json(raw)? } catch { _ => return .None }
-    let root = try { std.json.Value.parse(json_text)? } catch { _ => return .None }
+    let json_text = try { cutfac.core.yaml_to_json(raw)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
+    let root = try { std.json.Value.parse(json_text)? } catch { std.json.Bad { .. } => return .None }
     let batch = root.as_str() ?? ""
     if seq_valid_batch(batch.clone()) {
         return .Some(batch)
@@ -683,7 +683,7 @@ pub fn seq_read_plan(ws: cutfac.core.Workspace, parent_id: str, parent_dir: str,
     if plan.joined && master.is_some() && !seq_same_file(plan.master, master) {
         match master {
             .Some(master_stat) => {
-                match seq_saved_version(ws, parent_id.clone(), plan.output.clone(), master_stat.clone()) {
+                match seq_saved_version(ws, parent_id.clone(), plan.output.clone(), master_stat) {
                     .Some(version) => {
                         let ai: u64 = 0
                         while ai < plan.assemblies.len() {
@@ -817,7 +817,7 @@ pub fn seq_inspect_scene(ws: cutfac.core.Workspace, file_rel: str) -> Result<Seq
     let has_audio = false
     let si: u64 = 0
     while si < streams_v.len() {
-        let .Some(st) = cutfac.core.pj_list_at(streams_v.clone(), si) else {
+        let .Some(st) = cutfac.core.pj_list_at(streams_v, si) else {
             si += 1
             continue
         }
@@ -941,8 +941,8 @@ pub fn seq_fence_error(err: cutfac.core.WorkspaceError) -> HttpReply {
 }
 
 pub fn seq_media_exists(ws: cutfac.core.Workspace, item_id: str, media: str) -> bool needs { std.sys.Fs } {
-    let item_dir = try { cutfac.core.item_dir(ws, item_id.clone())? } catch { _ => return false }
-    let st = try { ws.stat("$item_dir/$media")? } catch { _ => return false }
+    let item_dir = try { cutfac.core.item_dir(ws, item_id.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
+    let st = try { ws.stat("$item_dir/$media")? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     st.kind == .File
 }
 
@@ -957,10 +957,10 @@ priv fn seq_snapshot_text(ws: cutfac.core.Workspace, rel: str) -> Option<str> ne
 pub fn seq_restore_text(ws: cutfac.core.Workspace, rel: str, prior: Option<str>) needs { std.sys.Fs } {
     match prior {
         .Some(text) => {
-            let _ = try { ws.write_text(rel.clone(), text)?; true } catch { _ => false }
+            let _ = try { ws.write_text(rel.clone(), text)?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
         }
         .None => {
-            let _ = try { ws.remove_file(rel.clone())?; true } catch { _ => false }
+            let _ = try { ws.remove_file(rel.clone())?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
         }
     }
 }
@@ -994,7 +994,7 @@ pub fn seq_rollback_restore(
     media_rel: str,
     media_bytes: Vec<u8>,
 ) needs { std.sys.Fs } {
-    let _ = try { ws.write_bytes(media_rel, media_bytes)?; true } catch { _ => false }
+    let _ = try { ws.write_bytes(media_rel, media_bytes)?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     seq_rollback_restore_text(ws, snap)
 }
 

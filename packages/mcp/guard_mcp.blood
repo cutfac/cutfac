@@ -161,7 +161,7 @@ priv fn guard_arg_str(c: std.json.Cursor, key: str) -> str {
     if k != .Str {
         return ""
     }
-    let raw = try { fc.as_str()? } catch { std.json.Bad { .. } => "" }
+    let raw = (match try fc.as_str() { .Ok(v) => v, .Err(_) => "" })
     raw.trim().clone()
 }
 

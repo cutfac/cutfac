@@ -120,7 +120,7 @@ pub fn parse_http_request_with_headers(raw: str) -> Option<(str, str, str, Vec<(
         try {
             .Some(std.text.from_utf8_slice(all.view_range(body_start, body_start + want))?)
         } catch {
-            _ => .None
+            std.Malformed { .. } => .None
         }
     }
     let .Some(body) = body_opt else {
@@ -149,7 +149,7 @@ pub fn serve_http_with_web(
     let signals: Vec<std.sys.Signal> = [.Term, .Int]
     let .Ok(watcher) = try std.sys.Signals.open(signals) else { return 1 }
     defer transport_close_watcher(move watcher)
-    let raw_self = try { std.sys.Process.self_path()? } catch { _ => "" }
+    let raw_self = (match try std.sys.Process.self_path() { .Ok(v) => v, .Err(_) => "" })
     let cli_bin = if raw_self.starts_with("/") {
         raw_self.clone()
     } else {

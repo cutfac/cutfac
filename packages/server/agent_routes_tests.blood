@@ -34,14 +34,13 @@ priv fn agent_t_reply(
 }
 
 priv fn agent_t_id(body: str) -> str {
-    let got = try {
+    match try {
         let c = std.json.Cursor.new(body)
-        let s = c.field("feedbackId")?.as_str()?.clone()
-        s
-    } catch {
-        _ => ""
+        c.field("feedbackId")?.as_str()?.clone()
+    } {
+        .Ok(s) => s
+        .Err(_) => ""
     }
-    got
 }
 
 test "unhandled routes decline with None and missing ids fail cleanly" {

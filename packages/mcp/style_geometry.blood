@@ -618,8 +618,8 @@ pub fn sfg_prepare_style(film_w: f64, film_h: f64, style: SfStyleFrame) -> SfSty
             }
             c += 1
         }
-        let planned = sfg_scaled_planned(film_w, film_h, style.clone(), layer.clone())
-        let full_canvas = sfg_covers_frame(film_w, film_h, planned.clone())
+        let planned = sfg_scaled_planned(film_w, film_h, style, layer.clone())
+        let full_canvas = sfg_covers_frame(film_w, film_h, planned)
         layers.push(SfStyleLayerCtx {
             index: j,
             layer,
@@ -642,7 +642,7 @@ pub fn sfg_coinciding_pairs(style: SfStyleCtx) -> Vec<(u64, u64)> {
             let j = i + 1
             while j < style.layers.len() {
                 let b = style.layers[j].clone()
-                if !b.full_canvas && sfg_coincide_planned(a.planned.clone(), b.planned.clone()) {
+                if !b.full_canvas && sfg_coincide_planned(a.planned, b.planned) {
                     pairs.push((i, j))
                 }
                 j += 1
@@ -787,7 +787,7 @@ pub fn sfg_progress_at(layer: SfLayer, span: SfSpan, index: f64) -> f64 {
 pub fn sfg_layer_bounds(layer: SfLayer, span: SfSpan, index: f64, canvas_width: f64) -> SfBox {
     let width = if layer.kind == "text" { canvas_width } else { layer.width }
     let height = if layer.kind == "text" { sfg_text_height(layer.clone()) } else { layer.height }
-    let t = sfg_progress_at(layer.clone(), span.clone(), index)
+    let t = sfg_progress_at(layer.clone(), span, index)
     let x = sfg_round(layer.x - width / 2.0 + span.dx * t)
     let y = sfg_round(layer.y - height / 2.0 + span.dy * t)
     SfBox { x, y, width, height }
@@ -847,7 +847,7 @@ pub fn sfg_resolve_layer(
     let j: u64 = 0
     while j < chosen.len() {
         let layer_ctx = chosen[j].clone()
-        let bounds = sfg_layer_bounds(layer_ctx.layer.clone(), layer_ctx.span.clone(), local, film_w)
+        let bounds = sfg_layer_bounds(layer_ctx.layer.clone(), layer_ctx.span, local, film_w)
         let approved = match layer_ctx.artwork.clone() {
             .Some(art) => art == prepared.artwork,
             .None => false,
@@ -882,10 +882,10 @@ pub fn sfg_layer_verdict(film_w: f64, film_h: f64, resolved: SfResolvedLayer) ->
         if !instance.approved {
             own.push("replaced")
         }
-        if sfg_moved_from(resolved.planned.clone(), instance.actual.clone(), film_w, film_h) {
+        if sfg_moved_from(resolved.planned, instance.actual, film_w, film_h) {
             own.push("moved")
         }
-        if sfg_resized_from(resolved.planned.clone(), instance.actual.clone()) {
+        if sfg_resized_from(resolved.planned, instance.actual) {
             own.push("resized")
         }
         let j: u64 = 0
@@ -896,7 +896,7 @@ pub fn sfg_layer_verdict(film_w: f64, film_h: f64, resolved: SfResolvedLayer) ->
             j += 1
         }
         if !offending && own.len() > 0 {
-            actual_opt = .Some(instance.actual.clone())
+            actual_opt = .Some(instance.actual)
             offending = true
         }
         i += 1
@@ -905,7 +905,7 @@ pub fn sfg_layer_verdict(film_w: f64, film_h: f64, resolved: SfResolvedLayer) ->
         actual_opt
     } else {
         if resolved.instances.len() > 0 {
-            .Some(resolved.instances[0].actual.clone())
+            .Some(resolved.instances[0].actual)
         } else {
             .None
         }
@@ -924,9 +924,9 @@ fn sfg_positions_coincide(a: SfBox, b: SfBox, film_w: f64, film_h: f64) -> bool 
 }
 
 fn sfg_instance_matches(film_w: f64, film_h: f64, first: SfVisibleInstance, second: SfVisibleInstance) -> bool {
-    sfg_sizes_coincide(first.actual.clone(), second.actual.clone()) &&
+    sfg_sizes_coincide(first.actual, second.actual) &&
         (first.moving != second.moving ||
-            sfg_positions_coincide(first.actual.clone(), second.actual.clone(), film_w, film_h))
+            sfg_positions_coincide(first.actual, second.actual, film_w, film_h))
 }
 
 fn sfg_instances_apart(film_w: f64, film_h: f64, a: SfResolvedLayer, b: SfResolvedLayer) -> bool {
@@ -1010,7 +1010,7 @@ pub fn sfg_shot_frame_ranges(film: SfFilm, shot_id: str) -> Vec<SfRange> {
                 }
                 k += 1
             }
-            let _ = try { out.insert(insert_at, r)?; true } catch { _ => false }
+            let _ = try out.insert(insert_at, r)
         }
         i += 1
     }
@@ -1022,7 +1022,7 @@ pub fn sfg_plays_whole(film: SfFilm, shot_id: str) -> bool {
     let tl = sfg_timeline(film.clone())
     let i: u64 = 0
     while i < tl.len() {
-        let entry = tl[i].clone()
+        let entry = tl[i]
         let scene = film.scenes[entry.scene_idx].clone()
         if sfg_clip_of(scene).id == shot_id {
             matches.push(entry)
@@ -1034,8 +1034,8 @@ pub fn sfg_plays_whole(film: SfFilm, shot_id: str) -> bool {
     }
     let j: u64 = 1
     while j < matches.len() {
-        let prev = matches[j - 1].clone()
-        let cur = matches[j].clone()
+        let prev = matches[j - 1]
+        let cur = matches[j]
         let before = sfg_clip_of(film.scenes[prev.scene_idx].clone())
         let after = sfg_clip_of(film.scenes[cur.scene_idx].clone())
         if prev.until != cur.from || std.f64.abs(before.until - after.from) > 1e-6 {
@@ -1050,7 +1050,7 @@ pub fn sfg_frame_in_film(film: SfFilm, shot_id: str, frame: f64) -> Option<SfPla
     let tl = sfg_timeline(film.clone())
     let i: u64 = 0
     while i < tl.len() {
-        let entry = tl[i].clone()
+        let entry = tl[i]
         let scene = film.scenes[entry.scene_idx].clone()
         let clip = sfg_clip_of(scene.clone())
         if clip.id == shot_id && clip.until > clip.from {
@@ -1076,13 +1076,13 @@ fn sfg_nearest_present_frame(film: SfFilm, shot_id: str, frame: f64) -> Option<f
     let best_opt: Option<SfFrameBest> = .None
     let i: u64 = 0
     while i < ranges.len() {
-        let range = ranges[i].clone()
+        let range = ranges[i]
         let lower = std.f64.ceil(range.from)
         let upper = std.f64.ceil(range.until) - 1.0
         if upper >= lower {
             let candidate = sfg_clamp(wanted, lower, upper)
             let distance = std.f64.abs(candidate - wanted)
-            let take = match best_opt.clone() {
+            let take = match best_opt {
                 .Some(best) => distance < best.distance
                 .None => true
             }
@@ -1111,7 +1111,7 @@ fn sfg_unfilmed_checks(style: SfStyleFrame, film_w: f64, film_h: f64) -> Vec<SfL
         let layer = style.layers[i].clone()
         checks.push(SfLayerCheck {
             layer: layer.id.clone(),
-            planned: sfg_scaled_planned(film_w, film_h, style.clone(), layer),
+            planned: sfg_scaled_planned(film_w, film_h, style, layer),
             actual: .None,
             issues: ["missing"],
             apart_from: .None,
@@ -1150,7 +1150,7 @@ pub fn sfg_scan_apart(
     let tl = sfg_timeline(film.clone())
     let s: u64 = 0
     while s < film.scenes.len() && remaining.len() > 0 {
-        let entry = tl[s].clone()
+        let entry = tl[s]
         let scene = film.scenes[entry.scene_idx].clone()
         let clip = sfg_clip_of(scene.clone())
         if clip.id == shot_id && clip.until > clip.from && remaining.len() > 0 {
@@ -1165,16 +1165,16 @@ pub fn sfg_scan_apart(
                     let ra = sfg_resolve_layer(
                         film.width,
                         film.height,
-                        context.style.clone(),
-                        scene_ctx.clone(),
+                        context.style,
+                        scene_ctx,
                         pair.a,
                         local,
                     )
                     let rb = sfg_resolve_layer(
                         film.width,
                         film.height,
-                        context.style.clone(),
-                        scene_ctx.clone(),
+                        context.style,
+                        scene_ctx,
                         pair.b,
                         local,
                     )
@@ -1183,7 +1183,7 @@ pub fn sfg_scan_apart(
                         mut_pos += 1
                         continue
                     }
-                    let new_run: SfApartRun = match pair.run.clone() {
+                    let new_run: SfApartRun = match pair.run {
                         .Some(prev) => {
                             if prev.last_timeline == at_frame - 1.0 {
                                 SfApartRun {
@@ -1217,7 +1217,7 @@ pub fn sfg_scan_apart(
                             length: 1,
                         }
                     }
-                    remaining[mut_pos].run = .Some(new_run.clone())
+                    remaining[mut_pos].run = .Some(new_run)
                     if new_run.length.to_f64() >= minimum_frames {
                         findings.push(SfApartFinding {
                             a: pair.a,
@@ -1251,7 +1251,7 @@ pub fn sfg_evaluate_shot(
     findings: Vec<SfApartFinding>,
     exact: Option<SfPlacement>,
 ) -> SfEvaluatedShot {
-    let present: Option<f64> = match exact.clone() {
+    let present: Option<f64> = match exact {
         .Some(_) => .Some(frame)
         .None => sfg_nearest_present_frame(film.clone(), shot.id.clone(), frame)
     }
@@ -1306,8 +1306,8 @@ pub fn sfg_evaluate_shot(
         resolved.push(sfg_resolve_layer(
             film.width,
             film.height,
-            context.style.clone(),
-            scene_ctx.clone(),
+            context.style,
+            scene_ctx,
             r,
             placement.local,
         ))
@@ -1337,7 +1337,7 @@ pub fn sfg_evaluate_shot(
     let first_break: Option<SfApartFinding> = .None
     let f: u64 = 0
     while f < findings.len() {
-        let finding = findings[f].clone()
+        let finding = findings[f]
         let k: u64 = 0
         while k < 2 {
             let index = if k == 0 { finding.a } else { finding.b }
@@ -1349,18 +1349,18 @@ pub fn sfg_evaluate_shot(
                 if !sfg_u64_contains(partners[index].clone(), other) {
                     partners[index].push(other)
                 }
-                match sites[index].clone() {
-                    .None => sites[index] = .Some(finding.clone())
+                match sites[index] {
+                    .None => sites[index] = .Some(finding)
                     .Some(current) => {
                         if finding.timeline < current.timeline {
-                            sites[index] = .Some(finding.clone())
+                            sites[index] = .Some(finding)
                         }
                     }
                 }
             }
             k += 1
         }
-        match first_break.clone() {
+        match first_break {
             .None => first_break = .Some(finding)
             .Some(current) => {
                 if finding.timeline < current.timeline {
@@ -1375,12 +1375,12 @@ pub fn sfg_evaluate_shot(
     while i < context.style.layers.len() {
         let layer = context.style.layers[i].clone()
         let planned: SfBox = if i < resolved.len() {
-            resolved[i].planned.clone()
+            resolved[i].planned
         } else {
-            sfg_scaled_planned(film.width, film.height, shot.style.clone(), layer.layer.clone())
+            sfg_scaled_planned(film.width, film.height, shot.style, layer.layer.clone())
         }
         let actual: Option<SfBox> = if i < verdicts.len() {
-            verdicts[i].actual.clone()
+            verdicts[i].actual
         } else {
             .None
         }
@@ -1406,7 +1406,7 @@ pub fn sfg_evaluate_shot(
                     }
                     q += 1
                 }
-                let _ = try { sorted.insert(insert_at, val)?; true } catch { _ => false }
+                let _ = try sorted.insert(insert_at, val)
                 a += 1
             }
             sorted
@@ -1423,7 +1423,7 @@ pub fn sfg_evaluate_shot(
             pj += 1
         }
         let site_opt: Option<SfApartAt> = if i < sites.len() {
-            match sites[i].clone() {
+            match sites[i] {
                 .Some(finding) => .Some(SfApartAt { frame: finding.frame, time: finding.time })
                 .None => .None
             }
@@ -1496,7 +1496,7 @@ pub fn sfg_check_shot(
         findings.clone(),
         .None,
     )
-    let at_opt = first.break_opt.clone()
+    let at_opt = first.break_opt
     if by != "auto" {
         return first.check
     }
@@ -1534,7 +1534,7 @@ fn sfg_continuous_spans(film: SfFilm, shot_id: str) -> Vec<SfRange> {
     let merged: Vec<SfRange> = []
     let i: u64 = 0
     while i < ranges.len() {
-        let span = ranges[i].clone()
+        let span = ranges[i]
         if merged.len() > 0 {
             let last = merged.len() - 1
             if span.from <= merged[last].until {
@@ -1576,7 +1576,7 @@ fn sfg_unique_sorted(frames: Vec<f64>) -> Vec<f64> {
                 }
                 k += 1
             }
-            let _ = try { unique.insert(insert_at, val)?; true } catch { _ => false }
+            let _ = try unique.insert(insert_at, val)
         }
         i += 1
     }
@@ -1604,7 +1604,7 @@ fn sfg_planned_frames(film: SfFilm, shot_id: str) -> Vec<f64> {
         let frames: Vec<f64> = []
         let i: u64 = 0
         while i < spans.len() {
-            let span = spans[i].clone()
+            let span = spans[i]
             let frame = std.f64.ceil(span.from)
             let stop = std.f64.ceil(span.until)
             while frame < stop {
@@ -1623,7 +1623,7 @@ fn sfg_planned_frames(film: SfFilm, shot_id: str) -> Vec<f64> {
         let offset = offset_raw
         let i: u64 = 0
         while i < spans.len() {
-            let span = spans[i].clone()
+            let span = spans[i]
             let start = std.f64.ceil(span.from)
             let stop = std.f64.ceil(span.until)
             let length = if stop > start { stop - start } else { 0.0 }
@@ -1655,8 +1655,8 @@ fn sfg_score_at(
         let resolved = sfg_resolve_layer(
             film.width,
             film.height,
-            context.style.clone(),
-            scene_ctx.clone(),
+            context.style,
+            scene_ctx,
             layer_ctx.index,
             local,
         )
@@ -1686,7 +1686,7 @@ fn sfg_score_at(
         }
         let j: u64 = 0
         while j < resolved.instances.len() {
-            let actual = resolved.instances[j].actual.clone()
+            let actual = resolved.instances[j].actual
             let center = std.f64.hypot(
                 (actual.x - resolved.planned.x) / film.width,
                 (actual.y - resolved.planned.y) / film.height,
@@ -1726,19 +1726,19 @@ pub fn sfg_best_frame(film: SfFilm, shot_id: str, style_frame: SfStyleFrame) -> 
     let i: u64 = 0
     while i < frames.len() {
         let frame = frames[i]
-        match sfg_frame_in_film(film.clone(), shot_id.clone(), frame) {
+        match sfg_frame_in_film(film, shot_id, frame) {
             .Some(placed) => {
-                let score = sfg_score_at(film.clone(), context.clone(), placed.scene_idx, placed.local)
-                let comparison: i64 = match best_opt.clone() {
+                let score = sfg_score_at(film, context, placed.scene_idx, placed.local)
+                let comparison: i64 = match best_opt {
                     .None => -1
-                    .Some(best) => sfg_score_cmp(score.clone(), best)
+                    .Some(best) => sfg_score_cmp(score, best)
                 }
-                let span_idx: i64 = sfg_span_index(spans.clone(), frame)
+                let span_idx: i64 = sfg_span_index(spans, frame)
                 if comparison < 0 {
-                    best_opt = .Some(score.clone())
+                    best_opt = .Some(score)
                     run_opt = .Some(SfRunBest { start: i, end: i, span: span_idx })
                 } else if comparison == 0 {
-                    match run_opt.clone() {
+                    match run_opt {
                         .Some(run) => {
                             if i == run.end + 1 && span_idx == run.span {
                                 run_opt = .Some(SfRunBest { start: run.start, end: i, span: run.span })
@@ -1783,7 +1783,7 @@ fn sfg_format_ranges(ranges: Vec<SfRange>) -> str {
     let parts: Vec<str> = []
     let i: u64 = 0
     while i < ranges.len() {
-        let range = ranges[i].clone()
+        let range = ranges[i]
         if range.from == range.until - 1.0 {
             parts.push(sfg_num_json(range.from))
         } else {

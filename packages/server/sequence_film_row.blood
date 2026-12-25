@@ -240,7 +240,7 @@ priv fn seq_fr_parse_body(raw: str) -> Result<SeqFrRequest, str> {
             }
             let mi: u64 = 0
             while mi < mv.len() {
-                let .Some(entry) = cutfac.core.pj_list_at(mv.clone(), mi) else {
+                let .Some(entry) = cutfac.core.pj_list_at(mv, mi) else {
                     return .Err("Invalid moves field")
                 }
                 if !entry.is_object() {
@@ -293,7 +293,7 @@ priv fn seq_fr_parse_body(raw: str) -> Result<SeqFrRequest, str> {
     let shots: Vec<SeqFrShot> = []
     let si: u64 = 0
     while si < shots_v.len() {
-        let .Some(sv) = cutfac.core.pj_list_at(shots_v.clone(), si) else {
+        let .Some(sv) = cutfac.core.pj_list_at(shots_v, si) else {
             return .Err("Invalid shots field")
         }
         if !sv.is_object() {
@@ -393,7 +393,7 @@ priv fn seq_fr_load_live(
         err => return .Err(seq_ws_error(err, "Item not found"))
     }
     let rel = "$item_dir/composition.json"
-    let exists = try { ws.exists(rel.clone())? } catch { _ => false }
+    let exists = try { ws.exists(rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     if !exists {
         return .Ok(.None)
     }
@@ -412,7 +412,7 @@ priv fn seq_fr_load_live(
     while i < sources.len() {
         let src = sources[i].clone()
         let bytes_opt: Option<Vec<u8>> = if cutfac.core.film_path_ok(src.clone()) {
-            try { .Some(ws.read_bytes("$item_dir/$src")?) } catch { _ => .None }
+            try { .Some(ws.read_bytes("$item_dir/$src")?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
         } else {
             .None
         }
@@ -736,9 +736,9 @@ priv fn seq_fr_new_version_id(book: std.json.Value, seed: str) -> str needs { st
     let pid = std.sys.Process.pid().to_u64()
     let base = "$seed|${std.sys.Clock.now()}|$pid|${seq_fr_book_versions(book.clone()).len()}"
     loop (n: u64 = 0) {
-        let token = if n == 0 { base.clone() } else { "$base|$n" }
+        let token = if n == 0 { base } else { "$base|$n" }
         let candidate = "p-${cutfac.core.fnv1a(token)}"
-        if !seq_fr_int_used(book.clone(), candidate.clone()) {
+        if !seq_fr_int_used(book, candidate.clone()) {
             break candidate
         }
         continue(n + 1)
@@ -873,8 +873,8 @@ priv fn seq_fr_stage_stills(
         leaf = "review/ranges/range-${min_frame}-${max_frame + 1}.mp4"
         range_rel = "$item_dir/$leaf"
         marker_rel = cutfac.core.film_rev_published_file_rel(ws, item_id.clone(), leaf.clone())
-        range_existed = try { ws.exists(range_rel.clone())? } catch { _ => true }
-        marker_existed = try { ws.exists(marker_rel.clone())? } catch { _ => true }
+        range_existed = try { ws.exists(range_rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true }
+        marker_existed = try { ws.exists(marker_rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true }
     }
     defer seq_fr_cleanup_range(ws, published, range_rel.clone(), marker_rel.clone(), range_existed, marker_existed)
     if !published {
@@ -971,7 +971,7 @@ priv fn seq_fr_stage_stills(
         if probe.0 != sw || probe.1 != sh {
             return .Err(error_reply(500, "The still frame size did not match the requested size"))
         }
-        if published && !cutfac.core.film_rev_is_published(ws, item_id.clone(), live.revision.clone(), live.output.clone()) {
+        if published && !cutfac.core.film_rev_is_published(ws, item_id, live.revision, live.output) {
             return .Err(error_reply(409, "The video changed. Make the row again."))
         }
         let digest = cutfac.core.film_rev_sha256_vec(bytes.clone())
@@ -1088,7 +1088,7 @@ priv fn seq_fr_make_value(
         st.push("width", cutfac.core.pj_u64(still.width))
         st.push("height", cutfac.core.pj_u64(still.height))
         st.push("scene", cutfac.core.pj_str(track.id.clone()))
-        st.push("revision", cutfac.core.pj_str(live.revision.clone()))
+        st.push("revision", cutfac.core.pj_str(live.revision))
         st.push("digest", cutfac.core.pj_str(scene_digest))
         st.push("time", cutfac.core.pj_f64(time))
         so.push("still", st.finish())
@@ -1105,7 +1105,7 @@ priv fn seq_fr_make_value(
         ""
     } catch {
         cutfac.core.PlanningError.Conflict { message } => message
-        _ => "Invalid storyboard row"
+        cutfac.core.PlanningError.CanvasFull { .. } | cutfac.core.PlanningError.ItemNotFound { .. } | cutfac.core.PlanningError.OutOfSelection { .. } | cutfac.core.PlanningError.CannotRemoveRow { .. } => "Invalid storyboard row"
     }
     if !detail.is_empty() {
         return .Err(error_reply(400, "Cannot make a storyboard row from the video. $detail"))
@@ -1337,7 +1337,7 @@ pub fn seq_film_row_post(
         ""
     } catch {
         cutfac.core.PlanningError.Conflict { message } => message
-        _ => "This plan could not be saved."
+        cutfac.core.PlanningError.CanvasFull { .. } | cutfac.core.PlanningError.ItemNotFound { .. } | cutfac.core.PlanningError.OutOfSelection { .. } | cutfac.core.PlanningError.CannotRemoveRow { .. } => "This plan could not be saved."
     }
     if !validate_error.is_empty() {
         return error_reply(400, "This plan could not be saved.")

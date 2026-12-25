@@ -317,7 +317,7 @@ priv fn compact_json_object(text: str) -> Option<str> {
         let c = std.json.Cursor.new(text)
         c.kind()?
     } catch {
-        _ => return .None
+        std.json.Bad { .. } => return .None
     }
     if kind != .Object {
         return .None
@@ -326,7 +326,7 @@ priv fn compact_json_object(text: str) -> Option<str> {
     try {
         check.skip_value()?
     } catch {
-        _ => return .None
+        std.json.Bad { .. } => return .None
     }
     if !check.at_end() {
         return .None
@@ -334,7 +334,7 @@ priv fn compact_json_object(text: str) -> Option<str> {
     let value = try {
         std.json.Value.parse(text)?
     } catch {
-        _ => return .None
+        std.json.Bad { .. } => return .None
     }
     .Some(std.json.Value.encode(value))
 }

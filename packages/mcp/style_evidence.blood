@@ -180,7 +180,7 @@ priv fn sf_decode_box(v: std.json.Value) -> Option<SfBox> {
         .None => return .None
     }
     let b = SfBox { x, y, width, height }
-    if !sf_box_valid(b.clone()) {
+    if !sf_box_valid(b) {
         return .None
     }
     .Some(b)
@@ -403,7 +403,7 @@ priv fn sf_decode_doc(text: str, production_want: str) -> Option<SfDoc> {
     let value = try {
         std.json.Value.parse(text)?
     } catch {
-        _ => return .None
+        std.json.Bad { .. } => return .None
     }
     if !value.is_object() {
         return .None
@@ -466,7 +466,7 @@ priv fn sf_decode_doc(text: str, production_want: str) -> Option<SfDoc> {
     let shots: Vec<SfShotCheck> = []
     let i: u64 = 0
     while i < shot_list.len() {
-        match sf_decode_shot_check(shot_list[i].clone(), production.clone()) {
+        match sf_decode_shot_check(shot_list[i].clone(), production) {
             .Some(sc) => {
                 let dup = false
                 let k: u64 = 0
@@ -527,8 +527,8 @@ priv fn sf_encode_layer_check(mut out: std.bytes.Bytes, lc: SfLayerCheck) {
     out.push_str("\"layer\":")
     out.push_str(std.json.encode(lc.layer.clone()))
     out.push_str(",\"planned\":")
-    sf_encode_box(mut out, lc.planned.clone())
-    match lc.actual.clone() {
+    sf_encode_box(mut out, lc.planned)
+    match lc.actual {
         .Some(a) => {
             out.push_str(",\"actual\":")
             sf_encode_box(mut out, a)
@@ -544,7 +544,7 @@ priv fn sf_encode_layer_check(mut out: std.bytes.Bytes, lc: SfLayerCheck) {
         }
         .None => {}
     }
-    match lc.apart_at.clone() {
+    match lc.apart_at {
         .Some(at) => {
             out.push_str(",\"apartAt\":{\"frame\":")
             out.push_str(sfg_num_json(at.frame))
@@ -880,7 +880,7 @@ priv fn sf_live_key_opt(
     ws: cutfac.core.Workspace,
     id: str,
 ) -> Option<(Option<SfLive>, str)> needs { std.sys.Fs } {
-    let live = try { sf_live_of(ws, id)? } catch { _ => return .None }
+    let .Ok(live) = try sf_live_of(ws, id) else { return .None }
     match live {
         .Some(l) => .Some((.Some(l.clone()), l.revision.clone())),
         .None => .Some((.None, "none")),
@@ -942,7 +942,7 @@ priv fn sf_view_internal(
                     .Some(prev) => {
                         if prev.by != "auto" {
                             sfg_check_shot(
-                                film.clone(),
+                                film,
                                 target.clone(),
                                 target.number,
                                 prev.frame,
@@ -950,7 +950,7 @@ priv fn sf_view_internal(
                             )
                         } else {
                             let frame = match sfg_best_frame(
-                                film.clone(),
+                                film,
                                 target.id.clone(),
                                 target.style.clone(),
                             ) {
@@ -958,7 +958,7 @@ priv fn sf_view_internal(
                                 .None => 0.0
                             }
                             sfg_check_shot(
-                                film.clone(),
+                                film,
                                 target.clone(),
                                 target.number,
                                 frame,
@@ -968,14 +968,14 @@ priv fn sf_view_internal(
                     }
                     .None => {
                         let frame = match sfg_best_frame(
-                            film.clone(),
+                            film,
                             target.id.clone(),
                             target.style.clone(),
                         ) {
                             .Some(f) => f
                             .None => 0.0
                         }
-                        sfg_check_shot(film.clone(), target.clone(), target.number, frame, "auto")
+                        sfg_check_shot(film, target.clone(), target.number, frame, "auto")
                     }
                 }
                 current.push(check)
@@ -1037,7 +1037,7 @@ priv fn sf_comparison_current(
     let film = sfg_by_scene_film(current.film, adopted)
     let i: u64 = 0
     while i < framed.len() {
-        let .Some(sc) = sf_find_shot(doc.shots.clone(), framed[i].id.clone()) else { return false }
+        let .Some(sc) = sf_find_shot(doc.shots, framed[i].id.clone()) else { return false }
         if sc.number != framed[i].number || sc.time.is_none() {
             return false
         }
@@ -1046,7 +1046,7 @@ priv fn sf_comparison_current(
             .Ok(_) => {}
         }
         let .Some(pair) = sc.pair else { return false }
-        let st = try { ws.stat("$item_dir/$pair")? } catch { _ => return false }
+        let st = try { ws.stat("$item_dir/$pair")? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
         if st.kind != .File || st.nlink > 1 || st.len == 0 {
             return false
         }
@@ -1240,7 +1240,7 @@ priv fn sf_choose_internal(
     if mut_check.pair.is_none() {
         let folder = sf_style_folder(production.clone())
         let pair_rel = "$item_dir/$folder/pair-${target.number}.jpg"
-        let _ = try { ws.remove_file(pair_rel)? } catch { _ => () }
+        let _ = try ws.remove_file(pair_rel)
     }
     sf_view_internal(ws, id, production)?
 }
@@ -1539,7 +1539,7 @@ priv fn sf_prune_pairs(
     keep: Vec<str>,
 ) needs { std.sys.Fs } {
     let folder_wrel = "$item_dir/$folder"
-    let entries = try { ws.list_dir(folder_wrel.clone())? } catch { _ => return }
+    let entries = try { ws.list_dir(folder_wrel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return }
     let i: u64 = 0
     while i < entries.len() {
         if entries[i].kind != .Dir {
@@ -1548,9 +1548,9 @@ priv fn sf_prune_pairs(
             let is_pair = kind.0
             let is_temp = kind.1
             let rel_item = "$folder/$name"
-            if is_temp || (is_pair && !sfg_vec_contains(keep.clone(), rel_item)) {
+            if is_temp || (is_pair && !sfg_vec_contains(keep, rel_item)) {
                 let rel = "$item_dir/$folder/$name"
-                let _ = try { ws.remove_file(rel)?; true } catch { _ => false }
+                let _ = try { ws.remove_file(rel)?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
             }
         }
         i += 1
@@ -1607,8 +1607,8 @@ priv fn sf_fid_opt(st: std.sys.Stat) -> Option<SfFileId> {
 }
 
 priv fn sf_fid_matches(a: Option<SfFileId>, b: Option<SfFileId>) -> bool {
-    match a.clone() {
-        .Some(x) => match b.clone() {
+    match a {
+        .Some(x) => match b {
             .Some(y) => x.dev == y.dev && x.low == y.low && x.high == y.high
             .None => false
         }
@@ -1660,7 +1660,7 @@ priv fn sf_cleanup_owned_temp(ws: cutfac.core.Workspace, rel: str) needs { std.s
     if rel.is_empty() {
         return
     }
-    let _ = try { ws.remove_file(rel.clone())?; true } catch { _ => false }
+    let _ = try { ws.remove_file(rel.clone())?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     ()
 }
 
@@ -1669,7 +1669,7 @@ priv fn sf_cleanup_stages(ws: cutfac.core.Workspace, stages: Vec<SfStagedPair>) 
     while i < stages.len() {
         let temp = stages[i].temp_rel.clone()
         if !temp.is_empty() {
-            let _ = try { ws.remove_file(temp)?; true } catch { _ => false }
+            let _ = try { ws.remove_file(temp)?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
         }
         i += 1
     }
@@ -1680,7 +1680,7 @@ priv fn sf_cleanup_stage_temp(ws: cutfac.core.Workspace, temp_rel: str) needs { 
     if temp_rel.is_empty() {
         return
     }
-    let _ = try { ws.remove_file(temp_rel)?; true } catch { _ => false }
+    let _ = try { ws.remove_file(temp_rel)?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     ()
 }
 
@@ -1860,7 +1860,7 @@ priv fn sf_render_pair_stage(
         sf_cleanup_owned_temp(ws, temp_rel.clone())
         return sf_stage_fail(shot.clone(), number, pair_rel.clone(), "staged pair image is not a fresh regular file")
     }
-    if !sf_fid_matches(temp_id.clone(), sf_fid_opt(st)) {
+    if !sf_fid_matches(temp_id, sf_fid_opt(st)) {
         return sf_stage_fail(shot.clone(), number, pair_rel.clone(), "staged pair image changed while rendering")
     }
     let pair_bytes = try { ws.read_bytes(temp_rel.clone())? } catch { e => {
@@ -1879,7 +1879,7 @@ priv fn sf_render_pair_stage(
         sf_cleanup_owned_temp(ws, temp_rel.clone())
         return sf_stage_fail(shot.clone(), number, pair_rel.clone(), sf_ws_msg(e))
     } }
-    if st_after.kind != .File || st_after.nlink > 1 || !sf_fid_matches(temp_id.clone(), sf_fid_opt(st_after)) {
+    if st_after.kind != .File || st_after.nlink > 1 || !sf_fid_matches(temp_id, sf_fid_opt(st_after)) {
         return sf_stage_fail(shot.clone(), number, pair_rel.clone(), "staged pair image changed before publishing")
     }
     SfStagedPair {
@@ -1925,7 +1925,7 @@ priv fn sf_output_exists(ws: cutfac.core.Workspace, item_dir: str, live: Option<
             if !l.published || l.revision.is_empty() || l.output.is_empty() {
                 return false
             }
-            let st_opt: Option<std.sys.Stat> = try { .Some(ws.stat("$item_dir/${l.output}")?) } catch { _ => .None }
+            let st_opt: Option<std.sys.Stat> = try { .Some(ws.stat("$item_dir/${l.output}")?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
             match st_opt {
                 .Some(st) => st.kind == .File && st.nlink <= 1 && st.len > 0
                 .None => false
@@ -1985,7 +1985,7 @@ priv fn sf_evidence_raw(
         let .Some(target) = target_opt else {
             fail StyleError.Invalid { message: "Shot ${entry.0} has no style frame in this production." }
         }
-        match sfg_check_frame(target, entry.1, film_opt.clone()) {
+        match sfg_check_frame(target, entry.1, film_opt) {
             .Ok(_) => {}
             .Err(message) => fail StyleError.Invalid { message }
         }
@@ -2024,7 +2024,7 @@ priv fn sf_evidence_raw(
     let ci: u64 = 0
     while ci < framed.len() {
         let target = framed[ci].clone()
-        let prev_opt: Option<SfShotCheck> = match previous.clone() {
+        let prev_opt: Option<SfShotCheck> = match previous {
             .Some(doc) => sf_find_shot(doc.shots, target.id.clone())
             .None => .None
         }
@@ -2044,7 +2044,7 @@ priv fn sf_evidence_raw(
                     by = "agent"
                 } else {
                     by = "auto"
-                    match film_opt.clone() {
+                    match film_opt {
                         .Some(f) => {
                             frame = match sfg_best_frame(f, target.id.clone(), target.style.clone()) {
                                 .Some(picked) => picked
@@ -2063,7 +2063,7 @@ priv fn sf_evidence_raw(
                     by = "agent"
                 } else {
                     by = "auto"
-                    match film_opt.clone() {
+                    match film_opt {
                         .Some(f) => {
                             frame = match sfg_best_frame(f, target.id.clone(), target.style.clone()) {
                                 .Some(picked) => picked
@@ -2077,7 +2077,7 @@ priv fn sf_evidence_raw(
                 }
             }
         }
-        let mut_check = match film_opt.clone() {
+        let mut_check = match film_opt {
             .Some(f) => sfg_check_shot(f, target.clone(), target.number, frame, by.clone())
             .None => sfg_check_shot(
                 sfg_blank_film(target.style.width, target.style.height),
@@ -2124,11 +2124,11 @@ priv fn sf_evidence_raw(
                         expected_pairs += 1
                         let stage = sf_render_pair_stage(
                             ws,
-                            item_dir.clone(),
-                            args.feedback_id.clone(),
+                            item_dir,
+                            args.feedback_id,
                             target.id.clone(),
                             target.number,
-                            live_out0.clone(),
+                            live_out0,
                             target.style.clone(),
                             t,
                         )

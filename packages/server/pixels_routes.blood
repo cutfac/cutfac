@@ -342,7 +342,7 @@ priv fn px_value_f64(v: view std.json.Value) -> Option<f64> {
         return .Some(n.to_f64())
     }
     if v.as_str() is .Some(s) {
-        return try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+        return try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => .None }
     }
     .None
 }
@@ -364,15 +364,15 @@ priv fn px_rate_valid(num: u64, den: u64) -> bool {
 priv fn px_rate(s: str) -> Option<(u64, u64)> {
     let parts = s.trim().split("/")
     if parts.len() == 2 {
-        let num = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return .None }
-        let den = try { std.num.parse_u64(parts[1].trim())? } catch { _ => return .None }
+        let num = try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let den = try { std.num.parse_u64(parts[1].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         if px_rate_valid(num, den) {
             return .Some((num, den))
         }
         return .None
     }
     if parts.len() == 1 {
-        let num = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return .None }
+        let num = try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         if px_rate_valid(num, 1) {
             return .Some((num, 1))
         }
@@ -395,7 +395,7 @@ priv fn px_rotation(video: std.json.Value) -> f64 {
     }
     if cutfac.core.fm_get(video, "tags") is .Some(tags) {
         if cutfac.core.fm_get_str(tags, "rotate") is .Some(raw) {
-            let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw.trim())?) } catch { _ => .None }
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw.trim())?) } catch { std.Malformed { .. } => .None }
             if parsed is .Some(r) {
                 return r
             }
@@ -438,7 +438,7 @@ priv fn px_probe(path: str) -> Result<PxProbe, HttpReply> needs { std.sys.Proces
     let text_opt: Option<str> = try {
         .Some(std.text.from_utf8_slice(run.stdout.view_of())?)
     } catch {
-        _ => .None
+        std.Malformed { .. } => .None
     }
     let text = match text_opt {
         .Some(v) => v
@@ -447,7 +447,7 @@ priv fn px_probe(path: str) -> Result<PxProbe, HttpReply> needs { std.sys.Proces
     let root_opt: Option<std.json.Value> = try {
         .Some(std.json.Value.parse(text)?)
     } catch {
-        _ => .None
+        std.json.Bad { .. } => .None
     }
     let root = match root_opt {
         .Some(v) => v
@@ -931,7 +931,7 @@ priv fn px_caption_tools(
         ws.mkdir(PX_PREVIEWS_DIR)?
         true
     } catch {
-        _ => false
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
     }
     if !dir_ok {
         return .None
@@ -948,14 +948,10 @@ priv fn px_caption_tools(
         let exists = try {
             ws.exists(rel.clone())?
         } catch {
-            _ => true
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true
         }
         if !exists {
-            let abs = try {
-                ws.checked_path(rel.clone())?
-            } catch {
-                _ => ""
-            }
+            let abs = (ws.checked_path(rel.clone()) ?? "")
             if !abs.is_empty() {
                 tight_rel = rel
                 tight_abs = abs
@@ -983,7 +979,7 @@ priv fn px_caption_tools(
     ]
     let prun = px_run_bytes("pango-view", pango_args, PX_CHUNK_BYTES, PX_TOOL_TIMEOUT_NS)
     if !prun.ok {
-        let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { _ => false }
+        let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
         return .None
     }
     let canvas = "color=c=black@0.0:s=${width}x${height},format=rgba"
@@ -1009,7 +1005,7 @@ priv fn px_caption_tools(
         "pipe:1",
     ]
     let frun = px_run_bytes("ffmpeg", ff_args, PX_MAX_CAPTION_PNG_BYTES, PX_TOOL_TIMEOUT_NS)
-    let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { _ => false }
+    let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     if !frun.spawned || !frun.ok || frun.timed_out || frun.truncated {
         return .None
     }
@@ -1051,7 +1047,7 @@ priv fn px_caption_post(ws: cutfac.core.Workspace, body: str) -> HttpReply needs
     let parsed_opt: Option<std.json.Value> = try {
         .Some(std.json.Value.parse(body)?)
     } catch {
-        _ => .None
+        std.json.Bad { .. } => .None
     }
     let root = match parsed_opt {
         .Some(v) => v
@@ -1112,7 +1108,7 @@ priv fn px_caption_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs
         cutfac.core.WorkspaceError.Io { .. } => return px_error_reply(404, "Composition unavailable")
         cutfac.core.WorkspaceError.InvalidConfig { message } => return px_error_reply(400, message)
     }
-    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(response)?) } catch { _ => .None }
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(response)?) } catch { std.json.Bad { .. } => .None }
     let root = match parsed_opt {
         .Some(v) => v
         .None => return px_error_reply(500, "Invalid composition response"),
@@ -1186,7 +1182,7 @@ priv fn px_caption_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs
 // Scrub contact sheets
 
 priv fn px_scrub_parse(body: str) -> Result<PxScrubSpec, HttpReply> {
-    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { _ => .None }
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
     let root = match parsed_opt {
         .Some(v) => v
         .None => return .Err(px_error_reply(400, "Invalid JSON payload")),
@@ -1365,8 +1361,8 @@ priv fn px_strip_aspect_prefix(move name: str) -> str {
     if parts.len() != 2 {
         return name
     }
-    let a = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return name }
-    let b = try { std.num.parse_u64(parts[1].trim())? } catch { _ => return name }
+    let a = try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return name }
+    let b = try { std.num.parse_u64(parts[1].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return name }
     if a == 0 || b == 0 {
         return name
     }
@@ -1386,7 +1382,7 @@ fn px_source_output(ws: cutfac.core.Workspace, item_rel: str, media: str) -> Res
     let taken = try {
         ws.exists("$item_rel/$first")?
     } catch {
-        _ => true
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true
     }
     if !taken {
         return .Ok(first)
@@ -1397,7 +1393,7 @@ fn px_source_output(ws: cutfac.core.Workspace, item_rel: str, media: str) -> Res
         let exists = try {
             ws.exists("$item_rel/$candidate")?
         } catch {
-            _ => true
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true
         }
         if !exists {
             return .Ok(candidate)
@@ -1507,12 +1503,12 @@ fn px_source_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std
     w.end_array()
     w.end_object()
     let raw_film = w.finish()
-    let comp_opt: Option<cutfac.core.Composition> = try { .Some(cutfac.core.decode_composition(raw_film.clone())?) } catch { _ => .None }
+    let comp_opt: Option<cutfac.core.Composition> = try { .Some(cutfac.core.decode_composition(raw_film.clone())?) } catch { cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } => .None }
     let comp = match comp_opt {
         .Some(v) => v
         .None => return px_error_reply(400, "This video cannot be edited directly."),
     }
-    let film_opt: Option<std.json.Value> = try { .Some(cutfac.core.film_normalized(comp.clone())?) } catch { _ => .None }
+    let film_opt: Option<std.json.Value> = try { .Some(cutfac.core.film_normalized(comp.clone())?) } catch { cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } => .None }
     let film = match film_opt {
         .Some(v) => v
         .None => return px_error_reply(400, "This video cannot be edited directly."),

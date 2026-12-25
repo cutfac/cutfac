@@ -135,7 +135,7 @@ priv fn transport_query_decode(raw: str) -> Option<str> {
             i += 1
         }
     }
-    let text: Option<str> = try { .Some(out.to_str()?) } catch { _ => .None }
+    let text: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
     text
 }
 
@@ -592,7 +592,7 @@ priv fn transport_url_decode_path(raw: str) -> Option<str> {
             i += 1
         }
     }
-    let text: Option<str> = try { .Some(out.to_str()?) } catch { _ => .None }
+    let text: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
     let .Some(s) = text else { return .None }
     let j: u64 = 0
     while j < s.len() {
@@ -623,7 +623,7 @@ priv fn transport_decode_segment(raw: str) -> Option<str> {
         out.push_byte(b)
         i += 1
     }
-    let text: Option<str> = try { .Some(out.to_str()?) } catch { _ => .None }
+    let text: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
     let .Some(s) = text else { return .None }
     if s.is_empty() || s == "." || s == ".." { return .None }
     let j: u64 = 0
@@ -756,17 +756,17 @@ priv fn transport_range_for(header: str, total: u64) -> TRangeKind {
     if start_raw.is_empty() && end_raw.is_empty() { return .Whole }
     if total == 0 { return .Unsatisfiable }
     if start_raw.is_empty() {
-        let suffix: u64 = try { std.text.parse_u64(end_raw)? } catch { _ => return .Unsatisfiable }
+        let suffix: u64 = try { std.text.parse_u64(end_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Unsatisfiable }
         if suffix == 0 { return .Unsatisfiable }
         if suffix >= total { return .Partial { start: 0, end: total - 1 } }
         return .Partial { start: total - suffix, end: total - 1 }
     }
-    let start: u64 = try { std.text.parse_u64(start_raw)? } catch { _ => return .Unsatisfiable }
+    let start: u64 = try { std.text.parse_u64(start_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Unsatisfiable }
     if start >= total { return .Unsatisfiable }
     if end_raw.is_empty() {
         return .Partial { start, end: total - 1 }
     }
-    let end_val: u64 = try { std.text.parse_u64(end_raw)? } catch { _ => return .Unsatisfiable }
+    let end_val: u64 = try { std.text.parse_u64(end_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Unsatisfiable }
     if start > end_val { return .Unsatisfiable }
     let end = if end_val >= total { total - 1 } else { end_val }
     .Partial { start, end }

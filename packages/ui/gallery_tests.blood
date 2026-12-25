@@ -261,7 +261,7 @@ priv fn gallery_test_make_red_mp4(abs_path: str) -> bool needs { std.sys.Process
             _ => false,
         }
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     ok
 }

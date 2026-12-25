@@ -136,20 +136,20 @@ priv fn transport_resolve_web_root(web_dir: str) -> str needs { std.sys.Fs } {
     let lst: Option<std.sys.Stat> = try {
         .Some(std.sys.Fs.lstat(raw.clone())?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
     let .Some(initial) = lst else { return "" }
     if initial.kind != std.sys.FileKind.Dir { return "" }
     let resolved: Option<str> = try {
         .Some(std.sys.Fs.resolve(raw.clone())?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
     let .Some(root) = resolved else { return "" }
     let st: Option<std.sys.Stat> = try {
         .Some(std.sys.Fs.lstat(root.clone())?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
     let .Some(info) = st else { return "" }
     if info.kind != std.sys.FileKind.Dir { return "" }
@@ -170,7 +170,7 @@ priv fn transport_bind_listener(host: str, port: u16, quiet: bool) -> Option<(i3
         let parsed: Option<std.sys.SocketAddr> = try {
             .Some(std.sys.SocketAddr.parse_ip(h.clone(), port)?)
         } catch {
-            _ => .None
+            std.Malformed { .. } => .None
         }
         parsed
     }
@@ -217,7 +217,7 @@ priv fn transport_bind_listener(host: str, port: u16, quiet: bool) -> Option<(i3
     let port_res: Option<u16> = try {
         .Some(std.sys.Net.local_port(lfd2)?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
     let _ = std.os.into_raw(move lfd2)
     let bound_port = port_res ?? port
@@ -236,7 +236,7 @@ priv fn transport_listen_address(host: str, bound_port: u16) -> str {
 }
 
 priv fn transport_close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
-    let _ = try { std.sys.Signals.close(watcher)? } catch { _ => () }
+    let _ = try std.sys.Signals.close(watcher)
 }
 
 priv fn transport_shutdown_code(watcher: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Signals } {
@@ -288,7 +288,7 @@ priv fn transport_serve_board(
         let _pumped: u64 = try {
             cutfac.core.pump_runs(ws, mut runner)?
         } catch {
-            _ => 0
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => 0
         }
         let delay = tserver_cycle(mut srv)
         // Only this listener has desktop authority. Drain completed requests before
@@ -310,11 +310,7 @@ priv fn transport_serve_board(
         }
     }
     tserver_cleanup(mut srv)
-    let _stopped: () = try {
-        cutfac.core.stop_runs(ws, mut runner)?
-    } catch {
-        _ => ()
-    }
+    let _ = try cutfac.core.stop_runs(ws, mut runner)
     code
 }
 
@@ -724,7 +720,7 @@ priv fn tconn_advance_reading(mut srv: TServer, fd: i32, mut c: TConn) needs { s
                 let raw_opt: Option<str> = try {
                     .Some(std.bytes.to_str(c.inbox.view_range(0, head_end))?)
                 } catch {
-                    _ => .None
+                    std.Malformed { .. } => .None
                 }
                 let .Some(raw) = raw_opt else {
                     tconn_queue_error(srv, mut c, 400, "Malformed HTTP request")
@@ -842,7 +838,7 @@ priv fn tconn_dispatch_body(mut srv: TServer, fd: i32, mut c: TConn) needs { std
         try {
             .Some(std.bytes.to_str(c.inbox.view_range(c.body_start, end))?)
         } catch {
-            _ => .None
+            std.Malformed { .. } => .None
         }
     }
     let .Some(body) = body_opt else {
@@ -879,7 +875,7 @@ priv fn transport_spool_open(ws: cutfac.core.Workspace, now: u64, fd: i32) -> Op
         ws.mkdir(TRANSPORT_SPOOL_DIR)?
         true
     } catch {
-        _ => false
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
     }
     if !dirs_ok { return .None }
     let pid = std.sys.Process.pid().to_u64()
@@ -890,7 +886,7 @@ priv fn transport_spool_open(ws: cutfac.core.Workspace, now: u64, fd: i32) -> Op
         let full_opt: Option<str> = try {
             .Some(ws.checked_path(rel.clone())?)
         } catch {
-            _ => .None
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
         let .Some(full) = full_opt else { return .None }
         let opened: Result<std.os.Fd, std.sys.IoError> = try {
@@ -924,7 +920,7 @@ priv fn tconn_finalize_upload(mut srv: TServer, mut c: TConn) needs { std.sys.Fs
     let abs_opt: Option<str> = try {
         .Some(srv.ws.checked_path(rel)?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     let .Some(abs) = abs_opt else {
         tconn_spool_cleanup(srv.ws, mut c)
@@ -1414,7 +1410,7 @@ priv fn transport_web_lookup(root: str, segs: Vec<str>) -> TStaticLookup needs {
         let st: Option<std.sys.Stat> = try {
             .Some(std.sys.Fs.lstat(full.clone())?)
         } catch {
-            _ => .None
+            std.sys.IoError { .. } => .None
         }
         let .Some(info) = st else {
             return .Missing

@@ -1943,7 +1943,7 @@ priv fn cpr_place_alternatives(
         let k: u64 = 0
         while k < items.len() {
             if pj_get_str(items[k].clone(), "id") == .Some(src_id.clone()) {
-                mut_origin = .Some(sized[k].clone())
+                mut_origin = .Some(sized[k])
                 break
             }
             k += 1
@@ -1989,7 +1989,7 @@ priv fn cpr_place_alternatives(
     let mut_moves: Vec<(str, f64)> = []
     let mi: u64 = 0
     while mi < sized.len() {
-        let s = sized[mi].clone()
+        let s = sized[mi]
         let item_id = pj_get_str(items[mi], "id") ?? ""
         if item_id != mut_source_id {
             let mut_in_band = false
@@ -2044,7 +2044,7 @@ priv fn cpr_place_alternatives(
 
 priv fn cpr_unwrap_size(v: Option<CprSize>) -> CprSize {
     if v is .Some(found) {
-        return found.clone()
+        return found
     }
     CprSize {}
 }

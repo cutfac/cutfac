@@ -220,7 +220,7 @@ priv fn eng_has_field(cur: std.json.Cursor, key: str) -> bool {
 
 priv fn eng_get_str(cur: std.json.Cursor, key: str) -> str {
     let .Some(field) = eng_field(cur, key) else { return "" }
-    try { field.as_str()? } catch { std.json.Bad { .. } => "" }
+    (match try field.as_str() { .Ok(v) => v, .Err(_) => "" })
 }
 
 priv fn eng_get_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
@@ -281,8 +281,8 @@ priv fn eng_keys_match(raw: str, required: Vec<str>, optional: Vec<str>) -> bool
             let i: u64 = 0
             while i < n {
                 let key = std.buf.view_of(keys)[i]
-                if !eng_list_has(required.clone(), key.clone()) &&
-                    !eng_list_has(optional.clone(), key.clone()) {
+                if !eng_list_has(required, key.clone()) &&
+                    !eng_list_has(optional, key.clone()) {
                     return false
                 }
                 let j: u64 = 0
@@ -328,7 +328,7 @@ priv fn eng_item_ok(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.
         let _ = cutfac.core.get_item(ws, id)?
         true
     } catch {
-        _ => false
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
     }
 }
 
@@ -400,7 +400,7 @@ priv fn eng_work_on(ws: cutfac.core.Workspace, id: str) -> Result<(), HttpReply>
 }
 
 priv fn eng_active_run(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
-    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { _ => return false }
+    let runs = try { cutfac.core.run_history(ws, id.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     let i: u64 = 0
     while i < runs.len() {
         let status = runs[i].status.clone()
@@ -454,7 +454,7 @@ priv fn eng_parse_value(raw: str) -> Option<std.json.Value> {
     try {
         .Some(std.json.Value.parse(raw)?)
     } catch {
-        _ => .None
+        std.json.Bad { .. } => .None
     }
 }
 
@@ -572,7 +572,7 @@ priv fn eng_source_base(
         let _ = cutfac.core.decode_composition(text.clone())?
         true
     } catch {
-        _ => false
+        cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } => false
     }
     if !decodes {
         return .Err(eng_error_reply(500, "Source film response was invalid"))
@@ -603,7 +603,7 @@ priv fn eng_source_seed_cleanup(
                     cutfac.core.film_rev_write_text(ws.clone(), manifest_rel, text)?
                     true
                 } catch {
-                    _ => false
+                    cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
                 }
             }
             .None => ()
@@ -1440,13 +1440,13 @@ priv fn eng_process_alive(pid: u64) -> bool needs { std.sys.Process } {
         std.sys.Process.kill(pid, 0)?
         true
     } catch {
-        _ => false
+        std.os.Errno { .. } => false
     }
 }
 
 priv fn eng_state_mtime_ms(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.sys.Fs } {
-    let full = try { ws.checked_path(rel)? } catch { _ => return 0 }
-    let st = try { std.sys.Fs.stat(full)? } catch { _ => return 0 }
+    let full = try { ws.checked_path(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return 0 }
+    let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return 0 }
     let ns = st.modified.ns
     if ns <= 0 { 0 } else { (ns / 1000000).to_u64() }
 }
@@ -1455,7 +1455,7 @@ priv fn eng_state_mtime_ms(ws: cutfac.core.Workspace, rel: str) -> u64 needs { s
 /// process is gone reads as stopped at the state file's mtime, without its live preview.
 priv fn eng_read_render_state(ws: cutfac.core.Workspace, id: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process } {
     let rel = eng_render_state_rel(id.clone())
-    let raw = try { ws.read_text(rel.clone())? } catch { _ => return .None }
+    let raw = try { ws.read_text(rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     if raw.trim().is_empty() { return .None }
     let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
     if !value.is_object() { return .None }
@@ -1494,7 +1494,7 @@ priv fn eng_state_text(state: Option<std.json.Value>) -> str {
 priv fn eng_render_stopped_marker(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
     let rel = eng_render_state_rel(id.clone())
     let raw = try { ws.read_text(rel)? } catch {
-        _ => return (try { ws.exists(eng_render_stop_rel(id.clone(), ""))? } catch { _ => false })
+        _ => return (try { ws.exists(eng_render_stop_rel(id.clone(), ""))? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false })
     }
     let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return false }
     if !value.is_object() { return false }
@@ -1508,7 +1508,7 @@ priv fn eng_render_stopped_marker(ws: cutfac.core.Workspace, id: str) -> bool ne
             mut_job = name
         }
     }
-    try { ws.exists(eng_render_stop_rel(id, mut_job))? } catch { _ => false }
+    try { ws.exists(eng_render_stop_rel(id, mut_job))? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
 }
 
 priv fn eng_render_stop(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -1674,11 +1674,10 @@ priv fn eng_retain_master(ws: cutfac.core.Workspace, id: str, src_rel: str, dige
         }
         // Publish complete bytes exclusively. A concurrent winner is usable only
         // if the read-back below confirms it has the same digest.
-        try {
-            let _ = ws.sample_write_new(dest_rel.clone(), bytes)?
-        } catch {
-            cutfac.core.WorkspaceError.InvalidConfig { .. } => ()
-            err => return .Err(eng_workspace_reply(err, "Could not retain the export"))
+        match try ws.sample_write_new(dest_rel.clone(), bytes) {
+            .Ok(_) => ()
+            .Err(cutfac.core.WorkspaceError.InvalidConfig { .. }) => ()
+            .Err(err) => return .Err(eng_workspace_reply(err, "Could not retain the export"))
         }
     }
     let copied = try { ws.read_bytes(dest_rel.clone())? } catch {
@@ -1920,13 +1919,13 @@ priv fn eng_safe_media_name(name: str) -> bool {
 }
 
 priv fn eng_media_exists(ws: cutfac.core.Workspace, rel: str) -> bool needs { std.sys.Fs } {
-    if !(try { ws.exists(rel)? } catch { _ => false }) { return false }
-    let full = try { ws.checked_path(rel)? } catch { _ => return false }
+    if !(try { ws.exists(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }) { return false }
+    let full = try { ws.checked_path(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     try {
         let st = std.sys.Fs.stat(full)?
         st.kind == .File
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
 }
 
@@ -1968,12 +1967,12 @@ priv fn eng_frame_rate(ws: cutfac.core.Workspace, query: str) -> HttpReply needs
 }
 
 priv fn eng_parse_f64(raw: str) -> Option<f64> {
-    try { .Some(std.num.parse_f64(raw.trim())?) } catch { _ => .None }
+    try { .Some(std.num.parse_f64(raw.trim())?) } catch { std.Malformed { .. } => .None }
 }
 
 priv fn eng_stat_matches(ws: cutfac.core.Workspace, src_rel: str, mtime: f64, size: f64) -> bool needs { std.sys.Fs } {
-    let full = try { ws.checked_path(src_rel)? } catch { _ => return false }
-    let st = try { std.sys.Fs.stat(full)? } catch { _ => return false }
+    let full = try { ws.checked_path(src_rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
+    let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return false }
     if st.kind != .File { return false }
     if (st.len.to_f64() - size).abs() > 0.5 { return false }
     let ns = st.modified.ns.to_f64()
@@ -1991,7 +1990,7 @@ priv fn eng_valid_jpeg_url(raw: str, max_bytes: u64) -> bool {
     let decoded = try {
         std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
     } catch {
-        _ => return false
+        std.Malformed { .. } => return false
     }
     if decoded.len() < 4 || decoded.len() > max_bytes { return false }
     if decoded[0] != 0xff || decoded[1] != 0xd8 || decoded[2] != 0xff {
@@ -2081,7 +2080,7 @@ priv fn eng_preview_get(ws: cutfac.core.Workspace, query: str) -> HttpReply need
         return eng_json_reply(200, "null")
     }
     let cache_rel = eng_preview_cache_rel(src.clone())
-    let raw = try { ws.read_text(cache_rel)? } catch { _ => return eng_json_reply(200, "null") }
+    let raw = try { ws.read_text(cache_rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return eng_json_reply(200, "null") }
     if !eng_valid_json(raw) {
         return eng_json_reply(200, "null")
     }
@@ -2182,7 +2181,7 @@ priv fn eng_preview_post(ws: cutfac.core.Workspace, body: str) -> HttpReply need
         ws.write_text(cache_rel, cache.finish())?
         true
     } catch {
-        _ => false
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
     }
     let saved = saved0 && eng_stat_matches(ws, src, mtime, size)
     let w = std.json.Writer.new()

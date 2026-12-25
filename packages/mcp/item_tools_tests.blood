@@ -265,7 +265,7 @@ test "list_open_feedback, resolve_feedback, and save_variant use actual item sta
                 let _ = fc.field("variant")?.field("revision")?.as_str()?
                 true
             } catch {
-                _ => false
+                std.json.Bad { .. } => false
             }
             assert !has_rev
             let first_file = fc.field("variant")?.field("file")?.as_str()?

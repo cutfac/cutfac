@@ -36,11 +36,12 @@ priv fn er_json_field(raw: str, key: str) -> str {
     let .Some(cur) = eng_json_object(raw) else { return "" }
     let s = eng_get_str(cur, key.clone())
     if !s.is_empty() { return s }
-    let b = try {
+    let b = match try {
         let v = cur.field(key)?.as_bool()?
         if v { "true" } else { "false" }
-    } catch {
-        _ => ""
+    } {
+        .Ok(v) => v
+        .Err(_) => ""
     }
     b
 }

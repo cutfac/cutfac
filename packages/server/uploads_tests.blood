@@ -97,7 +97,7 @@ priv fn upl_t_uploads_clean(ws: cutfac.core.Workspace) -> bool needs { std.sys.F
     let entries: Vec<std.sys.DirEntry> = try {
         ws.list_dir(".cutfac/uploads")?
     } catch {
-        _ => return true
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return true
     }
     entries.len() == 0
 }

@@ -71,7 +71,7 @@ priv fn mt_arg_object(args: str) -> Option<std.json.Cursor> {
     if trimmed.is_empty() {
         return .Some(std.json.Cursor.new("{}"))
     }
-    let _ = try { std.json.Value.parse(args)? } catch { _ => return .None }
+    let _ = try { std.json.Value.parse(args)? } catch { std.json.Bad { .. } => return .None }
     let c = std.json.Cursor.new(args)
     let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
     if kind != .Object {
@@ -86,12 +86,12 @@ priv fn mt_fields_ok(c: std.json.Cursor, allowed: Vec<str>) -> bool {
     let it = c
     let seen: Vec<str> = []
     loop {
-        let next = try { it.next_field()? } catch { _ => return false }
+        let next = try { it.next_field()? } catch { std.json.Bad { .. } => return false }
         let .Some(field) = next else { break }
-        let key = try { field.key_str()? } catch { _ => return false }
+        let key = try { field.key_str()? } catch { std.json.Bad { .. } => return false }
         if !allowed.contains(key.clone()) || seen.contains(key.clone()) { return false }
-        let value = try { c.field(key)? } catch { _ => return false }
-        let kind = try { value.kind()? } catch { _ => return false }
+        let value = try { c.field(key)? } catch { std.json.Bad { .. } => return false }
+        let kind = try { value.kind()? } catch { std.json.Bad { .. } => return false }
         if kind == .Null { return false }
         seen.push(key.clone())
     }
@@ -194,7 +194,7 @@ priv fn mt_raw_field_any(c: std.json.Cursor, key: str) -> Option<str> {
 priv fn mt_field_string(raw: str, key: str) -> str {
     let c = std.json.Cursor.new(raw)
     match try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None } {
-        .Some(fc) => try { fc.as_str()? } catch { std.json.Bad { .. } => "" }
+        .Some(fc) => (match try fc.as_str() { .Ok(v) => v, .Err(_) => "" })
         .None => ""
     }
 }
@@ -413,12 +413,12 @@ priv fn mt_state_json(s: mt_RenderJobState) -> str {
 // Serialize claims and terminal transitions with publication. Never adopt another
 // writer's receipt, even if the item and composition revision happen to match.
 priv fn mt_write_job_state(ws: cutfac.core.Workspace, s: mt_RenderJobState, expected: str) -> bool needs { std.sys.Fs } {
-    let lock = try { ws.lock_edit()? } catch { _ => return false }
+    let lock = try { ws.lock_edit()? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     defer cutfac.core.unlock_edit(move lock)
     let rel = mt_render_state_rel(s.item)
-    let exists = try { ws.exists(rel)? } catch { _ => return false }
+    let exists = try { ws.exists(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     let prior = if exists {
-        try { ws.read_text(rel)? } catch { _ => return false }
+        try { ws.read_text(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     } else { "" }
     if s.status == "running" {
         if exists {
@@ -442,14 +442,14 @@ priv fn mt_write_job_state(ws: cutfac.core.Workspace, s: mt_RenderJobState, expe
         if info.revision != s.revision { return false }
         let .Some(mark) = cutfac.core.film_rev_read_published_for_file(ws, s.item, s.output) else { return false }
         if mark.revision != s.revision || mark.digest != s.digest { return false }
-        let dir = try { cutfac.core.item_dir(ws, s.item)? } catch { _ => return false }
-        let bytes = try { ws.read_bytes("$dir/${s.output}")? } catch { _ => return false }
+        let dir = try { cutfac.core.item_dir(ws, s.item)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
+        let bytes = try { ws.read_bytes("$dir/${s.output}")? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
         if bytes.is_empty() || cutfac.core.film_rev_sha256_vec(bytes) != s.digest { return false }
     }
     try {
         ws.write_text(rel, mt_state_json(s))?
         true
-    } catch { _ => false }
+    } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
 }
 
 priv fn mt_render_failure(ws: cutfac.core.Workspace, job: mt_RenderJobState, expected: str, message: str, report: bool) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
@@ -494,7 +494,7 @@ priv fn mt_gpu_marker(film: str) -> bool {
 }
 
 priv fn mt_live_film_uses_gpu(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
-    let live = try { cutfac.core.compose_json(ws, id, "{}")? } catch { _ => return false }
+    let live = try { cutfac.core.compose_json(ws, id, "{}")? } catch { cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     let comp = match mt_raw_field_any(std.json.Cursor.new(live), "composition") {
         .Some(c) => c
         .None => return false
@@ -524,7 +524,7 @@ priv fn mt_has_stop(ws: cutfac.core.Workspace, item: str, job_id: str) -> bool n
     try {
         ws.exists(mt_stop_marker_rel(item, job_id))?
     } catch {
-        _ => true
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true
     }
 }
 
@@ -619,9 +619,9 @@ priv fn mt_legacy_comp_lossless(raw: str) -> bool {
     let c = std.json.Cursor.new(raw)
     if !mt_fields_ok(c, ["fps", "width", "height", "scenes"]) { return false }
     if mt_u64_field(c, "fps").is_none() || mt_u64_field(c, "width").is_none() || mt_u64_field(c, "height").is_none() { return false }
-    let it = try { c.field("scenes")? } catch { _ => return false }
+    let it = try { c.field("scenes")? } catch { std.json.Bad { .. } => return false }
     loop {
-        let next = try { it.next_elem()? } catch { _ => return false }
+        let next = try { it.next_elem()? } catch { std.json.Bad { .. } => return false }
         let .Some(scene) = next else { break }
         if !mt_fields_ok(scene, ["id", "frames", "source", "captions"]) { return false }
         if mt_req_nonempty(scene, "id").is_none() || mt_read_opt_u64(scene, "frames") == 0 { return false }
@@ -1236,7 +1236,7 @@ priv fn mt_aspect_from_filename(name: str) -> str {
     if !name.starts_with("[") {
         return ""
     }
-    let end = try { name.find("]")? } catch { _ => return "" }
+    let end = match try name.find("]") { .Ok(v) => v, .Err(_) => return "" }
     if end <= 1 {
         return ""
     }
@@ -1330,7 +1330,7 @@ struct mt_LiveFilmInfo {
 }
 
 priv fn mt_live_film_info(ws: cutfac.core.Workspace, id: str) -> Option<mt_LiveFilmInfo> needs { std.sys.Fs } {
-    let live = try { cutfac.core.compose_json(ws, id, "{}")? } catch { _ => return .None }
+    let live = try { cutfac.core.compose_json(ws, id, "{}")? } catch { cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     let comp = match mt_raw_field_any(std.json.Cursor.new(live), "composition") {
         .Some(c) => c
         .None => return .None
@@ -1380,7 +1380,7 @@ priv fn mt_live_film_info(ws: cutfac.core.Workspace, id: str) -> Option<mt_LiveF
 }
 
 priv fn mt_report_add_check(report: str, name: str, ok: bool, detail: str) -> str {
-    let pos = try { report.find("],\"ok\":")? } catch { _ => return report.clone() }
+    let pos = match try report.find("],\"ok\":") { .Ok(v) => v, .Err(_) => return report.clone() }
     let check = std.bytes.Bytes.with_capacity(96)
     check.push_str("{\"name\":")
     check.push_str(mt_jstr(name))
@@ -1436,7 +1436,7 @@ priv fn mt_stream_starts(abs: str) -> Option<(f64, f64)> needs { std.sys.Process
                                 .None => ""
                             }
                             if !st_raw.is_empty() {
-                                let st = try { std.num.parse_f64(st_raw)? } catch { _ => -1.0 }
+                                let st = try { std.num.parse_f64(st_raw)? } catch { std.Malformed { .. } => -1.0 }
                                 if st >= 0.0 {
                                     if ct == "video" && v_start.is_none() {
                                         v_start = .Some(st)
@@ -1464,7 +1464,7 @@ priv fn mt_verify_item_call(ws: cutfac.core.Workspace, id: str) -> ToolCallOutco
     } catch {
         e => return .ToolError { message: mt_ws_err(e) }
     }
-    let exists = try { ws.exists(item_dir.clone())? } catch { _ => false }
+    let exists = try { ws.exists(item_dir.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     if !exists {
         return .ToolError { message: "Item not found: $id" }
     }
@@ -1476,7 +1476,7 @@ priv fn mt_verify_item_call(ws: cutfac.core.Workspace, id: str) -> ToolCallOutco
         let name = entries[i].name.clone()
         if entries[i].kind == .File && mt_video_kind(name.clone()) {
             let rel = "$item_dir/$name"
-            let abs = try { ws.checked_path(rel)? } catch { _ => "" }
+            let abs = (match try ws.checked_path(rel) { .Ok(v) => v, .Err(_) => "" })
             if abs.is_empty() { return .ToolError { message: "Cannot inspect video: $name" } }
             let (ok, raw) = mt_probe_video_report(abs, name)
             reports.push(raw)
@@ -1489,14 +1489,14 @@ priv fn mt_verify_item_call(ws: cutfac.core.Workspace, id: str) -> ToolCallOutco
     let info_opt = mt_live_film_info(ws, id.clone())
     if info_opt.is_none() {
         let live_rel = cutfac.core.film_rev_live_rel(ws, id)
-        let unreadable = try { ws.exists(live_rel)? } catch { _ => true }
+        let unreadable = try { ws.exists(live_rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true }
         if unreadable {
             return .ToolError { message: "Cannot verify the live composition." }
         }
     }
     if info_opt is .Some(info) {
         let rel = "$item_dir/${info.output}"
-        let present = try { ws.exists(rel.clone())? } catch { _ => false }
+        let present = try { ws.exists(rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
         let output_idx: u64 = 0
         let have_idx = false
         let r: u64 = 0
@@ -1517,7 +1517,7 @@ priv fn mt_verify_item_call(ws: cutfac.core.Workspace, id: str) -> ToolCallOutco
             reports.push(out.to_str() ?? "{}")
             all_ok = false
         } else {
-            let abs = try { ws.checked_path(rel.clone())? } catch { _ => "" }
+            let abs = (match try ws.checked_path(rel.clone()) { .Ok(v) => v, .Err(_) => "" })
             if !have_idx && !abs.is_empty() {
                 let (ok, raw) = mt_probe_video_report(abs.clone(), info.output.clone())
                 reports.push(raw)
@@ -1530,7 +1530,7 @@ priv fn mt_verify_item_call(ws: cutfac.core.Workspace, id: str) -> ToolCallOutco
             if !have_idx { return .ToolError { message: "Cannot inspect the film output." } }
             if have_idx {
                 let mut_report = reports[output_idx].clone()
-                let probe_out = try { cutfac.core.probe_media(abs)? } catch { _ => return .ToolError { message: "Could not probe ${info.output}" } }
+                let probe_out = try { cutfac.core.probe_media(abs)? } catch { cutfac.core.MediaError.ToolUnavailable { .. } | cutfac.core.MediaError.CommandFailed { .. } | cutfac.core.MediaError.ParseFailed { .. } => return .ToolError { message: "Could not probe ${info.output}" } }
                 let frames_ok = info.total_frames > 0 && probe_out.frame_count == info.total_frames
                 mut_report = mt_report_add_check(mut_report, "frames", frames_ok, "${info.total_frames} frames expected, video has ${probe_out.frame_count} frames")
                 if !frames_ok {
@@ -1573,7 +1573,7 @@ priv fn mt_verify_item_call(ws: cutfac.core.Workspace, id: str) -> ToolCallOutco
                             let actual = cutfac.core.film_rev_sha256_vec(bytes)
                             actual == p.digest
                         } catch {
-                            _ => false
+                            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
                         }
                         let digest_detail = if digest_ok {
                             "rendered file matches the published digest"
@@ -1754,11 +1754,7 @@ priv fn mt_parse_pts_times(text: str) -> Vec<f64> {
     let out: Vec<f64> = []
     let cursor: u64 = 0
     loop {
-        let idx = try {
-            text.find_from("pts_time:", cursor)?
-        } catch {
-            _ => break
-        }
+        let .Ok(idx) = try text.find_from("pts_time:", cursor) else { break }
         let start = idx + 9
         let end = start
         while end < text.len() {
@@ -1771,7 +1767,7 @@ priv fn mt_parse_pts_times(text: str) -> Vec<f64> {
         }
         if end > start {
             let raw = text[start..end].clone()
-            let value = try { std.num.parse_f64(raw)? } catch { _ => -1.0 }
+            let value = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => -1.0 }
             if value >= 0.0 {
                 out.push(mt_floor2(value))
                 if out.len() >= mt_MAX_REVIEW_STRIPS + 1 {
@@ -1898,7 +1894,7 @@ priv fn mt_basename(path: str) -> str {
 }
 
 priv fn mt_strip_ext(name: str) -> str {
-    let idx = try { name.rfind(".")? } catch { _ => return name.clone() }
+    let idx = match try name.rfind(".") { .Ok(v) => v, .Err(_) => return name.clone() }
     if idx == 0 {
         name.clone()
     } else {
@@ -1976,7 +1972,7 @@ priv fn mt_listed_video(ws: cutfac.core.Workspace, item_dir: str, file: str) -> 
     if file.contains("/") || file.contains("\\") {
         return false
     }
-    let entries = try { ws.list_dir(item_dir)? } catch { _ => return false }
+    let entries = try { ws.list_dir(item_dir)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     let i: u64 = 0
     while i < entries.len() {
         if entries[i].kind == .File && entries[i].name == file && mt_video_kind(entries[i].name.clone()) {
@@ -2003,7 +1999,7 @@ priv fn mt_review_dir(ws: cutfac.core.Workspace, item_dir: str, folder: str) -> 
 }
 
 priv fn mt_review_jpeg(ws: cutfac.core.Workspace, rel: str) -> bool needs { std.sys.Fs } {
-    let bytes = try { ws.read_bytes(rel)? } catch { _ => return false }
+    let bytes = try { ws.read_bytes(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     let n = bytes.len()
     n > 4 && bytes[0] == 255 && bytes[1] == 216 && bytes[n - 2] == 255 && bytes[n - 1] == 217
 }
@@ -2041,7 +2037,7 @@ priv fn mt_review_media_call(
     } catch {
         e => return .ToolError { message: mt_ws_err(e) }
     }
-    let exists = try { ws.exists(item_dir.clone())? } catch { _ => false }
+    let exists = try { ws.exists(item_dir.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     if !exists {
         return .ToolError { message: "Item not found: $id" }
     }
@@ -2061,7 +2057,7 @@ priv fn mt_review_media_call(
         return .ToolError { message: "Media file '$file' not found on item '$id'" }
     }
     let rel = "$item_dir/$file"
-    let file_exists = try { ws.exists(rel.clone())? } catch { _ => false }
+    let file_exists = try { ws.exists(rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
     if !file_exists {
         return .ToolError { message: "Media file '$file' not found on item '$id'" }
     }
@@ -2074,7 +2070,7 @@ priv fn mt_review_media_call(
         let st = std.sys.Fs.stat(abs_input.clone())?
         st.kind == .File
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     if !is_regular {
         return .ToolError { message: "Media file '$file' must be a regular local file" }
@@ -2151,7 +2147,7 @@ priv fn mt_review_media_call(
         let t = times[i]
         let fname = mt_time_file_name(t)
         let frame_file = "frames/$fname"
-        let out_abs = try { ws.checked_path("$frames_rel/$fname")? } catch { _ => "" }
+        let out_abs = (match try ws.checked_path("$frames_rel/$fname") { .Ok(v) => v, .Err(_) => "" })
         let args: Vec<str> = [
             "-n",
             "-v",
@@ -2189,7 +2185,7 @@ priv fn mt_review_media_call(
         let t = transitions[j]
         let fname = mt_time_file_name(t)
         let strip_file = "strips/$fname"
-        let out_abs = try { ws.checked_path("$strips_rel/$fname")? } catch { _ => "" }
+        let out_abs = (match try ws.checked_path("$strips_rel/$fname") { .Ok(v) => v, .Err(_) => "" })
         let start = t - 0.25
         let start_clamped = if start < 0.0 { 0.0 } else { start }
         let filter = "fps=12,$fit_strip,tile=6x1:padding=2:margin=2"
@@ -2227,12 +2223,13 @@ priv fn mt_review_media_call(
         let cols_cap: u64 = if portrait { 6 } else { 4 }
         let columns = if frame_files.len() < cols_cap { frame_files.len() } else { cols_cap }
         let rows = (frame_files.len() + columns - 1) / columns
-        let sheet_abs = try { ws.checked_path("$dir_rel/sheet.jpg")? } catch { _ => "" }
+        let sheet_abs = (match try ws.checked_path("$dir_rel/sheet.jpg") { .Ok(v) => v, .Err(_) => "" })
         let args: Vec<str> = ["-n", "-v", "error"]
         let k: u64 = 0
         while k < frame_files.len() {
             args.push("-i")
-            args.push(try { ws.checked_path("$dir_rel/${frame_files[k]}")? } catch { _ => "" })
+            let frame_abs = match try ws.checked_path("$dir_rel/${frame_files[k]}") { .Ok(v) => v, .Err(_) => "" }
+            args.push(move frame_abs)
             k += 1
         }
         let layout_w: u64 = if portrait { 240 } else { 360 }
@@ -2296,7 +2293,7 @@ priv fn mt_review_media_call(
         manifest.push_byte(10)
         msi += 1
     }
-    let manifest_text = try { manifest.to_str()? } catch { _ => return .ToolError { message: "Invalid review manifest." } }
+    let manifest_text = try { manifest.to_str()? } catch { std.Malformed { .. } => return .ToolError { message: "Invalid review manifest." } }
     let _ = try { ws.write_text("$dir_rel/review.yaml", manifest_text)?; true } catch { e => return .ToolError { message: mt_ws_err(e) } }
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_str("{\"absDir\":")
@@ -2332,7 +2329,7 @@ priv fn mt_review_media_call(
         s += 1
     }
     out.push_str("]")
-    if zone.clone() is .Some(z) {
+    if zone is .Some(z) {
         out.push_str(",\"safeZone\":{\"top\":")
         out.push_str(mt_fnum(z.top))
         out.push_str(",\"bottom\":")

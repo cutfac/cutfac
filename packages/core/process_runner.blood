@@ -1704,6 +1704,15 @@ priv fn proc_pump_active(
             std.sys.IoChild.abort(move child)
             return
         }
+        if exit_opt is .None {
+            let tries: u64 = 0
+            while tries < 25 {
+                std.sys.Clock.sleep(std.time.nanos(10_000_000))
+                exit_opt = proc_try_exit(mut child)
+                if exit_opt is .Some(_) { break }
+                tries += 1
+            }
+        }
         let msg = match exit_opt {
             .Some(exit) => proc_exit_message(exit),
             .None => "Agent closed its output without a result",

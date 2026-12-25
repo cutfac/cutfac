@@ -198,7 +198,7 @@ test "compose rejects lossy legacy footage and unknown production requests befor
                 .ToolError { message } => assert message.contains("Unknown production request")
                 _ => assert false
             }
-            let comp_exists = try { ws.exists("items/$id/composition.json")? } catch { _ => false }
+            let comp_exists = try { ws.exists("items/$id/composition.json")? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
             if comp_exists {
                 // Compose read must still show no live film: a rejected production must not save.
                 let read = media_call(ws, "compose", "{\"id\":\"$id\"}", mut session)

@@ -84,7 +84,7 @@ priv fn sr_style_frame_post(
     let root = try {
         std.json.Value.parse(body)?
     } catch {
-        _ => return error_reply(400, "Invalid style frame payload")
+        std.json.Bad { .. } => return error_reply(400, "Invalid style frame payload")
     }
     if !root.is_object() {
         return error_reply(400, "Request body must be a JSON object")
@@ -145,7 +145,7 @@ priv fn sr_style_frame_post(
                 let keys: Vec<str> = ["item", "planning", "history", "kept"]
                 let k: u64 = 0
                 while k < keys.len() {
-                    match sr_opt_str_field(iv.clone(), keys[k].clone()) {
+                    match sr_opt_str_field(iv, keys[k].clone()) {
                         .Some(_) => {}
                         .None => return error_reply(400, "Invalid ifMatch field")
                     }

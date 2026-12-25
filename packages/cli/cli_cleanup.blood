@@ -1130,12 +1130,12 @@ pub fn cmd_codex_cleanup(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
                     changed.push(v.entry.name.clone())
                     continue
                 }
-                if !cl_home_matches(home.clone(), lock_fd) {
+                if !cl_home_matches(home, lock_fd) {
                     failed.push((v.entry.name.clone(), "Codex home changed"))
                     continue
                 }
                 let outcome = try {
-                    cl_run_codex_remove(v.entry.name.clone(), home.clone())?
+                    cl_run_codex_remove(v.entry.name.clone(), home)?
                 } catch {
                     std.sys.IoError { .. } => {
                         failed.push((v.entry.name.clone(), "could not run codex"))
@@ -1153,7 +1153,7 @@ pub fn cmd_codex_cleanup(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
                 // Exit zero alone is not proof that this specific registration disappeared.
                 let removed = match read_codex_config() {
                     .Ok { file: after_file, entries: after } => {
-                        after_file == file && cl_home_matches(home.clone(), lock_fd) &&
+                        after_file == file && cl_home_matches(home, lock_fd) &&
                             find_same_entry(after, v.entry).is_none()
                     }
                     .Err { .. } => false

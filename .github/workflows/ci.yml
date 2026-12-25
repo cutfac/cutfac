@@ -124,8 +124,13 @@ jobs:
             HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg
           fi
           check_ffmpeg
+          if ! command -v magick >/dev/null 2>&1 || ! command -v pango-view >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install imagemagick pango
+          fi
           ffmpeg -hide_banner -version
           ffprobe -hide_banner -version
+          magick -version | head -n 2
+          pango-view --version | head -n 2
 
       - name: Copy workspace and fetch locked Blood packages
         id: fetch
@@ -160,7 +165,9 @@ jobs:
       - name: Test
         if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
         timeout-minutes: 20
-        run: '"$NATIVE/run" blood test'
+        run: |
+          mkdir -p "${NATIVE:?}/src/target"
+          "$NATIVE/run" /usr/bin/env -u CUTFAC_DESKTOP_DATA blood test
 
       - name: Lint
         if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}

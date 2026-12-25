@@ -61,15 +61,15 @@ pub fn seq_remove_quiet(ws: cutfac.core.Workspace, rel: str) needs { std.sys.Fs 
     if rel.is_empty() {
         return
     }
-    let _ = try { ws.remove_file(rel.clone())? } catch { _ => () }
+    let _ = try ws.remove_file(rel.clone())
 }
 
 pub fn seq_cleanup_tree_quiet(ws: cutfac.core.Workspace, rel: str) needs { std.sys.Fs } {
     if rel.is_empty() {
         return
     }
-    let abs = try { ws.checked_path(rel.clone())? } catch { _ => return }
-    let _ = try { std.sys.Fs.remove_tree(abs)? } catch { _ => () }
+    let abs = try { ws.checked_path(rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return }
+    let _ = try std.sys.Fs.remove_tree(abs)
 }
 
 pub fn seq_token(seed: str) -> str needs { std.sys.Clock, std.sys.Process } {
@@ -157,7 +157,7 @@ priv fn seq_clip_unchanged(
     clip: SeqClip,
     st: Option<SeqStat>,
 ) -> bool needs { std.sys.Fs } {
-    if seq_clip_matches_stat(clip.clone(), st.clone()) {
+    if seq_clip_matches_stat(clip.clone(), st) {
         return true
     }
     if clip.saved.is_empty() {
@@ -218,7 +218,7 @@ pub fn seq_scene_track(
     let making = render_status == "running" && seq_render_scene_batch(ws, parent_id.clone()) == plan.batch
     let busy = seq_run_active(ws, parent_id.clone()) || render_status == "running"
     let output_stat = seq_parent_media_stat(ws, parent_dir.clone(), plan.output.clone())
-    let master: Option<f64> = match output_stat.clone() {
+    let master: Option<f64> = match output_stat {
         .Some(st) => .Some(st.mtime)
         .None => .None
     }
@@ -227,8 +227,8 @@ pub fn seq_scene_track(
     let i: u64 = 0
     while i < plan.shots.len() {
         let shot = plan.shots[i].clone()
-        let scene_id = seq_scene_id(parent_id.clone(), plan.batch.clone(), i + 1)
-        let file = seq_scene_file(parent_dir.clone(), plan.batch.clone(), i + 1)
+        let scene_id = seq_scene_id(parent_id, plan.batch, i + 1)
+        let file = seq_scene_file(parent_dir, plan.batch, i + 1)
         let clip_opt: Option<SeqClip> = if i < plan.clips.len() {
             .Some(plan.clips[i].clone())
         } else {
@@ -236,7 +236,7 @@ pub fn seq_scene_track(
         }
         let clip_present = clip_opt.is_some()
         let current: Option<SeqStat> = if clip_present { seq_stat(ws, file) } else { .None }
-        let version: Option<f64> = match current.clone() {
+        let version: Option<f64> = match current {
             .Some(st) => .Some(st.mtime)
             .None => .None
         }
@@ -273,7 +273,7 @@ pub fn seq_scene_track(
         joined: plan.joined,
         rendering: making,
         busy,
-        conflict: plan.joined && !seq_same_file(plan.master.clone(), output_stat),
+        conflict: plan.joined && !seq_same_file(plan.master, output_stat),
         scenes,
     }))
 }
@@ -363,7 +363,7 @@ pub fn seq_trim_post(
     }
     let trimmed = body.trim()
     let root = try { std.json.Value.parse(trimmed)? } catch {
-        _ => return error_reply(400, "Invalid scene trim request")
+        std.json.Bad { .. } => return error_reply(400, "Invalid scene trim request")
     }
     if !root.is_object() {
         return error_reply(400, "Request body must be a JSON object")
@@ -475,11 +475,11 @@ pub fn seq_trim_post(
         seq_remove_quiet(ws, temp.clone())
         return error_reply(409, "The scene is no longer available.")
     }
-    if !seq_check_unchanged(ws, temp.clone(), .Some(temp_stat.clone())) {
+    if !seq_check_unchanged(ws, temp.clone(), .Some(temp_stat)) {
         seq_remove_quiet(ws, temp.clone())
         return error_reply(409, "The video changed. The newer file has been kept.")
     }
-    if !seq_check_unchanged(ws, file.clone(), .Some(before.clone())) {
+    if !seq_check_unchanged(ws, file.clone(), .Some(before)) {
         seq_remove_quiet(ws, temp.clone())
         return error_reply(409, "The video changed. The newer file has been kept.")
     }
@@ -499,7 +499,7 @@ pub fn seq_trim_post(
             return reply
         }
     }
-    if !seq_check_unchanged(ws, file.clone(), .Some(before.clone())) {
+    if !seq_check_unchanged(ws, file.clone(), .Some(before)) {
         seq_rollback_restore_text(ws, rollback.clone())
         seq_remove_quiet(ws, temp.clone())
         return error_reply(409, "The video changed. The newer file has been kept.")
@@ -532,11 +532,11 @@ priv fn seq_scene_context_ok(
     batch: str,
     parent_dir: str,
 ) -> bool needs { std.sys.Fs } {
-    let parent = try { cutfac.core.get_item(ws, parent_id.clone())? } catch { _ => return false }
+    let parent = try { cutfac.core.get_item(ws, parent_id.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     if parent.created != parent_created {
         return false
     }
-    let scene = try { cutfac.core.get_item(ws, scene_id.clone())? } catch { _ => return false }
+    let scene = try { cutfac.core.get_item(ws, scene_id.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     if scene.created != scene_created {
         return false
     }
@@ -550,7 +550,7 @@ pub fn seq_check_unchanged(ws: cutfac.core.Workspace, rel: str, expected: Option
 
 /// Resolve a not-yet-existing file inside the workspace, refusing unsafe parents.
 pub fn seq_checked_target(ws: cutfac.core.Workspace, rel: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(ws.checked_path(rel.clone())?) } catch { _ => .None }
+    try { .Some(ws.checked_path(rel.clone())?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -569,7 +569,7 @@ pub fn seq_apply_post(
         return error_reply(400, "Missing id query parameter")
     }
     let root = try { std.json.Value.parse(body.trim())? } catch {
-        _ => return error_reply(400, "Invalid scenes apply request")
+        std.json.Bad { .. } => return error_reply(400, "Invalid scenes apply request")
     }
     if !root.is_object() {
         return error_reply(400, "Request body must be a JSON object")
@@ -593,7 +593,7 @@ pub fn seq_apply_post(
     let versions: Vec<f64> = []
     let vi: u64 = 0
     while vi < versions_val.len() {
-        let .Some(entry) = cutfac.core.pj_list_at(versions_val.clone(), vi) else {
+        let .Some(entry) = cutfac.core.pj_list_at(versions_val, vi) else {
             return error_reply(400, "Invalid scenes apply request")
         }
         let num = seq_json_num(entry)
@@ -654,7 +654,7 @@ pub fn seq_apply_post(
         .Ok(p) => p
         .Err(reply) => return reply
     }
-    match plan.master.clone() {
+    match plan.master {
         .Some(m) => {
             if m.mtime != master {
                 return error_reply(409, "The video changed. The newer file has been kept.")
@@ -688,9 +688,9 @@ priv fn seq_join_scenes(
     while i < plan.clips.len() {
         let number = i + 1
         let file = if originals {
-            seq_original_file(parent_dir.clone(), plan.batch.clone(), number)
+            seq_original_file(parent_dir, plan.batch, number)
         } else {
-            seq_scene_file(parent_dir.clone(), plan.batch.clone(), number)
+            seq_scene_file(parent_dir, plan.batch, number)
         }
         let .Some(stamp) = seq_stat(ws, file.clone()) else {
             return .Err(error_reply(404, "Scene media unavailable"))
@@ -705,11 +705,11 @@ priv fn seq_join_scenes(
             .Err(reply) => return .Err(reply)
         }
         let clip = plan.clips[i].clone()
-        let saved = if originals || seq_clip_matches_stat(clip.clone(), .Some(stamp.clone())) {
+        let saved = if originals || seq_clip_matches_stat(clip.clone(), .Some(stamp)) {
             clip.saved.clone()
         } else {
-            let scene_item = seq_scene_id(parent_id.clone(), plan.batch.clone(), number)
-            match seq_saved_version(ws, scene_item, SEQ_SCENE_FILE.clone(), stamp.clone()) {
+            let scene_item = seq_scene_id(parent_id, plan.batch, number)
+            match seq_saved_version(ws, scene_item, SEQ_SCENE_FILE.clone(), stamp) {
                 .Some(v) => v
                 .None => ""
             }
@@ -736,7 +736,7 @@ priv fn seq_join_scenes(
         let qi: u64 = 0
         while qi < parts.len() {
             let p = parts[qi].clone()
-            let same_stamp = seq_clip_matches_stat(p.clip.clone(), .Some(p.stamp.clone()))
+            let same_stamp = seq_clip_matches_stat(p.clip.clone(), .Some(p.stamp))
             let same_saved = !p.saved.is_empty() && !p.clip.saved.is_empty() && p.saved == p.clip.saved
             if !(same_stamp || same_saved) {
                 all_same = false
@@ -842,7 +842,7 @@ priv fn seq_join_scenes(
     }
     let ci2: u64 = 0
     while ci2 < parts.len() {
-        if !seq_check_unchanged(ws, parts[ci2].file.clone(), .Some(parts[ci2].stamp.clone())) {
+        if !seq_check_unchanged(ws, parts[ci2].file.clone(), .Some(parts[ci2].stamp)) {
             return .Err(error_reply(409, "The video changed. The newer file has been kept."))
         }
         ci2 += 1
@@ -883,20 +883,20 @@ priv fn seq_join_scenes(
     if seq_active_batch(ws, parent_dir.clone()) != .Some(plan.batch.clone()) {
         return .Err(error_reply(409, "Another render replaced these scenes."))
     }
-    if !seq_check_unchanged(ws, temp.clone(), .Some(temp_stat.clone())) {
+    if !seq_check_unchanged(ws, temp.clone(), .Some(temp_stat)) {
         return .Err(error_reply(409, "The video changed. The newer file has been kept."))
     }
     let vj: u64 = 0
     while vj < parts.len() {
-        if !seq_check_unchanged(ws, parts[vj].file.clone(), .Some(parts[vj].stamp.clone())) {
+        if !seq_check_unchanged(ws, parts[vj].file.clone(), .Some(parts[vj].stamp)) {
             return .Err(error_reply(409, "The video changed. The newer file has been kept."))
         }
         vj += 1
     }
     let dest = "$parent_dir/${plan.output}"
-    let expected_master = plan.master.clone()
+    let expected_master = plan.master
     match expected_master_mtime {
-        .Some(m) => match expected_master.clone() {
+        .Some(m) => match expected_master {
             .Some(em) => {
                 if em.mtime != m {
                     return .Err(error_reply(409, "The video changed. The newer file has been kept."))
@@ -906,7 +906,7 @@ priv fn seq_join_scenes(
         }
         .None => {}
     }
-    if !seq_check_unchanged(ws, dest.clone(), expected_master.clone()) {
+    if !seq_check_unchanged(ws, dest.clone(), expected_master) {
         return .Err(error_reply(409, "The video changed. The newer file has been kept."))
     }
     let seq_rel = seq_sequence_rel(parent_dir.clone(), plan.batch.clone())
@@ -929,12 +929,12 @@ priv fn seq_join_scenes(
     let from: Option<str> = if originals {
         .None
     } else {
-        match expected_master.clone() {
+        match expected_master {
             .Some(st) => seq_saved_version(ws, parent_id.clone(), plan.output.clone(), st),
             .None => .None
         }
     }
-    if !seq_check_unchanged(ws, dest.clone(), expected_master.clone()) {
+    if !seq_check_unchanged(ws, dest.clone(), expected_master) {
         seq_rollback_restore_text(ws, rollback.clone())
         return .Err(error_reply(409, "The video changed. The newer file has been kept."))
     }
@@ -954,11 +954,11 @@ priv fn seq_join_scenes(
         }
     }
     let master_stat = seq_stat(ws, dest.clone())
-    let .Some(master_now) = master_stat.clone() else {
+    let .Some(master_now) = master_stat else {
         seq_rollback_restore(ws, rollback.clone(), dest.clone(), prior_bytes.clone())
         return .Err(error_reply(500, "Could not read the joined video"))
     }
-    let to: Option<str> = seq_saved_version(ws, parent_id.clone(), plan.output.clone(), master_now.clone())
+    let to: Option<str> = seq_saved_version(ws, parent_id.clone(), plan.output.clone(), master_now)
     let assemblies = seq_assemblies_set(plan.assemblies.clone(), from, plan.clips.clone())
     let assemblies = seq_assemblies_set(assemblies, to, clips.clone())
     let next = SeqPlan {

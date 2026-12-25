@@ -170,7 +170,7 @@ priv fn it_unknown_key(c: std.json.Cursor, allowed: Vec<str>) -> Option<str> {
         let key = try { f.key_str()? } catch {
             std.json.Bad { .. } => return .Some("<malformed>")
         }
-        if !it_key_allowed(key.clone(), allowed.clone()) {
+        if !it_key_allowed(key.clone(), allowed) {
             return .Some(key.clone())
         }
         if it_key_allowed(key.clone(), seen) {
@@ -256,7 +256,7 @@ priv fn it_stat_size_mtime(ws: cutfac.core.Workspace, rel: str) -> (u64, u64) ne
     let full = try {
         ws.checked_path(rel)?
     } catch {
-        _ => return (0, 0)
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return (0, 0)
     }
     let st = try {
         std.sys.Fs.lstat(full)?
@@ -272,7 +272,7 @@ priv fn it_count_files(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.s
     let entries = try {
         ws.list_dir(rel)?
     } catch {
-        _ => return 0
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return 0
     }
     let count: u64 = 0
     let i: u64 = 0
@@ -289,11 +289,11 @@ priv fn it_count_files(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.s
 }
 
 priv fn it_read_text_opt(ws: cutfac.core.Workspace, rel: str) -> Option<str> needs { std.sys.Fs } {
-    let exists = try { ws.exists(rel)? } catch { _ => return .None }
+    let exists = try { ws.exists(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
     if !exists {
         return .None
     }
-    try { .Some(ws.read_text(rel)?) } catch { _ => .None }
+    try { .Some(ws.read_text(rel)?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +366,7 @@ priv fn it_film_info(ws: cutfac.core.Workspace, item_id: str) -> (Option<str>, s
     let raw = try {
         cutfac.core.compose_json(ws, item_id, "{}")?
     } catch {
-        _ => return (.None, "")
+        cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return (.None, "")
     }
     let c = std.json.Cursor.new(raw)
     let comp = try { c.opt_field("composition")? } catch { std.json.Bad { .. } => return (.None, "") }
@@ -396,7 +396,7 @@ priv fn it_plan_raw(ws: cutfac.core.Workspace, item_id: str) -> Option<str> need
     try {
         .Some(cutfac.core.planning_json(ws, item_id, "{}")?)
     } catch {
-        _ => .None
+        cutfac.core.PlanningError.Conflict { .. } | cutfac.core.PlanningError.CanvasFull { .. } | cutfac.core.PlanningError.ItemNotFound { .. } | cutfac.core.PlanningError.OutOfSelection { .. } | cutfac.core.PlanningError.CannotRemoveRow { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
 }
 
@@ -431,7 +431,7 @@ priv fn it_evidence_json(
     let loaded = try {
         Option.Some(cutfac.core.get_item(ws, id.clone())?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     if loaded is .Some(doc) {
         let doc_created = doc.created.clone()
@@ -441,13 +441,9 @@ priv fn it_evidence_json(
             state = "available"
             title = doc.title.clone()
             status = doc.status.clone()
-            let dir = try { cutfac.core.item_dir(ws, id.clone())? } catch {
-                _ => ""
-            }
+            let dir = (cutfac.core.item_dir(ws, id.clone()) ?? "")
             if !dir.is_empty() {
-                abs_dir = try { ws.checked_path(dir)? } catch {
-                    _ => ""
-                }
+                abs_dir = (ws.checked_path(dir) ?? "")
             }
             read.push("get_item({id:${std.json.encode(id.clone())}})")
         }
@@ -577,7 +573,7 @@ priv fn it_kept_evidence(ws: cutfac.core.Workspace, entries: Vec<cutfac.core.Kep
         let loaded = try {
             Option.Some(cutfac.core.get_item(ws, target.clone())?)
         } catch {
-            _ => .None
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
         if loaded is .Some(doc) {
             if !created.is_empty() && !doc.created.is_empty() && created != doc.created {
@@ -588,13 +584,9 @@ priv fn it_kept_evidence(ws: cutfac.core.Workspace, entries: Vec<cutfac.core.Kep
                     title = doc.title.clone()
                 }
                 status = doc.status.clone()
-                let dir = try { cutfac.core.item_dir(ws, target.clone())? } catch {
-                    _ => ""
-                }
+                let dir = (cutfac.core.item_dir(ws, target.clone()) ?? "")
                 if !dir.is_empty() {
-                    abs_dir = try { ws.checked_path(dir)? } catch {
-                        _ => ""
-                    }
+                    abs_dir = (ws.checked_path(dir) ?? "")
                 }
                 read.push("get_item({id:${std.json.encode(target.clone())}})")
             }
@@ -940,7 +932,7 @@ priv fn it_get_item(ws: cutfac.core.Workspace, args: std.json.Cursor) -> ToolCal
     let kept_load = try {
         cutfac.core.load_kept(ws, id.clone())?
     } catch {
-        _ => cutfac.core.KeptLoad {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => cutfac.core.KeptLoad {
             kept: cutfac.core.KeptPointers {},
             revision: "none",
         }
@@ -1781,7 +1773,7 @@ priv fn it_resolve_feedback(ws: cutfac.core.Workspace, args: std.json.Cursor) ->
                             .None => ws.remove_file(plan_rel)?
                         }
                     } catch {
-                        _ => return .ToolError { message: "Feedback was not saved and planning rollback failed. Check planning.json before retrying." }
+                        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .ToolError { message: "Feedback was not saved and planning rollback failed. Check planning.json before retrying." }
                     }
                 }
                 return .ToolError { message: it_ws_msg(err) }
@@ -1878,15 +1870,11 @@ priv fn it_save_variant(ws: cutfac.core.Workspace, args: std.json.Cursor, mut se
     } else {
         // Fall back to the item's only media file when it has exactly one.
         let mut_name = ""
-        let item_rel = try {
-            cutfac.core.item_dir(ws, item.clone())?
-        } catch {
-            _ => ""
-        }
+        let item_rel = (cutfac.core.item_dir(ws, item.clone()) ?? "")
         let entries = if item_rel.is_empty() {
             []
         } else {
-            try { ws.list_dir(item_rel)? } catch { _ => [] }
+            try { ws.list_dir(item_rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => [] }
         }
         let media_names: Vec<str> = []
         let i: u64 = 0

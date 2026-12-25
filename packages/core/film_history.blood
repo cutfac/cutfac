@@ -540,7 +540,7 @@ fn film_hist_review_ranges(
         }
         let ranges: Vec<FilmChange> = []
         for change in review.changes {
-            if change.from < change.until && change.until <= frames { ranges.push(change.clone()) }
+            if change.from < change.until && change.until <= frames { ranges.push(change) }
         }
         return .Some(ranges)
     }

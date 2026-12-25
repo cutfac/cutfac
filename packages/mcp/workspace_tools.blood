@@ -343,7 +343,7 @@ priv fn wt_read_formats(
                 }
                 formats.push(WtFormatView { id: id.clone(), title, listed })
             }
-            .Err(msg) => notices.push(wt_format_notice(id.clone(), formats_dir.clone(), msg)),
+            .Err(msg) => notices.push(wt_format_notice(id.clone(), formats_dir, msg)),
         }
         j += 1
     }
@@ -434,7 +434,7 @@ priv fn wt_overview_response(
     let j: u64 = 0
     while j < learned.len() {
         let rel = "${ws.config.paths.learned}/${learned[j].id}"
-        let path: Option<str> = try { .Some(ws.checked_path(rel)?) } catch { _ => .None }
+        let path: Option<str> = try { .Some(ws.checked_path(rel)?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
         if path.is_some() && unread_ids.contains(learned[j].id.clone()) {
             unread_learned.push(learned[j].id.clone())
         }
@@ -625,16 +625,16 @@ priv fn wt_learn_call(
         let _p = ws.checked_path(pre_rel.clone())?
         ws.exists(pre_rel.clone())?
     } catch {
-        _ => false
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
     }
     if pre_checked {
-        let raw = try { ws.read_text(pre_rel.clone())? } catch { _ => "" }
+        let raw = (match try ws.read_text(pre_rel.clone()) { .Ok(v) => v, .Err(_) => "" })
         if !raw.trim().is_empty() {
             let valid = try {
                 let value = std.json.Value.parse(raw)?
                 value.is_object()
             } catch {
-                _ => false
+                std.json.Bad { .. } => false
             }
             if valid {
                 preprocess_raw = .Some(raw)
@@ -685,7 +685,7 @@ priv fn wt_list_formats_call(
     let i: u64 = 0
     while i < read.formats.len() {
         try { w.raw(read.formats[i].listed.clone())? } catch {
-            _ => return .ToolError { message: "Invalid format document" }
+            std.json.Bad { .. } => return .ToolError { message: "Invalid format document" }
         }
         i += 1
     }
@@ -729,15 +729,15 @@ priv fn wt_get_format_call(
         let upper_ok = try {
             let _p = ws.checked_path(upper.clone())?
             ws.exists(upper.clone())?
-        } catch { _ => false }
+        } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
         let lower_ok = try {
             let _p = ws.checked_path(lower.clone())?
             ws.exists(lower.clone())?
-        } catch { _ => false }
+        } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
         if upper_ok {
-            readme = try { .Some(ws.read_text(upper)?) } catch { _ => .None }
+            readme = try { .Some(ws.read_text(upper)?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
         } else if lower_ok {
-            readme = try { .Some(ws.read_text(lower)?) } catch { _ => .None }
+            readme = try { .Some(ws.read_text(lower)?) } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None }
         }
     }
     let w = std.json.Writer.new()
@@ -746,7 +746,7 @@ priv fn wt_get_format_call(
     w.field_str("dir", rel_dir)
     w.field_str("absDir", abs_dir)
     try { w.field_raw("doc", doc)? } catch {
-        _ => return .ToolError { message: "Invalid format document" }
+        std.json.Bad { .. } => return .ToolError { message: "Invalid format document" }
     }
     match readme {
         .Some(text) => w.field_str("readme", text)
@@ -1096,7 +1096,7 @@ priv fn wt_normalize_format(c: std.json.Cursor, list_id: Option<str>) -> ToolCal
                 let j: u64 = 0
                 while j < vals.len() {
                     try { iw.raw(vals[j].clone())? } catch {
-                        _ => return .InvalidArgs { message: "Invalid choice document" }
+                        std.json.Bad { .. } => return .InvalidArgs { message: "Invalid choice document" }
                     }
                     j += 1
                 }
@@ -1118,7 +1118,7 @@ priv fn wt_normalize_format(c: std.json.Cursor, list_id: Option<str>) -> ToolCal
     wt_write_str_array(mut w, "aspects", aspects.unwrap_or(["9x16"]))
     match duration_out { .Some(raw) => {
         try { w.field_raw("duration", raw)? } catch {
-            _ => return .InvalidArgs { message: "Invalid duration" }
+            std.json.Bad { .. } => return .InvalidArgs { message: "Invalid duration" }
         }
     }, .None => {} }
     match fps_field { .Some(v) => w.field_f64("fps", v), .None => {} }
@@ -1129,7 +1129,7 @@ priv fn wt_normalize_format(c: std.json.Cursor, list_id: Option<str>) -> ToolCal
     wt_write_str_array(mut w, "checklist", checklist.unwrap_or([]))
     match source_out { .Some(raw) => {
         try { w.field_raw("source", raw)? } catch {
-            _ => return .InvalidArgs { message: "Invalid source" }
+            std.json.Bad { .. } => return .InvalidArgs { message: "Invalid source" }
         }
     }, .None => {} }
     match skills_out { .Some(vals) => {
@@ -1138,7 +1138,7 @@ priv fn wt_normalize_format(c: std.json.Cursor, list_id: Option<str>) -> ToolCal
         let i: u64 = 0
         while i < vals.len() {
             try { w.raw(vals[i].clone())? } catch {
-                _ => return .InvalidArgs { message: "Invalid skill document" }
+                std.json.Bad { .. } => return .InvalidArgs { message: "Invalid skill document" }
             }
             i += 1
         }
@@ -1151,7 +1151,7 @@ priv fn wt_normalize_format(c: std.json.Cursor, list_id: Option<str>) -> ToolCal
         let i: u64 = 0
         while i < vals.len() {
             try { w.raw(vals[i].clone())? } catch {
-                _ => return .InvalidArgs { message: "Invalid input document" }
+                std.json.Bad { .. } => return .InvalidArgs { message: "Invalid input document" }
             }
             i += 1
         }
@@ -1159,7 +1159,7 @@ priv fn wt_normalize_format(c: std.json.Cursor, list_id: Option<str>) -> ToolCal
     }, .None => { w.key("inputs"); w.begin_array(); w.end_array() } }
     match metadata_raw { .Some(raw) => {
         try { w.field_raw("metadata", raw)? } catch {
-            _ => return .InvalidArgs { message: "Invalid metadata" }
+            std.json.Bad { .. } => return .InvalidArgs { message: "Invalid metadata" }
         }
     }, .None => {} }
     w.end_object()
@@ -1182,7 +1182,7 @@ priv fn wt_issue_kind(issue: str, formats_dir: str, id: str) -> str {
 
 priv fn wt_issue_subject(issue: str, formats_dir: str, id: str) -> str {
     if issue.starts_with("Skill \"") && issue.contains("\" is not installed") {
-        let pos = try { issue.find("\" is not installed")? } catch { _ => 0 }
+        let pos = match try issue.find("\" is not installed") { .Ok(v) => v, .Err(_) => 0 }
         if pos > 7 {
             return issue[7..pos].clone()
         }
@@ -1344,7 +1344,7 @@ priv fn wt_check_format_call(
             try {
                 wt_format_dependencies(ws, std.json.Cursor.new(raw), mut w, mut issues)?
             } catch {
-                _ => return .ToolError { message: "Could not inspect format dependencies" }
+                std.json.Bad { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .ToolError { message: "Could not inspect format dependencies" }
             }
         }
     }
@@ -1354,8 +1354,8 @@ priv fn wt_check_format_call(
     let i: u64 = 0
     while i < issues.len() {
         let issue = issues[i].clone()
-        let kind = wt_issue_kind(issue.clone(), formats_dir.clone(), id.clone())
-        let subject = wt_issue_subject(issue.clone(), formats_dir.clone(), id.clone())
+        let kind = wt_issue_kind(issue.clone(), formats_dir, id)
+        let subject = wt_issue_subject(issue.clone(), formats_dir, id)
         w.begin_object()
         w.field_str("kind", kind)
         w.field_str("subject", subject)

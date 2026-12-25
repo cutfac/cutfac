@@ -789,7 +789,7 @@ priv fn api_composition_revision(ws: cutfac.core.Workspace, id: str) -> str need
             try {
                 cutfac.core.film_live_revision(ws, id, comp.clone())?
             } catch {
-                _ => comp.revision_digest()
+                cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } | cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } => comp.revision_digest()
             }
         }
         .None => "none"
@@ -846,13 +846,13 @@ priv fn api_run_info(ws: cutfac.core.Workspace, id: str) -> ApiRunInfo needs { s
         cutfac.core.run_load(ws)?
     } catch {
         // Fail closed: an unreadable run registry is treated as an active owner.
-        _ => return ApiRunInfo { ok: false, active: true, running: true, agent: "", approvals: 0, questions: 0 }
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return ApiRunInfo { ok: false, active: true, running: true, agent: "", approvals: 0, questions: 0 }
     }
     let info = ApiRunInfo {}
     let i: u64 = 0
     while i < store.items.len() {
         let item_state = store.items[i].clone()
-        if api_run_item_owned(id.clone(), item_state.item.clone()) {
+        if api_run_item_owned(id, item_state.item.clone()) {
             let j: u64 = 0
             while j < item_state.runs.len() {
                 let run = item_state.runs[j].run.clone()
@@ -922,12 +922,12 @@ priv fn api_stat_rel(ws: cutfac.core.Workspace, rel: str) -> Option<std.sys.Stat
     let full = try {
         ws.checked_path(rel)?
     } catch {
-        _ => return .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None
     }
     let st = try {
         std.sys.Fs.stat(full)?
     } catch {
-        _ => return .None
+        std.sys.IoError { .. } => return .None
     }
     .Some(st)
 }
@@ -1080,7 +1080,7 @@ priv fn api_references_value(ws: cutfac.core.Workspace, id: str) -> std.json.Val
     let refs = try {
         cutfac.core.list_reference_metadata(ws, id)?
     } catch {
-        _ => return cutfac.core.pj_empty_list()
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return cutfac.core.pj_empty_list()
     }
     let arr: Vec<std.json.Value> = []
     let seen: Vec<str> = []
@@ -1194,7 +1194,7 @@ priv fn api_board_detail(
     let kept_load: Option<cutfac.core.KeptLoad> = try {
         .Some(cutfac.core.load_kept(ws, id.clone())?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     let kept_rev = match kept_load {
         .Some(load) => load.revision
@@ -1344,11 +1344,7 @@ priv fn api_items_reply(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.
             "dir",
             cutfac.core.pj_str("$dir_root/$id".clone()),
         )
-        let raw = try {
-            cutfac.core.read_item_raw(ws, id.clone())?
-        } catch {
-            _ => ""
-        }
+        let raw = (cutfac.core.read_item_raw(ws, id.clone()) ?? "")
         let rev = if raw.is_empty() {
             "none"
         } else {
@@ -1369,7 +1365,7 @@ priv fn api_items_reply(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.
         let doc_opt: Option<cutfac.core.ItemDoc> = try {
             .Some(cutfac.core.parse_item_yaml(raw)?)
         } catch {
-            _ => .None
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
         if doc_opt is .Some(doc) {
             let j: u64 = 0
@@ -2054,7 +2050,7 @@ priv fn api_format_doc_value(ws: cutfac.core.Workspace, id: str) -> std.json.Val
     try {
         api_parse_value(cutfac.core.yaml_to_json(raw)?)
     } catch {
-        _ => api_parse_value("{}")
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => api_parse_value("{}")
     }
 }
 
@@ -2154,7 +2150,7 @@ priv fn api_formats_status(ws: cutfac.core.Workspace) -> HttpReply needs { std.s
             let base = api_parse_value(std.json.encode(detail))
             .Some(api_format_enrich(ws, base, id.clone()))
         } catch {
-            _ => .None
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
         let mut_obj = match format_opt {
             .Some(fmt) => cutfac.core.pj_set(mut_obj, "format", fmt)
@@ -2164,7 +2160,7 @@ priv fn api_formats_status(ws: cutfac.core.Workspace) -> HttpReply needs { std.s
             let check = cutfac.core.check_format(ws, id.clone())?
             .Some(api_parse_value(std.json.encode(check)))
         } catch {
-            _ => .None
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
         let mut_obj = match check_opt {
             .Some(check) => cutfac.core.pj_set(mut_obj, "check", check)
@@ -2186,7 +2182,7 @@ priv fn api_learned_entry_value(
     let doc_opt: Option<cutfac.core.LearnDoc> = try {
         .Some(cutfac.core.learn_read_doc(ws, summary.id.clone())?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     match doc_opt {
         .Some(doc) => cutfac.core.pj_set(out, "doc", api_parse_value(std.json.encode(doc)))
@@ -2223,7 +2219,7 @@ priv fn api_learned_reply(
     let about = try {
         cutfac.core.read_about(ws)?
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     let result = match about {
         .Some(a) => cutfac.core.pj_obj2(
@@ -2769,7 +2765,7 @@ priv fn api_guard_item_id(ws: cutfac.core.Workspace, id: str) -> Option<HttpRepl
         cutfac.core.WorkspaceError.InvalidConfig { message } => {
             return .Some(error_reply(400, message))
         }
-        _ => false
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
     }
     if ok { .None } else { .Some(error_reply(400, "Invalid item id")) }
 }
@@ -2795,7 +2791,7 @@ priv fn api_file_live(ws: cutfac.core.Workspace, path: str) -> HttpReply needs {
     let st = try {
         std.sys.Fs.stat(checked)?
     } catch {
-        _ => return error_reply(404, "File not found")
+        std.sys.IoError { .. } => return error_reply(404, "File not found")
     }
     if st.kind != .File {
         return error_reply(404, "File not found")
@@ -2839,7 +2835,7 @@ priv fn api_file_legacy(
     let st = try {
         std.sys.Fs.stat(checked.clone())?
     } catch {
-        _ => return error_reply(404, "File not found")
+        std.sys.IoError { .. } => return error_reply(404, "File not found")
     }
     if st.kind != .File {
         return error_reply(404, "File not found")
@@ -2847,7 +2843,7 @@ priv fn api_file_legacy(
     let bytes = try {
         ws.read_bytes(rel.clone())?
     } catch {
-        _ => return error_reply(404, "File not found")
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return error_reply(404, "File not found")
     }
     let mime = mime_type_for_path(rel.clone())
     let total = bytes.len()
@@ -2949,7 +2945,7 @@ priv fn api_legacy_composition_get(ws: cutfac.core.Workspace, query: str) -> Htt
             let rev = try {
                 cutfac.core.film_live_revision(ws, trimmed, comp.clone())?
             } catch {
-                _ => comp.revision_digest()
+                cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } | cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } => comp.revision_digest()
             }
             CompositionResponse {
                 composition: .Some(comp),

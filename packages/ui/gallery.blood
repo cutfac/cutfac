@@ -141,7 +141,7 @@ priv fn gallery_item_rel(ws: cutfac.core.Workspace, item_id: str) -> Option<str>
     let out: Option<str> = try {
         .Some(cutfac.core.item_dir(ws, item_id)?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     out
 }
@@ -157,7 +157,7 @@ priv fn gallery_file_signature(ws: cutfac.core.Workspace, rel: str) -> Option<st
             .None
         }
     } catch {
-        _ => .None
+        std.sys.IoError { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     out
 }
@@ -175,7 +175,7 @@ priv fn gallery_pick_media(ws: cutfac.core.Workspace, item_id: str) -> GalleryPi
     let item_abs_opt: Option<str> = try {
         .Some(ws.checked_path(item_rel.clone())?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     if item_abs_opt is .None {
         return GalleryPick { error: "Item folder blocked or missing" }
@@ -188,11 +188,11 @@ priv fn gallery_pick_media(ws: cutfac.core.Workspace, item_id: str) -> GalleryPi
     let best_root: u64 = 2u64
     let root_ix = 0u64
     while root_ix < 2u64 {
-        let root_rel = if root_ix == 0u64 { item_rel.clone() } else { "$item_rel/references" }
+        let root_rel = if root_ix == 0u64 { item_rel } else { "$item_rel/references" }
         let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
             .Some(ws.list_dir(root_rel.clone())?)
         } catch {
-            _ => .None
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
         if entries_opt is .Some(entries) {
             let k = 0u64
@@ -271,7 +271,7 @@ priv fn gallery_decode(
             .None
         }
     } catch {
-        _ => .None
+        std.sys.IoError { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     let .Some(in_abs) = in_abs_opt else {
         return GalleryDecode { error: "Cover source blocked or not a file" }

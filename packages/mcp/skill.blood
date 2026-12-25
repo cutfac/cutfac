@@ -60,7 +60,7 @@ priv fn skill_copy_state(
         let existing = ws.read_text(rel)?
         .Some(skill_state_for(existing))
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
 }
 
@@ -87,7 +87,7 @@ priv fn skill_abs(
     try {
         .Some(ws.checked_path(rel)?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
 }
 
@@ -126,7 +126,7 @@ pub fn sync_skills(
                             ws.write_text(rel.clone(), SKILL_MARKDOWN)?
                             true
                         } catch {
-                            _ => false
+                            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
                         }
                         if wrote {
                             if state == "missing" {

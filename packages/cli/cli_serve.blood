@@ -31,7 +31,7 @@ priv fn plan_host(parsed: ParsedCli) -> HostCheck {
                 let _ = std.sys.SocketAddr.parse_ip(clean.clone(), 0)?
                 true
             } catch {
-                _ => false
+                std.Malformed { .. } => false
             }
             if !valid {
                 return HostCheck.Error { message: "invalid bind host (expected localhost or an IP address)" }

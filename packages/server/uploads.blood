@@ -863,7 +863,7 @@ priv fn upl_ensure_dir_mode(ws: cutfac.core.Workspace, rel: str, mode: u32) -> b
         let seg = segs[i].clone()
         cur = if cur.is_empty() { seg.clone() } else { "$cur/$seg" }
         let abs = try { ws.checked_path(cur.clone())? } catch {
-            _ => return false
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false
         }
         match upl_lstat_kind(abs.clone()) {
             .Some(kind) => {
@@ -900,7 +900,7 @@ priv fn upl_ensure_dir_track(ws: cutfac.core.Workspace, rel: str, mut created: V
         let seg = segs[i].clone()
         cur = if cur.is_empty() { seg.clone() } else { "$cur/$seg" }
         let abs = try { ws.checked_path(cur.clone())? } catch {
-            _ => return false
+            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false
         }
         match upl_lstat_kind(abs.clone()) {
             .Some(kind) => {
@@ -967,7 +967,7 @@ priv fn upl_create_new(ws: cutfac.core.Workspace, rel: str, mut failed: bool) ->
     let abs = try {
         ws.checked_path(rel.clone())?
     } catch {
-        _ => {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => {
             failed = true
             return .None
         }
@@ -1017,7 +1017,7 @@ priv fn upl_open_read(ws: cutfac.core.Workspace, part: UplPart) -> std.os.Fd fro
 }
 
 priv fn upl_stream_from_rel_to_fd(ws: cutfac.core.Workspace, part: UplPart, dst_fd: std.os.Fd) -> bool needs { std.sys.Fs } {
-    let src_fd = try { upl_open_read(ws, part)? } catch { _ => return false }
+    let .Ok(src_fd) = try upl_open_read(ws, part) else { return false }
     defer std.sys.Fs.close_quiet(move src_fd)
     upl_copy_bytes(src_fd, dst_fd, part.size)
 }
@@ -1049,13 +1049,13 @@ priv fn upl_remove_file_owned(ws: cutfac.core.Workspace, rel: str) needs { std.s
     let abs: Option<str> = try {
         .Some(ws.checked_path(rel.clone())?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     match abs {
         .Some(path) => {
             match upl_lstat_kind(path.clone()) {
                 .Some(.File) => {
-                    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+                    let _ = try std.sys.Fs.remove(path)
                 }
                 _ => {}
             }
@@ -1069,13 +1069,13 @@ priv fn upl_remove_dir_empty_owned(ws: cutfac.core.Workspace, rel: str) needs { 
     let abs: Option<str> = try {
         .Some(ws.checked_path(rel.clone())?)
     } catch {
-        _ => .None
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
     }
     match abs {
         .Some(path) => {
             match upl_lstat_kind(path.clone()) {
                 .Some(.Dir) => {
-                    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+                    let _ = try std.sys.Fs.remove(path)
                 }
                 _ => {}
             }
@@ -1160,7 +1160,7 @@ priv fn upl_link_new(
     let temp_abs = try {
         ws.checked_path(temp_rel.clone())?
     } catch {
-        _ => {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => {
             failed = true
             return false
         }
@@ -1168,7 +1168,7 @@ priv fn upl_link_new(
     let dest_abs = try {
         ws.checked_path(dest_rel.clone())?
     } catch {
-        _ => {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => {
             failed = true
             return false
         }
@@ -1332,7 +1332,7 @@ priv fn upl_handle_media(
     let probe: Option<cutfac.core.MediaProbe> = try {
         .Some(cutfac.core.probe_media(abs_stage)?)
     } catch {
-        _ => .None
+        cutfac.core.MediaError.ToolUnavailable { .. } | cutfac.core.MediaError.CommandFailed { .. } | cutfac.core.MediaError.ParseFailed { .. } => .None
     }
     let aspect: Option<str> = match probe {
         .Some(p) => upl_aspect_of(p.width, p.height)
@@ -1379,7 +1379,7 @@ priv fn upl_handle_media(
             let rel = "$item_rel/$name"
             let exists = false
             let failed = false
-            let ok = upl_link_new(ws, temp_rel.clone(), rel.clone(), mut exists, mut failed)
+            let ok = upl_link_new(ws, temp_rel, rel.clone(), mut exists, mut failed)
             if ok {
                 chosen_dest = rel
                 published = true
@@ -1672,7 +1672,7 @@ priv fn upl_handle_references(
                 let parent = try {
                     std.path.parent(dest.clone())?
                 } catch {
-                    NotFound { .. } => item_rel.clone()
+                    NotFound { .. } => item_rel
                 }
                 if !upl_ensure_dir_track(ws, parent.clone(), mut created_dirs) {
                     upl_rollback(ws, created_files, created_dirs)
@@ -1683,7 +1683,7 @@ priv fn upl_handle_references(
                     ws,
                     files[f],
                     parent.clone(),
-                    temp_tag.clone(),
+                    temp_tag,
                     mut temp_failed,
                 )
                 let .Some(temp_rel) = temp_opt else {
@@ -1807,7 +1807,7 @@ priv fn upl_expire_pointer_frames(ws: cutfac.core.Workspace) needs { std.sys.Fs,
     let entries: Vec<std.sys.DirEntry> = try {
         ws.list_dir(UPL_POINTER_DIR.clone())?
     } catch {
-        _ => return
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return
     }
     let i: u64 = 0
     while i < entries.len() {
@@ -1819,7 +1819,7 @@ priv fn upl_expire_pointer_frames(ws: cutfac.core.Workspace) needs { std.sys.Fs,
                 let abs: Option<str> = try {
                     .Some(ws.checked_path(rel.clone())?)
                 } catch {
-                    _ => .None
+                    cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
                 }
                 match abs {
                     .Some(path) => {
@@ -1829,7 +1829,7 @@ priv fn upl_expire_pointer_frames(ws: cutfac.core.Workspace) needs { std.sys.Fs,
                                     let st = std.sys.Fs.stat(path)?
                                     st.modified.ns < cutoff
                                 } catch {
-                                    _ => false
+                                    std.sys.IoError { .. } => false
                                 }
                                 if old {
                                     upl_remove_file_owned(ws, rel.clone())
@@ -1996,7 +1996,7 @@ priv fn upl_parse_multipart(
         let st = std.sys.Fs.stat_fd(fd)?
         st.kind == .File
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     let s = UplSource {
         buf: std.bytes.Bytes.with_capacity(initial.len() + 4096),
