@@ -1,0 +1,40 @@
+namespace cutfac.server
+
+// Exercise the settings-present path without desktop data or a provider process.
+priv layer WebAdmission.ChatTrustTest: WebAdmission needs { std.sys.Fs, std.sys.Clock } {
+    fn create(ws: cutfac.core.Workspace, title: str, format: str, hook: str, notes: str, inputs_json: str) -> (str, cutfac.core.ItemDoc) fails { cutfac.core.WorkspaceError } {
+        cutfac.core.create_item_full(ws, title, format, hook, notes, "", inputs_json)?
+    }
+
+    fn work(ws: cutfac.core.Workspace, id: str) -> () fails { cutfac.core.WorkspaceError } {
+        let _item = cutfac.core.get_item(ws, id)?
+        ()
+    }
+
+    fn settings(ws: cutfac.core.Workspace) -> Option<cutfac.core.Workspace> {
+        .Some(cutfac.core.Workspace { root: "/web-chat-settings", config: ws.config.clone() })
+    }
+}
+
+test "web chat gates untrusted Claude hooks only for Claude, not confirmed Codex runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, WebAdmission.ChatTrustTest } {
+        let ws = wt_setup()?
+        let (id, _) = cutfac.core.create_item(ws, "Trust clip", "", "", "")?
+        std.sys.Fs.make_dir_all("/web-chat-settings")?
+        ws.mkdir(".claude")?
+        ws.write_text(".claude/settings.json", "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\"}]}}")?
+        let .Some(page) = wt_get(ws, "/item?id=$id&tab=chat") else { assert false; return }
+        let token = wt_hidden_after(page.body, "name=\"action\" value=\"run\"", "form_token")
+        assert !token.is_empty()
+        let body = "action=run&id=$id&lang=en&form_token=$token&prompt=Trim+intro&confirm=run"
+        let .Some(blocked) = web_route_post(ws, "/action", wt_headers(), "$body&agent=claude") else { assert false; return }
+        assert blocked.status == 403
+        assert cutfac.core.get_item(ws, id)?.feedback.is_empty()
+        assert cutfac.core.run_history(ws, id)?.is_empty()
+        let .Some(accepted) = web_route_post(ws, "/action", wt_headers(), "$body&agent=codex") else { assert false; return }
+        assert accepted.status == 303
+        let runs = cutfac.core.run_history(ws, id)?
+        assert runs.len() == 1 && runs[0].agent == "codex" && runs[0].status == "queued"
+        assert !(std.sys.Fs.exists("/web-chat-settings/workspaces.json")?)
+    }
+}

@@ -38,10 +38,6 @@ priv fn chatx_effort_ok(s: str) -> bool {
 priv fn chatx_agent_permitted(ws: cutfac.core.Workspace, agent: cutfac.core.AgentName) -> bool needs { std.sys.Fs, WebAdmission } {
     if agent != .Claude && agent != .Codex { return false }
     let settings = WebAdmission.settings(ws)
-    if settings is .Some(app) {
-        let .Ok(status) = try cutfac.core.trust_status(ws, app) else { return false }
-        if status.needed { return false }
-    }
     let mode = try cutfac.core.trust_gate(ws, settings, agent)
     mode.is_ok()
 }
