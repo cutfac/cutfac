@@ -5,6 +5,7 @@ import type { PaintResult, StripSize, StripSlot } from "./composite-strip.ts";
 import type { LiveFilm } from "./composition-clip.ts";
 import { BitmapCache, loadBitmap, type PaintRequest } from "./composition-images.ts";
 import { cover, drawLayer, plan, type PreparedShot } from "./composition-paint.ts";
+import { PreviewPressure } from "./gpu/gpu-preview-resources.ts";
 
 const PLAN_BYTES = 8 * 1024 * 1024;
 
@@ -73,6 +74,7 @@ export function createStripPainter() {
   let video: HTMLVideoElement | undefined;
   let videoSrc = "";
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  let releaseGpu: (() => Promise<void>) | undefined;
 
   function detachVideo() {
     videoSrc = "";
@@ -209,12 +211,12 @@ export function createStripPainter() {
     return { active, bitmaps, complete: images.every((image) => image !== undefined) };
   }
 
-  return async (
+  async function paint(
     doc: LiveFilm,
     slot: StripSlot,
     size: StripSize,
     signal: AbortSignal,
-  ): Promise<PaintResult> => {
+  ): Promise<PaintResult> {
     current?.abort(new Error("Superseded"));
     const render = new AbortController();
     current = render;
@@ -260,7 +262,9 @@ export function createStripPainter() {
 
       if (gpu && globalThis.navigator?.gpu) {
         try {
-          const { paintGpuSlot } = await import("./strip-gpu.ts");
+          const { paintGpuSlot, releaseStripGpu } = await import("./strip-gpu.ts");
+          active.throwIfAborted();
+          releaseGpu = releaseStripGpu;
 
           const picture = await paintGpuSlot(
             doc,
@@ -287,8 +291,10 @@ export function createStripPainter() {
 
             return { picture, complete };
           }
-        } catch {
+        } catch (error) {
           active.throwIfAborted();
+
+          if (error instanceof PreviewPressure) throw error;
         }
       }
 
@@ -342,5 +348,18 @@ export function createStripPainter() {
         else if (videoSrc) releaseWhenIdle();
       }
     }
-  };
+  }
+
+  return Object.assign(paint, {
+    release() {
+      current?.abort();
+      detachVideo();
+      previous = undefined;
+      cache.dispose();
+      const pending = releaseGpu?.();
+      releaseGpu = undefined;
+
+      return pending;
+    },
+  });
 }

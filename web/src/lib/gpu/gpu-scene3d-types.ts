@@ -124,6 +124,12 @@ export type Gpu3DObject = Gpu3DPrimitiveObject | Gpu3DGlbObject;
 export interface Gpu3DSceneSpec {
   readonly width: number;
   readonly height: number;
+  readonly preview?: {
+    readonly width: number;
+    readonly height: number;
+    readonly shadowScale: number;
+    readonly bytes: number;
+  };
   readonly background?: string | "transparent";
   readonly environment?: "studio" | "none";
   readonly toneMappingExposure?: number;

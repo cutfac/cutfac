@@ -143,7 +143,10 @@ export function useClipEditing(
 
     try {
       lock.set(true);
-      player.pause();
+      const made = doc && Result.try({ try: () => make(doc.film), catch: (error) => error });
+
+      // A volume change moves no frame, so the playing film keeps playing through it.
+      if (!made || Result.isFailure(made) || made.success.kind !== "volume") player.pause();
       const base = doc ?? (await open(file!));
 
       if (session.get("media") !== media || session.get("target") !== target) {
@@ -152,7 +155,7 @@ export function useClipEditing(
         return;
       }
 
-      const command = make(base.film);
+      const command = made ? Result.getOrThrow(made) : make(base.film);
       const result = previewCommand(base, command);
 
       if (Result.isFailure(result)) throw new Error(result.failure);

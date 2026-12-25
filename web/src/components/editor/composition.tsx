@@ -25,6 +25,7 @@ import { FilmStore, filmStore } from "../../lib/film-store.ts";
 import { registerFrameCanvas } from "../../lib/frame-capture.ts";
 import { LiveState, shownOf } from "../../lib/live.ts";
 import type { Player } from "../../lib/player.ts";
+import type { PreviewRole } from "../../lib/preview-priority.ts";
 import { formatEdge } from "../../lib/time.ts";
 import { reviewRanges } from "../../lib/timeline-window.ts";
 import { AddOverlay, CaptionMenu, CaptionEditor } from "./caption-editor.tsx";
@@ -60,11 +61,12 @@ export function useComposition(id: string, revision?: string) {
 
 interface CanvasProps {
   budget?: number;
+  previewRole?: PreviewRole;
   doc: LiveFilm;
   player: Player;
 }
 
-export function CompositionCanvas({ doc, player, budget }: CanvasProps) {
+export function CompositionCanvas({ doc, player, budget, previewRole }: CanvasProps) {
   const t = useMessages().render;
   const session = useContext(EditorContext);
   const previews = session?.player === player ? session.previews : undefined;
@@ -80,6 +82,8 @@ export function CompositionCanvas({ doc, player, budget }: CanvasProps) {
       (_, reason) => setFailure(reason),
       budget,
       previews,
+      undefined,
+      previewRole,
     );
 
     engine.current = renderer;
@@ -91,7 +95,7 @@ export function CompositionCanvas({ doc, player, budget }: CanvasProps) {
       engine.current = undefined;
       setFailure(undefined);
     };
-  }, [player, budget, previews]);
+  }, [player, budget, previews, previewRole]);
   useLayoutEffect(() => engine.current?.update(doc));
 
   return (

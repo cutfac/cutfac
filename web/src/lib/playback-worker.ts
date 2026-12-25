@@ -5,6 +5,7 @@ import {
   type PlaybackReply,
   type PlaybackRequest,
 } from "./playback-protocol.ts";
+import { PlaybackTransfers } from "./playback-transfers.ts";
 import { VideoPackets } from "./video-packets.ts";
 
 interface Task {
@@ -13,8 +14,9 @@ interface Task {
   readonly signal: AbortSignal;
   target: number;
   wake: (() => void) | undefined;
-  done: Promise<void>;
 }
+
+const transfers = new PlaybackTransfers();
 
 let packets: VideoPackets | undefined;
 
@@ -34,39 +36,16 @@ function send(message: PlaybackReply) {
   postMessage(message);
 }
 
-function failed(serial: number) {
-  send({ type: "failed", serial });
-}
-
-function clearPending() {
-  pending = undefined;
-}
-
-function takePending() {
-  const queued = pending;
-
-  pending = undefined;
-
-  return queued;
-}
-
 function stop() {
-  const current = active;
-
-  active = undefined;
-
-  if (current !== undefined) {
-    current.controller.abort();
-    current.wake?.();
-  }
+  pending = undefined;
+  active?.controller.abort();
+  active?.wake?.();
 }
 
-function start(serial: number, time: number) {
-  const previous = active;
-
-  previous?.controller.abort();
-  previous?.wake?.();
-
+async function pump() {
+  if (active || !pending || !packets || !openOk || suspended) return;
+  const { serial, time } = pending;
+  pending = undefined;
   const controller = new AbortController();
 
   const task: Task = {
@@ -75,42 +54,54 @@ function start(serial: number, time: number) {
     signal: controller.signal,
     target: time,
     wake: undefined,
-    done: Promise.resolve(),
   };
 
-  task.done = (previous?.done ?? Promise.resolve())
-    .then(async () => {
-      if (active !== task || controller.signal.aborted || !openOk) return;
-      await run(task, time);
-    })
-    .catch(() => {
-      if (active === task && !controller.signal.aborted) failed(serial);
-    });
-
   active = task;
+
+  try {
+    await run(task, time, packets);
+  } catch {
+    if (!task.signal.aborted) send({ type: "failed", serial });
+  } finally {
+    active = undefined;
+    void pump();
+  }
 }
 
-async function run(task: Task, from: number) {
-  const source = packets;
-
-  if (!source) return;
-
+async function run(task: Task, from: number, source: VideoPackets) {
   const { signal } = task;
+  const bytes = source.frameBytes;
   const primer = new FramePrimer<VideoFrame>(Math.floor(from * 1_000_000) + 1);
+  const ready: VideoFrame[] = [];
+  const enqueue = (frame: VideoFrame) => ready.push(frame);
 
-  const post = (frame: VideoFrame) =>
-    postMessage({ type: "frame", serial: task.serial, frame } satisfies PlaybackReply, {
-      transfer: [frame],
+  const wait = () =>
+    new Promise<void>((resolve) => {
+      task.wake = resolve;
     });
 
-  const emit = (frame: VideoFrame) => {
-    if (signal.aborted || active !== task) {
-      frame.close();
+  const drain = () => {
+    if (suspended) return;
 
-      return;
+    while (ready.length && transfers.available(bytes)) {
+      const frame = ready.shift()!;
+      const ticket = transfers.reserve(bytes);
+
+      try {
+        postMessage({ type: "frame", serial: task.serial, frame, ticket } satisfies PlaybackReply, {
+          transfer: [frame],
+        });
+      } catch (error) {
+        transfers.release(ticket);
+        frame.close();
+        throw error;
+      }
     }
+  };
 
-    primer.push(frame, post);
+  const emit = (frame: VideoFrame) => {
+    primer.push(frame, enqueue);
+    drain();
   };
 
   try {
@@ -120,21 +111,31 @@ async function run(task: Task, from: number) {
         signal,
         target: () => task.target,
         lead: () => exactLeadSeconds(fps, filmFps),
-        wait: () =>
-          new Promise<void>((resolve) => {
-            task.wake = resolve;
-          }),
-        paused: () => suspended,
+        wait,
+        capacity: () => transfers.capacity(bytes) - primer.size - ready.length,
+        paused: () => {
+          drain();
+
+          return suspended || !transfers.available(bytes);
+        },
       },
       emit,
     );
 
-    if (!signal.aborted && active === task) {
-      primer.finish(post);
-      send({ type: "end", serial: task.serial });
+    if (signal.aborted) return;
+    primer.finish(enqueue);
+
+    while (ready.length && !signal.aborted) {
+      drain();
+
+      if (ready.length) await wait();
     }
+
+    if (!signal.aborted) send({ type: "end", serial: task.serial });
   } finally {
     primer.close();
+
+    for (const frame of ready) frame.close();
   }
 }
 
@@ -155,7 +156,6 @@ async function open(
   suspended = false;
   filmFps = filmRate > 0 ? filmRate : 30;
   fps = probe ? null : knownFps;
-  clearPending();
 
   let result: OpenResult = "failed";
 
@@ -197,11 +197,7 @@ async function open(
 
   openOk = true;
 
-  if (!suspended) {
-    const queued = takePending();
-
-    if (queued !== undefined) start(queued.serial, queued.time);
-  }
+  void pump();
 }
 
 self.addEventListener("message", ({ data }: MessageEvent<PlaybackRequest>) => {
@@ -211,22 +207,15 @@ self.addEventListener("message", ({ data }: MessageEvent<PlaybackRequest>) => {
 
       return;
     case "seek":
+      stop();
       suspended = false;
-
-      if (!openOk) {
-        pending = { serial: data.serial, time: data.time };
-
-        return;
-      }
-
-      clearPending();
-      start(data.serial, data.time);
+      pending = { serial: data.serial, time: data.time };
+      void pump();
 
       return;
     case "target": {
-      suspended = false;
-
       if (active !== undefined && active.serial === data.serial) {
+        suspended = false;
         active.target = data.time;
         active.wake?.();
 
@@ -234,18 +223,19 @@ self.addEventListener("message", ({ data }: MessageEvent<PlaybackRequest>) => {
       }
 
       if (pending !== undefined && pending.serial === data.serial) {
+        suspended = false;
         pending.time = data.time;
-
-        if (openOk) {
-          const queued = takePending();
-
-          if (queued !== undefined) start(queued.serial, queued.time);
-        }
+        void pump();
       }
 
       return;
     }
 
+    case "credit":
+      transfers.release(data.ticket);
+      active?.wake?.();
+
+      return;
     case "pause":
       suspended = true;
       active?.wake?.();
@@ -263,6 +253,5 @@ self.addEventListener("message", ({ data }: MessageEvent<PlaybackRequest>) => {
       openOk = false;
       suspended = false;
       fps = null;
-      clearPending();
   }
 });

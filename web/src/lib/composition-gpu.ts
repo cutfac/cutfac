@@ -1,5 +1,6 @@
 import { layerTransform, type Scene, type Visual } from "../../../src/core/composition.ts";
 import type { PaintLayer } from "./composition-paint.ts";
+import type { PreviewPressure } from "./gpu/gpu-preview-resources.ts";
 import {
   GpuCompositor,
   acquireSharedGpuDevice,
@@ -12,6 +13,7 @@ import {
   type GpuRectUv,
   type GpuTransform2D,
 } from "./gpu/index.ts";
+import type { PreviewRole } from "./preview-priority.ts";
 import type { ScrubTile } from "./scrub-preview.ts";
 
 export type PreviewBackend = "pending" | "webgpu" | "2d";
@@ -180,6 +182,7 @@ function compositorOptions(
   handle: GpuContextHandle,
   budget: number | undefined,
   onDeviceLost: (info: GPUDeviceLostInfo) => void,
+  previewRole: PreviewRole,
 ): GpuCompositorOptions {
   const base: GpuCompositorOptions = {
     canvas,
@@ -187,6 +190,7 @@ function compositorOptions(
     adapterInfo: handle.adapterInfo,
     format: handle.preferredFormat,
     onDeviceLost,
+    previewRole,
   };
 
   if (budget === undefined) return base;
@@ -218,6 +222,7 @@ export class CompositionGpuSurface {
   #compositor: GpuCompositor | undefined;
   #surface: OffscreenCanvas | undefined;
   #disposed = false;
+  #pressure: PreviewPressure | undefined;
   readonly #canvas: HTMLCanvasElement;
   readonly #onReady: () => void;
   readonly #budget: number | undefined;
@@ -230,7 +235,16 @@ export class CompositionGpuSurface {
     return this.#compositor?.device;
   }
 
-  constructor(canvas: HTMLCanvasElement, onReady: () => void, textureBudgetBytes?: number) {
+  get pressure(): PreviewPressure | undefined {
+    return this.#pressure;
+  }
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    onReady: () => void,
+    textureBudgetBytes?: number,
+    private readonly role: PreviewRole = "playhead",
+  ) {
     this.#canvas = canvas;
     this.#onReady = onReady;
     this.#budget = textureBudgetBytes;
@@ -254,7 +268,7 @@ export class CompositionGpuSurface {
     if (!handle) return this.#lost();
 
     const compositor = await GpuCompositor.create(
-      compositorOptions(surface, handle, this.#budget, this.#lost),
+      compositorOptions(surface, handle, this.#budget, this.#lost, this.role),
     );
 
     if (this.#disposed) {
@@ -298,6 +312,7 @@ export class CompositionGpuSurface {
   };
 
   renderPoster(still: OffscreenCanvas): boolean {
+    this.#pressure = undefined;
     const compositor = this.#compositor;
     const surface = this.#surface;
 
@@ -321,10 +336,13 @@ export class CompositionGpuSurface {
       still.height,
     );
 
+    this.#pressure = compositor.pressure;
+
     return rendered && this.#present(surface);
   }
 
   render(input: CompositionPaintInput): boolean {
+    this.#pressure = undefined;
     const compositor = this.#compositor;
     const surface = this.#surface;
 
@@ -336,6 +354,8 @@ export class CompositionGpuSurface {
         input.pixelWidth,
         input.pixelHeight,
       );
+
+      this.#pressure = compositor.pressure;
 
       return rendered && this.#present(surface);
     } catch {

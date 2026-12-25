@@ -90,6 +90,7 @@ export const itemDetail = Effect.fn("server.itemDetail")(function* (item: Item) 
     ...Struct.omit(item, ["revision"]),
     ...planning.shown,
     ...kept.shown,
+    hasComposition: yield* ws.exists(sourceFile(item)),
     sequence: Option.getOrUndefined(
       yield* sceneTrack(item).pipe(Effect.orElseSucceed(Option.none)),
     ),

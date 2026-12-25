@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import { frameAt } from "../src/core/composition.ts";
 import { Player, type ScrubDisplay } from "../web/src/lib/player.ts";
+import { syncComparison } from "../web/src/lib/side-by-side.ts";
 
 function useFakeFrames() {
   const originalNow = Object.getOwnPropertyDescriptor(performance, "now");
@@ -27,12 +28,16 @@ function useFakeFrames() {
   });
 
   return {
+    elapse(ms: number) {
+      now += ms;
+    },
     advance(ms: number) {
       now += ms;
+      const stamp = now;
       const pending = Array.from(frames.values());
       frames.clear();
 
-      for (const callback of pending) callback(now);
+      for (const callback of pending) callback(stamp);
     },
     armed: () => frames.size,
     restore() {
@@ -72,6 +77,14 @@ function attachVideo(display?: ScrubDisplay, paused = true) {
   const detach = player.attach(video as HTMLVideoElement, display);
 
   return { player, video, detach };
+}
+
+function mountComparison(player: Player) {
+  return player.attachComposition(
+    () => 0,
+    undefined,
+    () => true,
+  );
 }
 
 test("the editor can start background previews when the first frame loads or fails", () => {
@@ -196,6 +209,84 @@ test("waiting a refresh for a late picture holds the playhead without shifting l
   }
 });
 
+test.each([2, 3, 4])(
+  "%i comparison panes keep one clock through audio handoffs and loop wraps",
+  (count) => {
+    const clock = useFakeFrames();
+    const players = Array.from({ length: count }, () => new Player());
+    const last = count - 1;
+    const fps = { num: 30, den: 1 };
+    const toggles: number[] = [];
+    let firstMutes: boolean[] | undefined;
+    let music = 1;
+
+    const cleanup = players.map((player, index) => {
+      const drift = index % 2 ? -0.075 : 0.075;
+
+      const detach = player.attachComposition(
+        () => music + drift,
+        undefined,
+        (_, time) => index === last && time > 1.16 && time < 1.24,
+      );
+
+      player.updateComposition(5, 16 / 9, 1 / 30);
+      player.setLoop({ start: 1, end: 1.4 });
+      player.seek(1);
+      let muted = player.getState().muted;
+
+      const unsubscribe = player.subscribe(() => {
+        const state = player.getState();
+
+        if (state.muted !== muted) toggles.push(index);
+        muted = state.muted;
+
+        if (state.paused) return;
+        firstMutes ??= players.map((pane) => pane.getState().muted);
+        clock.elapse(6);
+      });
+
+      return () => {
+        unsubscribe();
+        detach();
+      };
+    });
+
+    const sample = (stamp: number) => {
+      music = 1 + (stamp % 400) / 1000;
+      clock.advance(stamp - performance.now());
+
+      return players.map((player) => frameAt(fps, player.getState().time));
+    };
+
+    const all = (frame: number) => players.map(() => frame);
+
+    try {
+      syncComparison(players, 0, true);
+      const before = [sample(100), sample(200)];
+      const positions = players.map((player) => player.getState().time);
+      toggles.length = 0;
+      syncComparison(players, last, true);
+      expect(toggles).toEqual([last, 0]);
+      expect(players.map((player) => player.getState().time)).toEqual(positions);
+      const after = [sample(300), sample(400), sample(500)];
+      expect([...before, ...after]).toEqual([all(33), all(36), all(39), all(30), all(33)]);
+      expect(firstMutes).toEqual(players.map((_, i) => i !== 0));
+      expect(players.map((player) => player.getState().muted)).toEqual(
+        players.map((_, i) => i !== last),
+      );
+
+      players[last]!.setLoop({ start: 1, end: 1.3 });
+      syncComparison(players, -1, true);
+      expect(sample(700)).toEqual(players.map((_, i) => (i === last ? 30 : 39)));
+      syncComparison(players, -1, false);
+      expect(clock.armed()).toBe(0);
+    } finally {
+      for (const dispose of cleanup) dispose();
+      clock.restore();
+    }
+  },
+);
+
 test("a playing composition keeps playing across a detach and re-attach of its canvas", () => {
   const clock = useFakeFrames();
 
@@ -312,3 +403,49 @@ test("a seek between attaching and updating a composition is not clamped to zero
   expect(player.getState().time).toBe(1.5);
   attach();
 });
+
+test.each(["resume", "pause", "stop", "later"])(
+  "a linked comparison pane handles %s across a detached canvas",
+  async (action) => {
+    const clock = useFakeFrames();
+
+    try {
+      const players = [new Player(), new Player()];
+      const detach = players.map(mountComparison);
+
+      for (const player of players) player.updateComposition(10, 16 / 9, 1 / 30);
+      syncComparison(players, 0, true);
+      clock.advance(100);
+      const [peer, remount] = [players[0]!, players[1]!];
+      detach[1]!();
+      clock.elapse(50);
+
+      if (action === "pause") remount.pause();
+      else if (action === "stop") syncComparison(players, -1, false);
+      else if (action === "later") await Promise.resolve();
+      const attach = mountComparison(remount);
+      remount.updateComposition(10, 16 / 9, 1 / 30);
+
+      if (action !== "later") await Promise.resolve();
+
+      if (action === "resume") {
+        expect(clock.armed()).toBe(2);
+        clock.advance(50);
+        expect(remount.getState().time).toBeCloseTo(peer.getState().time, 5);
+        expect(remount.getState().time).toBeCloseTo(0.2, 5);
+        expect(remount.comparison?.players).toBe(players);
+        expect(remount.comparison?.origin).toBe(peer.comparison?.origin);
+      } else {
+        expect([remount.getState().paused, remount.comparison]).toEqual([true, undefined]);
+        expect(clock.armed()).toBe(action === "stop" ? 0 : 1);
+      }
+
+      attach();
+
+      for (const player of players) player.pause();
+      detach[0]!();
+    } finally {
+      clock.restore();
+    }
+  },
+);

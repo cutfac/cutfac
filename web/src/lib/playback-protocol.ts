@@ -24,6 +24,7 @@ export type PlaybackRequest =
     }
   | { readonly type: "seek"; readonly serial: number; readonly time: number }
   | { readonly type: "target"; readonly serial: number; readonly time: number }
+  | { readonly type: "credit"; readonly ticket: number }
   | { readonly type: "pause" }
   | { readonly type: "release" }
   | { readonly type: "reset" };
@@ -31,7 +32,12 @@ export type PlaybackRequest =
 export type PlaybackReply =
   | { readonly type: "opened"; readonly serial: number; readonly result: OpenResult }
   | { readonly type: "rate"; readonly serial: number; readonly fps: number | null }
-  | { readonly type: "frame"; readonly serial: number; readonly frame: VideoFrame }
+  | {
+      readonly type: "frame";
+      readonly serial: number;
+      readonly frame: VideoFrame;
+      readonly ticket?: number;
+    }
   | { readonly type: "end"; readonly serial: number }
   | { readonly type: "failed"; readonly serial: number };
 
@@ -52,6 +58,8 @@ export const EXACT_FRAME_LIMIT = 12;
 
 export const EXACT_BYTES_LIMIT = 12 * 1920 * 1088 * 4;
 
+export const MAX_FRAME_BYTES = EXACT_BYTES_LIMIT / 3;
+
 export const EXACT_FORWARD_JUMP = 0.5;
 
 export const EXACT_BACKWARD_SLACK = 0.0001;
@@ -68,6 +76,10 @@ export class FramePrimer<T extends PrimeFrame> {
   #primed = false;
 
   constructor(private readonly fromMicros: number) {}
+
+  get size() {
+    return this.#held === undefined ? 0 : 1;
+  }
 
   push(frame: T, post: (frame: T) => void) {
     if (!this.#primed && frame.timestamp <= this.fromMicros) {

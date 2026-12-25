@@ -27,7 +27,16 @@ const fields = {
   planning: ["planning", "planningError"],
   history: ["history"],
   kept: ["kept", "keptError"],
-  files: ["media", "references", "docs", "sequence", "draftFrame", "updatedAt", "dir"],
+  files: [
+    "media",
+    "references",
+    "docs",
+    "sequence",
+    "hasComposition",
+    "draftFrame",
+    "updatedAt",
+    "dir",
+  ],
   run: ["running", "active"],
 } as const satisfies Record<string, readonly (keyof ItemDetail)[]>;
 

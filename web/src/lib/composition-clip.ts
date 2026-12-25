@@ -31,17 +31,36 @@ export class Clip {
   #position = 0;
   #holding = false;
   #lastCorrection = 0;
+  #request = 0;
   #settle: ReturnType<typeof setTimeout> | undefined;
   constructor(ready: () => void) {
     this.element.preload = "auto";
     this.element.playsInline = true;
-    this.element.addEventListener("loadeddata", ready);
-    this.element.addEventListener("seeked", ready);
+
+    const loaded = () => {
+      if (this.#drawable()) ready();
+    };
+
+    this.element.addEventListener("loadeddata", loaded);
+    this.element.addEventListener("seeked", loaded);
     this.element.addEventListener("error", () => {
-      if (!this.url) return;
+      const el = this.element;
+
+      if (!this.url || !el.error || (el.currentSrc && el.currentSrc !== el.src)) return;
       this.failed = true;
       ready();
     });
+  }
+
+  #drawable() {
+    const el = this.element;
+
+    return (
+      !!this.url &&
+      el.currentSrc === el.src &&
+      el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      !el.seeking
+    );
   }
 
   clock(doc: LiveFilm) {
@@ -51,7 +70,7 @@ export class Clip {
       !doc.film.music ||
       el.paused ||
       el.ended ||
-      el.seeking ||
+      !this.#drawable() ||
       el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
     )
       return;
@@ -60,13 +79,19 @@ export class Clip {
   }
 
   positioned(url: string, time: number) {
+    const el = this.element;
+
+    const at = Number.isFinite(el.duration)
+      ? Math.min(time, Math.max(0, el.duration - 0.0001))
+      : time;
+
     return (
       url === this.url &&
-      this.element.paused &&
-      !this.element.seeking &&
-      this.element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      el.paused &&
+      this.#drawable() &&
       !this.#holding &&
-      Math.abs(this.#position - time) < 0.00001
+      Math.abs(this.#position - at) < 0.00001 &&
+      Math.abs(el.currentTime - at) <= 0.00002
     );
   }
 
@@ -79,6 +104,7 @@ export class Clip {
     mode: "track" | "clock" | "scrub" | "thumbnail" | "pending" | "still" = "track",
   ) {
     const el = this.element;
+    const request = ++this.#request;
 
     clearTimeout(this.#settle);
     this.#settle = undefined;
@@ -99,6 +125,7 @@ export class Clip {
 
     if (url !== this.url) {
       this.failed = false;
+      this.#holding = false;
       this.url = url;
 
       if (!url.startsWith("/")) el.crossOrigin = "anonymous";
@@ -135,6 +162,7 @@ export class Clip {
       if (this.#holding)
         this.#settle = setTimeout(
           () => {
+            if (request !== this.#request) return;
             this.#position = next;
             this.#holding = false;
             seekVideo(el, next);
@@ -159,11 +187,16 @@ export class Clip {
 
     if (
       paused
-        ? this.#holding || !el.paused || Math.abs(this.#position - next) > 0.00001
+        ? this.#holding ||
+          !el.paused ||
+          Math.abs(this.#position - next) > 0.00001 ||
+          Math.abs(drift) > 0.00002
         : jump || (!el.seeking && Math.abs(drift) > 0.2 && now - this.#lastCorrection > 250)
     ) {
       if (mode === "thumbnail") {
-        this.#settle = setTimeout(() => this.sync(doc, track, time, true, muted), 65);
+        this.#settle = setTimeout(() => {
+          if (request === this.#request) this.sync(doc, track, time, true, muted);
+        }, 65);
 
         return false;
       }
@@ -171,28 +204,18 @@ export class Clip {
       this.#holding = false;
       this.#lastCorrection = now;
 
-      if (
-        mode === "scrub" &&
-        paused &&
-        Math.abs(drift) < 0.75 &&
-        el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
-      ) {
+      if (mode === "scrub" && paused && Math.abs(drift) < 0.75 && this.#drawable()) {
         // Show the nearest decoded picture during a drag. Only the newest target gets a seek.
         this.#position = next;
         queueMicrotask(() => {
-          if (this.url === url && this.#position === next && el.paused) seekVideo(el, next);
+          if (request === this.#request && el.paused) seekVideo(el, next);
         });
 
         return true;
       }
 
       seekVideo(el, next);
-    } else if (
-      mode !== "clock" &&
-      !paused &&
-      !el.seeking &&
-      el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
-    ) {
+    } else if (mode !== "clock" && !paused && this.#drawable()) {
       const correction =
         Math.abs(drift) > threshold * 0.65
           ? Math.sign(drift) * (Math.abs(drift) > 0.04 ? 0.12 : 0.045)
@@ -208,17 +231,15 @@ export class Clip {
     if (paused || at >= el.duration) {
       if (!el.paused) el.pause();
     } else if (el.paused) {
-      void el.play().catch((err: Error) => {
-        if (err.name === "AbortError" || this.url !== url) return;
-        this.failed = true;
-        el.dispatchEvent(new Event("error"));
-      });
+      // The media error event reports a failed source. A policy or pause can reject play().
+      void el.play().catch(() => undefined);
     }
 
-    return el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !el.seeking;
+    return paused ? this.positioned(url, next) : this.#drawable();
   }
 
   release() {
+    this.#request++;
     clearTimeout(this.#settle);
     this.#settle = undefined;
     this.url = "";

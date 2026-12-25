@@ -10,7 +10,7 @@ export interface ShotCache {
 
 export class SourceTable {
   readonly #normalized = new Map<string, string | null>();
-  readonly #shots = new WeakMap<Shot, ShotCache>();
+  #shots = new WeakMap<Shot, ShotCache>();
 
   normalize(url: string): string | undefined {
     const cached = this.#normalized.get(url);
@@ -49,5 +49,6 @@ export class SourceTable {
 
   clear() {
     this.#normalized.clear();
+    this.#shots = new WeakMap();
   }
 }

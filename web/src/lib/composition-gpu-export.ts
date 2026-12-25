@@ -138,6 +138,7 @@ async function* shotFrames(
   const input: Input = new Input({
     formats: [MP4, QTFF, WEBM],
     source: new UrlSource(new URL(sourceUrl(video.src), location.href), {
+      requestInit: { cache: "no-store" },
       maxCacheSize: 32 * 1024 * 1024,
       getRetryDelay: () => null,
       handleUnhandledError: (error) => {
@@ -244,6 +245,10 @@ export async function exportCompositionGpu(options: ExportOptions): Promise<GpuE
     throw new RangeError("Expected a nonempty range within the composition");
 
   const { width, height, fps } = film;
+
+  if (range.until - range.from > Math.max(1, Math.round((3 * fps.num) / fps.den)))
+    throw new RangeError("GPU segment exceeds three seconds.");
+
   const bitmaps = new ExportBitmaps();
   let scenes: CompositionScenes | undefined;
   const exporter = await startExporter(film, signal);

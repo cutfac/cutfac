@@ -28,8 +28,6 @@ export {
 
 export const EXACT_FPS_TOLERANCE = 0.001;
 
-export const FRAME_TOLERANCE_SECONDS = 1e-6;
-
 const FRAME_TOLERANCE_MICROS = 1;
 
 export const frameMicros = (seconds: number) => Math.floor(seconds * 1_000_000);
@@ -62,18 +60,14 @@ export function exactShotKey(sceneId: string, shotFrom: number, video: Track): s
 }
 
 export function exactFrameCurrent(
-  timestampSeconds: number,
+  timestampMicros: number,
   targetSeconds: number,
   final: boolean,
-  sourceFps: number | null,
 ): boolean {
-  if (final) return true;
+  const delta = timestampMicros - targetSeconds * 1_000_000;
 
-  if (sourceFps === null || sourceFps <= 0) return false;
-
-  const age = targetSeconds - timestampSeconds;
-
-  return age >= -FRAME_TOLERANCE_SECONDS && age < 1 / sourceFps - FRAME_TOLERANCE_SECONDS;
+  // Only a successor or EOF can extend a VFR picture past its own timestamp.
+  return delta <= FRAME_TOLERANCE_MICROS && (final || delta >= -FRAME_TOLERANCE_MICROS);
 }
 
 export interface RasterFrame {
@@ -95,6 +89,7 @@ export class ExactFrameRing<T extends RasterFrame> {
   constructor(
     private readonly count = EXACT_FRAME_LIMIT,
     private readonly maxBytes = EXACT_BYTES_LIMIT,
+    private readonly onRelease?: (frame: T) => void,
   ) {}
 
   get size() {
@@ -107,10 +102,6 @@ export class ExactFrameRing<T extends RasterFrame> {
 
   get gapMicros() {
     return this.#gap;
-  }
-
-  get oldestMicros(): number | undefined {
-    return this.#frames[0]?.timestamp;
   }
 
   get newestMicros(): number | undefined {
@@ -148,7 +139,7 @@ export class ExactFrameRing<T extends RasterFrame> {
     const previous = this.#frames[index - 1];
 
     if (previous !== undefined && previous.timestamp === frame.timestamp) {
-      frame.close();
+      this.#close(frame);
 
       return false;
     }
@@ -162,7 +153,7 @@ export class ExactFrameRing<T extends RasterFrame> {
   }
 
   clear() {
-    for (const frame of this.#frames) frame.close();
+    for (const frame of this.#frames) this.#close(frame);
 
     this.#frames.length = 0;
     this.#bytes = 0;
@@ -172,6 +163,14 @@ export class ExactFrameRing<T extends RasterFrame> {
 
   dispose() {
     this.clear();
+  }
+
+  #close(frame: T) {
+    try {
+      this.onRelease?.(frame);
+    } finally {
+      frame.close();
+    }
   }
 
   #trim() {
@@ -192,7 +191,7 @@ export class ExactFrameRing<T extends RasterFrame> {
 
       if (frame === undefined) continue;
       this.#bytes -= frameBytes(frame);
-      frame.close();
+      this.#close(frame);
     }
 
     this.#frames.splice(0, best);
@@ -208,11 +207,11 @@ export class ExactFrameRing<T extends RasterFrame> {
       if (dropped === undefined) break;
 
       this.#bytes -= frameBytes(dropped);
-      dropped.close();
 
       if (dropped.timestamp > this.#target + FRAME_TOLERANCE_MICROS)
         this.#gap =
           this.#gap === undefined ? dropped.timestamp : Math.min(this.#gap, dropped.timestamp);
+      this.#close(dropped);
     }
   }
 }

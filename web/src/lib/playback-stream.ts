@@ -1,8 +1,6 @@
 import { ExactFrameRing, exactStreamAction, type ExactShot } from "./playback-frames.ts";
 import type { OpenResult, PlaybackReply, PlaybackRequest } from "./playback-protocol.ts";
 
-const OPEN_SERIAL = 0;
-
 export interface StreamWorker {
   postMessage(message: PlaybackRequest, transfer: Transferable[]): void;
   onMessage(listener: (event: MessageEvent<PlaybackReply>) => void): void;
@@ -32,7 +30,10 @@ export interface MutableWindow {
 
 export class Stream {
   url: string | undefined;
-  readonly ring = new ExactFrameRing<VideoFrame>();
+  readonly #tickets = new WeakMap<VideoFrame, number>();
+  readonly ring = new ExactFrameRing<VideoFrame>(undefined, undefined, (frame) =>
+    this.#returnCredit(frame),
+  );
   readonly window: MutableWindow = { url: "", key: "", last: 0, newest: undefined };
   key: string | undefined;
   last: number | undefined;
@@ -46,6 +47,7 @@ export class Stream {
   onRate: ((fps: number | null) => void) | undefined;
   onFailed: (() => void) | undefined;
   #disposed = false;
+  #openSerial: number | undefined;
   readonly #worker: StreamWorker;
 
   constructor(worker?: StreamWorker) {
@@ -56,11 +58,14 @@ export class Stream {
 
   open(url: string, filmFps: number, probe: boolean, fps: number | null) {
     if (this.failed || this.#disposed) return;
+
+    if (this.url !== undefined) this.recycle();
+    this.#openSerial = this.serial;
     this.url = url;
     this.suspended = false;
     this.released = false;
     this.fps = probe ? null : fps;
-    this.#post({ type: "open", serial: OPEN_SERIAL, url, filmFps, probe, fps });
+    this.#post({ type: "open", serial: this.#openSerial, url, filmFps, probe, fps });
   }
 
   pause() {
@@ -73,13 +78,21 @@ export class Stream {
     if (this.failed || this.#disposed || this.released) return;
     this.released = true;
     this.suspended = true;
-    this.ring.clear();
     this.eof = false;
     this.#post({ type: "release" });
+    this.ring.clear();
   }
 
   #post(message: PlaybackRequest) {
     this.#worker.postMessage(message, []);
+  }
+
+  #returnCredit(frame: VideoFrame) {
+    const ticket = this.#tickets.get(frame);
+
+    if (ticket === undefined || this.#disposed) return;
+    this.#tickets.delete(frame);
+    this.#post({ type: "credit", ticket });
   }
 
   #receive(data: PlaybackReply) {
@@ -91,18 +104,21 @@ export class Stream {
 
     switch (data.type) {
       case "opened":
-        if (data.serial !== OPEN_SERIAL) return;
+        if (data.serial !== this.#openSerial) return;
         this.onOpened?.(data.result);
 
         return;
       case "rate":
-        if (data.serial !== OPEN_SERIAL) return;
+        if (data.serial !== this.#openSerial) return;
         this.fps = data.fps;
         this.onRate?.(data.fps);
 
         return;
       case "frame":
+        if (data.ticket !== undefined) this.#tickets.set(data.frame, data.ticket);
+
         if (data.serial !== this.serial || this.released) {
+          this.#returnCredit(data.frame);
           data.frame.close();
 
           return;
@@ -116,7 +132,7 @@ export class Stream {
 
         return;
       case "failed":
-        if (data.serial === this.serial) this.#fail();
+        if (data.serial === this.serial && !this.released) this.#fail();
     }
   }
 
@@ -133,9 +149,9 @@ export class Stream {
     this.released = false;
     this.eof = false;
     this.last = time;
+    this.#post({ type: "seek", serial: this.serial, time });
     this.ring.clear();
     this.ring.trim(time);
-    this.#post({ type: "seek", serial: this.serial, time });
   }
 
   action(request: ExactShot): "reuse" | "restart" {
@@ -160,16 +176,17 @@ export class Stream {
 
   recycle() {
     if (this.failed || this.#disposed) return false;
+    this.#post({ type: "reset" });
     this.ring.clear();
     this.url = undefined;
     this.key = undefined;
     this.last = undefined;
-    this.serial = 0;
+    this.serial++;
+    this.#openSerial = undefined;
     this.suspended = false;
     this.released = false;
     this.eof = false;
     this.fps = null;
-    this.#post({ type: "reset" });
 
     return true;
   }

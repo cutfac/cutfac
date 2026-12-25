@@ -5,14 +5,15 @@ import { Option } from "effect";
 import { defineScene, defineVideo, type Visual } from "../src/core/composition.ts";
 import type { StripTarget } from "../web/src/lib/composite-strip.ts";
 import type { LiveFilm } from "../web/src/lib/composition-clip.ts";
+import { setPreviewDemand } from "../web/src/lib/preview-priority.ts";
 
 const size = { width: 63, height: 112 };
 
-let stripSlots: typeof import("../web/src/lib/composite-strip.ts").stripSlots;
+type Strip = typeof import("../web/src/lib/composite-strip.ts");
 
-let stripSize: typeof import("../web/src/lib/composite-strip.ts").stripSize;
-
-let createCompositeStrip: typeof import("../web/src/lib/composite-strip.ts").createCompositeStrip;
+let stripSlots: Strip["stripSlots"],
+  stripSize: Strip["stripSize"],
+  createCompositeStrip: Strip["createCompositeStrip"];
 
 const { location } = globalThis;
 
@@ -20,10 +21,8 @@ beforeAll(async () => {
   // The API client reads its base once for the whole run: the one test/boardServer.ts gives it.
   const board = { search: "?api=http://cutfac.test" };
   Object.assign(globalThis, { location: board });
-  const strip = await import("../web/src/lib/composite-strip.ts");
-  stripSlots = strip.stripSlots;
-  stripSize = strip.stripSize;
-  createCompositeStrip = strip.createCompositeStrip;
+  ({ stripSlots, stripSize, createCompositeStrip } =
+    await import("../web/src/lib/composite-strip.ts"));
 });
 
 afterAll(() => {
@@ -286,10 +285,7 @@ test("adding blur to a painted scene keeps a canvas-only fallback out of the exa
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-const settle = async () => {
-  await tick();
-  await tick();
-};
+const settle = () => tick().then(tick);
 
 const firstSlot = (doc: LiveFilm) => stripSlots(doc, undefined, size).slice(0, 1);
 
@@ -456,6 +452,41 @@ test("a playing target starts no paint until it pauses and resumes", async () =>
   await settle();
   expect(calls).toBe(1);
   expect(store.frames(playing)[0]).toEqual(Option.some("frame"));
+});
+
+test("playhead demand interrupts a strip and retries the same slot only after the last seek settles", async () => {
+  const first = {};
+  const second = {};
+  const started = Promise.withResolvers<AbortSignal>();
+  let attempts = 0;
+
+  const store = createCompositeStrip((_doc, _slot, _size, signal) => {
+    if (++attempts > 1) return Promise.resolve(painted("resumed"));
+    started.resolve(signal);
+
+    return new Promise<never>((_, reject) => signal.addEventListener("abort", reject));
+  });
+
+  const current = target(main, firstSlot(main));
+  const unwatch = store.watch(current, () => undefined);
+
+  try {
+    const signal = await started.promise;
+    setPreviewDemand(first, true);
+    expect(signal.aborted).toBe(true);
+    setPreviewDemand(second, true);
+    setPreviewDemand(first, false);
+    store.resume();
+    await settle();
+    expect(attempts).toBe(1);
+    setPreviewDemand(second, false);
+    await settle();
+    expect(store.frames(current)[0]).toEqual(Option.some("resumed"));
+  } finally {
+    unwatch();
+    setPreviewDemand(first, false);
+    setPreviewDemand(second, false);
+  }
 });
 
 test("frames returns the same array on repeated calls with no change", () => {

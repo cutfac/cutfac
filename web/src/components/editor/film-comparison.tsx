@@ -22,7 +22,7 @@ import { q, request } from "../../api/client.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { Player } from "../../lib/player.ts";
 import { ORIGINAL, versionInUse } from "../../lib/requests.ts";
-import { playWindows } from "../../lib/side-by-side.ts";
+import { playWindows, syncComparison } from "../../lib/side-by-side.ts";
 import { targetOf, describeTarget, anchorOf } from "../../lib/target.ts";
 import { formatTime, formatEdge } from "../../lib/time.ts";
 import { CompositionCanvas } from "./composition.tsx";
@@ -197,17 +197,7 @@ function Panes({
   }, [players, docs, ranges]);
 
   useEffect(() => {
-    if (!docs) return;
-
-    for (const [i, player] of players.entries()) {
-      const state = player.getState();
-
-      if (state.muted === (audible === i)) player.toggleMute();
-
-      if (playing && state.paused) player.play();
-
-      if (!playing && !state.paused) player.pause();
-    }
+    if (docs) syncComparison(players, audible, playing);
   }, [docs, players, playing, audible]);
 
   if (error) return <p role="alert">{t.render.assetError}</p>;
@@ -263,6 +253,7 @@ function Panes({
                 style={{ "--ratio": doc.film.width / doc.film.height }}
               >
                 <CompositionCanvas
+                  previewRole="comparison"
                   budget={Math.floor((48 * 1024 * 1024) / choices.length)}
                   doc={{ ...doc, id: item.id, dir: item.dir }}
                   player={player}

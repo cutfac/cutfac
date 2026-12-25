@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 
-import { Option } from "effect";
+import { Effect, Option } from "effect";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
@@ -11,6 +11,8 @@ import { EditorSession } from "../web/src/lib/editor-session.ts";
 import { holdDraft } from "../web/src/lib/newVideo.ts";
 import { FakeDocument, FakeElement, FakeNode, FakeWindow } from "./canvasWindowDom.ts";
 import { episode } from "./editorTabsSupport.ts";
+import { testEffect } from "./effect.ts";
+import { editable } from "./pointerPartSupport.ts";
 import {
   api,
   applyPointerRequestEnv,
@@ -22,6 +24,10 @@ import {
   show,
   teaser,
 } from "./pointerRequestSupport.ts";
+import { boardServer, decodedOf } from "./routeSupport.ts";
+import { tempWorkspace } from "./support.ts";
+
+const { ItemDetail: Detail } = await import("../web/src/api.ts");
 
 const { blankAttempt, startBlankCanvas } = await import("../web/src/views/new-video-start.ts");
 
@@ -200,6 +206,34 @@ test("replacing footage after a reference failure uploads the new file", async (
     [next.id, replacement],
   ]);
 });
+
+testEffect(tempWorkspace()).live(
+  "an unpublished composition opens in the editor unless the canvas is chosen or has work",
+  () =>
+    Effect.gen(function* () {
+      const { item } = yield* editable("Unpublished");
+      const { send } = yield* boardServer();
+      const detail = yield* decodedOf(Detail, yield* send(`/api/item?id=${item.id}`));
+      expect(detail.media).toHaveLength(0);
+
+      yield* Effect.promise(async () => {
+        await using view = await open(detail);
+        expect(view.page()).toBeUndefined();
+
+        await act(() => view.session.set("storyPick", BLANK_CANVAS_PICK));
+        expect(view.page()?.kind).toBe("blank");
+
+        const note = { kind: "note" as const, id: "idea", text: "Intro", x: 0, y: 0 };
+
+        await using resumed = await open({
+          ...detail,
+          planning: { ...book, canvas: { items: [note] } },
+        });
+
+        expect(resumed.page()?.kind).toBe("blank");
+      });
+    }),
+);
 
 test("editing a restored first draft keeps the item on the editor until planning canvas opens", async () => {
   const item = episode("blank-editor-landing");

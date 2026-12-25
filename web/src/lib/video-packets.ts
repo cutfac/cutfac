@@ -2,12 +2,23 @@ import {
   EncodedPacketSink,
   Input,
   MP4,
+  QTFF,
   UrlSource,
+  WEBM,
   type EncodedPacket,
   type InputVideoTrack,
 } from "mediabunny";
 
-import { EXACT_DECODE_QUEUE } from "./playback-protocol.ts";
+import {
+  MAX_PACKET_BYTES,
+  PacketDecoder,
+  type FrameStreamControl,
+} from "./video-packet-decoder.ts";
+import { packetFormat, type PacketFormat } from "./video-packet-format.ts";
+
+export type { FrameStreamControl } from "./video-packet-decoder.ts";
+
+const MAX_PREROLL_PACKETS = 512;
 
 // Only non-reference AVC slices may be discarded. Keep parameter changes and unfamiliar NAL units.
 function disposable(bytes: Uint8Array) {
@@ -24,27 +35,17 @@ function disposable(bytes: Uint8Array) {
   return offset > 0 && offset === bytes.length;
 }
 
-export interface FrameStreamControl {
-  readonly signal: AbortSignal;
-  readonly target: () => number;
-  readonly lead: () => number;
-  readonly wait: () => Promise<void>;
-  readonly paused?: () => boolean;
-}
-
 export class VideoPackets {
   readonly #input: Input;
   #track: InputVideoTrack | undefined;
   #rejection: "unsupported" | undefined;
   #sink: EncodedPacketSink | undefined;
-  #config: VideoDecoderConfig | undefined;
-  #decoder: VideoDecoder | undefined;
-  #timestamp = -1;
-  #frame: VideoFrame | undefined;
+  #format: PacketFormat | undefined;
+  #decoder: PacketDecoder | undefined;
 
   constructor(url: string) {
     this.#input = new Input({
-      formats: [MP4],
+      formats: [MP4, QTFF, WEBM],
       source: new UrlSource(new URL(url, location.href), {
         maxCacheSize: 8 * 1024 * 1024,
         parallelism: 1,
@@ -58,6 +59,12 @@ export class VideoPackets {
     return this.#rejection;
   }
 
+  get frameBytes() {
+    if (!this.#format) throw new Error("Video not open");
+
+    return this.#format.bytes;
+  }
+
   async open() {
     const reject = () => {
       this.#rejection = "unsupported";
@@ -67,43 +74,15 @@ export class VideoPackets {
 
     this.#rejection = undefined;
 
+    if (!(await this.#input.canRead())) return reject();
+    const container = await this.#input.getFormat();
     const track = await this.#input.getPrimaryVideoTrack();
 
-    if (!track || (await track.getRotation()) !== 0) return reject();
-    const config = await track.getDecoderConfig();
+    if (!track) return reject();
+    const format = await packetFormat(container, track);
 
-    if (
-      !config?.codec.startsWith("avc1.") ||
-      !config.description ||
-      !config.codedWidth ||
-      !config.codedHeight ||
-      config.codedWidth * config.codedHeight > 1920 * 1088
-    )
-      return reject();
-    const aspect = await track.getPixelAspectRatio();
-    const header = config.description;
-
-    const avc = ArrayBuffer.isView(header)
-      ? new Uint8Array(header.buffer, header.byteOffset, header.byteLength)
-      : new Uint8Array(header);
-
-    if (aspect.num !== aspect.den || avc[0] !== 1 || avc[4] !== 0xff) return reject();
-
-    const candidate: VideoDecoderConfig = {
-      ...config,
-      hardwareAcceleration: "prefer-software",
-      optimizeForLatency: false,
-    };
-
-    try {
-      const support = await VideoDecoder.isConfigSupported(candidate);
-
-      if (!support.supported) return reject();
-    } catch {
-      return reject();
-    }
-
-    this.#config = candidate;
+    if (!format) return reject();
+    this.#format = format;
     this.#sink = new EncodedPacketSink(track);
     this.#track = track;
 
@@ -125,176 +104,114 @@ export class VideoPackets {
     }
   }
 
+  #start(signal: AbortSignal, output: (frame: VideoFrame) => void) {
+    signal.throwIfAborted();
+
+    if (this.#decoder || !this.#format) throw new Error("Video decoder unavailable");
+    this.#decoder = new PacketDecoder(this.#format, signal, output);
+
+    return this.#decoder;
+  }
+
   async read(at: number, signal: AbortSignal) {
     const sink = this.#sink;
 
-    if (!sink || !this.#config) return;
-    const time = at + 0.000001;
-    const target = await sink.getPacket(time, { metadataOnly: true });
+    if (!sink || !this.#format || signal.aborted) return;
+    const target = await sink.getPacket(at + 0.000001, { metadataOnly: true });
 
     if (!target || signal.aborted) return;
-    let packet = await sink.getKeyPacket(time, { verifyKeyPackets: true });
+    let packet = await sink.getKeyPacket(target.timestamp, { verifyKeyPackets: true });
 
-    if (
-      !packet ||
-      signal.aborted ||
-      packet.sequenceNumber > target.sequenceNumber ||
-      target.sequenceNumber - packet.sequenceNumber > 512
-    )
-      return;
-    this.#timestamp = target.microsecondTimestamp;
+    if (!packet || signal.aborted || packet.sequenceNumber > target.sequenceNumber) return;
+    let match: VideoFrame | undefined;
 
-    if (!this.#decoder || this.#decoder.state === "closed") {
-      this.#decoder = new VideoDecoder({
-        error: () => this.reset(),
-        output: (frame) => {
-          if (frame.timestamp !== this.#timestamp || this.#frame) frame.close();
-          else this.#frame = frame;
-        },
-      });
-      this.#decoder.configure(this.#config);
-    }
+    const decoder = this.#start(signal, (frame) => {
+      if (frame.timestamp === target.microsecondTimestamp && !match) match = frame;
+      else frame.close();
+    });
 
-    const decoder = this.#decoder;
     let total = 0;
+    let count = 0;
 
-    while (packet && !signal.aborted) {
-      total += packet.byteLength;
+    try {
+      // Sequence numbers order packets, but WebM uses byte positions, not frame ordinals.
+      while (packet && !signal.aborted && packet.sequenceNumber <= target.sequenceNumber) {
+        total += packet.byteLength;
 
-      if (total > 32 * 1024 * 1024) return;
-      const last = packet.sequenceNumber === target.sequenceNumber;
+        if (count++ > MAX_PREROLL_PACKETS || total > MAX_PACKET_BYTES) return;
+        const last = packet.sequenceNumber === target.sequenceNumber;
 
-      if (last || !disposable(packet.data)) decoder.decode(packet.toEncodedVideoChunk());
+        if (last || !this.#format.skipDisposable || !disposable(packet.data))
+          await decoder.submit(packet);
 
-      if (last) {
-        await decoder.flush();
+        if (last) {
+          await decoder.flush();
+
+          if (signal.aborted) return;
+          const frame = match;
+          match = undefined;
+
+          return frame;
+        }
 
         if (signal.aborted) return;
-        const frame = this.#frame;
-        this.#frame = undefined;
-
-        return frame;
+        packet = await sink.getNextPacket(packet);
       }
+    } finally {
+      match?.close();
+      decoder.close();
 
-      packet = await sink.getNextPacket(packet);
+      if (this.#decoder === decoder) this.#decoder = undefined;
     }
   }
 
-  /**
-   * Decodes sequentially from the key packet at or before `from`, passing each presentation-order
-   * frame to `output`. Keeps at most `lead` seconds of frames decoded past `target()`, then waits
-   * for `wait()` to resolve before decoding more.
-   */
   async stream(
     from: number,
     control: FrameStreamControl,
     output: (frame: VideoFrame) => void,
   ): Promise<void> {
     const sink = this.#sink;
-    const config = this.#config;
 
-    if (!sink || !config || control.signal.aborted) return;
+    if (!sink || !this.#format || control.signal.aborted) return;
 
     const time = Math.max(0, from) + 0.000001;
 
-    const key =
-      (await sink.getKeyPacket(time, { verifyKeyPackets: true })) ??
-      (await sink.getFirstKeyPacket({ verifyKeyPackets: true }));
+    let packet: EncodedPacket | null = await sink.getKeyPacket(time, { verifyKeyPackets: true });
 
-    if (!key || control.signal.aborted) return;
+    if (!packet && !control.signal.aborted)
+      packet = await sink.getFirstKeyPacket({ verifyKeyPackets: true });
 
-    let packet: EncodedPacket | null = key;
-    let failure: unknown;
-    let lastTimestamp = Number.NEGATIVE_INFINITY;
-    let slot: (() => void) | undefined;
+    if (control.signal.aborted) return;
 
-    const wake = () => {
-      const done = slot;
-      slot = undefined;
-      done?.();
-    };
-
-    const pause = (trigger?: Promise<void>) =>
-      new Promise<void>((resolve) => {
-        const done = () => {
-          if (slot === done) slot = undefined;
-          resolve();
-        };
-
-        slot = done;
-
-        if (trigger !== undefined) void trigger.then(done);
-      });
-
-    const decoder = new VideoDecoder({
-      error: (error) => {
-        failure = error;
-        wake();
-      },
-      output: (frame) => {
-        if (failure !== undefined || control.signal.aborted) {
-          frame.close();
-
-          return;
-        }
-
-        lastTimestamp = frame.timestamp / 1_000_000;
-        output(frame);
-      },
-    });
-
-    const abort = () => wake();
-    const dequeue = () => wake();
+    if (!packet) throw new Error("No video key packet");
+    const decoder = this.#start(control.signal, output);
 
     try {
-      control.signal.addEventListener("abort", abort);
-      decoder.addEventListener("dequeue", dequeue);
-      decoder.configure(config);
+      while (packet && !control.signal.aborted) {
+        await decoder.submit(packet, control);
 
-      while (!control.signal.aborted && failure === undefined) {
-        if (control.paused?.()) {
-          await pause(control.wait());
-          continue;
-        }
-
-        if (packet !== null && lastTimestamp > control.target() + control.lead()) {
-          await pause(control.wait());
-          continue;
-        }
-
-        if (packet === null) break;
-
-        if (decoder.decodeQueueSize >= EXACT_DECODE_QUEUE) {
-          await pause();
-          continue;
-        }
-
-        decoder.decode(packet.toEncodedVideoChunk());
+        if (control.signal.aborted) return;
         packet = await sink.getNextPacket(packet);
       }
 
-      if (!control.signal.aborted && failure === undefined && packet === null)
-        await decoder.flush();
-
-      if (failure !== undefined && !control.signal.aborted) throw failure;
+      if (!control.signal.aborted) await decoder.flush();
     } finally {
-      control.signal.removeEventListener("abort", abort);
-      decoder.removeEventListener("dequeue", dequeue);
-      wake();
+      decoder.close();
 
-      if (decoder.state !== "closed") decoder.close();
+      if (this.#decoder === decoder) this.#decoder = undefined;
     }
   }
 
   reset() {
-    if (this.#decoder && this.#decoder.state !== "closed") this.#decoder.close();
+    this.#decoder?.close();
     this.#decoder = undefined;
-    this.#frame?.close();
-    this.#frame = undefined;
   }
 
   dispose() {
     this.reset();
+    this.#sink = undefined;
+    this.#track = undefined;
+    this.#format = undefined;
     this.#input.dispose();
   }
 }

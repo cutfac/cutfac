@@ -12,6 +12,8 @@ import { playbackUrl } from "../api/client.ts";
 import { sourceUrl, type LiveFilm } from "./composition-clip.ts";
 import { sceneStamps } from "./composition-paint.ts";
 import type { Frames } from "./filmstrip.ts";
+import { PreviewPressure } from "./gpu/gpu-preview-resources.ts";
+import { onPreviewBusy, onPreviewIdle, previewBusy } from "./preview-priority.ts";
 import { createStripPainter } from "./strip-paint.ts";
 import type { TimelineWindow } from "./timeline-window.ts";
 
@@ -122,7 +124,9 @@ function scheduleIdle(run: () => void) {
   return () => clearTimeout(id);
 }
 
-export function createCompositeStrip(paint: PaintSlot) {
+export function createCompositeStrip(
+  paint: PaintSlot & { release?: () => Promise<void> | undefined },
+) {
   const pictures = new Map<string, string>();
   const partials = new Map<string, string>();
   const failed = new Set<string>();
@@ -132,6 +136,7 @@ export function createCompositeStrip(paint: PaintSlot) {
   let snapshotTarget: StripTarget | undefined;
   let active: AbortController | undefined;
   let cancelIdle: (() => void) | undefined;
+  let unsubscribe: (() => void) | undefined;
 
   function cached(key: string) {
     const picture = pictures.get(key);
@@ -211,16 +216,20 @@ export function createCompositeStrip(paint: PaintSlot) {
     return chosen;
   }
 
-  function playing(next: StripTarget) {
-    return next.paused !== undefined && !next.paused();
+  function blocked(next: StripTarget) {
+    return previewBusy() || (next.paused !== undefined && !next.paused());
   }
 
   function pump() {
     if (active || cancelIdle || !target) return;
 
-    if (playing(target)) return;
+    if (blocked(target)) return;
 
-    if (!nextMissing(target)) return;
+    if (!nextMissing(target)) {
+      void paint.release?.();
+
+      return;
+    }
 
     cancelIdle = scheduleIdle(() => {
       cancelIdle = undefined;
@@ -231,7 +240,7 @@ export function createCompositeStrip(paint: PaintSlot) {
   function start() {
     if (active || !target) return;
 
-    if (playing(target)) return;
+    if (blocked(target)) return;
 
     const current = target;
     const slot = nextMissing(current);
@@ -240,6 +249,12 @@ export function createCompositeStrip(paint: PaintSlot) {
 
     const controller = new AbortController();
     active = controller;
+
+    function finish() {
+      if (active !== controller) return;
+      active = undefined;
+      pump();
+    }
 
     void paint(current.doc, slot, current.size, controller.signal)
       .then(
@@ -256,18 +271,25 @@ export function createCompositeStrip(paint: PaintSlot) {
             if (target) refresh(target);
           }
         },
-        () => {
+        async (error) => {
           if (controller.signal.aborted || active !== controller) return;
+
+          if (error instanceof PreviewPressure) {
+            await paint.release?.();
+
+            if (controller.signal.aborted || active !== controller) return;
+            await new Promise<void>((resolve) => {
+              controller.signal.addEventListener("abort", () => resolve(), { once: true });
+              error.onAvailable(controller.signal, resolve);
+            });
+
+            return;
+          }
 
           failed.add(slot.key);
         },
       )
-      .finally(() => {
-        if (active !== controller) return;
-
-        active = undefined;
-        pump();
-      });
+      .finally(finish);
   }
 
   function stop() {
@@ -275,6 +297,7 @@ export function createCompositeStrip(paint: PaintSlot) {
     cancelIdle = undefined;
     active?.abort();
     active = undefined;
+    void paint.release?.();
   }
 
   return {
@@ -283,13 +306,22 @@ export function createCompositeStrip(paint: PaintSlot) {
       pump();
     },
     watch(next: StripTarget, onChange: () => void) {
+      if (!unsubscribe) {
+        const offBusy = onPreviewBusy(stop);
+        const offIdle = onPreviewIdle(pump);
+        unsubscribe = () => {
+          offBusy();
+          offIdle();
+        };
+      }
+
       listeners.add(onChange);
 
       if (target !== next) {
+        if (target) stop();
         target = next;
         partials.clear();
         failed.clear();
-        stop();
       }
 
       pump();
@@ -298,7 +330,11 @@ export function createCompositeStrip(paint: PaintSlot) {
         listeners.delete(onChange);
 
         if (listeners.size === 0) {
+          unsubscribe?.();
+          unsubscribe = undefined;
           target = undefined;
+          snapshotTarget = undefined;
+          snapshot = NONE;
           partials.clear();
           failed.clear();
           stop();

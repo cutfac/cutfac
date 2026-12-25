@@ -256,6 +256,10 @@ export function useStoryPage(item: ItemDetail | undefined, run: LiveRun) {
     if (
       !explicitBlank &&
       (item.media.length ||
+        (item.hasComposition &&
+          pick === undefined &&
+          !feedback?.canvas &&
+          !canvasOf(book).items.length) ||
         restoringDraft ||
         keepsEditorLanding(item) ||
         (item.doc.feedback.length && !feedback?.canvas))

@@ -2,7 +2,10 @@ import { readStored } from "./storage.ts";
 
 export type PaintCause = "drag" | "edit" | "history" | "agent" | "switch" | "seek";
 
-export type PaintKind = "poster" | "thumbnail" | "cached" | "exact";
+export type PaintKind = "poster" | "thumbnail" | "unverified" | "cached" | "native" | "exact";
+
+export const confirmsFrame = (kind: PaintKind) =>
+  kind === "cached" || kind === "exact" || kind === "native";
 
 export const timingEnabled: boolean = readStored("cutfac.timing") === "1";
 
@@ -74,7 +77,7 @@ export function notePainted(kind: PaintKind): void {
       entry.first = true;
     }
 
-    if (kind === "cached" || kind === "exact") {
+    if (confirmsFrame(kind)) {
       emit(cause, "exact", entry.start, now, kind);
       pending.delete(cause);
     }

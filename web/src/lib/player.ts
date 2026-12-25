@@ -30,6 +30,7 @@ export class Player {
   #loop: Loop | undefined;
   #frame = 0;
   #composition = false;
+  #comparison: readonly Player[] | undefined;
   #scrubbing = false;
   #preview = false;
   #display: ScrubDisplay | undefined;
@@ -60,10 +61,22 @@ export class Player {
 
   getState = () => this.#state;
 
+  #cancelFrame() {
+    if (this.#frame) cancelAnimationFrame(this.#frame);
+    this.#frame = 0;
+  }
+
+  #resetComposition() {
+    this.#compositionDetached = false;
+
+    if (this.#comparison) this.#cancelFrame();
+    this.#comparison = undefined;
+  }
+
   restore(time: number, muted: boolean) {
+    this.#resetComposition();
     this.#muted = muted;
     this.seekOnLoad(time);
-    this.#compositionDetached = false;
     this.#set({ ...INITIAL, time, muted });
   }
 
@@ -75,9 +88,9 @@ export class Player {
   attach = (video: HTMLVideoElement | null, display?: ScrubDisplay) => {
     if (video === null) return undefined;
 
+    this.#resetComposition();
     this.#video = video;
     this.#display = display;
-    this.#compositionDetached = false;
     video.muted = this.#muted;
 
     const onMetadata = () => {
@@ -107,8 +120,7 @@ export class Player {
     };
 
     const onStop = () => {
-      if (this.#frame) cancelAnimationFrame(this.#frame);
-      this.#frame = 0;
+      this.#cancelFrame();
       this.#read();
     };
 
@@ -137,8 +149,7 @@ export class Player {
     });
 
     return () => {
-      if (this.#frame) cancelAnimationFrame(this.#frame);
-      this.#frame = 0;
+      this.#cancelFrame();
       this.#resume = { path: pathOf(video.currentSrc), time: this.#state.time };
       unbind();
 
@@ -163,21 +174,21 @@ export class Player {
     const at = this.#takeCompositionCue() ?? this.#state.time;
     const previous = this.#compositionDetached ? this.#state : INITIAL;
     this.#compositionDetached = false;
+
+    if (this.#comparison && at !== this.#state.time) this.#origin = originAt(performance.now(), at);
     this.#set({ ...previous, time: at, muted: this.#muted });
 
     return () => {
       this.#composition = false;
+      this.#cancelFrame();
       this.#scrubbing = false;
       this.#audioTime = undefined;
       this.#holdPicture = undefined;
       this.#prepare = undefined;
       this.#compositionDetached = true;
       queueMicrotask(() => {
-        this.#compositionDetached = false;
+        if (this.#compositionDetached) this.#resetComposition();
       });
-
-      if (this.#frame) cancelAnimationFrame(this.#frame);
-      this.#frame = 0;
     };
   }
 
@@ -196,17 +207,20 @@ export class Player {
       duration,
     );
 
-    this.#origin = originAt(performance.now(), time);
+    if (!this.#comparison || current !== time) this.#origin = originAt(performance.now(), time);
     this.#set({ ...this.#state, duration, time, ratio });
 
-    const play = this.#cueSrc === undefined && this.#playOnLoad;
-
-    if (play) this.#playOnLoad = false;
-
-    if (play || (!this.#state.paused && this.#frame === 0)) this.play();
+    if (this.#cueSrc === undefined && this.#playOnLoad) {
+      this.#playOnLoad = false;
+      this.play();
+    } else if (!this.#state.paused && this.#frame === 0) {
+      if (!this.#comparison) this.play();
+      else if (this.#composition) this.#frame = requestAnimationFrame(this.#tick);
+    }
   }
 
   play() {
+    this.#comparison = undefined;
     cancelCause("seek");
 
     if (this.#composition) {
@@ -238,13 +252,30 @@ export class Player {
     video.play().catch(() => undefined);
   }
 
+  get comparison() {
+    return this.#comparison && { players: this.#comparison, origin: this.#origin };
+  }
+
+  /** Start on a clock shared with other panes: wall time from `epoch`, never slaved to audio. */
+  playComparison(epoch: number, players: readonly Player[] = [this]) {
+    if (!this.#composition || !this.#state.paused) return;
+    this.#comparison = players;
+    cancelCause("seek");
+    const { time, duration } = this.#state;
+    const at = playbackStart(time, duration, this.#loop);
+    this.#origin = originAt(epoch, at);
+    this.#frame = requestAnimationFrame(this.#tick);
+    this.#set({ ...this.#state, time: at, paused: false });
+  }
+
   pause() {
+    this.#comparison = undefined;
+
     if (this.#cueSrc !== undefined) this.#clearCue();
     else this.#playOnLoad = false;
 
     if (this.#composition) {
-      if (this.#frame) cancelAnimationFrame(this.#frame);
-      this.#frame = 0;
+      this.#cancelFrame();
       this.#set({ ...this.#state, paused: true });
     } else if (this.#video === undefined) {
       this.#set({ ...this.#state, paused: true });
@@ -387,37 +418,45 @@ export class Player {
     this.#loop = loop;
   }
 
-  #tick(now = performance.now()) {
-    if (this.#frame) cancelAnimationFrame(this.#frame);
+  #tick = (now = performance.now()) => {
+    const frame = this.#frame;
+
+    if (frame) cancelAnimationFrame(frame);
 
     if (this.#composition) {
       const step = stepClock({
         now,
         origin: this.#origin,
         time: this.#state.time,
-        period: this.#period,
+        period: this.#comparison ? 0 : this.#period,
         duration: this.#state.duration,
         loop: this.#loop,
-        audio: this.#audioTime?.(),
+        audio: this.#comparison ? undefined : this.#audioTime?.(),
       });
 
       if (step.kind === "loop") {
-        this.seek(step.loopStart);
+        if (this.#comparison) {
+          this.#origin = originAt(now, step.loopStart);
+          this.#set({ ...this.#state, time: step.loopStart });
+        } else this.seek(step.loopStart);
       } else {
         this.#origin = step.origin;
 
-        if (step.paused || !this.#holdPicture?.(this.#state.time, step.time))
+        if (step.paused) this.#comparison = undefined;
+
+        if (step.paused || !this.#holdPicture?.(this.#state.time, step.time) || this.#comparison)
           this.#set({ ...this.#state, time: step.time, paused: step.paused });
       }
 
-      this.#frame = this.#state.paused ? 0 : requestAnimationFrame((stamp) => this.#tick(stamp));
+      if (this.#composition && this.#frame === frame)
+        this.#frame = this.#state.paused ? 0 : requestAnimationFrame(this.#tick);
 
       return;
     }
 
     this.#read();
     this.#frame = this.#video?.paused === false ? requestAnimationFrame(() => this.#tick()) : 0;
-  }
+  };
 
   /** Copy the element's state, wrapping a playing loop that ran past its end. */
   #read(reset = false) {

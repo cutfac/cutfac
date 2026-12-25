@@ -6,12 +6,14 @@ import {
   Output,
 } from "mediabunny";
 
+import { GPU_SEGMENT_BYTES, GPU_SEGMENT_TOO_LARGE } from "../../../../src/gpuProtocol.ts";
 import { GpuCompositor } from "./gpu-compositor";
 import type { GpuAdapterSummary, GpuFrameSpec } from "./gpu-types";
 
-const maxOutputBytes = 512 * 1024 * 1024;
-
 const timestampAt = (frame: number, fps: number) => Math.round((frame * 1_000_000) / fps);
+
+const keyInterval = ({ keyFrameInterval, fps }: GpuExportConfig) =>
+  Math.max(1, Math.round(keyFrameInterval ?? fps * 2));
 
 export interface GpuExportConfig {
   readonly width: number;
@@ -24,6 +26,7 @@ export interface GpuExportConfig {
 }
 
 export interface GpuExportStats {
+  readonly profile: string;
   readonly framesEncoded: number;
   readonly totalRenderMs: number;
   readonly totalEncodeMs: number;
@@ -71,11 +74,40 @@ function orderedAvcCodecs(config: GpuExportConfig, bitrate: number) {
   return ["42e0", "4200"].flatMap((profile) => levels.map(([level]) => `avc1.${profile}${level}`));
 }
 
-async function probe(config: GpuExportConfig): Promise<VideoEncoderConfig> {
+async function encoderSettings(config: GpuExportConfig): Promise<VideoEncoderConfig> {
   if (!globalThis.VideoEncoder) throw new Error("WebCodecs video encoding unavailable");
-  const { width, height, fps } = config;
+
+  if (!globalThis.VideoFrame) throw new Error("WebCodecs video frames unavailable");
+  const { width, height, fps, keyFrameInterval } = config;
+
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    !Number.isFinite(fps) ||
+    fps <= 0
+  ) {
+    throw new RangeError("Expected positive frame dimensions and frame rate");
+  }
+
+  if (config.codec !== undefined && !/^avc[13]\./i.test(config.codec)) {
+    throw new RangeError("Expected an AVC codec");
+  }
+
+  if (
+    keyFrameInterval !== undefined &&
+    (!Number.isFinite(keyFrameInterval) || keyFrameInterval <= 0)
+  ) {
+    throw new RangeError("Expected a positive finite key frame interval");
+  }
 
   const bitrate = config.bitrate ?? Math.max(1_000_000, Math.round(width * height * fps * 0.16));
+
+  if (!Number.isFinite(bitrate) || bitrate <= 0) {
+    throw new RangeError("Expected a positive finite bitrate");
+  }
+
   const codecs = orderedAvcCodecs(config, bitrate);
 
   if (config.codec) codecs.unshift(config.codec);
@@ -110,6 +142,54 @@ async function probe(config: GpuExportConfig): Promise<VideoEncoderConfig> {
   throw new Error(`No supported AVC encoder for ${width}×${height} at ${fps} fps`);
 }
 
+async function prepare(config: GpuExportConfig, onDeviceLost?: (info: GPUDeviceLostInfo) => void) {
+  const settings = await encoderSettings(config);
+  const canvas = new OffscreenCanvas(config.width, config.height);
+  const compositor = await GpuCompositor.create({ canvas, ...(onDeviceLost && { onDeviceLost }) });
+
+  if (!compositor) throw new Error("WebGPU compositor unavailable");
+
+  try {
+    const { maxTextureDimension2D, maxBufferSize, minUniformBufferOffsetAlignment } =
+      compositor.device.limits;
+
+    if (Math.max(config.width, config.height) > maxTextureDimension2D)
+      throw new Error("Frame exceeds WebGPU texture limits");
+
+    const descriptor = JSON.stringify({
+      renderer: "cutfac-webgpu-avc-v1",
+      engine: navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0],
+      settings,
+      keyInterval: keyInterval(config),
+      adapter: compositor.adapterInfo,
+      format: compositor.format,
+      maxTextureDimension2D,
+      maxBufferSize,
+      minUniformBufferOffsetAlignment,
+    });
+
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(descriptor));
+
+    const profile = Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join(
+      "",
+    );
+
+    if (compositor.isLost) throw new Error("WebGPU device lost during startup");
+
+    return { settings, canvas, compositor, profile };
+  } catch (error) {
+    compositor.dispose();
+    throw error;
+  }
+}
+
+export async function probeGpuProfile(config: GpuExportConfig): Promise<string> {
+  const { compositor, profile } = await prepare(config);
+  compositor.dispose();
+
+  return profile;
+}
+
 export class GpuVideoExporter {
   private readonly target = new BufferTarget();
   private readonly output = new Output({
@@ -136,6 +216,7 @@ export class GpuVideoExporter {
     private readonly canvas: OffscreenCanvas,
     private readonly compositor: GpuCompositor,
     private readonly codec: string,
+    private readonly profile: string,
   ) {
     this.output.addVideoTrack(this.videoSource, { frameRate: config.fps });
     this.encoder = new VideoEncoder({
@@ -148,8 +229,13 @@ export class GpuVideoExporter {
           return this.fail(new Error(`AVC encoder dropped or reordered frame ${index}`));
         this.payloadBytes += chunk.byteLength;
 
-        if (this.payloadBytes > maxOutputBytes)
-          return this.fail(new RangeError("GPU export exceeds 512 MiB; export a shorter range"));
+        if (this.payloadBytes > GPU_SEGMENT_BYTES)
+          return this.fail(new RangeError(GPU_SEGMENT_TOO_LARGE));
+
+        if (index === 0 && (chunk.type !== "key" || !meta?.decoderConfig?.description?.byteLength))
+          return this.fail(
+            new Error("AVC segment requires an initial key frame and decoder configuration"),
+          );
         this.pendingMux = this.pendingMux
           .then(async () => {
             if (this.failure || this.disposed) return;
@@ -164,7 +250,9 @@ export class GpuVideoExporter {
           .catch((error) => this.fail(error instanceof Error ? error : new Error(String(error))));
       },
     });
-    this.encoder.ondequeue = () => this.wake?.();
+    this.encoder.ondequeue = () => {
+      if (!this.finishing) this.wake?.();
+    };
   }
 
   get device(): GPUDevice {
@@ -174,56 +262,14 @@ export class GpuVideoExporter {
   }
 
   static async create(config: GpuExportConfig): Promise<GpuVideoExporter> {
-    const { width, height, fps } = config;
-
-    if (
-      !Number.isInteger(width) ||
-      !Number.isInteger(height) ||
-      width <= 0 ||
-      height <= 0 ||
-      !Number.isFinite(fps) ||
-      fps <= 0
-    ) {
-      throw new RangeError("Expected positive frame dimensions and frame rate");
-    }
-
-    const { codec, bitrate, keyFrameInterval } = config;
-
-    if (codec !== undefined && !/^avc[13]\./i.test(codec)) {
-      throw new RangeError("Expected an AVC codec");
-    }
-
-    if (bitrate !== undefined && (!Number.isFinite(bitrate) || bitrate <= 0)) {
-      throw new RangeError("Expected a positive finite bitrate");
-    }
-
-    if (
-      keyFrameInterval !== undefined &&
-      (!Number.isFinite(keyFrameInterval) || keyFrameInterval <= 0)
-    ) {
-      throw new RangeError("Expected a positive finite key frame interval");
-    }
-
-    const settings = await probe(config);
-    const canvas = new OffscreenCanvas(width, height);
     let exporter: GpuVideoExporter | undefined;
-    let startupFailure: Error | undefined;
 
-    const compositor = await GpuCompositor.create({
-      canvas,
-      onDeviceLost: (loss) => {
-        const error = new Error(`WebGPU device lost: ${loss.message || loss.reason}`);
-
-        if (exporter) exporter.fail(error);
-        else startupFailure = error;
-      },
+    const { settings, canvas, compositor, profile } = await prepare(config, (loss) => {
+      exporter?.fail(new Error(`WebGPU device lost: ${loss.message || loss.reason}`));
     });
 
-    if (!compositor) throw new Error("WebGPU compositor unavailable");
-
     try {
-      if (startupFailure) throw startupFailure;
-      exporter = new GpuVideoExporter(config, canvas, compositor, settings.codec);
+      exporter = new GpuVideoExporter(config, canvas, compositor, settings.codec, profile);
       const { device } = compositor;
       device.addEventListener("uncapturederror", exporter.onGpuError);
 
@@ -294,7 +340,7 @@ export class GpuVideoExporter {
     this.renderMs += rendered - start;
     const timestamp = timestampAt(this.frames, fps);
     const duration = timestampAt(this.frames + 1, fps) - timestamp;
-    const interval = Math.max(1, Math.round(this.config.keyFrameInterval ?? fps * 2));
+    const interval = keyInterval(this.config);
     const frame = new VideoFrame(this.canvas, { timestamp, duration });
 
     try {
@@ -319,15 +365,22 @@ export class GpuVideoExporter {
     const start = performance.now();
 
     try {
-      await Promise.all([
-        this.closeGpuScopes(),
-        this.compositor.device.queue.onSubmittedWorkDone(),
-        this.encoder.flush(),
+      const interrupted = Promise.withResolvers<void>();
+      this.wake = interrupted.resolve;
+      await Promise.race([
+        interrupted.promise,
+        Promise.all([
+          this.closeGpuScopes(),
+          this.compositor.device.queue.onSubmittedWorkDone(),
+          this.encoder.flush(),
+        ]),
       ]);
     } catch (error) {
       await this.pendingMux;
       this.check();
       throw error;
+    } finally {
+      this.wake = undefined;
     }
 
     await this.pendingMux;
@@ -342,13 +395,14 @@ export class GpuVideoExporter {
 
     if (!this.target.buffer) throw new Error("No MP4 output");
 
-    if (this.target.buffer.byteLength > maxOutputBytes)
-      throw new RangeError("GPU export exceeds 512 MiB; export a shorter range");
+    if (this.target.buffer.byteLength > GPU_SEGMENT_BYTES)
+      throw new RangeError(GPU_SEGMENT_TOO_LARGE);
     const bytes = new Uint8Array(this.target.buffer);
 
     return {
       bytes,
       stats: {
+        profile: this.profile,
         framesEncoded: this.frames,
         totalRenderMs: this.renderMs,
         totalEncodeMs: this.encodeMs,

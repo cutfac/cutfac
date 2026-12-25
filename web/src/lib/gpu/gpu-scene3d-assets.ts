@@ -7,6 +7,7 @@ import {
   MAX_LIVE_MODEL_BYTES,
   MAX_MODEL_BYTES,
 } from "../../../../src/core/compositionModel.ts";
+import type { PreviewResources } from "./gpu-preview-resources";
 import { computeAutoFitScale, normalizeScale, resolveClipTime } from "./gpu-scene3d-math";
 import type {
   Gpu3DGlbObject,
@@ -140,8 +141,20 @@ export function createLight(spec: Gpu3DLight): THREE.Light {
   }
 }
 
-export function addLight(group: THREE.Group, spec: Gpu3DLight): void {
+export function addLight(group: THREE.Group, spec: Gpu3DLight, shadowScale = 1): void {
   const light = createLight(spec);
+
+  if (
+    shadowScale < 1 &&
+    light.castShadow &&
+    (light instanceof THREE.DirectionalLight ||
+      light instanceof THREE.PointLight ||
+      light instanceof THREE.SpotLight)
+  ) {
+    const size = Math.max(1, Math.floor(light.shadow.mapSize.x * shadowScale));
+    light.shadow.mapSize.set(size, size);
+  }
+
   group.add(light);
 
   if (light instanceof THREE.DirectionalLight || light instanceof THREE.SpotLight) {
@@ -341,15 +354,20 @@ class GlbAsset {
   }
 
   dispose(): void {
-    this.release();
-    this.resetAnimation();
-    this.wrapper.removeFromParent();
-    disposeObject3D(this.wrapper);
+    try {
+      this.resetAnimation();
+      this.wrapper.removeFromParent();
+      disposeObject3D(this.wrapper);
+    } finally {
+      this.release();
+    }
   }
 }
 
 export class ModelBudget {
   private live = 0;
+
+  constructor(readonly preview?: PreviewResources) {}
 
   get available() {
     return Math.min(MAX_MODEL_BYTES, MAX_LIVE_MODEL_BYTES - this.live);
@@ -365,10 +383,12 @@ export class ModelBudget {
 
     if (this.live + cost.value > MAX_LIVE_MODEL_BYTES)
       throw new Error(`Model "${id}" exceeds the shared 512 MiB live 3D model budget`);
+    const release = this.preview?.reserve("model", cost.value);
     this.live += cost.value;
 
     return () => {
       this.live -= cost.value;
+      release?.();
     };
   }
 }
@@ -409,23 +429,30 @@ export class GlbAssetCache {
       if (length > this.budget.available)
         throw new Error("3D model exceeds the 128 MiB file or 512 MiB shared live model budget");
 
-      const data =
-        spec.src !== undefined
-          ? await fetchModel(spec.src, this.budget, signal)
-          : bufferFor(spec.data);
-
       signal?.throwIfAborted();
-      const release = this.budget.reserve(new Uint8Array(data), spec.id);
+      const finish = this.budget.preview?.reserve("parse", 1);
 
       try {
-        const gltf = await this.loader.parseAsync(data, "");
-        asset = new GlbAsset(gltf, source, offset, length, release);
-      } catch (error) {
-        release();
-        throw error;
-      }
+        const data =
+          spec.src !== undefined
+            ? await fetchModel(spec.src, this.budget, signal)
+            : bufferFor(spec.data);
 
-      this.assets.set(spec.id, asset);
+        signal?.throwIfAborted();
+        const release = this.budget.reserve(new Uint8Array(data), spec.id);
+
+        try {
+          const gltf = await this.loader.parseAsync(data, "");
+          asset = new GlbAsset(gltf, source, offset, length, release);
+        } catch (error) {
+          release();
+          throw error;
+        }
+
+        this.assets.set(spec.id, asset);
+      } finally {
+        finish?.();
+      }
     }
 
     try {

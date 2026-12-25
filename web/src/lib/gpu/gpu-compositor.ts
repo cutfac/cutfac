@@ -1,4 +1,6 @@
-import { createDedicatedGpuDevice, GpuBitmapTextureCache, readAdapterInfo } from "./gpu-device";
+import type { PreviewRole } from "../preview-priority.ts";
+import { createDedicatedGpuDevice, readAdapterInfo, watchDeviceLoss } from "./gpu-device";
+import { GpuFrameResources } from "./gpu-frame-resources";
 import {
   BLUR_UNIFORM_BYTES,
   POSTFX_UNIFORM_BYTES,
@@ -13,6 +15,7 @@ import {
   packRectUniforms,
   planDualKawaseChain,
 } from "./gpu-math";
+import { pinPreviewOutputs, PreviewPressure, PreviewResources } from "./gpu-preview-resources";
 import {
   BLUR_DOWNSAMPLE_WGSL,
   BLUR_UPSAMPLE_WGSL,
@@ -26,8 +29,6 @@ import type { GpuAdapterSummary, GpuFrameSpec, GpuLayerSpec } from "./gpu-types"
 // TS 7.0.2 omits these WebGPU IDL namespaces, not the underlying flag types.
 declare const GPUTextureUsage: {
   readonly COPY_SRC: GPUTextureUsageFlags;
-  readonly COPY_DST: GPUTextureUsageFlags;
-  readonly TEXTURE_BINDING: GPUTextureUsageFlags;
   readonly RENDER_ATTACHMENT: GPUTextureUsageFlags;
 };
 
@@ -47,6 +48,7 @@ export interface GpuCompositorOptions {
   readonly adapterInfo?: GpuAdapterSummary;
   readonly format?: GPUTextureFormat;
   readonly textureBudgetBytes?: number;
+  readonly previewRole?: PreviewRole;
   readonly onDeviceLost?: (info: GPUDeviceLostInfo) => void;
 }
 
@@ -112,7 +114,11 @@ export class GpuCompositor {
   private readonly stride: number;
   private disposed = false;
   private lost = false;
-  private readonly cache: GpuBitmapTextureCache;
+  private readonly preview: PreviewResources | undefined;
+  private readonly resources: GpuFrameResources;
+  private unsubscribe: (() => void) | undefined;
+  private configured = false;
+  private blocked: PreviewPressure | undefined;
   private readonly sampler: GPUSampler;
   private readonly external: Pipeline;
   private readonly texture: Pipeline;
@@ -120,16 +126,17 @@ export class GpuCompositor {
   private readonly post: Pipeline;
   private readonly down: Pipeline;
   private readonly up: Pipeline;
-  private readonly targets = new Map<number, GPUTexture>();
-  private readonly transient: GPUTexture[] = [];
-  private readonly videoSurfaces: OffscreenCanvasRenderingContext2D[] = [];
-  private videos = 0;
   private buffer: GPUBuffer | undefined;
+  private releaseUniforms: (() => void) | undefined;
   private data = new Float32Array(0);
   private offset = 0;
 
   get isLost(): boolean {
     return this.lost;
+  }
+
+  get pressure(): PreviewPressure | undefined {
+    return this.blocked;
   }
 
   private constructor(
@@ -140,7 +147,16 @@ export class GpuCompositor {
     readonly format: GPUTextureFormat,
   ) {
     this.stride = Math.max(256, this.device.limits.minUniformBufferOffsetAlignment);
-    this.cache = new GpuBitmapTextureCache(options.textureBudgetBytes);
+
+    if (options.previewRole)
+      this.preview = new PreviewResources(device, options.previewRole, () => this.clear());
+    this.resources = new GpuFrameResources(
+      device,
+      options.canvas,
+      format,
+      this.preview,
+      options.textureBudgetBytes,
+    );
     this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
     this.external = pipeline(device, format, QUAD_EXTERNAL_WGSL, QUAD_UNIFORM_BYTES, "external");
     this.texture = pipeline(device, format, QUAD_TEXTURE_WGSL, QUAD_UNIFORM_BYTES, "texture");
@@ -148,12 +164,17 @@ export class GpuCompositor {
     this.post = pipeline(device, format, POSTFX_WGSL, POSTFX_UNIFORM_BYTES, "screen");
     this.down = pipeline(device, format, BLUR_DOWNSAMPLE_WGSL, BLUR_UNIFORM_BYTES, "screen");
     this.up = pipeline(device, format, BLUR_UPSAMPLE_WGSL, BLUR_UNIFORM_BYTES, "screen");
-    context.configure({
-      device,
-      format,
+    this.configure();
+  }
+
+  private configure() {
+    this.context.configure({
+      device: this.device,
+      format: this.format,
       alphaMode: "premultiplied",
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
+    this.configured = true;
   }
 
   static async create(options: GpuCompositorOptions): Promise<GpuCompositor | undefined> {
@@ -185,7 +206,7 @@ export class GpuCompositor {
 
       if (validation) throw validation;
       const ref = new WeakRef(compositor);
-      void device.lost.then((loss) => {
+      compositor.unsubscribe = watchDeviceLoss(device, (loss) => {
         const owner = ref.deref();
 
         if (owner && !owner.disposed) {
@@ -208,7 +229,10 @@ export class GpuCompositor {
 
     if (this.buffer && this.buffer.size >= count * this.stride) return;
     this.buffer?.destroy();
+    this.buffer = undefined;
+    this.releaseUniforms?.();
     const size = this.stride * 2 ** Math.ceil(Math.log2(Math.max(16, count)));
+    this.releaseUniforms = this.preview?.reserve("frame", size * 2);
     this.buffer = this.device.createBuffer({
       size,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -239,47 +263,7 @@ export class GpuCompositor {
     this.offset += this.stride;
   }
 
-  private target(level: number, width: number, height: number) {
-    let texture = this.targets.get(level);
-
-    if (!texture || texture.width !== width || texture.height !== height) {
-      texture?.destroy();
-      texture = this.device.createTexture({
-        size: [width, height],
-        format: this.format,
-        usage:
-          GPUTextureUsage.RENDER_ATTACHMENT |
-          GPUTextureUsage.TEXTURE_BINDING |
-          GPUTextureUsage.COPY_SRC,
-      });
-      this.targets.set(level, texture);
-    }
-
-    return texture.createView();
-  }
-
-  // Chromium's external-texture path does not match drawImage's HDR tone mapping or BT.601 conversion.
-  private convertVideo(source: HTMLVideoElement | VideoFrame, width: number, height: number) {
-    const index = this.videos++;
-
-    const ctx =
-      this.videoSurfaces[index] ??
-      new OffscreenCanvas(width, height).getContext("2d", { colorSpace: "srgb" });
-
-    if (!ctx) throw new Error("Video color conversion unavailable");
-    this.videoSurfaces[index] = ctx;
-    const { canvas } = ctx;
-
-    if (canvas.width !== width) canvas.width = width;
-
-    if (canvas.height !== height) canvas.height = height;
-    ctx.globalCompositeOperation = "copy";
-    ctx.drawImage(source, 0, 0, width, height);
-
-    return this.cache.getOrUpload(this.device, canvas).createView();
-  }
-
-  private sample(layer: Exclude<GpuLayerSpec, { kind: "rect" }>) {
+  private sample(layer: Exclude<GpuLayerSpec, { kind: "rect" }>, spec: GpuFrameSpec) {
     if (layer.kind === "video") {
       const { source } = layer;
 
@@ -291,7 +275,7 @@ export class GpuCompositor {
       if (width <= 0 || height <= 0) return undefined;
 
       if (layer.colorConversion === "canvas") {
-        const input = this.convertVideo(source, width, height);
+        const input = this.resources.convert(layer, spec, width, height);
 
         return { width, height, input, program: this.texture, premultiplied: true };
       }
@@ -301,33 +285,9 @@ export class GpuCompositor {
 
         return { width, height, input, program: this.external, premultiplied: false };
       } catch {
-        let texture: GPUTexture | undefined;
+        const input = this.resources.copyVideo(source, width, height);
 
-        try {
-          texture = this.device.createTexture({
-            size: [width, height],
-            format: "rgba8unorm",
-            usage:
-              GPUTextureUsage.COPY_DST |
-              GPUTextureUsage.TEXTURE_BINDING |
-              GPUTextureUsage.RENDER_ATTACHMENT,
-          });
-
-          this.device.queue.copyExternalImageToTexture(
-            { source },
-            { texture, premultipliedAlpha: true },
-            [width, height],
-          );
-
-          const input = texture.createView();
-          this.transient.push(texture);
-
-          return { width, height, input, program: this.texture, premultiplied: true };
-        } catch {
-          texture?.destroy();
-
-          return undefined;
-        }
+        return input && { width, height, input, program: this.texture, premultiplied: true };
       }
     }
 
@@ -341,7 +301,7 @@ export class GpuCompositor {
 
     const texture =
       layer.kind === "bitmap"
-        ? this.cache.getOrUpload(this.device, layer.source, layer.cacheKey)
+        ? this.resources.cache.getOrUpload(this.device, layer.source, layer.cacheKey)
         : layer.texture;
 
     const input =
@@ -371,7 +331,7 @@ export class GpuCompositor {
       return;
     }
 
-    const sample = this.sample(layer);
+    const sample = this.sample(layer, spec);
 
     if (!sample) throw new Error(`Unavailable ${layer.kind} source`);
     const { width, height, input, program, premultiplied } = sample;
@@ -391,6 +351,7 @@ export class GpuCompositor {
   }
 
   renderFrame(spec: GpuFrameSpec, targetWidth?: number, targetHeight?: number): boolean {
+    this.blocked = undefined;
     const w = Math.floor(targetWidth ?? spec.width);
     const h = Math.floor(targetHeight ?? spec.height);
 
@@ -407,15 +368,17 @@ export class GpuCompositor {
       h <= 0
     )
       return false;
-    this.cache.beginFrame();
-    this.videos = 0;
+    let unpin: (() => void) | undefined;
+    let recording = false;
+    let submitted = false;
 
     try {
-      const { canvas } = this.options;
+      if (this.preview) unpin = pinPreviewOutputs(spec.layers);
+      this.preview?.begin();
+      recording = true;
+      this.resources.begin(w, h);
 
-      if (canvas.width !== w) canvas.width = w;
-
-      if (canvas.height !== h) canvas.height = h;
+      if (!this.configured) this.configure();
       const fx = hasActivePostFx(spec.postFx);
       const rawRadius = spec.postFx?.blur?.radius ?? 0;
 
@@ -426,7 +389,7 @@ export class GpuCompositor {
       this.reserve(spec.layers.length + chain.length + 1);
       const encoder = this.device.createCommandEncoder();
       const output = this.context.getCurrentTexture().createView();
-      let src = fx ? this.target(0, w, h) : output;
+      let src = fx ? this.resources.target(0, w, h) : output;
       const [r, g, b, a] = spec.background;
       const scene = beginPass(encoder, src, { r: r * a, g: g * a, b: b * a, a });
 
@@ -435,7 +398,7 @@ export class GpuCompositor {
 
       if (fx) {
         for (const step of chain) {
-          const dst = this.target(step.dstLevel, step.dstWidth, step.dstHeight);
+          const dst = this.resources.target(step.dstLevel, step.dstWidth, step.dstHeight);
           const pass = beginPass(encoder, dst);
           packBlurUniforms(step, this.slot());
           this.draw(pass, step.direction === "down" ? this.down : this.up, src);
@@ -452,32 +415,44 @@ export class GpuCompositor {
       if (this.buffer && this.offset)
         this.device.queue.writeBuffer(this.buffer, 0, this.data.buffer, 0, this.offset);
       this.device.queue.submit([encoder.finish()]);
+      submitted = true;
 
       return true;
-    } catch {
+    } catch (error) {
+      if (error instanceof PreviewPressure) this.blocked = error;
+
       return false;
     } finally {
-      this.cache.endFrame();
+      if (recording) {
+        this.resources.end();
+        this.preview?.end(!submitted);
+      }
 
-      for (const texture of this.transient) texture.destroy();
-      this.transient.length = 0;
+      unpin?.();
     }
+  }
+
+  private clear() {
+    this.resources.dispose();
+    this.buffer?.destroy();
+    this.buffer = undefined;
+    this.releaseUniforms?.();
+    this.releaseUniforms = undefined;
+    this.data = new Float32Array(0);
+
+    if (this.configured) this.context.unconfigure();
+    this.configured = false;
+
+    if (this.preview) this.options.canvas.width = 1;
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    this.cache.dispose();
+    this.unsubscribe?.();
 
-    for (const ctx of this.videoSurfaces) ctx.canvas.width = 0;
-    this.videoSurfaces.length = 0;
-    this.buffer?.destroy();
-    this.buffer = undefined;
-    this.data = new Float32Array(0);
-
-    for (const target of this.targets.values()) target.destroy();
-    this.targets.clear();
-    this.context.unconfigure();
+    if (this.preview) void this.preview.release().catch(() => {});
+    else this.clear();
 
     if (!this.options.device) this.device.destroy();
   }

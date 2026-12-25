@@ -14,22 +14,34 @@ export class NativePlayback {
   readonly #frames = new ExactFrameRing<VideoFrame>(2);
   readonly #failedSource = new WeakMap<HTMLVideoElement, string>();
   #sameRate = false;
-  #active: { shot: Shot; element: HTMLVideoElement; fps: FrameRate } | undefined;
+  #active: { shot: Shot; element: HTMLVideoElement; fps: FrameRate; source: string } | undefined;
 
   bind(shot: Shot | undefined, element: HTMLVideoElement, fps: FrameRate) {
-    if (this.#active?.shot === shot && this.#active?.element === element) return;
-    this.clear();
     const track = shot?.scene.video;
 
+    if (!shot || !track) {
+      if (this.#active) this.clear();
+
+      return;
+    }
+
+    const source = element.currentSrc;
+
     if (
-      shot &&
-      track &&
+      this.#active?.shot === shot &&
+      this.#active.element === element &&
+      this.#active.source === source
+    )
+      return;
+    this.clear();
+
+    if (
       (track.speed ?? 1) === 1 &&
       typeof VideoFrame !== "undefined" &&
-      this.#failedSource.get(element) !== element.currentSrc &&
+      this.#failedSource.get(element) !== source &&
       element.videoWidth * element.videoHeight <= 1920 * 1088
     )
-      this.#active = { shot, element, fps };
+      this.#active = { shot, element, fps, source };
   }
 
   clear() {
@@ -39,7 +51,8 @@ export class NativePlayback {
   }
 
   at(time: number) {
-    if (!this.#sameRate) return;
+    if (!this.#sameRate || !this.#active || this.#active.source !== this.#active.element.currentSrc)
+      return undefined;
     const frame = this.#frames.at(time);
 
     return frame && matches(frame.timestamp, time) ? frame : undefined;
@@ -57,6 +70,7 @@ export class NativePlayback {
     if (
       index < shot.from ||
       index >= shot.until ||
+      this.#active.source !== element.currentSrc ||
       element.paused ||
       element.seeking ||
       element.readyState < HTMLMediaElement.HAVE_CURRENT_DATA

@@ -108,6 +108,7 @@ const Revisions = Schema.Struct({
 
 export const ItemDetail = Schema.Struct({
   revisions: Revisions,
+  hasComposition: Schema.optionalKey(Schema.Boolean),
   kept: Schema.optionalKey(Schema.Array(KeptEntryView)),
   keptError: Schema.optionalKey(Schema.String),
   planning: Schema.optionalKey(Planning),

@@ -1,6 +1,7 @@
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import * as THREE from "three/webgpu";
 
+import { retirePreviewOutput, type PreviewResources } from "./gpu-preview-resources";
 import {
   addLight,
   applyTransform,
@@ -11,6 +12,7 @@ import {
   ModelBudget,
   updateMaterial,
 } from "./gpu-scene3d-assets";
+import { sceneDevice } from "./gpu-scene3d-device";
 import { resolveCamera } from "./gpu-scene3d-math";
 import type { Gpu3DPrimitiveObject, Gpu3DSceneSpec } from "./gpu-scene3d-types";
 
@@ -31,6 +33,9 @@ interface Primitive {
 const initializing = new WeakMap<GPUDevice, Promise<void>>();
 
 export class GpuScene3DRenderer {
+  private readonly preview: PreviewResources | undefined;
+  private detach: (() => void) | undefined;
+  private target: (NonNullable<Gpu3DSceneSpec["preview"]> & { release(): void }) | undefined;
   private boundDevice: GPUDevice | undefined;
   private deviceError: GPUDevice["onuncapturederror"] = null;
   private readonly lifetime = new AbortController();
@@ -55,6 +60,7 @@ export class GpuScene3DRenderer {
   private disposePromise: Promise<void> | undefined;
 
   constructor(budget?: ModelBudget) {
+    this.preview = budget?.preview;
     this.glbCache = new GlbAssetCache(budget);
     this.scene.add(this.lightGroup, this.primitiveGroup, this.glbGroup);
   }
@@ -63,12 +69,21 @@ export class GpuScene3DRenderer {
     this.glbCache.retain(spec.objects);
   }
 
+  private destroyOutput() {
+    if (!this.outputTexture) return;
+    retirePreviewOutput(this.outputTexture);
+    this.outputTexture.destroy();
+    this.outputTexture = undefined;
+  }
+
   private async releaseRenderer(): Promise<void> {
+    this.detach?.();
+    this.detach = undefined;
+
     if (this.deviceError)
       this.boundDevice?.removeEventListener("uncapturederror", this.deviceError);
     this.deviceError = null;
-    this.outputTexture?.destroy();
-    this.outputTexture = undefined;
+    this.destroyOutput();
     this.scene.environment = null;
     this.studioEnvironment?.dispose();
     this.studioEnvironment = undefined;
@@ -104,9 +119,13 @@ export class GpuScene3DRenderer {
     if (!gpuContext || !("configure" in gpuContext))
       throw new Error("WebGPU canvas context unavailable for 3D scene");
 
+    const view = this.preview && sceneDevice(targetDevice, gpuContext);
+    this.detach = view?.dispose;
+
     const renderer = new THREE.WebGPURenderer({
       canvas,
-      device: targetDevice,
+      device: view?.device ?? targetDevice,
+      ...(view && { context: view.context }),
       alpha: true,
       antialias: true,
     });
@@ -121,6 +140,12 @@ export class GpuScene3DRenderer {
     this.canvas = canvas;
     this.gpuContext = gpuContext;
     this.renderer = renderer;
+
+    if (view) {
+      await renderer.init();
+
+      return { renderer, gpuContext };
+    }
 
     const previous = initializing.get(targetDevice) ?? Promise.resolve();
 
@@ -204,14 +229,14 @@ export class GpuScene3DRenderer {
 
   private syncLights(spec: Gpu3DSceneSpec): void {
     const lights = spec.lights ?? [];
-    const signature = JSON.stringify(lights);
+    const signature = JSON.stringify(spec.preview ? [spec.preview.shadowScale, lights] : lights);
 
     if (signature === this.lightSignature) return;
 
     disposeObject3D(this.lightGroup);
     this.lightGroup.clear();
 
-    for (const light of lights) addLight(this.lightGroup, light);
+    for (const light of lights) addLight(this.lightGroup, light, spec.preview?.shadowScale);
 
     this.lightSignature = signature;
   }
@@ -277,7 +302,7 @@ export class GpuScene3DRenderer {
       height !== this.outputHeight ||
       format !== this.outputFormat
     ) {
-      this.outputTexture?.destroy();
+      this.destroyOutput();
       this.outputTexture = device.createTexture({
         size,
         format,
@@ -302,10 +327,24 @@ export class GpuScene3DRenderer {
   ): Promise<GPUTexture> {
     signal.throwIfAborted();
 
+    const size = spec.preview;
+
+    if (
+      this.preview &&
+      size &&
+      (this.target?.width !== size.width ||
+        this.target.height !== size.height ||
+        this.target.bytes !== size.bytes ||
+        this.target.shadowScale !== size.shadowScale)
+    ) {
+      this.target?.release();
+      this.target = { ...size, release: this.preview.reserve("scene", size.bytes) };
+    }
+
     const { renderer, gpuContext } = await this.ensureRenderer(
       targetDevice,
-      spec.width,
-      spec.height,
+      size?.width ?? spec.width,
+      size?.height ?? spec.height,
     );
 
     signal.throwIfAborted();
@@ -356,13 +395,21 @@ export class GpuScene3DRenderer {
       // The render caller already receives this failure.
     }
 
-    disposeObject3D(this.primitiveGroup);
-    this.primitives.clear();
-    this.primitiveGroup.clear();
-    this.glbCache.dispose();
-    this.glbGroup.clear();
-    this.activePrimitives.clear();
-    this.scene.clear();
-    await this.releaseRenderer();
+    try {
+      disposeObject3D(this.primitiveGroup);
+      this.primitives.clear();
+      this.primitiveGroup.clear();
+      this.glbCache.dispose();
+      this.glbGroup.clear();
+      this.activePrimitives.clear();
+      this.scene.clear();
+    } finally {
+      try {
+        await this.releaseRenderer();
+      } finally {
+        this.target?.release();
+        this.target = undefined;
+      }
+    }
   }
 }

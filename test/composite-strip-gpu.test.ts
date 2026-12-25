@@ -1,7 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 
+import { Option } from "effect";
+
 import { defineScene, defineVideo } from "../src/core/composition.ts";
 import { GpuCompositor } from "../web/src/lib/gpu/gpu-compositor.ts";
+import { PreviewPressure } from "../web/src/lib/gpu/gpu-preview-resources.ts";
+import { setPreviewDemand } from "../web/src/lib/preview-priority.ts";
 
 function replace<T>(target: Navigator | typeof globalThis, key: string, value: T) {
   const original = Object.getOwnPropertyDescriptor(target, key);
@@ -45,11 +49,9 @@ const doc = {
   }),
 };
 
-test("an aborted GPU setup releases the lane and a failed retry yields only a partial strip", async () => {
+function gpuStrip(mocks: DisposableStack) {
   const lost = Promise.withResolvers<void>();
-  const started = Promise.withResolvers<void>();
-  const pending = Promise.withResolvers<GpuCompositor | undefined>();
-  using mocks = new DisposableStack();
+  mocks.defer(() => lost.resolve());
   mocks.defer(replace(globalThis, "location", { search: "?api=http://cutfac.test" }));
 
   mocks.defer(
@@ -60,6 +62,13 @@ test("an aborted GPU setup releases the lane and a failed retry yields only a pa
   );
 
   mocks.defer(replace(globalThis, "document", { createElement: canvas }));
+}
+
+test("an aborted GPU setup releases the lane and a failed retry yields only a partial strip", async () => {
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<GpuCompositor | undefined>();
+  using mocks = new DisposableStack();
+  gpuStrip(mocks);
   using create = spyOn(GpuCompositor, "create");
 
   create
@@ -97,11 +106,59 @@ test("an aborted GPU setup releases the lane and a failed retry yields only a pa
     expect(disposed).toBe(true);
   } finally {
     pending.resolve(undefined);
-    lost.resolve();
   }
 });
 
-test("a still slot superseding a pending video releases the attached source", async () => {
+test("a pressured strip releases its compositor before waiting and repaints without a target change", async () => {
+  using mocks = new DisposableStack();
+  gpuStrip(mocks);
+  const { createStripPainter } = await import("../web/src/lib/strip-paint.ts");
+  const { createCompositeStrip, stripSlots } = await import("../web/src/lib/composite-strip.ts");
+  const waiting = Promise.withResolvers<() => void>();
+  const changed = Promise.withResolvers<void>();
+  let released = false;
+  let available = false;
+
+  const pressure = new PreviewPressure((_, repaint) => {
+    waiting.resolve(repaint);
+  });
+
+  using create = spyOn(GpuCompositor, "create");
+  create.mockImplementation(async ({ device }) => {
+    if (!device) throw new Error("Missing shared strip device");
+
+    const compositor: Pick<GpuCompositor, "device" | "pressure" | "renderFrame" | "dispose"> = {
+      device,
+      pressure,
+      renderFrame: () => available,
+      dispose() {
+        released = true;
+      },
+    };
+
+    // SAFETY: This texture-free scene uses only the shared device, frame admission and disposal.
+    return compositor as GpuCompositor;
+  });
+
+  const store = createCompositeStrip(createStripPainter());
+  const slots = stripSlots(doc, undefined, size).slice(0, 1);
+  const target = { doc, slots, size, time: () => 0 };
+  mocks.defer(store.watch(target, () => changed.resolve()));
+  const repaint = await Promise.race([waiting.promise, changed.promise]);
+
+  if (!repaint) throw new Error("A temporary GPU refusal published a fallback");
+  expect(released).toBe(true);
+  expect(store.frames(target)[0]).toEqual(Option.none());
+  available = true;
+  repaint();
+  await changed.promise;
+  expect(store.frames(target)[0]).toEqual(Option.some("canvas"));
+});
+
+async function videoStrip(mocks: DisposableStack) {
+  const attached = Promise.withResolvers<void>();
+  let loads = 0;
+
   const video = Object.assign(new EventTarget(), {
     src: "",
     pause() {},
@@ -111,13 +168,18 @@ test("a still slot superseding a pending video releases the attached source", as
     },
   });
 
-  using mocks = new DisposableStack();
   mocks.defer(replace(globalThis, "location", { search: "?api=http://cutfac.test" }));
   mocks.defer(replace(navigator, "gpu", undefined));
 
   mocks.defer(
     replace(globalThis, "document", {
-      createElement: (kind: string) => (kind === "video" ? video : canvas()),
+      createElement: (kind: string) => {
+        if (kind !== "video") return canvas();
+        loads++;
+        attached.resolve();
+
+        return video;
+      },
     }),
   );
 
@@ -142,6 +204,13 @@ test("a still slot superseding a pending video releases the attached source", as
   const still = slots.at(-1);
 
   if (!clip || !still) throw new Error("Missing strip slots");
+
+  return { video, paint, item, clip, still, attached: attached.promise, loads: () => loads };
+}
+
+test("a still slot superseding a pending video releases the attached source", async () => {
+  using mocks = new DisposableStack();
+  const { video, paint, item, clip, still } = await videoStrip(mocks);
   const signal = new AbortController().signal;
   const pending = paint(item, clip, size, signal);
   const attached = video.src;
@@ -150,4 +219,27 @@ test("a still slot superseding a pending video releases the attached source", as
   expect((await next).complete).toBe(true);
   expect(attached).toContain("clip.mp4");
   expect(video.src).toBe("");
+});
+
+test("playhead demand detaches a pending strip decoder and unwatch prevents its restart", async () => {
+  using mocks = new DisposableStack();
+  const { video, paint, item, clip, attached, loads } = await videoStrip(mocks);
+  const { createCompositeStrip } = await import("../web/src/lib/composite-strip.ts");
+  const store = createCompositeStrip(paint);
+  const owner = {};
+  const target = { doc: item, slots: [clip], size, time: () => 0 };
+  const unwatch = store.watch(target, () => undefined);
+
+  try {
+    await attached;
+    expect(video.src).toContain("clip.mp4");
+    setPreviewDemand(owner, true);
+    expect(video.src).toBe("");
+  } finally {
+    unwatch();
+    setPreviewDemand(owner, false);
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(loads()).toBe(1);
 });

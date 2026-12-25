@@ -21,6 +21,7 @@ async function connect(signal: AbortSignal) {
     adapterInfo: handle.adapterInfo,
     format: handle.preferredFormat,
     textureBudgetBytes: TEXTURE_BYTES,
+    previewRole: "strip",
   });
 
   if (signal.aborted) {
@@ -28,7 +29,7 @@ async function connect(signal: AbortSignal) {
     signal.throwIfAborted();
   }
 
-  if (compositor) return { canvas, compositor, scenes: new CompositionScenes() };
+  if (compositor) return { canvas, compositor, scenes: new CompositionScenes("strip") };
 }
 
 let renderer: Awaited<ReturnType<typeof connect>>;
@@ -42,6 +43,13 @@ async function release() {
   renderer = undefined;
   current?.compositor.dispose();
   await current?.scenes.dispose();
+}
+
+export function releaseStripGpu() {
+  clearTimeout(releaseTimer);
+  tail = tail.then(release).catch(() => undefined);
+
+  return tail;
 }
 
 async function render(
@@ -68,6 +76,7 @@ async function render(
     doc.film.fps,
     (src) => sourceUrl(doc, src),
     signal,
+    Math.min(input.pixelWidth / input.width, input.pixelHeight / input.height),
   );
 
   signal.throwIfAborted();
@@ -75,6 +84,8 @@ async function render(
 
   if (compositor.renderFrame(spec, input.pixelWidth, input.pixelHeight))
     return canvas.toDataURL("image/jpeg", quality);
+
+  if (compositor.pressure) throw compositor.pressure;
 }
 
 // Target changes may start another slot before the old 3D render finishes aborting.
@@ -93,9 +104,7 @@ export async function paintGpuSlot(
 
   const idle = () => {
     if (tail !== pending) return;
-    releaseTimer = setTimeout(() => {
-      tail = release().catch(() => undefined);
-    }, RELEASE_IDLE_MS);
+    releaseTimer = setTimeout(releaseStripGpu, RELEASE_IDLE_MS);
   };
 
   const pending = result.then(idle, idle);

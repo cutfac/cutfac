@@ -37,7 +37,7 @@ const fake = (timestamp: number, width = 2, height = 2): FakeFrame => {
 
 const film = { num: 30, den: 1 };
 
-test("only speed changes and mismatched source frame rates take the exact playback path", () => {
+test("plain MP4 playback uses the native path at 1× and a matching rate", () => {
   expect(usesExactPlayback(undefined, film, "ok", 30)).toBe(false);
   expect(usesExactPlayback(1, film, "ok", 30)).toBe(false);
   expect(usesExactPlayback(1, film, "ok", 24)).toBe(true);
@@ -75,46 +75,13 @@ test("a shot's exact identity includes its source and timing parameters", () => 
   expect(exactShotKey("clip", 0, { src: "a.mp4", speed: 1, offset: 3 })).not.toBe(base);
 });
 
-test("a frame older than one source frame is rejected unless the stream proved it final", () => {
-  expect(exactFrameCurrent(0, 0.2, false, 30)).toBe(false);
-  expect(exactFrameCurrent(0, 0.2, true, 30)).toBe(true);
-  expect(exactFrameCurrent(2 / 30, 2 / 30, false, 30)).toBe(true);
-  expect(exactFrameCurrent(1 / 30, 2 / 30, false, 30)).toBe(false);
-  expect(exactFrameCurrent(1 / 30 + 0.001, 2 / 30, false, 30)).toBe(true);
-  expect(exactFrameCurrent(0, 1 / 30, false, 24)).toBe(true);
-  expect(exactFrameCurrent(0, 0.05, false, 30)).toBe(false);
-  expect(exactFrameCurrent(0, 0.05, false, null)).toBe(false);
-  expect(exactFrameCurrent(0, 0.05, true, null)).toBe(true);
-});
-
-test("a source frame held across consecutive film-frame targets at speed below 1 stays current", () => {
-  const rate = { num: 30, den: 1 };
-
-  for (const track of [
-    { src: "a.mp4", speed: 0.5 },
-    { src: "a.mp4", speed: 0.5, phase: 0.5 },
-  ]) {
-    const targets = Array.from({ length: 60 }, (_, frame) => exactTarget(rate, track, frame));
-    let repeats = 0;
-
-    for (let frame = 1; frame < targets.length; frame++) {
-      const target = targets[frame] ?? 0;
-
-      if (target !== targets[frame - 1]) continue;
-      repeats++;
-
-      for (const sourceFps of [30, 24]) {
-        const sourceIndex = Math.floor(target * sourceFps + 1e-6);
-        const timestamp = Math.trunc((sourceIndex / sourceFps) * 1_000_000) / 1_000_000;
-
-        expect(exactFrameCurrent(timestamp, target, false, sourceFps)).toBe(true);
-      }
-    }
-
-    expect(repeats).toBeGreaterThan(0);
-  }
-
-  expect(exactFrameCurrent(0, 1 / 30, false, 30)).toBe(false);
+test("only a matching PTS (±1 μs) or a proven interval can confirm a picture", () => {
+  expect(exactFrameCurrent(33_333, 1 / 30, false)).toBeTrue();
+  expect(exactFrameCurrent(99_999, 0.1, false)).toBeTrue();
+  expect(exactFrameCurrent(100_001, 0.1, false)).toBeTrue();
+  expect(exactFrameCurrent(99_998, 0.1, false)).toBeFalse();
+  expect(exactFrameCurrent(0, 0.1, true)).toBeTrue();
+  expect(exactFrameCurrent(100_002, 0.1, true)).toBeFalse();
 });
 
 test("lookahead keeps at least two film frames even for a 120 fps source", () => {
@@ -185,7 +152,6 @@ test("trimming closes frames that fell behind the best frame at the target", () 
   expect(best.closed).toBe(false);
   expect(future.closed).toBe(false);
   expect(ring.size).toBe(2);
-  expect(ring.oldestMicros).toBe(200_000);
   expect(ring.newestMicros).toBe(300_000);
 });
 

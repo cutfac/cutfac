@@ -1,5 +1,7 @@
 import { sceneUsesGpuFeatures, type FrameRate, type Shot } from "../../../src/core/composition.ts";
+import { playbackUrl } from "../api/client.ts";
 import type { LiveFilm } from "./composition-clip.ts";
+import { playbackBudget, type Lease, type PlaybackRole } from "./playback-budget.ts";
 import {
   exactFrameCurrent,
   exactTarget,
@@ -9,264 +11,303 @@ import {
   type ExactResult,
   type ExactShot,
 } from "./playback-frames.ts";
-import type { OpenResult } from "./playback-protocol.ts";
-import { PauseRelease } from "./playback-release.ts";
+import { PlaybackDeadline } from "./playback-release.ts";
 import { SourceStatuses } from "./playback-status.ts";
 import { Stream } from "./playback-stream.ts";
 import { SourceTable } from "./playback-table.ts";
+import { isPacketSource } from "./video-admission.ts";
 
-interface ShotSlot {
-  url: string;
-  key: string;
-  target: number;
+interface Channel {
+  readonly stream: Stream;
+  readonly lease: Lease<PlaybackRole>;
+  readonly deadline: PlaybackDeadline;
+  checkRate: boolean;
+}
+
+const STANDBY_OPEN_MS = 10_000;
+
+const PRIME_MS = 1500;
+
+const playing = new Set<Stream>();
+
+const missing: ExactResult = { frame: undefined, final: false };
+
+function crossedGap(stream: Stream, time: number) {
+  const gap = stream.ring.gapMicros;
+
+  return gap !== undefined && frameMicros(time) + 1 >= gap;
+}
+
+function picture(stream: Stream, time: number): ExactResult {
+  const frame = stream.ring.at(time);
+
+  if (!frame) return missing;
+
+  const final = !crossedGap(stream, time) && (stream.eof || stream.ring.ahead(time));
+
+  return exactFrameCurrent(frame.timestamp, time, final) ? { frame, final } : missing;
+}
+
+/** Borrow for a synchronous draw only. The playing stream retains ownership. */
+export function sharedPicture(url: string, time: number): VideoFrame | undefined {
+  if (!playing.size || !Number.isFinite(time)) return undefined;
+  const absolute = URL.parse(playbackUrl(url), location.href)?.href;
+
+  if (!absolute) return undefined;
+
+  for (const stream of playing) {
+    if (stream.url !== absolute || stream.failed) continue;
+    const { frame } = picture(stream, time);
+
+    if (frame) return frame;
+  }
+
+  return undefined;
 }
 
 export class ExactPlayback {
   readonly #statuses = new SourceStatuses();
-  readonly #probes = new Map<string, Stream>();
   readonly #broken = new Set<string>();
+  readonly #skipWarmup = new Set<string>();
   readonly #table = new SourceTable();
-  readonly #slots: readonly [ShotSlot, ShotSlot] = [
-    { url: "", key: "", target: 0 },
-    { url: "", key: "", target: 0 },
-  ];
-  #active: Stream | undefined;
-  #standby: Stream | undefined;
-  #spare: Stream | undefined;
-  #filmRate = 30;
-  readonly #pauseRelease = new PauseRelease(() => {
-    if (this.#active !== undefined && !this.#active.failed) this.#active.release();
+  readonly #channels = new Set<Channel>();
+  readonly #slots = { 0: { url: "", key: "", target: 0 }, 1: { url: "", key: "", target: 0 } };
 
-    if (this.#standby !== undefined && !this.#standby.failed) this.#standby.release();
-  });
+  #limited = false;
 
-  constructor() {
-    this.#spare = this.#create();
+  constructor(
+    private readonly role: "primary" | "comparison" = "primary",
+    private readonly linked = false,
+  ) {}
+
+  get limited() {
+    return this.#limited;
   }
 
-  #decodable(url: string): boolean {
-    return (
-      "VideoDecoder" in globalThis && "Worker" in globalThis && /\.(mp4|m4v)(?:\?|$)/i.test(url)
-    );
+  get decoding() {
+    return !!this.#find(this.role);
   }
 
-  #live(url: string): boolean {
-    const probe = this.#probes.get(url);
-
-    if (probe !== undefined && !probe.failed) return true;
-
-    if (this.#active !== undefined && !this.#active.failed && this.#active.url === url) return true;
-
-    return this.#standby !== undefined && !this.#standby.failed && this.#standby.url === url;
-  }
-
-  #create(): Stream | undefined {
-    try {
-      const stream = new Stream();
-      stream.onOpened = (result) => this.#opened(stream, result);
-      stream.onRate = (fps) => this.#rated(stream, fps);
-      stream.onFailed = () => this.#failed(stream);
-
-      return stream;
-    } catch {
-      return undefined;
-    }
-  }
-
-  #ensureSpare() {
-    if (this.#spare === undefined) this.#spare = this.#create();
-  }
-
-  #takeSpare() {
-    const spare = this.#spare;
-
-    this.#spare = undefined;
-
-    return spare;
-  }
-
-  #ensureProbe(url: string, filmFps: FrameRate) {
-    if (this.#statuses.has(url)) return;
-
-    if (!this.#decodable(url)) {
-      this.#statuses.unsupported(url);
-
-      return;
+  #find(role: PlaybackRole, url?: string) {
+    for (const channel of this.#channels) {
+      if (channel.lease.role === role && (url === undefined || channel.stream.url === url))
+        return channel;
     }
 
-    const stream = this.#takeSpare() ?? this.#create();
-
-    if (stream === undefined) {
-      this.#statuses.failed(url);
-
-      return;
-    }
-
-    this.#statuses.beginProbe(url, filmFps);
-    this.#probes.set(url, stream);
-    stream.open(url, filmFps.num / filmFps.den, true, null);
+    return undefined;
   }
 
-  #forgetProbe(url: string, stream: Stream) {
-    if (this.#probes.get(url) === stream) this.#probes.delete(url);
+  #live(url: string) {
+    for (const { stream } of this.#channels) {
+      if (stream.url === url && !stream.failed) return true;
+    }
+
+    return false;
   }
 
-  #opened(stream: Stream, result: OpenResult) {
-    const url = stream.url;
-
-    if (url === undefined) {
-      stream.dispose();
-
-      return;
-    }
-
-    if (result === "ok") {
-      this.#statuses.openedOk(url, stream.key !== undefined || this.#probes.get(url) !== stream);
-
-      return;
-    }
-
-    this.#forgetProbe(url, stream);
-
-    if (result === "unsupported") {
-      this.#statuses.unsupported(url);
-      this.#drop(stream);
-
-      return;
-    }
-
-    if (stream.key !== undefined) this.#broken.add(stream.key);
-    this.#drop(stream);
-
-    if (this.#statuses.status(url) !== "unsupported" && !this.#live(url))
-      this.#statuses.failed(url);
-  }
-
-  #rated(stream: Stream, fps: number | null) {
-    const url = stream.url;
-
-    if (url === undefined) return;
-    const film = this.#statuses.takeProbeFilm(url);
-
-    this.#statuses.rate(url, fps);
-
-    if (stream.key !== undefined || this.#probes.get(url) !== stream) return;
-    const needed = fps !== null && film !== undefined && !sameFrameRate(fps, film);
-
-    if (!needed) {
-      this.#probes.delete(url);
-      this.#recycle(stream);
-    }
-  }
-
-  #failed(stream: Stream) {
-    if (stream === this.#spare) {
-      this.#spare = undefined;
-      stream.dispose();
-
-      return;
-    }
-
-    const url = stream.url;
-
-    if (url === undefined) {
-      stream.dispose();
-
-      return;
-    }
-
-    this.#forgetProbe(url, stream);
-
-    if (this.#statuses.status(url) !== "unsupported" && !this.#live(url))
-      this.#statuses.failed(url);
-
-    if (stream.key !== undefined) this.#broken.add(stream.key);
-    this.#drop(stream);
-  }
-
-  #drop(stream: Stream) {
-    if (this.#active === stream) this.#active = undefined;
-
-    if (this.#standby === stream) this.#standby = undefined;
-    const url = stream.url;
-
+  #drop(channel: Channel) {
+    if (!this.#channels.delete(channel)) return;
+    const { stream, lease, deadline } = channel;
+    const { url } = stream;
+    deadline.cancel();
+    playing.delete(stream);
     stream.dispose();
+    lease.release();
 
     if (url !== undefined) this.#statuses.drop(url, this.#live(url));
   }
 
-  #recycle(stream: Stream) {
-    if (this.#spare === undefined && stream.recycle()) {
-      this.#spare = stream;
+  #failed(channel: Channel) {
+    const { url, key } = channel.stream;
+    this.#drop(channel);
+
+    if (url !== undefined) this.#reject(channel.lease.role, url, key);
+  }
+
+  #reject(role: PlaybackRole, url: string, key?: string) {
+    if (role === "prime" || role === "standby" || role === "probe") {
+      this.#skipWarmup.add(url);
 
       return;
     }
 
-    this.#drop(stream);
+    if (key !== undefined) this.#broken.add(key);
+
+    if (this.#statuses.status(url) !== "unsupported" && !this.#live(url))
+      this.#statuses.failed(url);
   }
 
-  #bind(url: string, key: string): Stream | undefined {
-    let stream = this.#probes.get(url);
+  #expire(channel: Channel) {
+    const { stream } = channel;
 
-    if (stream !== undefined) {
-      this.#probes.delete(url);
-    } else {
-      stream = this.#takeSpare() ?? this.#create();
+    if (channel.lease.role === "prime") return this.#drop(channel);
 
-      if (stream === undefined) {
-        this.#statuses.failed(url);
+    if (stream.last !== undefined && picture(stream, stream.last).frame) return;
 
-        return undefined;
-      }
+    if (stream.key === undefined && stream.url && this.#statuses.rateKnown(stream.url))
+      this.#drop(channel);
+    else this.#failed(channel);
+  }
 
-      const known = this.#statuses.rateKnown(url);
+  #open(url: string, film: FrameRate, role: PlaybackRole): Channel | undefined {
+    const lease = playbackBudget.reserve(role, () => this.#drop(channel));
 
-      stream.open(url, this.#filmRate, !known, known ? this.#statuses.fps(url) : null);
+    if (!lease) {
+      if (role === "comparison") this.#limited = true;
+
+      return undefined;
     }
 
+    let stream: Stream;
+
+    try {
+      stream = new Stream();
+    } catch {
+      lease.release();
+      this.#reject(role, url);
+
+      return undefined;
+    }
+
+    const channel: Channel = {
+      stream,
+      lease,
+      deadline: new PlaybackDeadline(() => this.#expire(channel)),
+      checkRate: false,
+    };
+
+    this.#channels.add(channel);
+    stream.onOpened = (result) => {
+      if (result === "failed") return this.#failed(channel);
+
+      if (result === "unsupported") {
+        this.#statuses.unsupported(url);
+
+        for (const item of this.#channels) if (item.stream.url === url) this.#drop(item);
+
+        return;
+      }
+
+      if (lease.role === "standby") channel.deadline.cancel();
+      else this.#skipWarmup.delete(url);
+      this.#statuses.openedOk(url, lease.role !== "probe");
+    };
+
+    stream.onRate = (fps) => {
+      const source = this.#statuses.takeProbeFilm(url);
+      this.#statuses.rate(url, fps);
+
+      if (lease.role === "prime" && channel.checkRate && (fps === null || sameFrameRate(fps, film)))
+        return this.#drop(channel);
+
+      if (lease.role === "probe" && (!source || fps === null || sameFrameRate(fps, source)))
+        this.#drop(channel);
+    };
+
+    stream.onFailed = () => this.#failed(channel);
+
+    if (role === "probe") this.#statuses.beginProbe(url, film);
+    const known = this.#statuses.rateKnown(url);
+    channel.deadline.arm(role === "standby" ? STANDBY_OPEN_MS : undefined);
+    stream.open(url, film.num / film.den, !known, known ? this.#statuses.fps(url) : null);
+
+    return stream.failed ? undefined : channel;
+  }
+
+  #mode(url: string, shot: Shot, film: FrameRate): "native" | "probe" | "exact" {
+    const video = shot.scene.video;
+    const status = this.#statuses.status(url);
+
+    if (!video || status === "unsupported" || status === "failed") return "native";
+
+    if (!("VideoDecoder" in globalThis) || !("Worker" in globalThis) || !isPacketSource(url))
+      return "native";
+
+    if (this.linked || /\.(?:mov|webm)$/i.test(video.src) || sceneUsesGpuFeatures(shot.scene))
+      return "exact";
+
+    if (usesExactPlayback(video.speed, film, status ?? "pending", this.#statuses.fps(url)))
+      return "exact";
+
+    return this.role === "primary" && !this.#statuses.rateKnown(url) && !this.#skipWarmup.has(url)
+      ? "probe"
+      : "native";
+  }
+
+  prime(doc: LiveFilm, shot: Shot, frame: number, fps: FrameRate): void {
+    if (this.role !== "primary" || this.#find("primary")) return;
+    const old = this.#find("prime");
+    const cached = this.#table.shot(doc, shot);
+    const video = shot.scene.video;
+    const mode = cached?.url ? this.#mode(cached.url, shot, fps) : "native";
+
+    if (
+      !video ||
+      !cached?.url ||
+      mode === "native" ||
+      this.#broken.has(cached.key) ||
+      this.#skipWarmup.has(cached.url)
+    ) {
+      if (old) this.#drop(old);
+
+      return;
+    }
+
+    const { url, key } = cached;
+    const target = exactTarget(fps, video, frame);
+    const channel = this.#find("prime", url) ?? this.#open(url, fps, "prime");
+
+    if (!channel) return;
+    const { stream, deadline } = channel;
+    channel.checkRate = mode === "probe";
+
+    if (stream.key === key && stream.last === target) return;
     stream.key = key;
-
-    return stream;
+    stream.seek(target);
+    deadline.cancel();
+    deadline.arm(PRIME_MS);
   }
 
-  #eligible(url: string, shot: Shot, filmFps: FrameRate): boolean {
-    let status = this.#statuses.status(url);
+  #admit(request: ExactShot, film: FrameRate, role: Exclude<PlaybackRole, "probe" | "prime">) {
+    const { url, key, target } = request;
+    let channel = this.#find(role);
+    const ready = role === "standby" ? undefined : this.#find("standby", url);
 
-    if (status === "unsupported" || status === "failed") return false;
-
-    const waiting = status === "pending" || (status === "ok" && !this.#statuses.rateKnown(url));
-
-    if (waiting && !this.#live(url)) {
-      this.#statuses.orphan(url, false);
-      status = undefined;
+    if (ready?.stream.key === key) {
+      if (channel) this.#drop(channel);
+      channel = ready;
+    } else if (channel && channel.stream.url !== url) {
+      this.#drop(channel);
+      channel = undefined;
     }
 
-    const speed = shot.scene.video?.speed;
+    if (role === "primary") channel ??= this.#find("prime", url);
+    channel ??= this.#find("probe", url) ?? this.#open(url, film, role);
 
-    // The media element's drawable picture can lead or trail the GPU scene clock even at 1×.
-    if ((speed ?? 1) !== 1 || (sceneUsesGpuFeatures(shot.scene) && this.#decodable(url)))
-      return true;
+    if (!channel) return false;
 
-    if (status === "ok" && this.#statuses.rateKnown(url)) {
-      const exact = usesExactPlayback(speed, filmFps, status, this.#statuses.fps(url));
+    if (channel.lease.role !== role) {
+      channel.deadline.cancel();
 
-      if (!exact) {
-        const probe = this.#probes.get(url);
-
-        if (probe !== undefined) {
-          this.#probes.delete(url);
-          this.#recycle(probe);
-        }
-      }
-
-      return exact;
+      if (role === "standby") channel.deadline.arm(STANDBY_OPEN_MS);
     }
 
-    if (status !== undefined || this.#live(url)) return false;
+    channel.lease.role = role;
+    const { stream } = channel;
 
-    this.#ensureProbe(url, filmFps);
+    if (stream.key !== key || stream.action(request) === "restart") {
+      stream.key = key;
+      stream.seek(target);
 
-    return false;
+      if (role !== "standby") channel.deadline.arm();
+    } else stream.advance(target);
+
+    if (stream.failed) return false;
+    stream.ring.trim(target);
+
+    if (role !== "standby") playing.add(stream);
+
+    return true;
   }
 
   shot(
@@ -276,220 +317,91 @@ export class ExactPlayback {
     filmFps: FrameRate,
     slot: 0 | 1 = 0,
   ): ExactShot | undefined {
+    this.#limited = false;
+
+    if (slot === 1 && this.role === "comparison") return undefined;
     const video = shot.scene.video;
     const cached = this.#table.shot(doc, shot);
+    const mode = cached?.url ? this.#mode(cached.url, shot, filmFps) : "native";
 
-    if (video === undefined || cached === undefined || cached.url === undefined) return undefined;
-    this.#pauseRelease.cancel();
-    this.#filmRate = filmFps.num / filmFps.den;
+    if (slot === 0) {
+      const warm = this.#find("prime");
 
-    if (!this.#eligible(cached.url, shot, filmFps)) return undefined;
+      if (warm && (warm.stream.url !== cached?.url || mode === "native")) this.#drop(warm);
+    }
 
-    if (this.#broken.has(cached.key)) return undefined;
-    const spec = this.#slots[slot];
+    if (!video || !cached?.url || mode === "native" || this.#broken.has(cached.key))
+      return undefined;
 
-    spec.url = cached.url;
-    spec.key = cached.key;
-    spec.target = exactTarget(filmFps, video, frame);
+    if (slot === 1 && this.#skipWarmup.has(cached.url)) return undefined;
 
-    return spec;
+    if (mode === "probe") {
+      if (!this.#live(cached.url)) this.#open(cached.url, filmFps, "probe");
+
+      return undefined;
+    }
+
+    if (slot === 1 && this.#find(this.role, cached.url)?.stream.key === cached.key)
+      return undefined;
+    const request = this.#slots[slot];
+    request.url = cached.url;
+    request.key = cached.key;
+    request.target = exactTarget(filmFps, video, frame);
+
+    return this.#admit(request, filmFps, slot === 0 ? this.role : "standby") ? request : undefined;
   }
 
   sync(active: ExactShot | undefined, next: ExactShot | undefined): ExactResult {
-    this.#pauseRelease.cancel();
+    if (!next && this.role === "primary") {
+      const standby = this.#find("standby");
 
-    if (active === undefined) {
-      if (this.#active !== undefined) this.#drop(this.#active);
-    } else {
-      const old = this.#active;
-      const standby = this.#standby;
-      let stream: Stream | undefined;
-      let fresh = false;
-
-      if (
-        standby !== undefined &&
-        !standby.failed &&
-        standby.url === active.url &&
-        standby.key === active.key
-      ) {
-        this.#standby = undefined;
-        stream = standby;
-
-        if (old !== undefined && old !== standby) {
-          if (!old.failed) {
-            old.key = undefined;
-            this.#standby = old;
-          } else this.#drop(old);
-        }
-      } else if (old !== undefined && !old.failed && old.url === active.url) {
-        stream = old;
-
-        if (old.key !== active.key) {
-          old.key = active.key;
-          fresh = true;
-        }
-      } else {
-        if (old !== undefined) this.#drop(old);
-        stream = this.#bind(active.url, active.key);
-        fresh = true;
-      }
-
-      this.#active = stream;
-
-      if (stream === undefined) return this.#finish(next);
-
-      if (stream.released) fresh = true;
-
-      if (fresh) stream.seek(active.target);
-
-      if (stream.failed) return this.#finish(next);
-
-      if (stream.action(active) === "restart") stream.seek(active.target);
-      else stream.advance(active.target);
-
-      stream.ring.trim(active.target);
-      const frame = stream.ring.at(active.target);
-      const final = frame !== undefined && (stream.eof || stream.ring.ahead(active.target));
-
-      const current =
-        frame !== undefined &&
-        exactFrameCurrent(frame.timestamp / 1_000_000, active.target, final, stream.fps);
-
-      const gap = stream.ring.gapMicros;
-
-      if (!current && gap !== undefined && frameMicros(active.target) >= gap - 1) {
-        stream.seek(active.target);
-        this.#prepareStandby(next);
-
-        return { frame: undefined, final: false };
-      }
-
-      this.#prepareStandby(next);
-
-      return { frame: current ? frame : undefined, final: final && current };
+      if (standby) this.#drop(standby);
     }
 
-    return this.#finish(next);
-  }
+    const channel = this.#find(this.role);
 
-  #finish(next: ExactShot | undefined): ExactResult {
-    this.#prepareStandby(next);
+    if (!channel) return missing;
 
-    return { frame: undefined, final: false };
-  }
+    if (!active) {
+      this.#drop(channel);
 
-  #prepareStandby(next: ExactShot | undefined) {
-    const standby = this.#standby;
-
-    if (next === undefined) {
-      if (standby !== undefined) this.#drop(standby);
-
-      return;
+      return missing;
     }
 
-    if (standby !== undefined && !standby.failed && standby.url === next.url) {
-      if (standby.released || standby.key !== next.key) {
-        standby.key = next.key;
-        standby.seek(next.target);
+    const { stream, deadline } = channel;
 
-        return;
-      }
+    if (stream.key !== active.key || stream.url !== active.url) return missing;
+    const result = picture(stream, active.target);
 
-      if (standby.last !== next.target || standby.suspended) {
-        if (standby.action(next) === "restart") standby.seek(next.target);
-        else standby.advance(next.target);
-      }
-
-      standby.ring.trim(next.target);
-
-      return;
+    if (result.frame) deadline.cancel();
+    else {
+      if (crossedGap(stream, active.target)) stream.seek(active.target);
+      deadline.arm();
     }
 
-    if (standby !== undefined) this.#drop(standby);
-
-    if (
-      this.#active !== undefined &&
-      this.#active.url === next.url &&
-      this.#active.key === next.key
-    )
-      return;
-
-    const stream = this.#bind(next.url, next.key);
-
-    if (stream === undefined) return;
-    this.#standby = stream;
-    stream.seek(next.target);
+    return result;
   }
 
   idle() {
-    if (this.#active !== undefined && !this.#active.failed) this.#active.pause();
-
-    if (this.#standby !== undefined && !this.#standby.failed) this.#standby.pause();
-
-    if (this.#probes.size > 0) {
-      for (const [url, probe] of this.#probes) {
-        this.#probes.delete(url);
-        this.#drop(probe);
-      }
-    }
-
-    if (this.#active === undefined && this.#standby === undefined) this.#ensureSpare();
-
-    const active = this.#active;
-
-    const standby = this.#standby;
-
-    this.#pauseRelease.arm(
-      (active !== undefined && !active.failed && !active.released) ||
-        (standby !== undefined && !standby.failed && !standby.released),
-    );
+    for (const channel of this.#channels) if (channel.lease.role !== "prime") this.#drop(channel);
   }
 
   retry() {
-    this.#pauseRelease.cancel();
+    for (const channel of this.#channels) this.#drop(channel);
     this.#broken.clear();
-
-    for (const [url, probe] of this.#probes) {
-      this.#probes.delete(url);
-      probe.dispose();
-    }
-
-    if (this.#active !== undefined) this.#drop(this.#active);
-
-    if (this.#standby !== undefined) this.#drop(this.#standby);
+    this.#skipWarmup.clear();
     this.#statuses.retry();
-    this.#ensureSpare();
   }
 
   reset() {
-    this.#pauseRelease.cancel();
-    this.#clearStreams();
+    for (const channel of this.#channels) this.#drop(channel);
     this.#statuses.clear();
     this.#broken.clear();
+    this.#skipWarmup.clear();
     this.#table.clear();
-    this.#ensureSpare();
   }
 
   dispose() {
-    this.#pauseRelease.cancel();
-    this.#clearStreams();
-    this.#spare?.dispose();
-    this.#spare = undefined;
-    this.#statuses.clear();
-    this.#broken.clear();
-    this.#table.clear();
-  }
-
-  #clearStreams() {
-    for (const probe of this.#probes.values()) probe.dispose();
-
-    this.#probes.clear();
-
-    if (this.#active !== undefined) this.#active.dispose();
-
-    if (this.#standby !== undefined) this.#standby.dispose();
-
-    this.#active = undefined;
-    this.#standby = undefined;
+    this.reset();
   }
 }

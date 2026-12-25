@@ -14,6 +14,7 @@ import {
   computeAffine2D,
   computeFitTransform,
 } from "../web/src/lib/gpu/gpu-math.ts";
+import { PreviewPressure } from "../web/src/lib/gpu/gpu-preview-resources.ts";
 import { planPaintWindow } from "../web/src/lib/playback-window.ts";
 
 const panel = { x: 100, y: 100, width: 120, height: 80 };
@@ -267,6 +268,7 @@ test("slow 3D playback presents complete pictures, but a seek discards pending p
   let repaintPaused = false;
   let afterRetry: (() => void) | undefined;
   let compositorReady = true;
+  let pressure: PreviewPressure | undefined;
 
   // SAFETY: the surface is replaced below. Only the playback snapshot's clone and close run.
   const video = {
@@ -313,10 +315,11 @@ test("slow 3D playback presents complete pictures, but a seek discards pending p
   Object.defineProperties(surface, {
     device: { configurable: true, value: {} },
     backend: { configurable: true, value: "webgpu" },
+    pressure: { configurable: true, get: () => pressure },
     render: {
       configurable: true,
       value(input: CompositionPaintInput) {
-        if (!compositorReady || input.textures?.get("figure") !== texture) return false;
+        if (pressure || !compositorReady || input.textures?.get("figure") !== texture) return false;
         displayed.push(input.frame);
 
         return true;
@@ -376,14 +379,48 @@ test("slow 3D playback presents complete pictures, but a seek discards pending p
     painter.retry();
     await released.promise;
     expect(painter.failed).toBeFalse();
+    afterRetry = undefined;
+
+    const waiters: { signal: AbortSignal; wake: () => void }[] = [];
+
+    const busy = new PreviewPressure((signal, wake) => {
+      waiters.push({ signal, wake });
+    });
+
+    expect(present(3, false)).toBeFalse();
+    jobs[5]!.reject(busy);
+    await jobs[5]!.promise.catch(() => {});
+    expect(painter.failure).toBeUndefined();
+    expect(present(3, false)).toBeFalse();
+    expect(jobs).toHaveLength(6);
+    expect(waiters).toHaveLength(1);
+    repaintPaused = true;
+    waiters[0]!.wake();
+    expect(jobs[6]!.frame).toBe(3);
+    pressure = busy;
+    jobs[6]!.resolve(textures);
+    await jobs[6]!.promise;
+    expect(painter.failure).toBeUndefined();
+    expect(waiters).toHaveLength(2);
+    expect(displayed).toEqual([0, 4]);
+    pressure = undefined;
+    expect(present(2, false)).toBeFalse();
+    expect(waiters[1]!.signal.aborted).toBeTrue();
+    const resumed = repaints;
+    waiters[1]!.wake();
+    expect(repaints).toBe(resumed);
+    jobs[7]!.resolve(textures);
+    await jobs[7]!.promise;
+    expect(displayed).toEqual([0, 4, 2]);
+    repaintPaused = false;
     expect(present(0)).toBeFalse();
     painter.dispose();
     expect(closed).toBe(3);
     const atDisposal = repaints;
-    jobs[5]!.resolve(textures);
-    await jobs[5]!.promise;
+    jobs[8]!.resolve(textures);
+    await jobs[8]!.promise;
     expect(repaints).toBe(atDisposal);
-    expect(displayed).toEqual([0, 4]);
+    expect(displayed).toEqual([0, 4, 2]);
   } finally {
     painter.dispose();
     render.mockRestore();
