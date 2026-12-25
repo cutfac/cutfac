@@ -165,9 +165,14 @@ and it's free, with no limit. If you'd rather skip the build, the signed Mac app
 
 |         | Signed Mac app                                                                       | Built from source                  |
 | ------- | ------------------------------------------------------------------------------------ | ---------------------------------- |
-| Cost    | First 3 videos free, then a one-time license ([pricing](https://cutfac.com/pricing)) | Free under the AGPL-3.0, no limit  |
+| Cost    | First 3 videos free per Mac, then [Pro](https://cutfac.com/pricing)                | Free under the AGPL-3.0, no limit  |
 | Setup   | Download it and open it                                                              | Install Bun and ffmpeg, then build |
 | Updates | Install themselves                                                                   | Pull and rebuild                   |
+
+Pro renews monthly or yearly. Use the [Polar customer portal](https://polar.sh/wyverselabs/portal)
+to find your key or cancel your subscription. If you already own a one-time license, you can keep
+using the versions it covers. With either build, you use your own AI account and pay the provider
+for any billable usage.
 
 ## Privacy
 

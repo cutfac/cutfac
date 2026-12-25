@@ -101,7 +101,7 @@ export class LicenseSettings extends Context.Service<
 export class License extends Context.Service<
   License,
   {
-    /** Checks a key from the board and keeps it unless it names no license. */
+    /** Checks a key from the board before replacing a working license. */
     setKey(input: string): Effect.Effect<LicenseCheck, LicenseNotSaved>;
     /** Catches up when the user comes back, asking again about a saved key that isn't paid now. */
     readonly refresh: Effect.Effect<void>;
@@ -271,9 +271,16 @@ const make = Effect.fnUntraced(function* (changed: Effect.Effect<void>) {
 
         if (result === "invalid") return result;
 
-        // A new key replaces the old one, whose Mac is freed for another; one cutfac.com can't
-        // free now is freed when the old key is entered again and finds it unactivated.
         if (!sameKey) {
+          // A new activation must stay with its key even if its final check timed out.
+          if (
+            result !== "granted" &&
+            Option.isNone(confirmed.activation) &&
+            (yield* isPaid(before))
+          ) {
+            return "unchanged";
+          }
+
           const old = Option.all({ key: before.key, activation: before.activation });
 
           if (Option.isSome(old)) yield* online(deactivateMac(old.value.key, old.value.activation));

@@ -96,6 +96,13 @@ const free = (used: number): Plan => ({
   limit: FREE_VIDEOS,
 });
 
+function expectPricingLink(message: string) {
+  expect(message).toContain(PRICING_URL);
+  expect(message).not.toMatch(
+    /\$\s*\d|\d+\s*(?:USD|dollars?|% off)|early[ -]?bird|\b(?:monthly|yearly|subscription)\b/i,
+  );
+}
+
 describe("paid plan", () => {
   it.effect("a grant unlocks the paid plan until it runs out", () =>
     Effect.gen(function* () {
@@ -228,12 +235,13 @@ describe("plan", () => {
         Option.some("Cutfac free version: 1 of 3 videos used on this Mac."),
       );
       expect(usedUp).toContain("3 of 3 videos used");
-      expect(usedUp).toContain(PRICING_URL);
-      expect(usedUp).toContain("existing ones stay editable");
+      expect(usedUp).toMatch(/videos you made in Cutfac stay editable/i);
       expect(lastLeft).toContain("One free video is left");
-      expect(lastLeft).toContain(PRICING_URL);
 
-      for (const note of [lastLeft, usedUp]) expect(note).toContain("once");
+      for (const note of [lastLeft, usedUp]) {
+        expectPricingLink(note);
+        expect(note).toContain("once");
+      }
     }),
   );
 });
@@ -288,7 +296,7 @@ describe("making videos on the desktop app", () => {
       const error = yield* Effect.flip(make("Four"));
 
       expect(error).toBeInstanceOf(FreeLimitReached);
-      expect(error.message).toContain(PRICING_URL);
+      expectPricingLink(error.message);
       expect(yield* listItemIds()).toHaveLength(3);
       expect(yield* counted).toHaveLength(3);
       expect(yield* planStatus()).toEqual({ edition: "desktop", paid: false, used: 3, limit: 3 });
@@ -317,6 +325,7 @@ describe("making videos on the desktop app", () => {
       yield* saveLicense({ checkedAt: now, refusal: "ended" });
 
       expect(yield* Effect.flip(make("Five"))).toBeInstanceOf(FreeLimitReached);
+      yield* workOn("four");
     }),
   );
 

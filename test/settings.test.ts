@@ -2,10 +2,11 @@ import { describe, expect } from "bun:test";
 import path from "node:path";
 
 // @effect-diagnostics strictEffectProvide:off
-import { Effect, Exit, FileSystem, Option, Redacted, Schema } from "effect";
+import { Effect, Exit, FileSystem, Layer, Option, Redacted, Schema } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 
-import { LicenseSettings } from "../electron/license.ts";
+import { License, LicenseSettings } from "../electron/license.ts";
 import { platform } from "../electron/platform.ts";
 import {
   clearDraft,
@@ -30,9 +31,10 @@ import {
   settingsWritten,
   updatedTo,
 } from "../electron/settings.ts";
+import { ThisMac } from "../electron/thisMac.ts";
 import { LicenseKey, LicenseRecord, paidInSettings } from "../src/license.ts";
 import { testEffect } from "./effect.ts";
-import { signedGrant, testLicenseKey } from "./support.ts";
+import { signedGrant, signedPerpetualGrant, testLicenseKey } from "./support.ts";
 
 const it = testEffect(platform);
 
@@ -294,6 +296,57 @@ describe("loading the settings", () => {
 });
 
 describe("the license in the settings", () => {
+  it.effect("an ended or unverified subscription cannot displace an active one-time key", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { file, settingsIn, saved } = yield* appData;
+      const now = Date.UTC(2026, 9, 1);
+      const token = signedPerpetualGrant(now, Date.UTC(2027, 9, 1));
+      const existing = { licenseKey: "KEY-1", license: { token }, licenseActivation: "mac-1" };
+      const requests: string[] = [];
+
+      const client = HttpClient.make((request) => {
+        requests.push(request.method);
+
+        const response =
+          request.headers.authorization === "Bearer KEY-1"
+            ? Response.json({ token })
+            : new Response(null, {
+                status: request.headers.authorization === "Bearer ENDED" ? 402 : 503,
+              });
+
+        return Effect.succeed(HttpClientResponse.fromWeb(request, response));
+      });
+
+      const license = License.layer(Effect.void).pipe(
+        Layer.provide([
+          licenseSettings,
+          Layer.succeed(HttpClient.HttpClient, client),
+          Layer.succeed(
+            ThisMac,
+            ThisMac.of({ mac: Effect.succeed({ machine: "a".repeat(64), label: "Test Mac" }) }),
+          ),
+        ]),
+      );
+
+      yield* TestClock.setTime(now);
+      yield* fs.writeFileString(file, JSON.stringify(existing));
+      yield* settingsIn(
+        Effect.gen(function* () {
+          const active = yield* License;
+
+          for (const key of ["ENDED", "UNAVAILABLE"]) {
+            const result = yield* active.setKey(key);
+
+            expect(yield* saved).toMatchObject(existing);
+            expect(result).toBe("unchanged");
+          }
+        }).pipe(Effect.provide(license)),
+      );
+      expect(requests).not.toContain("DELETE");
+    }).pipe(Effect.provide(testLicenseKey)),
+  );
+
   it.effect(
     "a license the app saves unlocks the paid plan for the agent tools reading the file, until it's cleared",
     () =>

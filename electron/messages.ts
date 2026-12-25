@@ -57,7 +57,7 @@ const en = {
   noLicenseKey: "There's no license key on this Mac",
   deactivateAsk: "Deactivate this Mac?",
   deactivateDetail:
-    "Cutfac forgets the license key here and frees this Mac, so the key can be used on another one. This Mac goes back to the free version; your videos stay.",
+    "Cutfac removes the key from this Mac and returns to the free version. Your videos stay on this Mac. This doesn't cancel a subscription. You can cancel in the Polar customer portal.",
   deactivate: "Deactivate",
   deactivateCancel: "Cancel",
   deactivated: "This Mac is deactivated",
@@ -136,7 +136,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     noLicenseKey: "이 Mac에는 라이선스 키가 없어요",
     deactivateAsk: "이 Mac을 비활성화할까요?",
     deactivateDetail:
-      "이 Mac에서 라이선스 키를 지우고 자리를 비워서, 다른 Mac에서 키를 쓸 수 있게 해요. 이 Mac은 무료 버전으로 돌아가고 영상은 그대로 남아요.",
+      "이 Mac에서 라이선스 키를 지우면 무료 버전으로 돌아가요. 영상은 그대로 남아요. 이 작업으로 구독이 해지되지는 않아요. 해지하려면 Polar 고객 포털을 이용하세요.",
     deactivate: "비활성화",
     deactivateCancel: "취소",
     deactivated: "이 Mac을 비활성화했어요",

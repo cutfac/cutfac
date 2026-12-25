@@ -62,14 +62,15 @@ export const settingsKo: SettingsMessages = {
     title: "라이선스 키",
     description: (portal) => (
       <>
-        라이선스 키를 넣으면 유료 요금제가 열려서 영상을 제한 없이 만들 수 있어요. 결제한 뒤 Polar가
-        보낸 메일이나 {portal("고객 포털")}에서 찾을 수 있어요.
+        Pro 구독 키나 기존 일회성 라이선스 키를 넣으면 영상을 제한 없이 만들 수 있어요.{" "}
+        {portal("Polar 고객 포털")}에서 키를 확인하거나 구독을 관리하세요.
       </>
     ),
     label: "라이선스 키",
     placeholder: "라이선스 키를 붙여넣으세요",
-    replace: "저장된 키가 있어요. 새 키를 넣으면 바뀌어요.",
-    invalid: "유효하지 않은 키예요. 구매 메일이나 고객 포털에서 다시 복사해 주세요.",
+    replace: "유효한 새 키를 넣으면 이 Mac에 저장된 키가 바뀌어요.",
+    unchanged: "새 키를 사용할 수 없어 기존 라이선스를 그대로 유지했어요.",
+    invalid: "유효하지 않은 키예요. Polar 고객 포털에서 다시 복사해 주세요.",
     checking: "확인하는 중…",
     save: "저장",
     granted: "라이선스 키를 저장했어요.",
@@ -80,11 +81,11 @@ export const settingsKo: SettingsMessages = {
   plan: {
     freeTitle: "무료 버전",
     used: (used, limit) => `영상 ${limit}개 중 ${used}개 사용`,
-    upgrade: "업그레이드",
+    upgrade: "가격표 보기",
     enterKey: "라이선스 키 넣기",
     openSource: "오픈소스 버전",
     getDesktop: "데스크톱 앱 받기",
     limitReached:
-      "무료 버전의 영상을 모두 썼어요. 새 영상을 만들거나 컷팩 밖에서 만든 영상으로 작업하려면 업그레이드해 주세요. 컷팩에서 만든 영상은 계속 고칠 수 있어요.",
+      "이 Mac의 무료 영상 한도를 다 썼어요. 컷팩에서 만든 영상은 계속 편집할 수 있어요. 새 영상을 만들거나 컷팩 밖에서 만든 영상을 편집하려면 라이선스 키를 입력하세요.",
   },
 };

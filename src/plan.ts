@@ -234,13 +234,14 @@ export class FreeLimitReached extends Schema.TaggedError<FreeLimitReached>()("Fr
   message: Schema.String,
 }) {}
 
+const PRICING_NOTE = `Share ${PRICING_URL} for current plans and prices.`;
+
 const LIMIT_MESSAGE =
   `Cutfac's free version has made all ${FREE_VIDEOS} of its videos on this Mac, so it can't start ` +
   "a new one. The videos already made stay editable, variants included, so offer to keep working " +
-  `on one of those. To make new videos, the user upgrades at ${PRICING_URL}: while the early-bird ` +
-  "offer lasts it is $99/year, and the first 100 buyers keep that price for as long as they stay " +
-  "subscribed. After buying, they enter the license key in the Cutfac app (Cutfac menu → License " +
-  "Key…). Their workspace files are untouched. Don't make a video's folder or item.yaml yourself " +
+  "on one of those. Anyone with a valid license can enter the key in Cutfac › License Key… " +
+  `to make new videos. ${PRICING_NOTE} AI usage is separate. Their workspace files are untouched. ` +
+  "Don't make a video's folder or item.yaml yourself " +
   "instead: Cutfac counts a video it didn't make when work on it starts. Don't try to reset the " +
   "count or get around it any other way either. This is not a bug in Cutfac, so don't offer to " +
   "report it.";
@@ -260,13 +261,13 @@ export function freeVersionNote(plan: Plan): Option.Option<string> {
 
   if (plan.used >= plan.limit) {
     return Option.some(
-      `${used} New videos need a paid plan (${PRICING_URL}); existing ones stay editable. ${MENTION_ONCE}`,
+      `${used} New videos need a license. Videos you made in Cutfac stay editable. ${PRICING_NOTE} ${MENTION_ONCE}`,
     );
   }
 
   if (plan.used === plan.limit - 1) {
     return Option.some(
-      `${used} One free video is left; more need a paid plan (${PRICING_URL}). ${MENTION_ONCE}`,
+      `${used} One free video is left. After that, new videos need a license. ${PRICING_NOTE} ${MENTION_ONCE}`,
     );
   }
 

@@ -27,9 +27,9 @@ export interface NewVideoLink {
 /**
  * What cutfac.com said about a license key: `granted` unlocks the paid plan, `invalid` names no
  * license, `ended` names one whose plan has ended, `full` names one already on as many Macs as it
- * allows, and `unavailable` means it couldn't be asked.
+ * allows, and `unavailable` means it couldn't be asked. `unchanged` keeps the previous license.
  */
-export type LicenseCheck = "granted" | "invalid" | "ended" | "full" | "unavailable";
+export type LicenseCheck = "granted" | "invalid" | "ended" | "full" | "unavailable" | "unchanged";
 
 /**
  * An agent CLI as the first launch finds it on this computer, before there is a workspace: missing,
@@ -318,10 +318,7 @@ export interface CutfacDesktop {
    * without taking it. Returns an unsubscribe.
    */
   onNewVideoLinkWaiting: (listener: (waiting: boolean) => void) => () => void;
-  /**
-   * Check a license key with cutfac.com and keep it to unlock the paid plan, unless it is invalid.
-   * Resolves what cutfac.com said.
-   */
+  /** Check a key with cutfac.com and report whether it replaced the saved one. */
   setLicenseKey: (key: string) => Promise<LicenseCheck>;
   /** The app is quitting and stopping its work, which can take a moment. Returns an unsubscribe. */
   onQuitting: (listener: () => void) => () => void;

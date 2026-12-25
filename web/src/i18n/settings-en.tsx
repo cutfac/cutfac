@@ -61,14 +61,15 @@ export const settingsEn = {
     title: "License key",
     description: (portal: Link) => (
       <>
-        A license key unlocks the paid plan, so you can make as many videos as you want. Find it in
-        the email Polar sent when you checked out, or in the {portal("customer portal")}.
+        Enter your Pro or one-time license key to make unlimited videos. Find your key or manage
+        your subscription in the {portal("Polar customer portal")}.
       </>
     ),
     label: "License key",
     placeholder: "Paste your license key",
-    replace: "A key is saved already. A new one replaces it.",
-    invalid: "That key isn't valid. Copy it again from your purchase email or the customer portal.",
+    replace: "A valid new key replaces the one saved on this Mac.",
+    unchanged: "The new key didn't unlock Cutfac. Your current license is still active.",
+    invalid: "That key isn't valid. Copy it again from the Polar customer portal.",
     checking: "Checking…",
     save: "Save",
     granted: "License key saved.",
@@ -83,12 +84,12 @@ export const settingsEn = {
   plan: {
     freeTitle: "Free version",
     used: (used: number, limit: number) => `${used} of ${limit} videos used`,
-    upgrade: "Upgrade",
+    upgrade: "View pricing",
     enterKey: "Enter license key",
     openSource: "Open-source version",
     getDesktop: "Get the desktop app",
     limitReached:
-      "You've used all of the free version's videos. Upgrade to make new ones or to work on a video made outside Cutfac. The videos Cutfac made stay editable.",
+      "You've reached the free video limit on this Mac. You can still edit your Cutfac videos. Enter a license key to make more or edit videos created outside Cutfac.",
   },
 };
 

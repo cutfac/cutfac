@@ -33,7 +33,7 @@ export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps)
   const t = useMessages();
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
-  const [invalid, setInvalid] = useState(false);
+  const [error, setError] = useState<"invalid" | "unchanged" | null>(null);
   const ready = key.trim() !== "" && !busy;
 
   function submit(event: SubmitEvent) {
@@ -42,12 +42,12 @@ export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps)
     if (!ready) return;
 
     setBusy(true);
-    setInvalid(false);
+    setError(null);
     desktop
       .setLicenseKey(key)
       .then((check) => {
-        if (check === "invalid") {
-          setInvalid(true);
+        if (check === "invalid" || check === "unchanged") {
+          setError(check);
 
           return;
         }
@@ -74,23 +74,24 @@ export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps)
         </DialogDescription>
       </DialogHeader>
       <form onSubmit={submit} className="grid gap-6">
-        <Field data-invalid={invalid}>
+        <Field data-invalid={error !== null}>
           <FieldLabel htmlFor="license-key">{t.license.label}</FieldLabel>
           <Input
             id="license-key"
             required
             autoComplete="off"
             spellCheck={false}
-            aria-invalid={invalid}
+            aria-invalid={error !== null}
+            aria-describedby={error !== null ? "license-error" : undefined}
             value={key}
             onChange={(e) => {
               setKey(e.target.value);
-              setInvalid(false);
+              setError(null);
             }}
             placeholder={t.license.placeholder}
           />
-          {invalid ? (
-            <FieldError>{t.license.invalid}</FieldError>
+          {error !== null ? (
+            <FieldError id="license-error">{t.license[error]}</FieldError>
           ) : saved ? (
             <FieldDescription>{t.license.replace}</FieldDescription>
           ) : null}
